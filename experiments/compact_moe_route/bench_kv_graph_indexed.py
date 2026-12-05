@@ -193,7 +193,8 @@ def verify_continuations(model, retained, requests, history, expected, steps, st
 
 
 def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *,
-                       order, lead_count=0, overflow_index=None, group_decode=None):
+                       order, lead_count=0, overflow_index=None, group_decode=None, publish_arrival=None,
+                       publish_decode=None):
     start = torch.cuda.Event(enable_timing=True)
     prefill_ready = torch.cuda.Event(enable_timing=True)
     survivor_ready = [torch.cuda.Event(enable_timing=True) for _ in survivors]
@@ -204,6 +205,9 @@ def replay_with_decode(model, target, local_slot, prompt, length, peer, survivor
     def launch_prefill():
         arrival = target.replay(local_slot, prompt, length, overflow_index)
         prefill_ready.record(target.stream)
+        if publish_arrival is not None:
+            with torch.cuda.stream(target.stream):
+                publish_arrival(arrival[1].token)
         return arrival
 
     tick = perf_counter()
@@ -230,6 +234,8 @@ def replay_with_decode(model, target, local_slot, prompt, length, peer, survivor
                 if position == lead_count:
                     target.stream.wait_event(ready if order == "lead" else start)
                     arrival = launch_prefill()
+        if publish_decode is not None:
+            publish_decode(decoded)
     if order == "decode_first":
         target.stream.wait_event(survivor_ready[-1])
         arrival = launch_prefill()
@@ -277,14 +283,25 @@ def mark_queue_phase(phase, path):
 
 def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args, phase="timed_0"):
     """Drain the same FIFO arrival trace and output quotas."""
+    if args.queue_host_delivery == "blocking":
+        return drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args, phase)
+    from experiments.compact_moe_route.queue_host_delivery import QueueHostDelivery
+    output_lengths = args.queue_output_lengths or [args.steps + 1] * len(prompts)
+    with QueueHostDelivery(output_lengths) as delivery:
+        return drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args, phase, delivery)
+
+
+def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args, phase, delivery=None):
     active = {}
     unused = set(range(args.slots))
     next_request = 0
     admission_times = [None] * len(prompts)
     first_times = [None] * len(prompts)
     completion_times = [None] * len(prompts)
-    sequences = [[] for _ in prompts] if args.cpu_delivery else None
-    delivery_times = [[] for _ in prompts] if args.cpu_delivery else None
+    blocking_delivery = args.cpu_delivery and delivery is None
+    sequences = [[] for _ in prompts] if blocking_delivery else None
+    delivery_times = [[] for _ in prompts] if blocking_delivery else None
+    publish_in_producer = args.queue_host_delivery == "pinned_stream"
     output_lengths = args.queue_output_lengths or [args.steps + 1] * len(prompts)
     arrivals = args.queue_arrival_ms or [0.0] * len(prompts)
     peak_active = peak_long = prefill_matches = completions_exact = 0
@@ -320,6 +337,13 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             indices, states = zip(*survivors, strict=True)
             logits = layerwise.advance_many(states, args.queue_decode_plan)
             return [(index, state.token, output) for index, state, output in zip(indices, states, logits, strict=True)]
+
+    def publish_arrival(logical, token):
+        delivery.publish([(logical, 0, token)])
+
+    def publish_decode(decoded):
+        delivery.publish([(active[slot].logical, active[slot].decoded_steps + 1, token)
+                          for slot, token, _ in decoded])
 
     torch.cuda.synchronize()
     mark_queue_phase(f"{phase}_start", args.phase_log)
@@ -409,9 +433,14 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 (first, state), decoded, _, _, _ = replay_with_decode(
                     model, owner, local, prompts[logical], size, peer, survivors,
                     order=args.survivor_decode, overflow_index=overflow, group_decode=group_decode,
+                    publish_arrival=(lambda token: publish_arrival(logical, token)) if publish_in_producer else None,
+                    publish_decode=publish_decode if publish_in_producer else None,
                 )
             else:
                 first, state = owner.replay(local, prompts[logical], size, overflow)
+                if publish_in_producer:
+                    with torch.cuda.stream(owner.stream):
+                        publish_arrival(logical, state.token)
                 owner.stream.synchronize()
                 decoded = []
             first_times[logical] = 1000 * (perf_counter() - begin) - arrivals[logical]
@@ -441,6 +470,8 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                         for slot, request in active.items():
                             logits = advance(model, request.state)
                             decoded.append((slot, request.state.token, logits))
+                    if publish_in_producer:
+                        publish_decode(decoded)
                 decode_stream.synchronize()
             if profile:
                 decode_profiled = True
@@ -450,6 +481,10 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             decode_widths[len(decoded)] += 1
             if can_admit:
                 admission_decode_widths[len(decoded)] += 1
+        if args.queue_host_delivery == "pinned_round":
+            if can_admit:
+                publish_arrival(logical, state.token)
+            publish_decode(decoded)
         if sequences is not None:
             ready = [(active[index].logical, token) for index, token, _ in decoded]
             if can_admit:
@@ -469,7 +504,10 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 request.digests.append(digest((token, logits)))
             if request.decoded_steps == output_lengths[request.logical] - 1:
                 logical = request.logical
-                completion_times[logical] = 1000 * (perf_counter() - begin) - arrivals[logical]
+                if blocking_delivery:
+                    completion_times[logical] = delivery_times[logical][-1]
+                else:
+                    completion_times[logical] = 1000 * (perf_counter() - begin) - arrivals[logical]
                 if not args.timed_queue:
                     completions_exact += (request.digests == expected[logical][1]
                                           and prefix_digest(request.state, request.first) == expected[logical][2])
@@ -478,6 +516,12 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 kv.release(slot)
             del token, logits
         del decoded
+    if delivery is not None:
+        sequences, stamps = delivery.finish()
+        delivery_times = [[1000 * (stamp - begin) - arrival for stamp in times]
+                          for times, arrival in zip(stamps, arrivals, strict=True)]
+        first_times = [times[0] for times in delivery_times]
+        completion_times = [times[-1] for times in delivery_times]
     elapsed = perf_counter() - begin
     mark_queue_phase(f"{phase}_end", args.phase_log)
     if decode_calls != sum(output_lengths) - len(prompts):
@@ -508,6 +552,9 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     if args.timed_queue:
         if phase == "timed_0" and args.profile_decode_width is not None and not decode_profiled:
             raise RuntimeError("No decode-only round matched the requested profile width")
+        if delivery is not None:
+            row["queue_host_pinned_bytes"] = delivery.values.nbytes
+            row["queue_host_copy_packets"] = delivery.packets
         row.update({"queue_wall_ms": elapsed * 1000, "queue_completed_requests_per_s": len(prompts) / elapsed,
                     "queue_output_tokens_per_s": (len(prompts) + decode_calls) / elapsed,
                     "queue_idle_wait_ms": idle_wait * 1000,
@@ -520,6 +567,8 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 raise RuntimeError("Host delivery did not return every requested token")
             row["queue_generated_token_ids"] = json.dumps(sequences, separators=(",", ":"))
             row["queue_cpu_delivery_each_ms"] = json.dumps(delivery_times, separators=(",", ":"))
+            row["queue_cpu_last_delivery_ms"] = max(arrival + times[-1]
+                                                   for times, arrival in zip(delivery_times, arrivals, strict=True))
     else:
         row.update({"queue_prefills_exact": prefill_matches, "queue_completions_exact": completions_exact,
                     "status": "ok" if prefill_matches == completions_exact == len(prompts) else "mismatch"})
@@ -589,6 +638,8 @@ def main():
                         help="Time the queue without copying tensors for verification")
     parser.add_argument("--phase-log", type=Path, help="Append monotonic timestamps for an external memory sampler")
     parser.add_argument("--cpu-delivery", action="store_true", help="Deliver generated token IDs to the host")
+    parser.add_argument("--queue-host-delivery", choices=("blocking", "pinned_round", "pinned_stream"),
+                        default="blocking", help="Choose when to submit the host token copy")
     parser.add_argument("--queue-decode-plan",
                         choices=("serial", "layerwise", "direct_slots", "first_slot", "fused_first_slot",
                                  "grouped", "expert_scan"),
@@ -653,6 +704,8 @@ def main():
         parser.error("Select an available decode-only width in a timed queue")
     if (args.cpu_delivery or args.queue_warmup or args.phase_log is not None) and not args.timed_queue:
         parser.error("Host delivery, warmup and phase logging apply to the timed queue")
+    if args.queue_host_delivery != "blocking" and not args.cpu_delivery:
+        parser.error("Pinned queue delivery requires --cpu-delivery")
     if args.queue_warmup_all_ready and not args.queue_warmup:
         parser.error("All-ready warmup requires --queue-warmup")
     if args.queue_whole_spill and not (args.complete_queue and whole_kv):
@@ -767,6 +820,7 @@ def main():
            "cublas_workspace_bytes": torch.backends.cuda.cublas_workspace_size(),
            "cublaslt_workspace_bytes": torch.backends.cuda.cublaslt_workspace_size(), "status": "headroom"}
     if args.complete_queue:
+        row["queue_host_delivery"] = args.queue_host_delivery
         row["complete_queue"], row["timed_queue"] = True, args.timed_queue
         row["queue_whole_spill"] = args.queue_whole_spill
         for field_name in ("retired_slot", "retired_after_steps", "replacements", "retire_sequence", "arrival_tokens"):

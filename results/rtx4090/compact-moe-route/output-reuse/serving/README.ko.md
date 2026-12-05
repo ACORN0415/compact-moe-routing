@@ -1285,6 +1285,23 @@ RTX 4090의 Granite와 OLMoE에서 같은 24개 요청을 실제 시간 간격�
 
 40개의 시간 실행은 같은 입력에서 같은 전체 CPU 토큰열을 반환했다. 각자의 입장 이력을 다시 재생해 총 960개 요청의 프리필, 토큰·로짓 이력과 최종 KV가 비트 일치했다. 모든 시간 실행의 디코드 폭은 전체 대기 상태의 워밍업에서 한 번 이상 사용됐다. CPU 시각은 프로세스가 토큰을 읽은 시점으로, 실제 네트워크 연결 지연은 포함하지 않았다. [Granite NVML 구간](joint-queue-live/granite-memory-phases.csv) · [OLMoE NVML 구간](joint-queue-live/olmoe-memory-phases.csv)
 
+#### 복사 제출 시점과 CPU 토큰 공개
+
+같은 `direct_slots` 디코드에서 라운드가 끝난 뒤 한꺼번에 토큰을 CPU로 보내는 `blocking`과 고정 호스트 버퍼를 쓰는 두 경로를 교차했다. `pinned_round`는 두 생산 스트림이 합류한 뒤, `pinned_stream`은 각 생산 스트림에서 토큰을 만든 뒤 복사를 제출한다. 두 고정 버퍼 경로는 같은 프리필·디코드 패킷 구성을 유지하며, 완료 이벤트를 확인한 호스트 스레드가 요청 내 순서를 보존한다.
+
+도착 간격 ¼의 두 독립 반복 중앙값이다. 간격은 요청마다 가장 긴 인접 토큰 간격을 구한 뒤 요청 전체의 p95를 계산했다. [Granite 원본](joint-queue-delivery/granite.csv) · [OLMoE 원본](joint-queue-delivery/olmoe.csv)
+
+| 모델 · 오프셋 | 첫 토큰 p95 ms, blocking → pinned round → pinned stream | 최대 토큰 간격 p95 ms, 같은 순서 |
+| --- | ---: | ---: |
+| Granite · 114688 | 89.8 → 92.8 → 81.5 | 41.6 → 44.5 → 62.2 |
+| Granite · 204800 | 51.2 → 53.6 → 46.5 | 33.0 → 34.1 → 38.9 |
+| OLMoE · 114688 | 619.9 → 608.6 → 587.2 | 105.9 → 106.4 → 107.5 |
+| OLMoE · 204800 | 474.2 → 483.0 → 477.9 | 106.3 → 107.1 → 118.4 |
+
+스트림에서 복사한 경로는 두 고정 버퍼 대조 중 모든 입력에서 첫 토큰을 앞당겼다. 동기 CPU 복사와 비교하면 네 입력 중 세 입력에서 빨랐고, 네 입력에서 최대 간격의 p95가 늘었다. 첫 토큰 지연과 이후 간격의 균형이 바뀌었으며 도착 간격 ¼에서 처리량 변화는 동기 복사 대비 1.1% 이내였다. 모든 실행의 native 및 sampled NVML 피크는 입력별로 같았다. 사용한 고정 호스트 배열은 2,696 B 또는 2,704 B였다.
+
+시작 시 모든 요청을 준비한 별도 입력에서는 각 입력의 A/D 순서가 세 경로에서 같았다. 두 도착 설정의 총 36개 실행이 각 요청의 전체 CPU 토큰열과 일치했고, 각 시간 이력을 재생해 864개 요청의 모델 출력과 최종 KV를 검증했다. [Granite NVML 구간](joint-queue-delivery/granite-memory-phases.csv) · [OLMoE NVML 구간](joint-queue-delivery/olmoe-memory-phases.csv)
+
 ### 프리필 FC1의 CTA를 나눠 제출하는 대조
 
 2,048토큰 프리필 두 개와 디코드 32스텝에서 프리필 FC1의 CTA를 한 번에 512·1,024·2,048개까지만 실행하도록 Graph 노드를 나눴다. CTA 내부 계산, 순서, FC2·병합 커널, 두 스트림의 높은 디코드 우선순위와 KV 배치는 유지했다. 개발 입력에서 기존 최대 토큰 간격과 두 도착 중 늦은 준비시간을 각각 기준으로 나눈 뒤 큰 쪽이 최소인 1,024개를 두 모델에 적용해 검증했다. 각 모델의 예약 피크는 Granite 3,002 MiB, OLMoE 14,358 MiB로 같았고 16회 각각에서 입장 역할 세 가지의 출력이 비트 일치했다. [버스트 원본](fc1-cta-slicing/bursts.csv)
@@ -1493,3 +1510,5 @@ FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --pre
 포인터와 병합 잔차 대조는 별도 작업 트리의 `e52f72a`에 [실험 패치](joint-queue-epilogue/virtual-epilogue.patch)를 `git apply --unidiff-zero`로 적용했다. 같은 두 FIFO 입력에 `--queue-decode-plan`을 원본 행의 값으로 지정하고, 같은 시간 또는 정확성 플래그로 실행했다.
 
 실시간 전문가 묶음은 같은 Azure 매니페스트에 `--queue-arrival-ms`로 원래 상대 시각 또는 0.25배 시각을 지정했다. `--queue-warmup --queue-warmup-all-ready --cpu-delivery --phase-log`를 적용했고, 각 시간 행의 이력을 같은 `--queue-decode-plan`으로 `--queue-replay` 했다. 원본 실행 CSV에 전체 요청별 CPU 토큰 시각과 세 구간의 sampled NVML 피크가 있다. 압축 CSV의 샘플 시각은 모니터 시작을 기준으로 한다.
+
+CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-host-delivery blocking|pinned_round|pinned_stream`을 교차했다. 도착 간격을 ¼로 줄인 입력은 실행 순서를 뒤집어 반복했고, 전체 대기 조건은 모든 상대 도착 시간을 0으로 뒀다.
