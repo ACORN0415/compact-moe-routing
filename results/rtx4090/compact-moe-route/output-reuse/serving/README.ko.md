@@ -585,6 +585,17 @@ Sarathi-Serve는 긴 프리필을 청크로 쪼개 기존 디코드와 한 배�
 
 Nsight는 각 모델의 1,024토큰·2,048토큰 교체를 따로 기록했다. 각 길이에서 두 경로의 라우팅·FC1·FC2·병합과 동시 디코드 커널 수는 같았다. 이 배치의 실측 이점은 예약 메모리 절감이다. PagedAttention과 vAttention은 토큰 블록 또는 가상 주소로 KV 할당을 조절한다. Elastic KV Cache는 디코드 구간에 프리필 예비 공간을 빌려주고, VAMP는 전문가 가중치의 메모리를 KV로 전환한다. 여기서는 추가 KV 레이어 버퍼가 한 요청의 프리필 중에 전문가 작업 공간과 최종 KV를 순서대로 맡는다. [용량·정확성 원본](kv-graph-indexed-split-kv.csv) · [길이별 Nsight](kv-graph-indexed-split-kv-nsight.csv) · [PagedAttention](https://arxiv.org/abs/2309.06180) · [vAttention](https://arxiv.org/abs/2405.04437) · [Elastic KV Cache](https://arxiv.org/abs/2608.23658) · [VAMP](https://arxiv.org/abs/2609.13537)
 
+#### 동일 상한에서 동시 보관 요청 수
+
+두 모델에서 같은 native allocator 상한을 적용하고 2,048토큰 요청 두 개까지 허용했다. 나머지 요청은 1,024토큰이었다. 입력 두 개에서 슬롯별 최대 길이 배치의 5·6·7·8슬롯과 공용 추가 레이어 배치의 8슬롯을 각각 실행했다.
+
+| 모델 | 동일 상한 | 슬롯별 최대 길이 배치의 최대 성공 슬롯 | 공용 추가 레이어의 성공 슬롯 | 두 성공 조건의 전체 예약 피크 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 3,200 MiB | 5 | 8 | 3,176 / 3,180 MiB |
+| OLMoE | 14,880 MiB | 5 | 8 | 14,840 / 14,844 MiB |
+
+6슬롯 대조는 워밍업에서, 7·8슬롯 대조는 KV 저장소 할당에서 두 입력 모두 OOM이었다. 공용 추가 레이어의 8슬롯은 세 교체 라운드와 후속 디코드를 정확히 완료했다. OLMoE의 개발 입력에서 14,840 MiB로 낮추면 8슬롯의 초기 프리필이 OOM이었다. 이 측정은 두 긴 슬롯을 유지하는 조건의 동시 보관 및 교체 가능 범위를 보여준다. [슬롯 수와 상한별 원본](kv-graph-indexed-split-kv-capacity.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -899,5 +910,7 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 길이 혼합은 오프셋 131072, 200704에서 `--prompt-lengths 1024 2048 2048 1024 1024 2048 1024 1024 --retire-sequence 3 2 3 --cut 1`을 사용했다. 기준 해시는 같은 길이 목록을 `bench_kv_graph_capacity --oracle-mode --slots 8`에 넘겨 생성했다. `--share-shape-pools --match-static-output-copies`로 스트림마다 Graph 풀을 공유했으며, 개별 대조에서는 첫 플래그를 제거했다.
 
 추가 KV 레이어 대조는 오프셋 184320, 221184에서 `--kv-overflow dense` 또는 `shared`에 `--long-slot-count 2 --prompt-lengths 1024 2048 1024 2048 1024 1024 2048 1024 --retire-sequence 1 0 3 --cut 1`을 지정했다. 오프셋 245760의 16스텝 추적은 길이 2048·1024·2048과 교체 슬롯 4·0·1을 이어 붙였다. Nsight는 221184에서 `--nsight --nsight-wave 0` 또는 `1`로 수집했다.
+
+슬롯 수 대조는 오프셋 98304, 176128과 `--long-slot-count 2 --retire-sequence 1 0 3`을 사용했다. 최초 슬롯 1·3만 2,048토큰, 나머지는 1,024토큰으로 채우고, 길이 1,024·2,048·1,024토큰을 차례로 교체했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
