@@ -31,7 +31,9 @@ def trace_rows(database):
         _, model, split, tokens, seed, repeat, policy, chunks, panels, layers = label.split("/")
         first = bisect_left(starts, start)
         last = bisect_left(starts, end)
-        expected = int(chunks) * int(panels) * int(layers)
+        # Old captures used a constant number of panels per chunk.
+        panels_per_layer = int(panels[:-1]) if panels.endswith("p") else int(chunks) * int(panels)
+        expected = panels_per_layer * int(layers)
         events = kernels[first:last]
         if len(events) != expected or any(finish > end for _, finish in events):
             raise ValueError(f"Expected {expected} enclosed combine launches for {label} in {database}")
@@ -40,7 +42,7 @@ def trace_rows(database):
         yield {
             "capture": database.stem, "model": model, "split": split, "tokens": int(tokens),
             "seed": int(seed), "repeat": int(repeat), "policy": policy, "layers": int(layers),
-            "chunks_per_layer": int(chunks), "panels_per_chunk": int(panels),
+            "chunks_per_layer": int(chunks), "panels_per_layer": panels_per_layer,
             "combine_launches": len(events), "combine_sum_ns": sum(durations),
             "combine_median_launch_ns": median(durations),
         }

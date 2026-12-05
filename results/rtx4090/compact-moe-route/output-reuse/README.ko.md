@@ -1,6 +1,6 @@
 # 미기록 출력을 작업 공간으로 재사용하는 MoE 프리필
 
-토큰 순서대로 최종 출력을 완성하면서, 현재 묶음 뒤의 미기록 출력에 FC1·SwiGLU 활성값과 FC2 열 패널을 임시로 배치한다. 각 묶음에서 두 버퍼의 배치를 함께 고려하고, 주어진 레이어 예산에 들어가는 가장 큰 다음 토큰 묶음을 선택한다. RTX 4090의 실제 FP16 체크포인트에서 고정 분할과 비교했다. [스케줄과 실행 코드](../../../../experiments/compact_moe_route/workspace_output.py) · [이전 전문가 작업 공간 실험](../workspace/README.ko.md)
+토큰 순서대로 최종 출력을 완성하면서, 현재 묶음 뒤의 미기록 출력에 FC1·SwiGLU 활성값과 FC2 열 패널을 임시로 배치한다. 각 묶음에서 두 버퍼의 배치를 함께 고려하고, 주어진 레이어 예산에 들어가는 가장 큰 다음 토큰 묶음을 선택한다. RTX 4090의 실제 FP16 체크포인트에서 고정 분할과 비교했다. [스케줄과 실행 코드](../../../../experiments/compact_moe_route/workspace_output.py) · [이전 전문가 작업 공간 실험](../workspace/README.ko.md) · [가변 FC2 패널과 토큰 묶음 공동 계획](panel-schedules/README.ko.md) · [정규화 입력을 반환 버퍼로 사용](input-donation/README.ko.md)
 
 ## 스케줄
 

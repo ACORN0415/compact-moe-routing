@@ -13,7 +13,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from experiments.compact_moe_route.bench_checkpoint import WINDOWS, assert_bitwise_equal
 from experiments.compact_moe_route.bench_model import ExpertPath, measure
-from experiments.compact_moe_route.bench_output_workspace import parse_candidate
+from experiments.compact_moe_route.bench_output_workspace import make_plan, parse_candidate
 from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace
 from moe_forward import moe_forward
 
@@ -30,7 +30,10 @@ class OutputWorkspaceExperts(ExpertPath):
             if self.schedule is None:
                 return moe_forward(a, up, down, ids, probs, fused_swiglu=True,
                                    route_kernel_sort=True, config={"BLOCK_M": self.block_m})
-            return run_output_workspace(a, ids, probs, (up, down), self.schedule, self.block_m)
+            # The pinned Granite and OLMoE blocks pass the dead RMSNorm output
+            # after routing, with the decoder residual in separate storage.
+            return run_output_workspace(a, ids, probs, (up, down), self.schedule, self.block_m,
+                                        donate_input=self.schedule.donate_input)
 
         return forward
 
@@ -55,7 +58,7 @@ def main():
     parser.add_argument("corpus", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--budget", type=float, required=True, metavar="MIB")
-    parser.add_argument("--candidates", nargs=2, required=True, metavar="POLICY:PANEL_COLS:BLOCK_M")
+    parser.add_argument("--candidates", nargs="+", required=True, metavar="POLICY:PANEL_COLS:BLOCK_M")
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--repeats", type=int, default=4)
@@ -76,13 +79,19 @@ def main():
     budget = int(args.budget * 2**20)
     shape = (args.tokens, hidden, intermediate, experts, config.num_experts_per_tok)
     candidates = [parse_candidate(spec) for spec in args.candidates]
-    if {policy for policy, _, _ in candidates} != {"fixed", "reuse"}:
-        parser.error("--candidates needs one fixed and one reuse configuration")
+    policies = {policy for policy, _, _ in candidates}
+    if not {"fixed", "reuse"} <= policies or len(policies) != len(candidates):
+        parser.error("--candidates needs fixed and reuse configurations and one entry per policy")
     schedules = {
-        policy: (plan_workspace(*shape, width, budget, reuse=policy == "reuse"), width, m)
+        policy: (make_plan(shape, (policy, width, m), budget), width, m)
         for policy, width, m in candidates
     }
     schedules["uncapped"] = (None, hidden, schedules["fixed"][2])
+    if "donate" in schedules:
+        donated, width, block_m = schedules["donate"]
+        schedules["donate_preserve"] = (
+            plan_workspace(*shape, width, budget, reuse=False, fixed_schedule=donated), width, block_m,
+        )
     if args.nsight:
         reused, width, block_m = schedules["reuse"]
         schedules["fixed_matched"] = (plan_workspace(*shape, width, budget, reuse=False), width, block_m)
@@ -107,10 +116,18 @@ def main():
         if sequence.shape[-1] != args.tokens:
             raise ValueError("Corpus cannot provide the requested input")
 
-        def prefill(sequence=sequence):
-            return model(sequence, use_cache=True, logits_to_keep=1)
+        def prefill(logits_to_keep=1, sequence=sequence):
+            return model(sequence, use_cache=True, logits_to_keep=logits_to_keep)
 
         cases[split] = prefill
+
+    if "donate" in schedules:
+        for prefill in cases.values():
+            # Compare every position in a separate check, outside the memory trials.
+            path.schedule, _, path.block_m = schedules["uncapped"]
+            expected = prefill(logits_to_keep=0).logits.cpu()
+            path.schedule, _, path.block_m = schedules["donate"]
+            assert_bitwise_equal(prefill(logits_to_keep=0).logits.cpu(), expected)
 
     traced_references = {split: warmup(prefill) for split, prefill in cases.items()} if args.nsight else {}
     layer_count = len(model.model.layers)
@@ -124,19 +141,23 @@ def main():
                 rng.shuffle(order)
                 for policy in order:
                     path.schedule, width, path.block_m = schedules[policy]
-                    chunk_count = len(path.schedule.chunks) if path.schedule else 1
-                    panels = ceil(hidden / width)
+                    panel_widths = [chunk.panel_cols for chunk in path.schedule.chunks] if path.schedule else [hidden]
+                    chunk_count = len(panel_widths)
+                    panels = sum(ceil(hidden / cols) for cols in panel_widths)
                     label = (f"output-workspace/{config.model_type}/{split}/{args.tokens}/{args.seed}/"
-                             f"{repeat}/{policy}/{chunk_count}/{panels}/{layer_count}")
+                             f"{repeat}/{policy}/{chunk_count}/{panels}p/{layer_count}")
                     output, stats = measure(prefill, label, args.nsight, memory)
                     assert_bitwise_equal(output.logits.cpu(), expected)
                     del output
                     row = {"model": config.model_type, "split": split, "tokens": args.tokens,
                            "seed": args.seed, "repeat": repeat,
                            "trial": "nsight" if args.nsight else ("memory" if memory else "timing"),
-                           "policy": policy, "expert_cap_bytes": budget if path.schedule else None,
-                           "chunk_count": chunk_count,
-                           "panel_cols": width, "block_m": path.block_m, "bitwise_equal": True, **stats,
+                           "policy": policy, "expert_cap_bytes": (
+                               budget if path.schedule and path.schedule.allocated_bytes <= budget else None
+                           ),
+                           "chunk_count": chunk_count, "combine_launches_per_layer": panels,
+                           "panel_cols": width, "block_m": path.block_m, "bitwise_equal": True,
+                           "all_positions_bitwise_equal": True if policy == "donate" else None, **stats,
                            "tokens_per_s": args.tokens * 1000 / stats["wall_ms"]}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys())
