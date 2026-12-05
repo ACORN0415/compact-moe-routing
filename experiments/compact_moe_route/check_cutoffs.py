@@ -213,6 +213,84 @@ def bitmap_stats(ids, experts, rank_bits):
     return tuple(stats)
 
 
+def sparse_bitmap_stats(ids, experts, rank_bits):
+    """Verify rank with only nonzero bitmap words stored."""
+    keys, query, universe, residue, row, permutation = cutoff_inputs(ids, experts, rank_bits)
+    words = np.zeros((universe + 31) // 32, dtype=np.uint32)
+    np.bitwise_or.at(words, keys // 32, np.uint32(1) << (keys % 32).astype(np.uint32))
+    nonempty = words != 0
+    payload = words[nonempty]
+
+    def popcount(values):
+        return np.unpackbits(values.view(np.uint8).reshape(-1, 4), axis=1).sum(axis=1, dtype=np.int64)
+
+    bit_prefix = np.r_[0, np.cumsum(popcount(words))]
+    word_prefix = np.r_[0, np.cumsum(nonempty)]
+    active = query >= 0
+    query_word, query_bit = np.divmod(np.maximum(query, 0), 32)
+    query_mask = ((np.uint64(1) << (query_bit + 1).astype(np.uint64)) - 1).astype(np.uint32)
+    prefix_dtype = np.uint16 if max(len(keys), len(payload)) <= 65535 else np.uint32
+
+    stats = [len(words), len(payload)]
+    for interval in (8, 16, 32):
+        group_mask = np.zeros((len(words) + interval - 1) // interval, dtype=np.uint32)
+        occupied = np.flatnonzero(nonempty)
+        np.bitwise_or.at(group_mask, occupied // interval,
+                         np.uint32(1) << (occupied % interval).astype(np.uint32))
+        bits_before = bit_prefix[:-1:interval].astype(prefix_dtype)
+        words_before = word_prefix[:-1:interval].astype(prefix_dtype)
+        group, lane = np.divmod(query_word, interval)
+        descriptor = group_mask[group]
+        preceding = (np.uint32(1) << lane.astype(np.uint32)) - 1
+        read_count = popcount(descriptor & preceding)
+        has_query_word = ((descriptor >> lane.astype(np.uint32)) & 1).astype(bool)
+        rank = bits_before[group].astype(np.int64)
+        offset = words_before[group].astype(np.int64)
+        for i in range(interval - 1):
+            needed = active & (i < read_count)
+            rank[needed] += popcount(payload[offset[needed] + i])
+        needed = active & has_query_word
+        rank[needed] += popcount(payload[offset[needed] + read_count[needed]] & query_mask[needed])
+        decoded = (np.where(active, rank, 0) << rank_bits) + residue
+        assert np.array_equal(decoded, row)
+        assert np.array_equal(np.argsort(decoded), permutation)
+        directory_bytes = group_mask.nbytes + bits_before.nbytes + words_before.nbytes
+        stats.extend((payload.nbytes + directory_bytes,
+                      float((read_count + has_query_word)[active].mean())))
+    if prefix_dtype == np.uint16:
+        # Two 16-bit offsets, four occupancy bits, and three 8-bit
+        # relative prefixes fit in one 64-bit entry.
+        interval = 4
+        entries = bit_prefix[:-1:interval].astype(np.uint64)
+        entries |= word_prefix[:-1:interval].astype(np.uint64) << np.uint64(16)
+        for i in range(interval):
+            occupied = nonempty[i::interval].astype(np.uint64)
+            entries[:len(occupied)] |= occupied << np.uint64(32 + i)
+            if i:
+                rank_before_word = bit_prefix[i:len(words):interval]
+                group_starts = bit_prefix[:-1:interval][:len(rank_before_word)]
+                local_prefix = (rank_before_word - group_starts).astype(np.uint64)
+                entries[:len(local_prefix)] |= local_prefix << np.uint64(36 + 8 * (i - 1))
+        group, lane = np.divmod(query_word, interval)
+        entry = entries[group]
+        descriptor = ((entry >> np.uint64(32)) & 15).astype(np.uint32)
+        lane_u = lane.astype(np.uint32)
+        read_count = popcount(descriptor & ((np.uint32(1) << lane_u) - 1))
+        offset = ((entry >> np.uint64(16)) & 65535).astype(np.int64)
+        shift = (36 + 8 * np.maximum(lane - 1, 0)).astype(np.uint64)
+        local = np.where(lane > 0, (entry >> shift) & 255, 0).astype(np.int64)
+        rank = (entry & 65535).astype(np.int64) + local
+        needed = active & (((descriptor >> lane_u) & 1) != 0)
+        rank[needed] += popcount(payload[(offset + read_count)[needed]] & query_mask[needed])
+        decoded = (np.where(active, rank, 0) << rank_bits) + residue
+        assert np.array_equal(decoded, row)
+        assert np.array_equal(np.argsort(decoded), permutation)
+        stats.extend((payload.nbytes + entries.nbytes, float(needed[active].mean())))
+    else:
+        stats.extend(("", ""))
+    return tuple(stats)
+
+
 def partitioned_stats(ids, experts, rank_bits):
     """Model an expert-local choice of fixed-width keys, Elias–Fano, or bitmap."""
     keys, query, universe, residue, row, permutation = cutoff_inputs(ids, experts, rank_bits)
@@ -286,6 +364,7 @@ def main():
     parser.add_argument("--ef-intervals", type=int, choices=(8, 16, 32), nargs="+", default=(32,))
     parser.add_argument("--bitmap-stats", action="store_true", help="Verify and model a sampled cutoff bitmap")
     parser.add_argument("--partitioned-stats", action="store_true", help="Model expert-local cutoff formats")
+    parser.add_argument("--sparse-bitmap-stats", action="store_true", help="Verify bitmap rank with empty words omitted")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
@@ -299,6 +378,11 @@ def main():
                         for metric in ("bitmap_metadata_bytes", "bitmap_mean_word_reads"))
     if args.partitioned_stats:
         fields += ("partitioned_metadata_bytes", "empty_experts", "fixed_experts", "ef_experts", "bitmap_experts")
+    if args.sparse_bitmap_stats:
+        fields += ("dense_words", "nonempty_words")
+        fields += tuple(f"{metric}_{interval}" for interval in (8, 16, 32)
+                        for metric in ("sparse_bitmap_metadata_bytes", "sparse_bitmap_mean_word_reads"))
+        fields += ("sparse_packed_metadata_bytes", "sparse_packed_mean_word_reads")
     writer.writerow(fields)
 
     def write(model, sample, offset, layer, ids, experts):
@@ -314,6 +398,8 @@ def main():
                 result += bitmap_stats(ids, experts, bits)
             if args.partitioned_stats:
                 result += partitioned_stats(ids, experts, bits)
+            if args.sparse_bitmap_stats:
+                result += sparse_bitmap_stats(ids, experts, bits)
             writer.writerow(result)
         sys.stdout.flush()
 

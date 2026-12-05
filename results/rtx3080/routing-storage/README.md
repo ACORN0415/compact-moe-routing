@@ -1679,3 +1679,47 @@ from 13.7% to 14.2%. The A/B measures preparation; storage
 and the lookup kernel are identical in both versions.
 
 [Per-case prepare A/B](cutoff-packed-count-prepare-ab.csv)
+
+### Cutoff bitmaps with zero words omitted
+
+Store only nonzero 32-bit bitmap words in a contiguous payload.
+Each group records its occupancy mask, the number of cutoff bits
+before the group, and the number of stored words before the group.
+The occupancy prefix determines where the query word would be
+stored; the inclusive cutoff rank adds the popcounts of preceding
+stored words and the masked query word if present.
+
+For groups of four words, a single 64-bit entry fits two 16-bit
+group prefixes, four occupancy bits, and three 8-bit rank prefixes
+within the group. This variant needs at most one payload word per
+query. Its 16-bit fields require both the cutoff count and the
+nonzero word count to fit. The 8-, 16-, and 32-word variants use
+separate prefix arrays and a 32-bit occupancy mask per group,
+switching both prefix arrays to 32 bits when needed.
+
+The CPU prototype reconstructed both routing maps in all 24 Qwen
+trace cases and six Granite CPU captures for widths 1–5. Each
+table entry minimizes the median resident size across those widths,
+including the assignment codes and expert ends.
+
+| Input | Dense bitmap, 8-word sample (B) | Sparse, 4-word packed (B / mean payload reads) | Sparse, 32-word sample (B / mean payload reads) | Global Elias–Fano (B) |
+|---|---:|---:|---:|---:|
+| Qwen, 2,048 tokens | 29,824 | 29,824 / 0.92 | 28,032 / 9.18 | 25,344 |
+| Qwen, 4,096 tokens | 58,624 | 58,624 / 0.91 | 55,060 / 9.72 | 49,664 |
+| Qwen, 12,288 tokens | 173,824 | 172,814 / 0.92 | 162,062 / 10.10 | 146,944 |
+| Granite, 2,048 tokens | 16,640 | 17,526 / 1.00 | 16,630 / 15.30 | 16,768 |
+
+For aggregated Qwen, the four-word packed sparse bitmap uses
+1,010 fewer bytes than the compact dense bitmap, with about one
+payload word per query versus 4.5. Both also read their directories.
+The 32-word sparse sample reduces resident size further at the
+cost of reading more payload words. Granite has almost no empty
+words, so sparse storage offers little there.
+
+These are exact CPU payloads with modeled reads. A CUDA builder
+would need to allocate its payload from the runtime nonzero-word
+count; retaining a dense-sized allocation would consume the
+modeled savings. CUDA construction and latency are unmeasured.
+Use `--sparse-bitmap-stats --bitmap-stats` to repeat the CPU check.
+
+[Per-case sparse bitmap results](cutoff-sparse-bitmap-cpu.csv)
