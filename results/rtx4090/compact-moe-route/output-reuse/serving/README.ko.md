@@ -659,6 +659,19 @@ ScatterMoE는 이미 행 재배치를 전문가 GEMM에 융합한다. 프로젝�
 
 두 모델에서 입력 두 개와 조건별 세 반복을 쟀고 표는 여섯 시간 측정의 중앙값이다. 별도 정확성 실행 12회에서 프리필과 디코드 로짓·토큰, 살아 있는 요청의 기존 KV 접두부와 최종 KV가 일치했다. 동일한 5슬롯 작업에서 공용 추가 레이어로 Granite 142 MiB, OLMoE 380 MiB를 줄였다. 8슬롯은 후속 디코드를 216회에서 360회로 늘렸고 두 모델 모두 새 요청 처리율이 낮아졌다. 초당 후속 디코드 토큰은 Granite에서 비슷했고 OLMoE에서 늘었다. 프리필에서 생성한 첫 출력 토큰은 후속 디코드 열에서 제외했다. [시간과 정확성 원본](kv-graph-indexed-mixed-service-rate.csv)
 
+#### 고정 프리필 스트림에서 디코드 우선순위
+
+다섯 슬롯의 신규 프리필을 항상 같은 스트림에 제출하고, 기존 요청의 디코드를 다른 스트림에서 실행했다. 두 스트림과 공용 추가 KV 배치를 유지하면서 디코드 스트림의 우선순위를 기본 0에서 −1로 바꿨다. 즉시 중첩과 기존 요청 한 개의 디코드 완료 후 새 프리필을 제출하는 조건을 각각 비교했다. CUDA 스트림 우선순위는 실행 가능한 작업의 선택에 영향을 준다. [CUDA 런타임의 스트림 우선순위](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__STREAM.html)
+
+| 모델 · 제출 방식 | 첫 기존 토큰, 기본 → 높은 우선순위 | 신규 프리필 완료 | 전체 교체 라운드 |
+| --- | ---: | ---: | ---: |
+| Granite · 즉시 중첩 | 10.35 → 9.53 ms | 20.93 → 16.55 ms | 34.50 → 34.64 ms |
+| Granite · 디코드 한 개 선행 | 9.13 → 9.12 ms | 30.08 → 29.83 ms | 35.11 → 34.97 ms |
+| OLMoE · 즉시 중첩 | 25.46 → 12.10 ms | 61.23 → 70.97 ms | 71.06 → 70.99 ms |
+| OLMoE · 디코드 한 개 선행 | 7.15 → 7.38 ms | 76.23 → 68.21 ms | 77.97 → 68.23 ms |
+
+두 입력의 교체 여섯 쌍을 집계했다. OLMoE 즉시 중첩에서 첫 기존 토큰은 모든 쌍에서 빨랐으며 쌍별 지연 감소 중앙값은 50.94%였다. 전체 라운드는 네 쌍에서 빨랐고 신규 프리필 완료 중앙값은 길어졌다. Nsight에서 즉시 중첩의 커널 중첩 시간은 Granite 8.77→11.13 ms, OLMoE 25.57→42.05 ms였다. 같은 프로파일의 병합 커널 합은 Granite 0.456→0.452 ms, OLMoE 0.920→0.861 ms였다. 우선순위 비교의 예약 피크는 각 모델에서 3,012 MiB와 14,432 MiB로 같았고, 프로파일을 포함한 24회 모두 비트 검증을 통과했다. [교체 지연과 정확성](kv-graph-indexed-arrival-priority.csv) · [2,048토큰 교체 Nsight](kv-graph-indexed-arrival-priority-nsight.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -985,5 +998,7 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 외부 일정 튜닝은 길이 혼합 옵션에서 초기 프리필 중첩을 제거하고 `--prefill-window-limit 512|768|1024|1536|2048`을 탐색했다. 개발 오프셋 106496, 147456에서 설정을 고르고 188416, 230400에서 재실행했다. 검증에서 선택된 두 외부 경로는 `--shared-external-expert-scratch`를 사용했다.
 
 연속 교체는 원본의 `offset`, `prompt_lengths`, `retire_sequence`를 각각 `--offset`, `--prompt-lengths`, `--retire-sequence`로 사용했다. 입력 도착 오프셋은 104448과 207872다. `--steps 32 --cut 1 --survivor-decode overlap --long-slot-count 2`를 지정하고, 시간 측정에만 `--service-rate`를 추가했다.
+
+디코드 우선순위는 위의 추가 KV 레이어 대조 입력에서 `--admission-lane 1`을 공통으로 주고 `--decode-priority` 유무를 비교했다. 기존 요청 한 개 선행에는 `--survivor-decode lead --decode-lead-count 1`을, Nsight에는 오프셋 221184와 `--nsight --nsight-wave 1`을 지정했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.

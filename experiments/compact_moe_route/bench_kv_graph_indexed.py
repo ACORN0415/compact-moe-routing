@@ -257,6 +257,10 @@ def main():
                         help="Number of survivor launches preceding the prefill in a lead policy")
     parser.add_argument("--decode-on-prefill-stream", action="store_true",
                         help="Reuse lane zero for drained-group decode and its library workspaces")
+    parser.add_argument("--admission-lane", type=int, choices=(0, 1),
+                        help="Route incoming prefills through one fixed lane in the split KV layout")
+    parser.add_argument("--decode-priority", action="store_true",
+                        help="Give the fixed admission lane's decode peer high CUDA stream priority")
     parser.add_argument("--per-slot-graphs", action="store_true",
                         help="Capture one indexed-shaped graph per fixed slot with a shared pool on each lane")
     parser.add_argument("--share-shape-pools", action="store_true",
@@ -318,6 +322,10 @@ def main():
             parser.error("The whole-slab comparison needs some dedicated short slots")
     elif args.long_slot_count is not None:
         parser.error("The long-slot limit needs split KV")
+    if args.admission_lane is not None and (not split_kv or args.lanes != 2 or args.per_slot_graphs):
+        parser.error("A fixed admission lane needs two dynamic Graph lanes with split KV")
+    if args.decode_priority and args.admission_lane is None:
+        parser.error("High decode priority needs a fixed admission lane")
     if args.lanes > args.slots or (args.overlap_prefills and args.lanes == 1):
         parser.error("Overlap needs two occupied prefill lanes")
     if args.first_prefill_alone and not args.overlap_prefills:
@@ -353,6 +361,7 @@ def main():
            "shared_external_expert_scratch": args.shared_external_expert_scratch,
            "first_prefill_alone": args.first_prefill_alone,
            "decode_on_prefill_stream": args.decode_on_prefill_stream, "survivor_decode": args.survivor_decode,
+           "admission_lane": args.admission_lane, "decode_priority": args.decode_priority,
            "decode_lead_count": args.decode_lead_count,
            "per_slot_graphs": args.per_slot_graphs,
            "share_shape_pools": args.share_shape_pools,
@@ -431,15 +440,19 @@ def main():
         row["shared_external_expert_scratch_bytes"] = (
             path.shared_workspace.nbytes if path.shared_workspace is not None else 0
         )
-        streams = [torch.cuda.Stream() for _ in range(args.lanes)]
+        decode_lane = 0 if args.admission_lane is None else 1 - args.admission_lane
+        streams = [torch.cuda.Stream(priority=-1 if args.decode_priority and i == decode_lane else 0)
+                   for i in range(args.lanes)]
         share_pools = args.per_slot_graphs or args.share_shape_pools
         shared_pools = [torch.cuda.graph_pool_handle() if share_pools else None for _ in streams]
         staging = [torch.empty(arena_shape[1:], device="cuda", dtype=model.dtype)
                    if args.mode == "one_layer_staging" else None for _ in streams]
         by_shape = {}
         slots = (*range(args.slots), *victims)
-        for slot, size, prompt in zip(slots, lengths, prompts, strict=True):
+        for logical, (slot, size, prompt) in enumerate(zip(slots, lengths, prompts, strict=True)):
             lane_index = slot % args.lanes
+            if logical >= args.slots and args.admission_lane is not None:
+                lane_index = args.admission_lane
             owner_index = slot if args.per_slot_graphs else lane_index
             banks = ((False, True) if size == short else (True,)) if whole_kv else (None,)
             for bank in banks:
@@ -461,8 +474,10 @@ def main():
                 by_shape[key] = owner, shared_pools[lane_index]
         captures = sorted(by_shape.values(), key=lambda entry: -entry[0].prompt.shape[-1])
 
-        def slot_owner(index, size):
+        def slot_owner(index, size, *, admission=False):
             owner = index if args.per_slot_graphs else index % args.lanes
+            if admission and args.admission_lane is not None:
+                owner = args.admission_lane
             bank = None
             if whole_kv:
                 location = kv.locations[index]
@@ -581,7 +596,7 @@ def main():
                                          for i, (out, state) in enumerate(retained))
         stage = "first_decode"
         path.use_prefill = False
-        decode_stream = streams[0] if args.decode_on_prefill_stream else main_stream
+        decode_stream = streams[decode_lane] if args.decode_on_prefill_stream else main_stream
         row["before_decode_reserved_bytes"] = torch.cuda.memory_reserved()
         row["before_decode_allocated_bytes"] = torch.cuda.memory_allocated()
         row["first_decode_completed_calls"] = 0
@@ -636,7 +651,7 @@ def main():
                             model, retained, requests, history, expected, args.steps, decode_stream,
                         )
                     raise
-            target, local_slot = slot_owner(victim, size)
+            target, local_slot = slot_owner(victim, size, admission=True)
             target.stream.wait_stream(decode_stream)
             with torch.cuda.stream(target.stream):
                 if relocation is not None:
@@ -684,7 +699,8 @@ def main():
             profile = profile and not args.nsight_relocation
             with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
                 if extra_decode:
-                    peer = streams[1 - victim % args.lanes]
+                    lane_index = victim % args.lanes if args.admission_lane is None else args.admission_lane
+                    peer = streams[1 - lane_index]
                     active = [(index, state) for index, _, state, _ in survivors]
                     arrival, outputs, group, prefill_ms, decode_ms = replay_with_decode(
                         model, target, local_slot, prompts[arriving], size, peer, active,
