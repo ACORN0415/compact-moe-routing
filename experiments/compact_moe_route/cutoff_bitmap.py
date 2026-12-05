@@ -13,10 +13,12 @@ def write_bitmap_point(bitmap, key, valid):
 
 @triton.jit
 def bitmap_group_counts(bitmap, counts, words: tl.constexpr, groups: tl.constexpr,
-                        interval: tl.constexpr, block: tl.constexpr, scan: tl.constexpr):
+                        interval: tl.constexpr, block: tl.constexpr, scan: tl.constexpr,
+                        lanes: tl.constexpr = 0):
     group = tl.program_id(0) * block + tl.arange(0, block)
-    word = group[:, None] * interval + tl.arange(0, interval)[None, :]
-    values = tl.load(bitmap + word, word < words, 0)
+    lane = tl.arange(0, lanes if lanes else interval)
+    word = group[:, None] * interval + lane[None, :]
+    values = tl.load(bitmap + word, (word < words) & (lane[None, :] < interval), 0)
     count = tl.sum(_popcount(values), 1)
     if scan:
         prefix = tl.cumsum(count) - count
@@ -39,3 +41,42 @@ def bitmap_predecessor(bitmap, prefixes, key, valid, interval: tl.constexpr):
     values = tl.where(positions == word[:, None], values & last_mask[:, None], values)
     prefix = tl.load(prefixes + group, active, 0).to(tl.int32)
     return prefix + tl.sum(_popcount(values), 1)
+
+
+@triton.jit
+def pack_bitmap_prefixes(bitmap, absolute, directory, words: tl.constexpr,
+                         groups: tl.constexpr, interval: tl.constexpr,
+                         block: tl.constexpr, lanes: tl.constexpr):
+    group = tl.program_id(0) * block + tl.arange(0, block)
+    lane = tl.arange(0, lanes)
+    word = group[:, None] * interval + lane[None, :]
+    values = tl.load(bitmap + word, (word < words) & (lane[None, :] < interval), 0)
+    count = _popcount(values)
+    relative = tl.cumsum(count, 1) - count
+    base_bits: tl.constexpr = 16 if interval == 7 else 32
+    shift = base_bits + 8 * tl.maximum(lane - 1, 0)
+    packed = tl.where((lane > 0) & (lane < interval),
+                      relative.to(tl.uint64) << (shift[None, :] & 63), 0)
+    if absolute is None:
+        total = tl.sum(count, 1)
+        base = tl.cumsum(total) - total
+    else:
+        base = tl.load(absolute + group, group < groups, 0)
+    entry = tl.sum(packed, 1) | base.to(tl.uint64)
+    tl.store(directory + group, entry, group < groups)
+
+
+@triton.jit
+def packed_bitmap_predecessor(bitmap, prefixes, key, valid, interval: tl.constexpr):
+    active = valid & (key >= 0)
+    safe_key = tl.maximum(key, 0)
+    word = safe_key // 32
+    lane = word % interval
+    entry = tl.load(prefixes + word // interval, active, 0)
+    base_bits: tl.constexpr = 16 if interval == 7 else 32
+    base = (entry & ((1 << base_bits) - 1)).to(tl.int32)
+    shift = base_bits + 8 * tl.maximum(lane - 1, 0)
+    relative = tl.where(lane > 0, (entry >> shift) & 255, 0).to(tl.int32)
+    value = tl.load(bitmap + word, active, 0)
+    last_mask = tl.full(key.shape, 0xffffffff, tl.uint32) >> (31 - safe_key % 32)
+    return base + relative + _popcount(value & last_mask)

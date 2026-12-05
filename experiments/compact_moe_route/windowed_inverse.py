@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from experiments.compact_moe_route.cutoff_bitmap import bitmap_group_counts, write_bitmap_point
+from experiments.compact_moe_route.cutoff_bitmap import bitmap_group_counts, pack_bitmap_prefixes, write_bitmap_point
 from experiments.compact_moe_route.ef_cutoffs import write_point, write_zero_samples
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
 from experiments.compact_moe_route.quotient_route import QuotientRoute
@@ -184,7 +184,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             or slot_certificate and not forecast_stride
             or relative_forecast and (not slot_certificate or forecast_stride != 1)
             or (rounded_cutoffs or ef_cutoffs or bitmap_cutoffs) and not rank_bits
-            or bitmap_cutoffs and (bitmap_cutoffs not in (1, 2, 4, 8) or ef_cutoffs or rounded_cutoffs
+            or bitmap_cutoffs and (bitmap_cutoffs not in (1, 2, 4, 7, 8) or ef_cutoffs or rounded_cutoffs
                                    or directory_stride or forecast_stride)
             or ef_cutoffs and (forecast_stride or directory_stride or rounded_cutoffs or ids.numel() <= (1 << rank_bits))):
         raise ValueError("Unsupported packed inverse checkpoint shape")
@@ -211,7 +211,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     cutoff_highs, cutoff_samples, cutoff_bins = None, None, 0
     cutoff_interval = 32 if isinstance(ef_cutoffs, bool) else ef_cutoffs
     if bitmap_cutoffs:
-        cutoff_interval = bitmap_cutoffs
+        cutoff_interval = 5 if bitmap_cutoffs == 7 and cutoff_count > 65535 else bitmap_cutoffs
         cutoff_bins = triton.cdiv(tokens, 1 << rank_bits)
         high_words = triton.cdiv(experts * cutoff_bins, 32)
         cutoffs = None
@@ -268,7 +268,22 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         if bitmap_cutoffs:
             bitmap_groups = triton.cdiv(high_words, cutoff_interval)
             prefix_dtype = torch.uint16 if cutoff_count <= 65535 else torch.int32
-            if bitmap_groups <= 1024:
+            if bitmap_cutoffs == 7:
+                cutoff_samples = torch.empty(bitmap_groups, dtype=torch.uint64, device=ids.device)
+                absolute = None
+                block = triton.next_power_of_2(bitmap_groups)
+                if bitmap_groups > 1024:
+                    block = 128
+                    counts = torch.empty(bitmap_groups, dtype=torch.int32, device=ids.device)
+                    bitmap_group_counts[(triton.cdiv(bitmap_groups, block),)](
+                        cutoff_highs, counts, high_words, bitmap_groups, cutoff_interval, block, False, triton.next_power_of_2(cutoff_interval),
+                    )
+                    absolute = counts.cumsum(0, dtype=torch.int32)
+                pack_bitmap_prefixes[(triton.cdiv(bitmap_groups, block),)](
+                    cutoff_highs, absolute, cutoff_samples, high_words, bitmap_groups, cutoff_interval,
+                    block, triton.next_power_of_2(cutoff_interval),
+                )
+            elif bitmap_groups <= 1024:
                 cutoff_samples = torch.empty(bitmap_groups, dtype=prefix_dtype, device=ids.device)
                 bitmap_group_counts[(1,)](
                     cutoff_highs, cutoff_samples, high_words, bitmap_groups, cutoff_interval,

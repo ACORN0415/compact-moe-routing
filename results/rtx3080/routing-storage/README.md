@@ -1558,3 +1558,43 @@ The CSV also includes preparation, peak bytes, FC1-map lookup,
 and the full token–expert bitmap and mixed-array controls.
 
 [Density sweep CSV](cutoff-density-rtx3080.csv)
+
+### Packed per-word bitmap prefixes
+
+A seven-word group stores a 16-bit absolute rank and six
+8-bit prefixes relative to that rank in one 64-bit entry.
+The first word has an implicit relative prefix of zero.
+The largest relative prefix is 192 bits, so each fits in
+a byte. If there can be more than 65,535 cutoffs, the
+builder uses groups of five words with a 32-bit absolute
+rank and four 8-bit relative prefixes. A query then needs
+one directory entry, one bitmap word and one popcount.
+Set `--bitmap-cutoffs 7` to select this encoding.
+
+On RTX 3080, both lookup maps were exact on six aggregated
+Qwen cases at residue width 5 and six Granite CPU captures
+at residue width 2. Edge checks exercised a route with no
+positive cutoffs and a route that required 32-bit absolute
+prefixes. CUDA graph replay with changed routing IDs also
+matched the fused combine reference on one case per model.
+
+A shared-lock timing run began after six one-second samples at 3–4%
+GPU utilization. The six aggregated Qwen cases all reproduced both
+routing maps. At residue width 5, the median results were:
+
+| Directory | Resident (B) | Prepare peak (B) | Prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---:|---:|---:|---:|---:|
+| Per-word absolute | 179,200 | 229,376 | 20.59 | 4.37 | 2.51 |
+| Four-word sample | 174,592 | 200,192 | 15.89 | 4.34 | 2.56 |
+| Seven-word packed | 176,568 | 202,240 | 17.68 | 4.38 | 2.45 |
+| Eight-word sample | 173,824 | 199,680 | 15.87 | 5.01 | 3.60 |
+
+The packed directory reduces directory bytes from 6,144 to 3,512
+relative to the per-word absolute variant. The paired combine-map
+times varied from 2.6% faster to 2.8% slower, so the six cases do
+not establish a speed improvement over that variant. Compared to
+the more compact eight-word sample, the packed directory's
+combine-map time was 28.8–32.1% lower across the paired cases.
+The windowed packed inverse remains faster at a median of 1.62 µs.
+
+[Per-case Qwen timing](cutoff-packed-qwen36-timing.csv)
