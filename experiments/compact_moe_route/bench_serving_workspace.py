@@ -19,12 +19,14 @@ from experiments.compact_moe_route.workspace_output import plan_workspace
 PROMPT = 2048
 BACKGROUND_PROMPT = 512
 OFFSETS = {"development": 47104, "validation": 55296, "unseen": 63488}
+DISPATCH_VALIDATION_OFFSETS = {"validation": 110592, "unseen": 118784}
 
 
 class ServingExperts(PeakBudgetExperts):
     def __init__(self, model, fallback, block_m, options, decode_block_m):
         self.decoding = False
         self.decode_donation = False
+        self.decode_slots = None
         self.decode_block_m = decode_block_m
         super().__init__(model, fallback, block_m, options)
 
@@ -34,7 +36,8 @@ class ServingExperts(PeakBudgetExperts):
 
         def forward(a, ids, probs):
             if self.decoding:
-                return decode_expert(a, ids, probs, weights, self.decode_block_m, "mixed", self.decode_donation)
+                return decode_expert(a, ids, probs, weights, self.decode_block_m, "mixed", self.decode_donation,
+                                     self.decode_slots)
             return prefill_forward(a, ids, probs)
 
         return forward
@@ -62,6 +65,7 @@ def start_incumbents(model, path, prompt, warm_steps):
     if prompt is None:
         return None
     path.decoding = path.decode_donation = False
+    path.decode_slots = None
     path.policy = ("uncapped",) * path.num_layers
     state, logits = prefill(model, prompt)
     del logits
@@ -149,13 +153,18 @@ def main():
     parser.add_argument("--seed", type=int, default=419)
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--decode-dispatch", nargs="+", choices=("direct_slots", "expert_scan", "first_slot"),
+                        default=())
     args = parser.parse_args()
     if min(args.loads) < 0 or max(args.loads) * BACKGROUND_PROMPT >= 8192 - PROMPT:
         parser.error("Use incumbent counts that fit in disjoint corpus windows")
     if args.steps < 1 or args.repeats < 1:
         parser.error("Steps and repetitions must be positive")
+    if args.decode_dispatch and max(args.loads) > 8:
+        parser.error("Slot dispatch supports at most eight incumbent tokens")
+    offsets = {**OFFSETS, **DISPATCH_VALIDATION_OFFSETS} if args.decode_dispatch else OFFSETS
     model, ids = load_inputs(args.model, args.corpus,
-                             max(OFFSETS.values()) + PROMPT + max(args.loads) * BACKGROUND_PROMPT)
+                             max(offsets.values()) + PROMPT + max(args.loads) * BACKGROUND_PROMPT)
     model_type = model.config.model_type
     if PROMPT + args.steps > model.config.max_position_embeddings:
         parser.error("Request outlives the checkpoint context")
@@ -182,16 +191,17 @@ def main():
     plans = []
 
     def prompts(split, load):
-        offset = OFFSETS[split]
+        offset = offsets[split]
         arriving = prompt_batch(ids, offset, PROMPT, 1)
         bg_prompt = prompt_batch(ids, offset + PROMPT, BACKGROUND_PROMPT, load) if load else None
         return arriving, bg_prompt
 
-    def sample(arriving, bg_prompt, policy, *, donate_decode=False, memory=False, verify=False):
+    def sample(arriving, bg_prompt, policy, *, donate_decode=False, slots=None, memory=False, verify=False):
         incumbents = start_incumbents(model, path, bg_prompt, warm_steps)
         resident_kv = cache_bytes(incumbents.cache) if incumbents else 0
         path.policy = policy
         path.decode_donation = donate_decode
+        path.decode_slots = slots
         output, stats = measure(lambda: request(model, path, arriving, incumbents, args.steps, verify=verify),
                                 "arrival_and_decode", False, memory)
         tokens, exact, subsections = output
@@ -240,7 +250,7 @@ def main():
                 del state, logits
                 calibration[key].append(stats)
                 rows.append({"model": model_type, "load": load, "seed": args.seed, "split": "development",
-                             "offset": OFFSETS["development"], "repeat": repeat, "trial": "arrival_only",
+                             "offset": offsets["development"], "repeat": repeat, "trial": "arrival_only",
                              "policy": key, "configuration": key, "limit_bytes": limit, "steps": 0,
                              **stats, "new_ttft_ms": stats["wall_ms"], "incumbent_next_ms": None,
                              "incumbent_p95_ms": None, "new_p95_ms": None,
@@ -270,21 +280,25 @@ def main():
                       "depth_policy": depth[layer], "best_uniform": best, "fastest_uniform": fastest}
                      for layer, (before, chosen) in enumerate(zip(liveness, layer_plan, strict=True)))
         compared = {
-            "best_uniform": (uniform[best], best, False),
-            "fastest_uniform": (uniform[fastest], fastest, False),
-            "depth_cut": (depth, "depth_cut", False),
-            "layer_plan": (layer_plan, "layer_plan", False),
-            "layer_decode_donor": (layer_plan, "layer_plan", True),
+            "best_uniform": (uniform[best], best, False, None),
+            "fastest_uniform": (uniform[fastest], fastest, False, None),
+            "depth_cut": (depth, "depth_cut", False, None),
+            "layer_plan": (layer_plan, "layer_plan", False, None),
+            "layer_decode_donor": (layer_plan, "layer_plan", True, None),
         }
+        for slots in args.decode_dispatch:
+            compared[f"uniform_{slots}"] = (uniform[best], best, False, slots)
+            compared[f"layer_{slots}"] = (layer_plan, "layer_plan", False, slots)
         if load == 0:
             unloaded_plan = layer_plan
         elif unloaded_plan is not None:
-            compared["unloaded_plan"] = (unloaded_plan, "unloaded_plan", False)
+            compared["unloaded_plan"] = (unloaded_plan, "unloaded_plan", False, None)
         for split in ("validation", "unseen"):
             arriving, bg_prompt = prompts(split, load)
             reference_tokens, reference_logits, _ = sample(arriving, bg_prompt, uniform["uncapped"], verify=True)
-            for config, _, donate_decode in compared.values():
-                tokens, logits, _ = sample(arriving, bg_prompt, config, donate_decode=donate_decode, verify=True)
+            for config, _, donate_decode, slots in compared.values():
+                tokens, logits, _ = sample(arriving, bg_prompt, config, donate_decode=donate_decode,
+                                            slots=slots, verify=True)
                 compare_outputs(tokens, reference_tokens)
                 compare_outputs(logits, reference_logits, fp16=True)
                 del tokens, logits
@@ -294,16 +308,17 @@ def main():
                 memory = repeat == args.repeats
                 observed = {}
                 for policy in order:
-                    config, label, donate_decode = compared[policy]
-                    key = (config, donate_decode)
+                    config, label, donate_decode, slots = compared[policy]
+                    key = (config, donate_decode, slots)
                     if key not in observed:
-                        tokens, _, stats = sample(arriving, bg_prompt, config, donate_decode=donate_decode, memory=memory)
+                        tokens, _, stats = sample(arriving, bg_prompt, config, donate_decode=donate_decode,
+                                                  slots=slots, memory=memory)
                         compare_outputs(tokens, reference_tokens)
                         del tokens
                         observed[key] = stats
                     stats = observed[key]
                     rows.append({"model": model_type, "load": load, "seed": args.seed, "split": split,
-                                 "offset": OFFSETS[split], "repeat": repeat, "trial": "memory" if memory else "timing",
+                                 "offset": offsets[split], "repeat": repeat, "trial": "memory" if memory else "timing",
                                  "policy": policy, "configuration": label, "limit_bytes": limit, "steps": args.steps,
                                  **stats, "fits_limit": stats["peak_allocated_bytes"] <= limit, "bitwise_equal": True})
             del arriving, bg_prompt

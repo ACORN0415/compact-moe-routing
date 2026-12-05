@@ -95,7 +95,8 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                route_payload=None, route_ends=None, PAYLOAD_BUCKETS: tl.constexpr = 0,
                PAYLOAD_TOKENS: tl.constexpr = 0, route_anchors=None, route_rows=0,
                LIST_SAMPLE_ROWS: tl.constexpr = -1,
-               output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0, output_row_ids=None):
+               output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0, output_row_ids=None,
+               assignment_rows=None, ASSIGNMENT_TOP_K: tl.constexpr = 1):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
@@ -119,6 +120,9 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
             tokens = tokens.to(tl.int32)
         mask_m = mask_m & (tokens >= 0) & (tokens < input_rows)
         safe_rows = tl.where(mask_m, tokens, 0).to(tl.int64)
+    if assignment_rows is not None:
+        safe_assignments = tl.where(mask_m, assignment_rows, 0).to(tl.int64)
+        safe_rows = safe_assignments // ASSIGNMENT_TOP_K if SWIGLU else safe_assignments
     safe_cols = tl.where(mask_n, cols, 0).to(tl.int64)
     a_ptrs = a_ptr + safe_rows[:, None] * stride_am + rk[None, :] * stride_ak
     weight_rows = tl.arange(0, BLOCK_K // 2) if INT4_GROUP else rk
@@ -131,7 +135,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_left = K - k * BLOCK_K
         input_mask = rk[None, :] < k_left
-        if token_ids is not None or bitmap_gather:
+        if token_ids is not None or bitmap_gather or assignment_rows is not None:
             input_mask = input_mask & mask_m[:, None]
         a = tl.load(a_ptrs, mask=input_mask, other=0.0)
         if INT4_GROUP:
@@ -158,7 +162,12 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                 up_acc = tl.dot(a, up, up_acc)
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += (BLOCK_K // 2 if INT4_GROUP else BLOCK_K) * stride_bk
-    destinations = rows if output_row_ids is None else tl.load(output_row_ids + rows, mask_m, 0)
+    if assignment_rows is not None:
+        destinations = safe_assignments
+    elif output_row_ids is not None:
+        destinations = tl.load(output_row_ids + rows, mask_m, 0)
+    else:
+        destinations = rows
     c_ptrs = c_ptr + destinations.to(tl.int64)[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
     if weight_scales is not None and not INT4_GROUP:
         scale = weight_scales + expert.to(tl.int64) * scale_expert_stride + safe_cols
