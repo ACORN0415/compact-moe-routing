@@ -1239,6 +1239,19 @@ RTX 4090에서 vLLM 0.8.5 V1과 프로젝트의 요청별 디코드를 비교했
 
 두 프로젝트 경로는 시간 측정에서 같은 CPU 출력 토큰을 반환했고, 각 입장 이력의 별도 정확성 재생에서 요청 192개의 프리필 및 디코드 이력과 최종 KV 해시가 일치했다. vLLM의 동일 토큰 전체열은 24개 요청 중 Granite 개발·검증 각각 20–21개와 22–23개, OLMoE 각각 21개와 19개였다. 프로젝트의 가변 KV는 밀집 경로 대비 모든 입력에서 첫 토큰 p95를 줄였고, 완료 p95는 Granite 개발 입력을 제외한 세 입력에서 늘었다. vLLM의 우위에는 엔진의 실행·스케줄 차이가 함께 들어 있다. [NVML 샘플](timestamped-vllm/memory-samples.csv.gz) · [샘플 구간 경계](timestamped-vllm/memory-phases.csv)
 
+### 프리필 FC1의 CTA를 나눠 제출하는 대조
+
+2,048토큰 프리필 두 개와 디코드 32스텝에서 프리필 FC1의 CTA를 한 번에 512·1,024·2,048개까지만 실행하도록 Graph 노드를 나눴다. CTA 내부 계산, 순서, FC2·병합 커널, 두 스트림의 높은 디코드 우선순위와 KV 배치는 유지했다. 개발 입력에서 기존 최대 토큰 간격과 두 도착 중 늦은 준비시간을 각각 기준으로 나눈 뒤 큰 쪽이 최소인 1,024개를 두 모델에 적용해 검증했다. 각 모델의 예약 피크는 Granite 3,002 MiB, OLMoE 14,358 MiB로 같았고 16회 각각에서 입장 역할 세 가지의 출력이 비트 일치했다. [버스트 원본](fc1-cta-slicing/bursts.csv)
+
+| 모델 · 오프셋 | 최대 토큰 간격 ms | 늦은 도착 준비 ms | 전체 묶음 ms |
+| --- | ---: | ---: | ---: |
+| Granite · 110592 | 12.67 → 9.75 | 49.46 → 44.74 | 261.11 → 244.98 |
+| Granite · 225280 | 12.21 → 12.97 | 49.01 → 56.14 | 244.80 → 261.68 |
+| OLMoE · 110592 | 18.57 → 17.35 | 208.75 → 206.04 | 321.59 → 322.68 |
+| OLMoE · 225280 | 19.42 → 19.15 | 203.56 → 202.13 | 316.07 → 317.13 |
+
+검증의 네 Nsight 캡처에서 프리필 두 개 중 가장 긴 FC1 커널은 Granite 2.67→0.20 ms, OLMoE 4.40→2.95 ms였다. 병합 커널 시간 합은 Granite 4.34→1.88 ms, OLMoE 5.29→6.91 ms였다. 병합 커널 자체는 동일하며, 이 값에는 동시 실행 중의 간섭이 포함된다. FC1 조각을 줄인 효과는 두 검증 입력에서 일관된 전체 지연 개선으로 이어지지 않았다. [Nsight 합계와 최대 커널 시간](fc1-cta-slicing/nsight.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1426,3 +1439,5 @@ FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --pre
 도착 간격의 vLLM 대조는 위 Azure 입력의 상대 도착 시각에 0.25를 곱했다. 프로젝트에는 `--queue-arrival-ms`와 `--queue-warmup --cpu-delivery --phase-log`를 지정했다. `prepare_queue_workload --arrival-ms`로 같은 시각과 토큰을 넘겨 `bench_vllm_queue --replay-arrivals --bounded-graphs --gpu-blocks 492|615 --max-batched-tokens 512|1024|2048 --repeats 3`을 실행했다. 초기화 예산과 장치 배경 사용량은 vLLM 원본에 있다. 양쪽 NVML 샘플은 `monitor_gpu_process_tree`에서 수집했고, phase 파일과 같은 monotonic clock으로 구간 피크를 계산했다.
 
 레이어 회전은 `3b04158`에 위 혼합 패치, static geometry 패치와 [회전 벤치마크 패치](packed-decode/rotating-fc1.patch)를 적용한 뒤 `bench_rotating_fc1`에 모델·코퍼스·출력 CSV를 넘겼다. 혼합 재실행은 동적 혼합 패치와 오프셋 147456, 245760을 사용했다. 체크포인트→인접, 인접→체크포인트 순서에서 각각 새 프로세스로 같은 8스텝 버스트를 실행했다.
+
+프리필 CTA 분할은 별도 작업 트리의 `73467f0`에 [실험 패치](fc1-cta-slicing/fc1-cta-slicing.patch)를 `git apply --unidiff-zero`로 적용한 뒤, 기존 32스텝 버스트에 `--fc1-cta-limit 512|1024|2048`를 교차했다. 기준에는 이 옵션을 생략했다. 검증 입력의 CUDA Graph 노드 기록을 `summarize_layer_page_burst`에 넘겼다.

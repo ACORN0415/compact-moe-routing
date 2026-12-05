@@ -1,0 +1,131 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e181ca8..b2b8ae9 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -281,2 +281,2 @@ def grouped_gemm_direct_kernel(
+-        PAGE_STRIDE: tl.constexpr = 0):
+-    slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
++        PAGE_STRIDE: tl.constexpr = 0, tile_offset=0):
++    slot, pid_n = _swizzle(tl.program_id(0) + tile_offset, num_slots, N, BLOCK_N, GROUP_M)
+diff --git a/experiments/compact_moe_route/bench_layer_page_burst.py b/experiments/compact_moe_route/bench_layer_page_burst.py
+index 28d5abe..c7c63e0 100644
+--- a/experiments/compact_moe_route/bench_layer_page_burst.py
++++ b/experiments/compact_moe_route/bench_layer_page_burst.py
+@@ -172,0 +173,2 @@ def main():
++    parser.add_argument("--fc1-cta-limit", type=int, choices=(512, 1024, 2048),
++                        help="Split paged FC1 into launches with at most this many CTAs")
+@@ -186,0 +189,2 @@ def main():
++    if args.fc1_cta_limit is not None and args.policy != "paged":
++        parser.error("CTA slicing applies to the noncontiguous FC1 path")
+@@ -197,0 +202 @@ def main():
++           "fc1_cta_limit": args.fc1_cta_limit,
+@@ -233 +238,2 @@ def main():
+-                                256, windows, policy=policy, page_elements=page_elements)
++                                256, windows, policy=policy, page_elements=page_elements,
++                                fc1_cta_limit=args.fc1_cta_limit)
+diff --git a/experiments/compact_moe_route/bench_layer_pages.py b/experiments/compact_moe_route/bench_layer_pages.py
+index ba75b3e..98eb13e 100644
+--- a/experiments/compact_moe_route/bench_layer_pages.py
++++ b/experiments/compact_moe_route/bench_layer_pages.py
+@@ -34 +34 @@ class LayerPageExperts(KVArenaExperts):
+-    def __init__(self, *args, policy, page_elements, specialize_page_tables=False, **kwargs):
++    def __init__(self, *args, policy, page_elements, specialize_page_tables=False, fc1_cta_limit=None, **kwargs):
+@@ -37,0 +38 @@ class LayerPageExperts(KVArenaExperts):
++        self.fc1_cta_limit = fc1_cta_limit
+@@ -80 +81,2 @@ class LayerPageExperts(KVArenaExperts):
+-                                  specialize_page_tables=self.specialize_page_tables, page_stride=page_stride)
++                                  specialize_page_tables=self.specialize_page_tables, page_stride=page_stride,
++                                  fc1_cta_limit=self.fc1_cta_limit)
+diff --git a/experiments/compact_moe_route/bench_paged_expert_scratch.py b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+index c6c51b3..1781fc6 100644
+--- a/experiments/compact_moe_route/bench_paged_expert_scratch.py
++++ b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+@@ -21 +21 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-         input_slot=None, output_slot=None, page_stride=None):
++         input_slot=None, output_slot=None, page_stride=None, cta_limit=None):
+@@ -25 +25 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-    grid = (row_slots * triton.cdiv(cols, config["BLOCK_N"]),)
++    tiles = row_slots * triton.cdiv(cols, config["BLOCK_N"])
+@@ -31,13 +31,16 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-    grouped_gemm_direct_kernel[grid](
+-        a, b, out, offsets, rows, cols, inner, experts, row_slots,
+-        inner, 1, *b.stride(), output_stride, 1,
+-        BLOCK_M=block_m, BLOCK_N=config["BLOCK_N"], BLOCK_K=config["BLOCK_K"],
+-        BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=config["GROUP_M"],
+-        token_ids=token_ids, input_rows=input_rows, SWIGLU=swiglu,
+-        input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=page_elements,
+-        workspace_slot=workspace_slot, workspace_slots=workspace_slots, workspace_output_slot=output_slot,
+-        input_slot_stride=stride if input_slot is not None else 0,
+-        output_slot_stride=stride if output_slot is not None else 0,
+-        PAGE_STRIDE=stride,
+-        num_warps=config["num_warps"], num_stages=config["num_stages"],
+-    )
++    if tiles:
++        span = tiles if cta_limit is None else min(tiles, cta_limit)
++        for begin in range(0, tiles, span):
++            grouped_gemm_direct_kernel[(min(span, tiles - begin),)](
++                a, b, out, offsets, rows, cols, inner, experts, row_slots,
++                inner, 1, *b.stride(), output_stride, 1,
++                BLOCK_M=block_m, BLOCK_N=config["BLOCK_N"], BLOCK_K=config["BLOCK_K"],
++                BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=config["GROUP_M"],
++                token_ids=token_ids, input_rows=input_rows, SWIGLU=swiglu,
++                input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=page_elements,
++                workspace_slot=workspace_slot, workspace_slots=workspace_slots, workspace_output_slot=output_slot,
++                input_slot_stride=stride if input_slot is not None else 0,
++                output_slot_stride=stride if output_slot is not None else 0,
++                PAGE_STRIDE=stride, tile_offset=begin,
++                num_warps=config["num_warps"], num_stages=config["num_stages"],
++            )
+@@ -48 +51,2 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-                  activation_slot=None, panel_slot=None, specialize_page_tables=False, page_stride=None):
++                  activation_slot=None, panel_slot=None, specialize_page_tables=False, page_stride=None,
++                  fc1_cta_limit=None):
+@@ -64 +68,2 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, page_stride=page_stride)
++         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, page_stride=page_stride,
++         cta_limit=fc1_cta_limit)
+diff --git a/experiments/compact_moe_route/summarize_indexed_scratch_trace.py b/experiments/compact_moe_route/summarize_indexed_scratch_trace.py
+index 1d217eb..28dec2c 100644
+--- a/experiments/compact_moe_route/summarize_indexed_scratch_trace.py
++++ b/experiments/compact_moe_route/summarize_indexed_scratch_trace.py
+@@ -11 +11 @@ from experiments.compact_moe_route.bench_model_peak_budget import write_csv
+-def expert_stage_intervals(events, label):
++def expert_stage_intervals(events, label, *, split_fc1=False):
+@@ -13 +13,2 @@ def expert_stage_intervals(events, label):
+-    next_fc1 = False
++    new_route = False
++    projections = []
+@@ -16 +17 @@ def expert_stage_intervals(events, label):
+-            if next_fc1:
++            if new_route or projections:
+@@ -19 +20 @@ def expert_stage_intervals(events, label):
+-            next_fc1 = True
++            new_route = True
+@@ -21,2 +22 @@ def expert_stage_intervals(events, label):
+-            stages["fc1" if next_fc1 else "fc2"].append((start, stop))
+-            next_fc1 = False
++            projections.append((start, stop))
+@@ -23,0 +24,6 @@ def expert_stage_intervals(events, label):
++            minimum = 2 if new_route else 1
++            if len(projections) < minimum or (len(projections) > minimum and not (split_fc1 and new_route)):
++                raise ValueError(f"Expected projections before combine in {label}")
++            if new_route:
++                stages["fc1"].extend(projections[:-1])
++            stages["fc2"].append(projections[-1])
+@@ -24,0 +31,2 @@ def expert_stage_intervals(events, label):
++            projections.clear()
++            new_route = False
+@@ -27,2 +35 @@ def expert_stage_intervals(events, label):
+-    if (next_fc1 or not stages["fc1"] or len(stages["fc1"]) != len(stages["route_metadata"])
+-            or len(stages["fc2"]) != len(stages["combine"])):
++    if new_route or projections or not stages["fc1"]:
+diff --git a/experiments/compact_moe_route/summarize_layer_page_burst.py b/experiments/compact_moe_route/summarize_layer_page_burst.py
+index a9b08fa..b35bb0f 100644
+--- a/experiments/compact_moe_route/summarize_layer_page_burst.py
++++ b/experiments/compact_moe_route/summarize_layer_page_burst.py
+@@ -86 +86,2 @@ def summarize(database):
+-        stages = expert_stage_intervals([(a, b, name) for a, b, _, _, name in graph], database.name)
++        stages = expert_stage_intervals([(a, b, name) for a, b, _, _, name in graph], database.name,
++                                        split_fc1=bool(reference.get("fc1_cta_limit")))
+@@ -89,0 +91 @@ def summarize(database):
++            row[f"prefill{i}_{stage}_max_kernel_ns"] = max((b - a for a, b in intervals), default=0)
