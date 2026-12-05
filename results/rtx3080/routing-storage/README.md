@@ -889,3 +889,40 @@ python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
   --ticket-compact-scans 256 --ticket-narrow-scans 256 --inverse-only --packed-inverse \
   --windowed-inverse 2 4 8
 ```
+
+### Bit-sliced alphabet rank for JetMoE
+
+A stronger small-alphabet control packs the slot-ordered expert IDs
+as bit planes. A 64-assignment group for eight experts has three
+64-bit planes and eight 16-bit checkpoints. To find a slot's stable
+row, read its expert from the same planes, intersect the planes with
+that expert's bit pattern, and count matching positions before the
+slot. The checkpoint already includes the expert's global start.
+We scatter the FC1 gather map in one pass and decode the same
+representation directly in combine. This uses the established
+bit-sliced rank and checkpoint scheme from the
+[AWFM-index](https://doi.org/10.1186/s13015-021-00204-6) as a
+baseline. [NVBIO](https://nvlabs.github.io/nvbio/fmindex_page.html)
+also provides GPU alphabet rank over packed symbols.
+
+| JetMoE, 2,048 tokens | Resident (B) | Prepare peak (B) | Prepare (µs) | Combine (µs) | Layer (µs) |
+|---|---:|---:|---:|---:|---:|
+| Sampled bitmap | 6,304 | 3,072 | 3.07 | 39.10 | 5,569 |
+| Bitmap to packed inverse | 6,176 | 9,728 | 4.54 | 39.10 | 5,588 |
+| 8-tile windows to packed inverse | 6,176 | 7,680 | 7.49 | 38.98 | 5,595 |
+| Tile permutation with byte ends | 4,512 | 5,632 | 3.97 | 39.36 | 5,597 |
+| 32-assignment bit planes | 3,616 | 4,096 | 3.45 | 39.30 | 5,576 |
+| 64-assignment bit planes | 2,592 | 3,072 | 3.39 | 39.42 | 5,590 |
+
+With 64-assignment groups, this baseline uses 42.6% fewer resident
+bytes than byte-end tile permutations at 2,048 tokens and 41.7%
+fewer at 512 tokens. All FC1, expert, combine and full-layer outputs
+are bitwise equal. The layer times remain close at 2,048 tokens.
+The earlier low-expert storage lead was specific to the inverse
+baseline.
+
+```sh
+python -m experiments.compact_moe_route.bench_jetmoe JETMOE_PREFIX WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/planes-jetmoe.csv --sizes 512 2048 --seeds 47 53 \
+  --plane-groups 32 64 --windowed-inverse 4 8
+```

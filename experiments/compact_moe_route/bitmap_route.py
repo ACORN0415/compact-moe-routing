@@ -15,6 +15,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
 )
 from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute, _unpack_row
+from experiments.compact_moe_route.plane_route import PlaneRoute, _plane_row
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, encode_rank_payload
 from experiments.compact_moe_route.tile_ticket import TicketRoute, _ticket_rows
 from moe_forward import Route, _combine_token_kernel, _route_index_dtype
@@ -288,12 +289,15 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       ticket_expert_words: tl.constexpr = 0, ticket_experts: tl.constexpr = 0,
                       ticket_direct: tl.constexpr = False, ticket_high_cut=None, ticket_bands: tl.constexpr = 0,
                       ticket_cutoff_kind: tl.constexpr = "", tile_output: tl.constexpr = False,
-                      packed_bits: tl.constexpr = 0, ticket_byte_ends: tl.constexpr = False):
+                      packed_bits: tl.constexpr = 0, ticket_byte_ends: tl.constexpr = False,
+                      plane_routes: tl.constexpr = 0):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
     assignments = token * top_k + slot
-    if inverse is None:
+    if plane_routes:
+        rows = _plane_row(words, bases, assignments, slot < top_k, expert_bits, plane_routes)
+    elif inverse is None:
         expert = tl.load(ids + assignments, slot < top_k, 0).to(tl.int32)
         if tile_output:
             rows = (token // payload_tokens) * payload_tokens * top_k + expert
@@ -335,7 +339,7 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
 
 def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedule="serial"):
     codes = route.codes if isinstance(route, (BucketListRoute, TicketRoute)) else None
-    lookup = probs if isinstance(route, PackedInverseRoute) else codes if codes is not None else ids
+    lookup = probs if isinstance(route, (PackedInverseRoute, PlaneRoute)) else codes if codes is not None else ids
     if lookup is None:
         raise ValueError("Uncoded routing requires expert IDs")
     tokens, top_k = lookup.shape
@@ -348,6 +352,12 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
                 source, None, route.words, probs, None, None, out, source.stride(0), 0, hidden, top_k,
                 block, triton.next_power_of_2(top_k), schedule == "parallel_rows", packed_bits=route.bits,
                 num_warps=num_warps,
+            )
+        elif isinstance(route, PlaneRoute):
+            _combine_parallel[grid](
+                source, None, None, probs, route.planes, route.bases, out, source.stride(0), 0,
+                hidden, top_k, block, triton.next_power_of_2(top_k), schedule == "parallel_rows",
+                expert_bits=route.expert_bits, plane_routes=route.group_routes, num_warps=num_warps,
             )
         elif isinstance(route, TicketRoute):
             if schedule not in ("parallel_ranks", "parallel_rows"):

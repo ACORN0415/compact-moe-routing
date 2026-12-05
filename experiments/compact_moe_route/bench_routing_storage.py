@@ -17,6 +17,7 @@ from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bitmap_route import BitmapRoute, _rank, prepare_bitmap, prepare_packed_inverse, prepare_rank_payload
 from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank, _list_select, prepare_bucket_list
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute, expand_packed_inverse
+from experiments.compact_moe_route.plane_route import PlaneRoute, expand_planes
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, _payload_select
 from experiments.compact_moe_route.tile_ticket import TicketRoute, expand_tickets, prepare_tickets
 from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
@@ -90,6 +91,12 @@ def maps(ids, route, *, output_dtype=torch.int32):
 
         def rank():
             return expand_packed_inverse(route, output, ids.shape[1], expert_order=False)
+    elif isinstance(route, PlaneRoute):
+        def select():
+            return expand_planes(route, output, ids.shape[1], expert_order=True)
+
+        def rank():
+            return expand_planes(route, output, ids.shape[1], expert_order=False)
     elif isinstance(route, TicketRoute):
         def select():
             return expand_tickets(route, output, expert_order=True)

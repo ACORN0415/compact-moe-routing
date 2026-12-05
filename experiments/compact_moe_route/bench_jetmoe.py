@@ -113,6 +113,8 @@ def main():
     parser.add_argument("--download-prefix", action="store_true")
     parser.add_argument("--sizes", type=int, nargs="+", default=(512, 2048))
     parser.add_argument("--seeds", type=int, nargs="+", default=(47, 53))
+    parser.add_argument("--plane-groups", type=int, nargs="+", choices=(32, 64), default=())
+    parser.add_argument("--windowed-inverse", type=int, nargs="+", choices=(2, 4, 8), default=())
     args = parser.parse_args()
     if args.download_prefix:
         download_prefix(args.model)
@@ -132,7 +134,8 @@ def main():
                 for seed in args.seeds:
                     for measured in compare(capture.inputs, weights, seed, upstream=False, blocks=(),
                                             sample_words=(8,), ticket_tiles=(128,), batched_timing=True,
-                                            inverse_only=True, packed_inverse=True, ticket_byte_ends=True):
+                                            inverse_only=True, packed_inverse=True, ticket_byte_ends=True,
+                                            plane_groups=args.plane_groups, windowed_inverse=args.windowed_inverse):
                         row = dict(model="jetmoe-8b", split=split, tokens=size, layer=0, seed=seed, **measured)
                         if writer is None:
                             writer = csv.DictWriter(output, fieldnames=row, lineterminator="\n")
