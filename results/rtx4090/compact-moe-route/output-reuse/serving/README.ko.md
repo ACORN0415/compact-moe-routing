@@ -650,6 +650,10 @@ S-LoRA는 어댑터 가중치와 KV를 한 페이지 풀에 두고, MoE-Lightnin
 
 ScatterMoE는 이미 행 재배치를 전문가 GEMM에 융합한다. 프로젝트의 bitmap 대조에도 토큰·슬롯 순서의 FC2 기록 경로가 있다. 여기서는 GPU가 선택한 KV 작업 공간 안에 두 경로를 놓고, 맵을 공유하는 효과와 FC2 출력 배치를 바꾸는 효과를 따로 측정했다. [라우팅 맵 원본](kv-graph-indexed-arrival-route-store.csv) · [라우팅·FC1·FC2·병합 Nsight](kv-graph-indexed-arrival-route-store-nsight.csv) · [ScatterMoE](https://openreview.net/pdf?id=YDZ7GeFLxq)
 
+#### FC2 패널의 top-k 입력을 미리 읽는 병합
+
+실제 256열 FC2 출력에서 역순열·확률·출력 행을 2·4·8슬롯씩 먼저 읽고, 원래 top-k 순서대로 FP32 FMA를 실행했다. 대조도 같은 KV 슬롯 선택과 모델의 실제 출력 행 stride를 사용했다. 모델별 세 레이어에서 개발 입력의 가장 빠른 CTA 설정을 각 방식에 고른 뒤 별도 입력으로 옮겼다. 검증 입력에서 순차 로드와 선행 로드 중앙값은 Granite 512/2,048토큰에서 각각 9.920→9.802 µs와 9.984→10.294 µs, OLMoE에서 2.432→2.368 µs와 3.776→3.760 µs였다. 384개 측정에서 0이 아닌 KV 슬롯과 슬롯 변경 후에도 출력이 일치했다. 시간은 같은 FC2 패널을 반복해서 읽는 분리 병합 Graph에서 잰 값이다. [선행 로드 원본](kv-indexed-combine-prefetch.csv)
+
 #### 메모리 상한 안에서 튜닝한 외부 작업 공간
 
 1,024/2,048토큰을 섞은 다섯 슬롯에서 외부 작업 공간 대조에 더 작은 전문가 묶음을 허용했다. 초기 프리필은 모든 경로에서 직렬, 교체 시 기존 요청의 디코드는 중첩했다. 균일 일정 하나와, 외부 버퍼 공유 유무를 교차한 최대 묶음 512·768·1,024·1,536·2,048토큰을 두 개발 입력에서 탐색했다. 두 개발 입력을 모두 정확히 완료한 후보 중 교체 라운드 중앙값이 가장 짧은 설정을 별도 입력 두 개에 적용했다.
@@ -1056,6 +1060,8 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 비연속 KV 페이지 대조는 `bench_kv_graph_capacity`의 동일 프롬프트 길이 기준에 `--oracle-mode --slots 2 --steps 8`을 주고, 같은 모델·corpus·오프셋 117760 및 209920을 `bench_layer_pages`에 지정했다. `--policy paged`, `contiguous_lease`, `matched_external`을 비교했다. Granite는 `--cap-mib 3040 --block-m 32 --low-mib 4.5 --high-mib 9`, OLMoE는 `--cap-mib 14540 --block-m 16 --low-mib 8.5 --high-mib 18`이다. 전문가 커널은 `bench_paged_expert_scratch`의 기본 64/256 KiB 페이지를 사용했다.
 
 공유 라우팅 맵은 `python -m experiments.compact_moe_route.check_route_store`로 경계를 검증했다. 5×2048의 오프셋 225280, 258048에 `--prefill-route-store sorted`, `token_order`, `single_map`을 지정했다. 두 오프셋에서 Nsight를 수집했다.
+
+분리 병합의 슬롯 선행 로드는 `python -m experiments.compact_moe_route.bench_indexed_combine_schedule "$model" "$corpus" "$out/combine-prefetch.csv"`로 실행했다.
 
 외부 일정 튜닝은 길이 혼합 옵션에서 초기 프리필 중첩을 제거하고 `--prefill-window-limit 512|768|1024|1536|2048`을 탐색했다. 개발 오프셋 106496, 147456에서 설정을 고르고 188416, 230400에서 재실행했다. 검증에서 선택된 두 외부 경로는 `--shared-external-expert-scratch`를 사용했다.
 
