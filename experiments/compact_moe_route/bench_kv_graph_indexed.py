@@ -8,7 +8,7 @@ import json
 from math import isfinite
 from pathlib import Path
 from statistics import median
-from time import perf_counter, sleep
+from time import perf_counter, perf_counter_ns, sleep
 
 import torch
 import triton
@@ -261,13 +261,20 @@ def relocate_one_extent(kv, plan, active, stream):
     return copied, 1000 * (perf_counter() - tick)
 
 
-def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args):
+def mark_queue_phase(phase, path):
+    if path is not None:
+        with path.open("a") as file:
+            file.write(f"{perf_counter_ns()} {phase}\n")
+
+
+def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args, phase="timed_0"):
     """Drain the same FIFO arrival trace and output quotas."""
     active = {}
     unused = set(range(args.slots))
     next_request = 0
     first_times = [None] * len(prompts)
     completion_times = [None] * len(prompts)
+    sequences = [[] for _ in prompts] if args.cpu_delivery else None
     output_lengths = args.queue_output_lengths or [args.steps + 1] * len(prompts)
     arrivals = args.queue_arrival_ms or [0.0] * len(prompts)
     peak_active = peak_long = prefill_matches = completions_exact = 0
@@ -283,6 +290,7 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     if args.steps < 1:
         raise ValueError("At least one token after prefill is needed for this queue workload")
     torch.cuda.synchronize()
+    mark_queue_phase(f"{phase}_start", args.phase_log)
     begin = perf_counter()
 
     while next_request < len(prompts) or active:
@@ -367,6 +375,15 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             decode_stream.synchronize()
             del prior_tokens
 
+        if sequences is not None:
+            ready = [(active[index].logical, token) for index, token, _ in decoded]
+            if can_admit:
+                ready.append((logical, state.token))
+            host_tokens = torch.cat([token.view(-1) for _, token in ready]).cpu().tolist()
+            for (request_index, _), token_id in zip(ready, host_tokens, strict=True):
+                sequences[request_index].append(token_id)
+            if can_admit:
+                first_times[logical] = 1000 * (perf_counter() - begin) - arrivals[logical]
         for slot, token, logits in decoded:
             request = active[slot]
             request.decoded_steps += 1
@@ -385,6 +402,7 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             del token, logits
         del decoded
     elapsed = perf_counter() - begin
+    mark_queue_phase(f"{phase}_end", args.phase_log)
     if decode_calls != sum(output_lengths) - len(prompts):
         raise RuntimeError("Some queued requests did not complete their fixed output workload")
     row = {"queue_requests": len(prompts), "queue_prompt_tokens": sum(lengths), "queue_decode_calls": decode_calls,
@@ -402,6 +420,10 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                     "queue_idle_wait_ms": idle_wait * 1000,
                     "queue_first_ready_each_ms": "|".join(map(str, first_times)),
                     "queue_completion_each_ms": "|".join(map(str, completion_times)), "status": "timed"})
+        if sequences is not None:
+            if [len(sequence) for sequence in sequences] != output_lengths:
+                raise RuntimeError("Host delivery did not return every requested token")
+            row["queue_generated_token_ids"] = json.dumps(sequences, separators=(",", ":"))
     else:
         row.update({"queue_prefills_exact": prefill_matches, "queue_completions_exact": completions_exact,
                     "status": "ok" if prefill_matches == completions_exact == len(prompts) else "mismatch"})
@@ -467,6 +489,9 @@ def main():
                         help="Drain an initially pending FIFO queue with identical output lengths")
     parser.add_argument("--timed-queue", action="store_true",
                         help="Time the queue without copying tensors for verification")
+    parser.add_argument("--phase-log", type=Path, help="Append monotonic timestamps for an external memory sampler")
+    parser.add_argument("--cpu-delivery", action="store_true", help="Deliver generated token IDs to the host")
+    parser.add_argument("--queue-warmup", action="store_true", help="Drain a warmup queue before measuring")
     parser.add_argument("--queue-output-lengths", type=int, nargs="+",
                         help="Output tokens for each queued request, including its prefill token")
     parser.add_argument("--queue-arrival-ms", type=float, nargs="+",
@@ -511,6 +536,8 @@ def main():
         parser.error("The fixed-output queue needs both dynamic lanes, size-aware KV and more requests than slots")
     if args.timed_queue and not args.complete_queue:
         parser.error("Time the fixed-output queue with --complete-queue")
+    if (args.cpu_delivery or args.queue_warmup or args.phase_log is not None) and not args.timed_queue:
+        parser.error("Host delivery, warmup and phase logging apply to the timed queue")
     if args.queue_output_lengths is not None and (
         not args.complete_queue or len(args.queue_output_lengths) != count
         or min(args.queue_output_lengths) < 2 or max(args.queue_output_lengths) > args.steps + 1
@@ -568,6 +595,7 @@ def main():
     if torch.cuda.get_allocator_backend() != "native":
         raise RuntimeError("Use the native allocator for capacity experiments")
     cap = args.cap_mib * 2**20
+    mark_queue_phase("construction_start", args.phase_log)
     free, total = torch.cuda.mem_get_info()
     row = {"checkpoint": args.model.name, "mode": args.mode, "offset": args.offset, "cap_mib": args.cap_mib,
            "device_free_at_admission": free, "requested_slots": args.slots, "tokens": max_length,
@@ -788,8 +816,11 @@ def main():
         row["graph_pools"] = len(graphs)
         row["kv_relocation_bytes"] = 0
         if args.complete_queue:
+            mark_queue_phase("construction_end", args.phase_log)
             stage = "queue"
             path.use_prefill = False
+            if args.queue_warmup:
+                run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args, "warmup_0")
             row.update(run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args))
             row.update(cuda_memory())
             write_csv(args.output, [row])

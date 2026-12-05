@@ -738,6 +738,21 @@ ScatterMoE는 이미 행 재배치를 전문가 GEMM에 융합한다. 프로젝�
 
 두 8슬롯 배치는 두 모델 모두 5슬롯 최대 길이 대조보다 첫 출력 준비 p95가 낮은 쌍이 6/6이었다. 같은 출력 작업량에서는 두 모델 모두 일관된 처리량 개선이 없었다. 8슬롯 전체 배치는 짧은 전용 슬롯 여섯 개와 긴 전용 슬롯 두 개를 사용하고 기존 KV를 옮기지 않았으며, Graph 수와 최대 동시 요청 수가 공용 추가 레이어와 같았다. [시간·전체 예약 피크·정확성 원본](kv-graph-indexed-complete-queue.csv)
 
+#### vLLM과 같은 입력 토큰의 오프라인 완주 대조
+
+RTX 4090에서 vLLM 0.8.5의 V1 엔진과 공용 추가 KV 8슬롯 경로에 같은 24개 토큰 ID 배열을 넘겼다. 모델별 입력 30,720토큰과 출력 384토큰에 해당한다. 각 요청은 greedy로 16토큰을 생성하고 두 엔진 모두 호스트에서 토큰 ID를 받았다. 초기화와 한 번의 전체 대기열 워밍업을 제외한 완주 시간을 쟀다. CPU 디토큰화와 접두부 캐시는 사용하지 않았다.
+
+외부 GPU 메모리 집계는 모델을 로드한 프로세스와 자식 프로세스들의 합을 약 10 ms마다 샘플링했다. 첫 입력에서 프로젝트의 실측 프로세스 피크 이내인 vLLM 후보 가운데 가장 빠른 설정을 고르고, 별도 입력에 같은 KV 블록 수와 `max_num_batched_tokens`를 적용했다. 드라이버는 560.28.03이다. 프로젝트는 PyTorch 2.14.1·CUDA 12.6, vLLM은 PyTorch 2.6.0·CUDA 12.4였으며 vLLM은 FlashAttention을 사용했다. [vLLM 0.8.5 설치 문서](https://docs.vllm.ai/en/v0.8.5/getting_started/installation/gpu.html)
+
+| 모델 · 입력 | 출력 토큰/s, 프로젝트 → vLLM | 프로세스 GPU 피크, 프로젝트 → vLLM | 생성 수열 전체 일치 |
+| --- | ---: | ---: | ---: |
+| Granite · 65536 | 140.24 → 497.40 | 3,730 → 3,526 MiB | 22/24 |
+| Granite · 196608 | 138.23 → 516.24 | 3,730 → 3,526 MiB | 21/24 |
+| OLMoE · 65536 | 112.18 → 282.94 | 15,390 → 15,106 MiB | 23/24 |
+| OLMoE · 196608 | 111.22 → 285.39 | 15,390 → 15,106 MiB | 21/24 |
+
+입력별 프로젝트 시간은 한 번, vLLM은 세 번의 중앙값이다. Granite 설정은 KV 492블록과 배치 토큰 한도 512, OLMoE는 615블록과 한도 1,024였다. vLLM은 네 입력 모두 더 적은 프로세스 메모리로 더 높은 완주 처리율을 냈다. 별도 V1 스케줄 진단에서는 동일한 검증 입력과 KV 블록 수에서 Granite가 재개 9회와 순방향 토큰 위치 36,465개를, OLMoE가 재개 0회와 31,080개를 기록했다. 진단은 스케줄러가 가시적인 단일 프로세스로 실행했다. [시행별 시간·메모리·토큰 일치 원본](kv-graph-vllm-offline-queue.csv)
+
 #### 여섯 길이에서 고정 홈과 가변 연속 구간 대조
 
 768–2,048토큰의 여섯 길이를 섞은 요청 12개를 FIFO 순서로 제출했다. 각 실행에서 입력 16,128토큰과 출력 108토큰을 처리했다. 공용 추가 레이어의 고정 긴 슬롯 두 개, 슬롯별 홈을 두고 초과 레이어만 필요한 크기로 할당하는 배치, 요청 전체를 필요한 크기의 연속 구간에 할당하는 두 대조를 비교했다. 전체 구간 대조 하나는 분리 배치와 같은 레이어 경계 및 전문가 일정을 사용했고, 다른 하나는 자기 구간의 미기록 레이어 전체를 작업 공간으로 쓸 수 있었다. 네 조건의 물리 KV 예산은 모델별로 같았다. 가변 구간은 64 KiB 단위로 예약하고 반환할 때 이웃한 빈 구간을 합쳤다.
@@ -1117,6 +1132,8 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 FC1 가중치 배치는 별도 작업 트리의 `bb494e1`에서 [실험 코드 패치](fc1-gate-up-layout.patch)를 `git apply --unidiff-zero`로 적용하고 `python -m experiments.compact_moe_route.bench_fc1_weight_layout "$model" "$corpus" "$out/fc1-gate-up-layout.csv"`로 실행했다.
 
 FIFO 완주 대조는 오프셋 65536, 196608에서 `--steps 15 --complete-queue --long-slot-count 2`로 실행했다. 기준 해시에는 같은 `--prompt-lengths`로 요청 24개를 넘겼다. 대조의 상한과 슬롯 수는 표와 같고, 시간 측정에서만 `--timed-queue`를 추가했다.
+
+오프라인 엔진 대조는 같은 두 오프셋의 FIFO 설정에 `--queue-warmup --cpu-delivery --phase-log`를 추가했다. `prepare_queue_workload`로 입력 ID와 요청 24개의 출력 길이 16을 내보냈다. vLLM 환경에서 `bench_vllm_queue --oracle <기준 JSON> --bounded-graphs`에 같은 입력과 출력을 넘겼고, 검증 입력에는 `--max-batched-tokens`와 `--gpu-blocks`를 위 설정으로 지정했다. 두 실행은 `monitor_gpu_process_tree`로 감쌌다. vLLM의 초기화 예산은 장치 전체의 사용량을 반영하므로 프로세스 피크는 샘플에서 확인했다. 검증 입력의 별도 스케줄 진단은 `VLLM_ENABLE_V1_MULTIPROCESSING=0`과 `--diagnostic --repeats 1`을 사용했다.
 
 가변 구간의 오프셋은 215040이다. 원본의 요청 길이 목록과 `--slots 8 --steps 8 --short-limit 1024 --long-slot-count 2 --complete-queue`를 공통으로 주고 `--kv-overflow shared`, `split_extents`, `whole_extents_matched`, `whole_extents`를 비교했다. 가변 구간에서 긴 슬롯 두 개는 총 KV 예산을 정하는 기준이다.
 
