@@ -1413,7 +1413,22 @@ The addresses within the group can be issued together. In Qwen,
 the best bitmap occupies 18.3% more bytes at 12,288 tokens. At
 a given residue width, the cutoff key density is approximately
 `top_k / experts`: 25% for Granite and 3.125% for Qwen.
-These results describe storage and modeled reads. The cutoff
-bitmap has yet to be implemented or timed on CUDA.
+These results describe storage and modeled reads.
+
+The CUDA builder writes the bitmap during assignment packing.
+Directories with at most 1,024 groups use a single Triton scan
+that writes the final prefix width directly. Larger directories
+use parallel group counts and a CUDA cumulative sum. Both
+routing lookup paths perform the group's popcounts in parallel.
+Pass `--bitmap-cutoffs 1 2 4 8` to the routing or Granite
+layer benchmark. The verification command checks all four
+intervals when given both `--cuda` and `--bitmap-stats`.
 
 [Per-case bitmap sweep](cutoff-bitmap-cpu.csv)
+
+Untimed RTX 3080 verification used all six aggregated Qwen traces
+at residue width 5 and six Granite CPU captures at width 2. Both
+maps, expert ends, and resident bytes matched the reference at
+every interval. Four representative CUDA graphs covering both
+models also reproduced fused combine after changing the IDs,
+with synthetic expert outputs and equal routing weights.

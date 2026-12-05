@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from experiments.compact_moe_route.cutoff_bitmap import bitmap_predecessor
 from experiments.compact_moe_route.ef_cutoffs import cutoff_predecessor
 from experiments.compact_moe_route.packed_inverse import _unpack_row
 
@@ -130,8 +131,11 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
         expert = code >> rank_bits
         token = index // top_k
         key = expert * cutoff_bins + ((token - residue) >> rank_bits)
-        quotient = cutoff_predecessor(cutoffs, highs, samples, key, valid, cutoff_bits,
-                                      cutoff_high_words, cutoff_interval)
+        if cutoffs is None:
+            quotient = bitmap_predecessor(highs, samples, key, valid, cutoff_interval)
+        else:
+            quotient = cutoff_predecessor(cutoffs, highs, samples, key, valid, cutoff_bits,
+                                          cutoff_high_words, cutoff_interval)
         row = (quotient << rank_bits) | residue
     return row
 

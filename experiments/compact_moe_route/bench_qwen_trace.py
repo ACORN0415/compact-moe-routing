@@ -39,6 +39,7 @@ def main():
     parser.add_argument("--vllm-scatter", action="store_true")
     parser.add_argument("--rounded-cutoffs", action="store_true")
     parser.add_argument("--ef-cutoffs", nargs="?", type=int, choices=(8, 16, 32), const=32, default=False)
+    parser.add_argument("--bitmap-cutoffs", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
     args = parser.parse_args()
     if any(i < 0 or i >= 40 for i in args.layers):
         parser.error("Expected Qwen layers in [0, 39]")
@@ -86,7 +87,7 @@ def main():
                                            windowed_inverse=args.windowed_inverse, quotient_bits=args.quotient_bits,
                                            quotient_directory=args.quotient_directory, quotient_leaf=args.quotient_leaf,
                                            quotient_forecast=args.quotient_forecast, quotient_slot=args.quotient_slot,
-                                           quotient_relative=args.quotient_relative, rounded_cutoffs=args.rounded_cutoffs, ef_cutoffs=args.ef_cutoffs,
+                                           quotient_relative=args.quotient_relative, rounded_cutoffs=args.rounded_cutoffs, ef_cutoffs=args.ef_cutoffs, bitmap_cutoffs=args.bitmap_cutoffs,
                                            vllm_scatter=args.vllm_scatter):
                             result = dict(trace_sha256=sha, topic=label, offset=offset, tokens=tokens, layer=layer,
                                           experts=256, top_k=8, seed=args.seed, **row)

@@ -125,7 +125,7 @@ def granite_cases(model_path, corpus, device):
     return cases
 
 
-def check_cuda(ids, experts, sizes_by_bits, *, intervals=(32,)):
+def check_cuda(ids, experts, sizes_by_bits, *, intervals=(32,), bitmap=False):
     import torch
 
     from experiments.compact_moe_route.bench import bytes_used
@@ -144,6 +144,11 @@ def check_cuda(ids, experts, sizes_by_bits, *, intervals=(32,)):
             directory_bytes = dict(zip((32, 16, 8), stats[5::3], strict=True))
             variants.extend((sizes[2] + directory_bytes[interval] - directory_bytes[32],
                              {"ef_cutoffs": interval}) for interval in intervals)
+            if bitmap:
+                common = sizes[0] - 2 * ((ids.size - 1) >> bits)
+                variants.extend((common + metadata, {"bitmap_cutoffs": interval})
+                                for interval, metadata in zip((1, 2, 4, 8), bitmap_stats(ids, experts, bits)[::2],
+                                                              strict=True))
             for expected, options in variants:
                 route = prepare_windowed_inverse(gpu_ids, experts, rank_bits=bits, **options)
                 select, rank = maps(gpu_ids, route)
@@ -226,7 +231,7 @@ def main():
     def write(model, sample, offset, layer, ids, experts):
         sizes_by_bits = {bits: check(ids, experts, bits) for bits in range(1, 6)}
         if args.cuda:
-            check_cuda(ids, experts, sizes_by_bits, intervals=args.ef_intervals)
+            check_cuda(ids, experts, sizes_by_bits, intervals=args.ef_intervals, bitmap=args.bitmap_stats)
         for bits, sizes in sizes_by_bits.items():
             result = (model, sample, offset, layer, *ids.shape, experts, bits, *sizes, True,
                       True if args.cuda else "")

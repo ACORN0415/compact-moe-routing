@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from experiments.compact_moe_route.cutoff_bitmap import bitmap_group_counts, write_bitmap_point
 from experiments.compact_moe_route.ef_cutoffs import write_point, write_zero_samples
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
 from experiments.compact_moe_route.quotient_route import QuotientRoute
@@ -112,7 +113,10 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
         token = (tile * tile_routes + slot) // top_k
         if cutoff_highs is not None:
             key = expert * cutoff_bins + (token >> rank_bits)
-            write_point(cutoffs, cutoff_highs, cutoff_index, key, boundary, cutoff_bits)
+            if cutoffs is None:
+                write_bitmap_point(cutoff_highs, key, boundary)
+            else:
+                write_point(cutoffs, cutoff_highs, cutoff_index, key, boundary, cutoff_bits)
         elif cutoff_bits:
             token_group = (token >> rank_bits).to(tl.uint32)
             if cutoff_bits == 8 or cutoff_bits == 16:
@@ -167,7 +171,7 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
 
 def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0,
                              forecast_stride=0, slot_certificate=False, relative_forecast=False,
-                             rounded_cutoffs=False, ef_cutoffs=False):
+                             rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0):
     """Pack stable rows directly, optionally splitting their quotient and remainder."""
     tokens, top_k = ids.shape
     if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
@@ -179,7 +183,9 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             or directory_stride and forecast_stride
             or slot_certificate and not forecast_stride
             or relative_forecast and (not slot_certificate or forecast_stride != 1)
-            or (rounded_cutoffs or ef_cutoffs) and not rank_bits
+            or (rounded_cutoffs or ef_cutoffs or bitmap_cutoffs) and not rank_bits
+            or bitmap_cutoffs and (bitmap_cutoffs not in (1, 2, 4, 8) or ef_cutoffs or rounded_cutoffs
+                                   or directory_stride or forecast_stride)
             or ef_cutoffs and (forecast_stride or directory_stride or rounded_cutoffs or ids.numel() <= (1 << rank_bits))):
         raise ValueError("Unsupported packed inverse checkpoint shape")
     size = ids.numel()
@@ -204,7 +210,13 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     cutoff_bits = max(1, ((tokens - 1) >> rank_bits).bit_length()) if rounded_cutoffs else 0
     cutoff_highs, cutoff_samples, cutoff_bins = None, None, 0
     cutoff_interval = 32 if isinstance(ef_cutoffs, bool) else ef_cutoffs
-    if ef_cutoffs:
+    if bitmap_cutoffs:
+        cutoff_interval = bitmap_cutoffs
+        cutoff_bins = triton.cdiv(tokens, 1 << rank_bits)
+        high_words = triton.cdiv(experts * cutoff_bins, 32)
+        cutoffs = None
+        cutoff_highs = torch.zeros(high_words, dtype=torch.uint32, device=ids.device)
+    elif ef_cutoffs:
         if cutoff_interval not in (8, 16, 32):
             raise ValueError("Elias–Fano sampling interval must be 8, 16, or 32")
         cutoff_bins = triton.cdiv(tokens, 1 << rank_bits)
@@ -253,7 +265,22 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             triton.next_power_of_2(triton.cdiv(32, bits) + 1), top_k, rank_bits,
             forecast_stride, groups, group_tokens, slot_certificate, cutoff_bits, cutoff_bins,
         )
-        if ef_cutoffs:
+        if bitmap_cutoffs:
+            bitmap_groups = triton.cdiv(high_words, cutoff_interval)
+            prefix_dtype = torch.uint16 if cutoff_count <= 65535 else torch.int32
+            if bitmap_groups <= 1024:
+                cutoff_samples = torch.empty(bitmap_groups, dtype=prefix_dtype, device=ids.device)
+                bitmap_group_counts[(1,)](
+                    cutoff_highs, cutoff_samples, high_words, bitmap_groups, cutoff_interval,
+                    triton.next_power_of_2(bitmap_groups), True,
+                )
+            else:
+                counts = torch.empty(bitmap_groups, dtype=torch.int32, device=ids.device)
+                bitmap_group_counts[(triton.cdiv(bitmap_groups, 128),)](
+                    cutoff_highs, counts, high_words, bitmap_groups, cutoff_interval, 128, False,
+                )
+                cutoff_samples = counts.cumsum(0, dtype=torch.int32).to(prefix_dtype)
+        elif ef_cutoffs:
             high_words = cutoff_highs.numel()
             write_zero_samples[(1,)](cutoff_highs, cutoff_samples, high_words, cutoff_samples.numel(),
                                     triton.next_power_of_2(high_words), cutoff_interval, num_warps=8)
@@ -273,7 +300,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
 
 def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_choices,
                           forecast_choices=(), slot_choices=(), relative_choices=(),
-                          rounded_cutoffs=False, ef_cutoffs=False):
+                          rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=()):
     """Name configurations consistently across routing and layer benchmarks."""
     if not rank_choices:
         return
@@ -316,3 +343,13 @@ def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_ch
 
             suffix = "" if ef_cutoffs in (True, 32) else f"_{ef_cutoffs}"
             yield f"quotient_{rank_bits}_ef{suffix}", prepare_ef
+
+        for interval in bitmap_cutoffs:
+            if tile_routes * (expert_bits + rank_bits) % 32:
+                continue
+
+            def prepare_bitmap(rank_bits=rank_bits, interval=interval):
+                return prepare_windowed_inverse(ids, experts, tiles_per_window=8,
+                                                rank_bits=rank_bits, bitmap_cutoffs=interval)
+
+            yield f"quotient_{rank_bits}_bitmap_{interval}", prepare_bitmap
