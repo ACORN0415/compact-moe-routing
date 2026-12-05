@@ -44,7 +44,8 @@ def trace_rows(database):
         api_tables = [name for name in ("CUPTI_ACTIVITY_KIND_RUNTIME", "CUPTI_ACTIVITY_KIND_DRIVER")
                       if name in tables]
         for start, end, label in ranges:
-            _, model, policy, schedule, slots = label.split("/")
+            _, model, policy, schedule, slots, *case = label.split("/")
+            offset, repeat = map(int, case) if case else (None, None)
             kernels = db.execute("""
                 SELECT start, end, deviceId, contextId, streamId, correlationId, globalPid
                 FROM CUPTI_ACTIVITY_KIND_KERNEL
@@ -76,7 +77,8 @@ def trace_rows(database):
             if schedule == "front_then_overlap" and head_overlap:
                 raise ValueError(f"Priority head overlapped later Graphs in {label}")
             yield {"capture": database.stem, "model": model, "mode": policy, "replay": schedule,
-                   "slots": int(slots), "graph_launches": len(graphs), "gpu_streams": len(streams),
+                   "slots": int(slots), "offset": offset, "repeat": repeat,
+                   "graph_launches": len(graphs), "gpu_streams": len(streams),
                    "kernel_launches": len(kernels), "active_union_ns": active, "graph_overlap_ns": concurrent,
                    "max_concurrent_graphs": peak_graphs, "first_graph_overlap_ns": head_overlap,
                    "stream_overlap_ns": stream_overlap,

@@ -90,6 +90,7 @@ def main():
     parser.add_argument("--replay", choices=("single_stream", *STREAM_MODES))
     parser.add_argument("--profile-replay", action="store_true")
     parser.add_argument("--capture-streams", choices=("per_slot", "shared"), default="per_slot")
+    parser.add_argument("--blas-workspace-bytes", type=int)
     oracle_options = parser.add_mutually_exclusive_group(required=True)
     oracle_options.add_argument("--oracle", type=Path)
     oracle_options.add_argument("--oracle-mode", action="store_true")
@@ -102,6 +103,11 @@ def main():
         parser.error("Per-slot streams require independent graph pools and workspace")
     if args.profile_replay and args.replay is None:
         parser.error("Specify the replay schedule for the profiler")
+    if args.blas_workspace_bytes is not None:
+        if args.blas_workspace_bytes < 0:
+            parser.error("Use a nonnegative BLAS workspace size")
+        torch.backends.cuda.cublas_workspace_size(args.blas_workspace_bytes)
+        torch.backends.cuda.cublaslt_workspace_size(args.blas_workspace_bytes)
     if args.mode == "tuned_fixed" and not args.oracle_mode and (not args.catalog_reference or not args.catalog_cap_bytes):
         parser.error("A tuned fixed graph requires a development catalog and its eager cap")
     if torch.cuda.get_allocator_backend() != "native":
@@ -124,6 +130,8 @@ def main():
                     "capture_streams": args.capture_streams if args.replay in STREAM_MODES else "shared",
                     "first_prefill_ready_ms": None,
                     "prefill_ready_p50_ms": None, "last_prefill_ready_ms": None})
+    if args.blas_workspace_bytes is not None:
+        row["blas_workspace_bytes"] = args.blas_workspace_bytes
     if cap + 512 * 2**20 > free:
         row["status"] = "headroom"
         write_csv(args.output, [row])
@@ -158,6 +166,8 @@ def main():
         assert len(set(prompt_hashes)) == args.slots
         fingerprint = {"model": model.config.model_type, "offset": args.offset, "tokens": length,
                        "steps": args.steps, "block_m": args.block_m}
+        if args.blas_workspace_bytes is not None:
+            fingerprint["blas_workspace_bytes"] = args.blas_workspace_bytes
         if args.oracle_mode:
             expected = []
             for p in prompts:

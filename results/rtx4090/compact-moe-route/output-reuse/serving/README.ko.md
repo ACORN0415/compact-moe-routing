@@ -317,6 +317,25 @@ Granite 44 MiB, OLMoE 90 MiB의 전용 풀 목표를 그대로 두고 다섯 패
 
 OLMoE의 초기 실험에서는 같은 스트림에서 캡처한 Graph를 서로 다른 스트림에 동시에 재생할 때 일부 출력이 일치하지 않았다. 타이밍 2회 중 1회에서 1/4개 요청이 일치했고 Nsight 실행에서는 0/4개가 일치했다. 직렬 대조는 두 모델에서 모두 일치했다. [초기 타이밍과 정확성](kv-graph-overlap-timing.csv) · [Graph 런치별 Nsight 교차](kv-graph-overlap-nsight.csv)
 
+### 스트림별 캡처로 동시 재생의 정확성 복원
+
+각 요청이 사용할 스트림에 워밍업·캡처·재생을 맞췄다. PyTorch 2.14.1은 cuBLAS 핸들과 스트림의 조합을 사용해 라이브러리 작업 공간을 관리한다. OLMoE는 동일한 14,832 MiB 상한에서 네 Graph를 유지하고, 직렬·동시·첫 요청 우선·높은 스트림 우선순위의 16회 실행에서 모두 로짓과 K/V 및 토큰이 일치했다. Granite의 3,200 MiB 상한에서는 스트림별 준비가 추가된 네 번째 캡처가 16회 모두 OOM이었다. [PyTorch cuBLAS 작업 공간 구현](https://github.com/pytorch/pytorch/blob/v2.14.1/aten/src/ATen/cuda/CublasHandlePool.cpp) · [스트림별 캡처 원본](kv-graph-owned-streams.csv) · [교차 시간](kv-graph-owned-nsight.csv)
+
+OLMoE의 계측 제외 세 반복에서, 네 요청의 GPU 프리필 중앙값은 직렬 341.48 ms, 동시 349.48 ms, 첫 요청 우선 후 동시 352.03 ms, 높은 스트림 우선순위 336.29 ms였다. 첫 토큰 준비 중앙값은 각각 81.08, 338.56, 86.76, 139.51 ms였다. 첫 요청을 먼저 끝내는 방식은 직렬에 가까운 첫 준비 시간을 유지했다. 앞선 공유 캡처의 프로파일 정확성도 보관했다. [초기 공유 캡처 프로파일 정확성](kv-graph-overlap-nsight-checks.csv)
+
+### 캡처된 새 요청 프리필과 진행 중인 디코드의 중첩
+
+512토큰을 읽은 기존 요청 4개를 고정 KV 디코드 Graph로 실행하고, 새 2,048토큰 요청을 별도 프리필 Graph로 실행했다. 프리필과 디코드 각각의 워밍업·캡처·재생 스트림을 고정했다. 첫 라운드 이후 모든 조건이 같은 순서로 8개 후속 토큰을 처리했다. 디코드의 정확성 기준은 같은 고정 KV 경로의 eager 실행이며 프리필 기준은 일반 외부 작업 공간의 eager 실행이다.
+
+| 모델 | 두 Graph의 실제 교차 | 기존 요청 먼저 제출 시 첫 라운드 / 전체 요청 지연 감소 | 새 요청 먼저 제출 시 첫 라운드 / 전체 요청 지연 감소 | 동일 일정 예약 피크 감소 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 7.865–12.627 ms | 9.81% / 3.30% | 9.47% / 2.13% | 32 MiB |
+| OLMoE | 10.977–16.752 ms | 2.93% / 0.88% | 1.37% / 0.53% | 64 MiB |
+
+표의 지연은 KV 활용에서 같은 제출 순서의 직렬 대조에 대한 16쌍 중앙값이다. 직렬의 Graph 간 교차는 0이었다. 기존 요청 먼저 제출하면 Granite 기존 토큰 준비 지연은 135.28%, OLMoE는 283.88% 늘었다. 새 요청 먼저 제출하면 기존 토큰 준비는 각각 53.96%, 53.40% 빨라졌고 새 요청의 첫 토큰 준비는 각각 12.12%, 15.35% 늦었다. 저장 위치만 바꾼 비교에서 전체 할당 피크는 같았고 프리필 전용 풀의 차이가 요청 전체 예약 피크에 반영됐다.
+
+두 입력과 두 반복 순서에서 모든 구성의 전체 디코드 로짓·토큰·최종 KV를 별도 검증했다. 최초 CSV의 일부 타이밍 행은 구성 검증을 나타낸다. OLMoE의 120개 행은 계측 직후 실제 요청의 최종 KV·토큰·로짓 해시도 일치했다. [Granite KV 활용 757](granite-mixed-graph-arena_big_borrow-757.csv) · [761](granite-mixed-graph-arena_big_borrow-761.csv) · [같은 일정 외부 757](granite-mixed-graph-arena_big_same_schedule-757.csv) · [761](granite-mixed-graph-arena_big_same_schedule-761.csv) · [OLMoE KV 활용 757](olmoe-mixed-graph-arena_big_borrow-757.csv) · [761](olmoe-mixed-graph-arena_big_borrow-761.csv) · [같은 일정 외부 757](olmoe-mixed-graph-arena_big_same_schedule-757.csv) · [761](olmoe-mixed-graph-arena_big_same_schedule-761.csv) · [Nsight](kv-mixed-graph-nsight.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -392,3 +411,5 @@ CUDA Graph 프리필은 `python -m experiments.compact_moe_route.bench_kv_arena_
 동시 유지 실험은 `python -m experiments.compact_moe_route.bench_kv_graph_capacity`에서 `--oracle-mode --slots 5`로 기준 해시를 만든 뒤, 같은 시작 오프셋에서 `--oracle`로 읽고 `--slots` 및 `--cap-mib`를 고정해 독립 프로세스로 실행했다. 표의 새 입력 오프셋은 204800이다. 초기 Nsight 실험은 `--replay`와 `--capture-streams shared --profile-replay`를 주었고, Graph 노드 추적 SQLite를 `summarize_kv_graph_overlap`으로 집계했다.
 
 Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 각각 주고 `--panel-width`를 탐색했다. 검증은 오프셋 237568과 245760에서 선택한 목록을 고정하고 `--persistent-kv`로 재실행했다. 이전 구성의 별도 비교는 `--modes arena_big_borrow`를 사용했다.
+
+혼합 프리필·디코드는 `bench_kv_graph_mixed_service`에 같은 모델과 패널 설정, `--prefill-mode arena_big_borrow` 또는 `arena_big_same_schedule`, 시드 757과 761을 주었다. Nsight는 `--nsight --seed 769 --repeats 2`로 노드를 캡처해 `summarize_kv_graph_overlap`으로 집계했다.

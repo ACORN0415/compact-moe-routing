@@ -1,0 +1,5 @@
+capture,model,mode,replay,slots,offset,repeat,graph_launches,gpu_streams,kernel_launches,active_union_ns,graph_overlap_ns,max_concurrent_graphs,first_graph_overlap_ns,stream_overlap_ns,max_concurrent_streams
+olmoe-front_then_overlap,olmoe,private_borrow,front_then_overlap,4,,,4,4,5144,360448991,50252609,3,0,50252609,3
+olmoe-overlap_streams,olmoe,private_borrow,overlap_streams,4,,,4,4,5144,345559639,69288251,4,37065670,69288251,4
+olmoe-priority_overlap,olmoe,private_borrow,priority_overlap,4,,,4,4,5144,344478159,144381046,4,98448122,144381046,4
+olmoe-serialized_streams,olmoe,private_borrow,serialized_streams,4,,,4,4,5144,347730980,0,1,0,0,1
