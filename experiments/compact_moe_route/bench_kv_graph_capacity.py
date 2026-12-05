@@ -3,7 +3,7 @@
 import argparse
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, chain
 import json
 from statistics import median
 from pathlib import Path
@@ -49,10 +49,10 @@ def decode_step(model, state):
     return digest((state.token, logits))
 
 
-def bind_cache(storage, length):
+def bind_cache(storage, length, overflow=()):
     capacity = storage.shape[-2]
     layers = []
-    for pair in storage:
+    for pair in chain(storage, overflow):
         layer = CapacityKVLayer(capacity)
         layer.bind_storage(pair[0], pair[1])
         layer.keys = pair[0][..., :length, :]

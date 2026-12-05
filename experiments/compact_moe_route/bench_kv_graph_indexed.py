@@ -22,6 +22,7 @@ from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_hard_cap import cuda_memory, digest
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
+from experiments.compact_moe_route.indexed_kv_storage import OverflowCapacityError, SplitKVStorage
 
 
 @triton.jit
@@ -48,8 +49,9 @@ def _write_slot(key, value, destinations, slot, staging, slots, slot_stride, pai
 class IndexedFutureArena:
     """Expose the current request's unwritten layers through a slot-zero view and a device slot."""
 
-    def __init__(self, storage, stream):
+    def __init__(self, storage, stream, first_layer=0):
         self.storage, self.stream = storage, stream
+        self.first_layer = first_layer
         self.visible = 0
 
     def mark_written(self, index):
@@ -60,7 +62,8 @@ class IndexedFutureArena:
     def scratch_after(self, layer, size):
         if layer + 1 != self.visible or torch.cuda.current_stream(self.storage.device) != self.stream:
             raise ValueError("Only the owning stream can borrow the selected request's future layers")
-        return self.storage[0, self.visible:].view(-1)[:size]
+        written = max(0, self.visible - self.first_layer)
+        return self.storage[0, written:].view(-1)[:size]
 
 
 class IndexedPrefillLayer(DynamicLayer):
@@ -100,27 +103,44 @@ class IndexedLane:
     graph: torch.cuda.CUDAGraph | None = None
     first: torch.Tensor | None = None
     token: torch.Tensor | None = None
+    overflow: torch.Tensor | None = None
+    overflow_slot: torch.Tensor | None = None
 
     def prefill(self, model, path, policy):
-        path.indexed_scratch = ((self.slot, self.storage.shape[0], self.storage.stride(0))
+        home_layers = self.storage.shape[1]
+        work, work_slot, first_layer = self.storage, self.slot, 0
+        destinations = [(self.storage[:, i], self.slot) for i in range(home_layers)]
+        if self.overflow is not None:
+            work, work_slot, first_layer = self.overflow, self.overflow_slot, home_layers
+            destinations.extend((self.overflow[:, i], self.overflow_slot) for i in range(self.overflow.shape[1]))
+        path.indexed_scratch = ((work_slot, work.shape[0], work.stride(0))
                                 if policy == "arena_big_borrow" else None)
-        arena = None if policy == "arena_uniform" else IndexedFutureArena(self.storage, self.stream)
-        cache = Cache(layers=[IndexedPrefillLayer(self.storage[:, i], self.slot, self.staging, arena, i)
-                              for i in range(self.storage.shape[1])])
+        arena = None if policy == "arena_uniform" else IndexedFutureArena(work, self.stream, first_layer)
+        cache = Cache(layers=[IndexedPrefillLayer(kv, selector, self.staging, arena, i)
+                              for i, (kv, selector) in enumerate(destinations)])
         path.use_prefill = True
         path.mode, path.arena = policy, arena
         return prefill(model, self.prompt, cache=cache)
 
-    def replay(self, index, prompt, length):
+    def replay(self, index, prompt, length, overflow_index=None):
         if prompt.shape != self.prompt.shape or prompt.dtype != self.prompt.dtype or length != prompt.shape[-1]:
             raise ValueError("Prompt must match the captured shape and type")
         if not 0 <= index < self.storage.shape[0]:
             raise ValueError("The selected KV slot is outside its backing")
+        if self.overflow is None:
+            valid_overflow = overflow_index is None
+        else:
+            valid_overflow = overflow_index is not None and 0 <= overflow_index < self.overflow.shape[0]
+        if not valid_overflow:
+            raise ValueError("The selected overflow slot must match the captured backing")
         with torch.cuda.stream(self.stream):
             self.slot.fill_(index)
+            if self.overflow is not None:
+                self.overflow_slot.fill_(overflow_index)
             self.prompt.copy_(prompt)
             self.graph.replay()
-            return self.first.clone(), Cohort(self.token.clone(), bind_cache(self.storage[index], length))
+            tail = () if self.overflow is None else self.overflow[overflow_index]
+            return self.first.clone(), Cohort(self.token.clone(), bind_cache(self.storage[index], length, tail))
 
 
 def cpu_cache_prefix(cache, length):
@@ -140,7 +160,20 @@ def survivor_signature(survivors, *, allow_append):
     return [prefix_digest(state, first) for _, first, state, _ in survivors]
 
 
-def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *, order, lead_count=0):
+def verify_continuations(model, retained, requests, history, expected, steps, stream):
+    exact = 0
+    with torch.cuda.stream(stream):
+        for index, (out, state) in zip(requests, retained, strict=True):
+            generated = history[index]
+            target = expected[index]
+            generated.extend(decode_step(model, state) for _ in range(steps - len(generated)))
+            exact += generated == target[1] and prefix_digest(state, out) == target[2]
+    stream.synchronize()
+    return exact
+
+
+def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *,
+                       order, lead_count=0, overflow_index=None):
     start = torch.cuda.Event(enable_timing=True)
     prefill_ready = torch.cuda.Event(enable_timing=True)
     survivor_ready = [torch.cuda.Event(enable_timing=True) for _ in survivors]
@@ -149,7 +182,7 @@ def replay_with_decode(model, target, local_slot, prompt, length, peer, survivor
     prior_tokens = [state.token for _, state in survivors]
 
     def launch_prefill():
-        arrival = target.replay(local_slot, prompt, length)
+        arrival = target.replay(local_slot, prompt, length, overflow_index)
         prefill_ready.record(target.stream)
         return arrival
 
@@ -216,6 +249,10 @@ def main():
                         help="Capture one indexed-shaped graph per fixed slot with a shared pool on each lane")
     parser.add_argument("--share-shape-pools", action="store_true",
                         help="Share a graph pool across prompt lengths on each prefill stream")
+    parser.add_argument("--kv-overflow", choices=("none", "dense", "shared"), default="none",
+                        help="Bind long requests to a second contiguous group of KV layers")
+    parser.add_argument("--long-slot-count", type=int,
+                        help="Maximum simultaneous long requests with split KV")
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--prompt-lengths", type=int, nargs="+",
                         help="List the lengths for initial requests followed by replacement requests")
@@ -229,18 +266,29 @@ def main():
     trace = parser.add_mutually_exclusive_group()
     trace.add_argument("--nsight", action="store_true", help="Profile only the replacement prefill")
     trace.add_argument("--profile-prefills", action="store_true", help="Profile the initial prefill group")
+    parser.add_argument("--nsight-wave", type=int, default=0, help="Index of the replacement to profile")
     args = parser.parse_args()
     victims = args.retire_sequence if args.retire_sequence else (args.victim,)
     count = args.slots + len(victims)
     lengths = args.prompt_lengths or [args.tokens] * count
     max_length = max(lengths, default=0)
     extra_decode = args.survivor_decode != "none"
+    split_kv = args.kv_overflow != "none"
     if (min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0
             or not 0 < (args.cut + extra_decode) * len(victims) < args.steps
             or any(not 0 <= slot < args.slots for slot in victims)):
         parser.error("Use positive workload lengths, capacity, and a valid offset")
     if len(lengths) != count or min(lengths) < 1:
         parser.error("Map a positive prompt length to every initial and arriving request")
+    if args.nsight and not 0 <= args.nsight_wave < len(victims):
+        parser.error("Choose an existing replacement wave for profiling")
+    if split_kv:
+        if len(set(lengths)) != 2 or args.mode != "direct":
+            parser.error("Split KV uses two exact prompt lengths and direct layer views")
+        if args.long_slot_count is None or not 1 <= args.long_slot_count <= args.slots:
+            parser.error("Choose a positive number of overflow slots up to the active slot count")
+    elif args.long_slot_count is not None:
+        parser.error("The long-slot limit needs split KV")
     if args.lanes > args.slots or (args.overlap_prefills and args.lanes == 1):
         parser.error("Overlap needs two occupied prefill lanes")
     if args.first_prefill_alone and not args.overlap_prefills:
@@ -276,6 +324,7 @@ def main():
            "decode_lead_count": args.decode_lead_count,
            "per_slot_graphs": args.per_slot_graphs,
            "share_shape_pools": args.share_shape_pools,
+           "kv_overflow": args.kv_overflow, "long_slot_count": args.long_slot_count,
            "slot_lanes": "|".join(str(i % args.lanes) for i in range(args.slots)),
            "match_static_output_copies": args.match_static_output_copies,
            "cublas_workspace_bytes": torch.backends.cuda.cublas_workspace_size(),
@@ -313,15 +362,31 @@ def main():
         head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         arena_shape = (config.num_hidden_layers, 2, 1, config.num_key_value_heads, cap_tokens, head_dim)
         stage = "slot_storage"
-        storage = torch.empty((args.slots, *arena_shape), device="cuda", dtype=model.dtype)
+        if split_kv:
+            short = min(lengths)
+            short_shape = (*arena_shape[:-2], short + args.steps, head_dim)
+            kv = SplitKVStorage(args.slots, short, short_shape, arena_shape, args.long_slot_count,
+                                model.dtype, model.device, dense=(args.kv_overflow == "dense"))
+            if args.prefill_policy != "arena_uniform" and path.window_elements[0][1] > kv.overflow[0].numel():
+                raise ValueError("Overflow layers must fit the largest long-context expert workspace")
+            row["durable_kv_bytes"] = kv.nbytes
+            row["long_kv_home_layers"] = kv.long_view.shape[1]
+            row["long_kv_overflow_layers"] = kv.overflow.shape[1]
+        else:
+            storage = torch.empty((args.slots, *arena_shape), device="cuda", dtype=model.dtype)
+            row["durable_kv_bytes"] = storage.nbytes
         if args.shared_external_expert_scratch:
-            future_elements = storage[0, 1:].numel()
             needed = 0
             for size, shape_windows in windows.items():
                 path.set_prefill_shape(size, shape_windows)
-                usable = (elements for _, elements in path.window_elements if elements <= future_elements)
+                if split_kv:
+                    home, overflow = kv.graph_storage(size)
+                    available = home[0, 1:].numel() if overflow is None else overflow[0].numel()
+                else:
+                    available = storage[0, 1:].numel()
+                usable = (elements for _, elements in path.window_elements if elements <= available)
                 needed = max(needed, path.low.external_elements, max(usable, default=0))
-            path.shared_workspace = storage.new_empty(needed)
+            path.shared_workspace = torch.empty(needed, dtype=model.dtype, device=model.device)
         row["shared_external_expert_scratch_bytes"] = (
             path.shared_workspace.nbytes if path.shared_workspace is not None else 0
         )
@@ -336,17 +401,27 @@ def main():
             lane_index = slot % args.lanes
             owner_index = slot if args.per_slot_graphs else lane_index
             if (owner_index, size) not in by_shape:
-                destinations = storage[slot:slot + 1] if args.per_slot_graphs else storage[lane_index::args.lanes]
+                overflow, overflow_selector = None, None
+                if split_kv:
+                    destinations, overflow = kv.graph_storage(size)
+                    if overflow is not None:
+                        overflow_selector = torch.zeros((), device="cuda", dtype=torch.int32)
+                else:
+                    destinations = storage[slot:slot + 1] if args.per_slot_graphs else storage[lane_index::args.lanes]
                 owner = IndexedLane(destinations, prompt.clone(), torch.zeros((), device="cuda", dtype=torch.int32),
-                                    staging[lane_index], streams[lane_index])
+                                    staging[lane_index], streams[lane_index], overflow=overflow,
+                                    overflow_slot=overflow_selector)
                 by_shape[owner_index, size] = owner, shared_pools[lane_index]
         captures = sorted(by_shape.values(), key=lambda entry: -entry[0].prompt.shape[-1])
 
         def slot_owner(index, size):
             owner = index if args.per_slot_graphs else index % args.lanes
-            return by_shape[owner, size][0], 0 if args.per_slot_graphs else index // args.lanes
+            if split_kv:
+                local = index
+            else:
+                local = 0 if args.per_slot_graphs else index // args.lanes
+            return by_shape[owner, size][0], local
 
-        row["durable_kv_bytes"] = storage.nbytes
         row["attention_staging_bytes"] = sum(tensor.nbytes for tensor in staging if tensor is not None)
 
         stage = "warmup"
@@ -397,7 +472,14 @@ def main():
 
         stage = "prefill"
         main_stream = torch.cuda.current_stream()
-        storage.fill_(float("nan"))
+        if split_kv:
+            overflow_ids = [kv.graph_overflow_slot(i, kv.assign(i, size))
+                            for i, size in enumerate(lengths[:args.slots])]
+            for i, size in enumerate(lengths[:args.slots]):
+                kv.poison(i, size, overflow_ids[i])
+        else:
+            overflow_ids = [None] * args.slots
+            storage.fill_(float("nan"))
         main_stream.synchronize()
         start = torch.cuda.Event(enable_timing=True)
         ready = [torch.cuda.Event(enable_timing=True) for _ in range(args.slots)]
@@ -422,7 +504,7 @@ def main():
                         target.stream.wait_event(ready[i - 1])
                 tag = f"kv-indexed-lane/{i % args.lanes}/{i}"
                 with torch.cuda.nvtx.range(tag) if args.profile_prefills else nullcontext():
-                    retained.append(target.replay(local_slot, prompt, size))
+                    retained.append(target.replay(local_slot, prompt, size, overflow_ids[i]))
                 ready[i].record(target.stream)
             for event in ready:
                 main_stream.wait_event(event)
@@ -446,6 +528,7 @@ def main():
         history = [[] for _ in range(count)]
         replacement_times = []
         arrival_groups, prefill_times, survivor_times = [], [], []
+        arrival_overflow_slots = []
         replacement_matches = 0
         prefix_matches = 0
         unchanged = True
@@ -470,13 +553,25 @@ def main():
             arriving = args.slots + wave
             size = lengths[arriving]
             target, local_slot = slot_owner(victim, size)
+            if split_kv:
+                try:
+                    overflow_ids[victim] = kv.graph_overflow_slot(victim, kv.assign(victim, size))
+                except OverflowCapacityError:
+                    row["rejected_admission_continuations_exact"] = verify_continuations(
+                        model, retained, requests, history, expected, args.steps, decode_stream,
+                    )
+                    raise
             target.stream.wait_stream(decode_stream)
             with torch.cuda.stream(target.stream):
-                storage[victim].fill_(float("nan"))
+                if split_kv:
+                    kv.poison(victim, size, overflow_ids[victim])
+                else:
+                    storage[victim].fill_(float("nan"))
+            arrival_overflow_slots.append(overflow_ids[victim])
             target.stream.synchronize()
             label = (f"kv-indexed-arrival/{row['model']}/{args.survivor_decode}/{wave}" if extra_decode else
                      f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}")
-            profile = args.nsight and wave == 0
+            profile = args.nsight and wave == args.nsight_wave
             with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
                 if extra_decode:
                     peer = streams[1 - victim % args.lanes]
@@ -484,6 +579,7 @@ def main():
                     arrival, outputs, group, prefill_ms, decode_ms = replay_with_decode(
                         model, target, local_slot, prompts[arriving], size, peer, active,
                         order=args.survivor_decode, lead_count=args.decode_lead_count,
+                        overflow_index=overflow_ids[victim],
                     )
                     retained[victim] = arrival
                     arrival_groups.append(group)
@@ -491,7 +587,7 @@ def main():
                     survivor_times.append(decode_ms)
                 else:
                     tick = perf_counter()
-                    retained[victim] = target.replay(local_slot, prompts[arriving], size)
+                    retained[victim] = target.replay(local_slot, prompts[arriving], size, overflow_ids[victim])
                     target.stream.synchronize()
                     replacement_times.append(1000 * (perf_counter() - tick))
             if extra_decode:
@@ -514,22 +610,19 @@ def main():
             row["replacement_wall_ms"] = median(replacement_times)
             row["replacement_wall_each_ms"] = "|".join(map(str, replacement_times))
         row["decode_round_prefix_matches"] = prefix_matches
+        if split_kv:
+            row["arrival_overflow_slots"] = "|".join("-" if slot is None else str(slot) for slot in arrival_overflow_slots)
         row["live_kv_unchanged"] = unchanged
         row["replacement_prefix_exact"] = replacement_matches == len(victims)
         row["replacement_prefix_matches"] = replacement_matches
         stage = "continuations"
-        exact = 0
-        with torch.cuda.stream(decode_stream):
-            for index, (out, state) in zip(requests, retained, strict=True):
-                generated = history[index]
-                target = expected[index]
-                generated.extend(decode_step(model, state) for _ in range(args.steps - len(generated)))
-                exact += generated == target[1] and prefix_digest(state, out) == target[2]
-        decode_stream.synchronize()
+        exact = verify_continuations(model, retained, requests, history, expected, args.steps, decode_stream)
         row["continuations_exact"] = exact
         row["status"] = ("ok" if row["prefixes_exact"] == exact == args.slots
                          and prefix_matches == args.slots * len(victims)
                          and row["replacement_prefix_exact"] and unchanged else "mismatch")
+    except OverflowCapacityError:
+        row["status"] = f"overflow_capacity_{stage}"
     except torch.OutOfMemoryError as error:
         row["status"] = f"oom_{stage}"
         row["oom_allocation_detail"] = str(error).split(". GPU", 1)[0]
