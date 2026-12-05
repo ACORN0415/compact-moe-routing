@@ -154,7 +154,7 @@ def check(ids, experts, bits, window):
     return words, directory, modes
 
 
-def compare_cuda(ids, experts, bits, windows, combine_hidden=None):
+def compare_cuda(ids, experts, bits, windows, combine_hidden=None, online=False, allocation_only=False):
     import torch
 
     from experiments.compact_moe_route.bench import bytes_used
@@ -163,10 +163,13 @@ def compare_cuda(ids, experts, bits, windows, combine_hidden=None):
 
     x = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     opts = dict(rank_bits=bits, tiles_per_window=8)
-    base = prepare_windowed_inverse(x, experts, **opts, ef_cutoffs=16, ef_bidirectional=True,
-                                    ef_count_samples=True, ef_low_probes=8)
-    routes = {"ef16": (base, False),
-              "dense4": (prepare_windowed_inverse(x, experts, **opts, bitmap_cutoffs=4), False)}
+    preparations = {
+        "ef16": partial(prepare_windowed_inverse, x, experts, **opts, ef_cutoffs=16, ef_bidirectional=True,
+                        ef_count_samples=True, ef_low_probes=8),
+        "dense4": partial(prepare_windowed_inverse, x, experts, **opts, bitmap_cutoffs=4),
+    }
+    base = preparations["ef16"]()
+    routes = {"ef16": (base, False), "dense4": (preparations["dense4"](), False)}
     for window in windows:
         words, directory, _ = check(ids, experts, bits, window)
         route = base
@@ -177,14 +180,32 @@ def compare_cuda(ids, experts, bits, windows, combine_hidden=None):
                                   directory=torch.as_tensor(directory, device=x.device),
                                   cutoff_interval=-variant)
         routes[f"local_alphabet_{window}"] = (route, not len(directory))
+        if online:
+            from experiments.compact_moe_route.alphabet_builder import prepare_alphabet_cutoffs
+
+            for separate in (False, True):
+                prefix = "residue_alphabet" if separate else "online_alphabet"
+                name = f"{prefix}_{window}"
+                preparations[name] = partial(prepare_alphabet_cutoffs, x, experts, rank_bits=bits, window=window,
+                                             separate_residues=separate)
+                encoded = preparations[name]()
+                assert bytes_used(encoded) == bytes_used(route)
+                torch.testing.assert_close(encoded.words, route.words, rtol=0, atol=0)
+                routes[name] = (encoded, encoded.directory is None)
     order = torch.argsort(x.flatten(), stable=True)
     expected_tokens, expected_ranks = (order // x.shape[1]).int(), torch.argsort(order).int()
     lookups = {name: maps(x, route) for name, (route, _) in routes.items()}
     for select, rank in lookups.values():
         torch.testing.assert_close(select(), expected_tokens, rtol=0, atol=0)
         torch.testing.assert_close(rank(), expected_ranks, rtol=0, atol=0)
-    select_us = time_batched({name: pair[0] for name, pair in lookups.items()}, 47)
-    rank_us = time_batched({name: pair[1] for name, pair in lookups.items()}, 47)
+    select_us = {} if allocation_only else time_batched({name: pair[0] for name, pair in lookups.items()}, 47)
+    rank_us = {} if allocation_only else time_batched({name: pair[1] for name, pair in lookups.items()}, 47)
+    if online:
+        from experiments.compact_moe_route.bench_checkpoint import peak_bytes
+        from experiments.compact_moe_route.bench_sparse_cutoffs import eager_times
+
+        prepare_us = {} if allocation_only else eager_times(preparations)
+        prepare_peak = {name: peak_bytes(call) for name, call in preparations.items()}
     if combine_hidden:
         from experiments.compact_moe_route.bitmap_route import combine_bitmap
         from moe_forward import combine
@@ -199,8 +220,9 @@ def compare_cuda(ids, experts, bits, windows, combine_hidden=None):
             torch.testing.assert_close(call(), expected, rtol=0, atol=0)
         combine_us = time_batched(calls, 47, repeats=8)
     for name, (route, fallback) in routes.items():
+        prepared = (prepare_us.get(name, ""), prepare_peak.get(name, "")) if online else ()
         fused = (combine_hidden, combine_us[name], True) if combine_hidden else ()
-        yield name, bytes_used(route), select_us[name], rank_us[name], fallback, True, *fused
+        yield name, bytes_used(route), select_us.get(name, ""), rank_us.get(name, ""), fallback, True, *prepared, *fused
 
 
 def main():
@@ -209,10 +231,16 @@ def main():
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
     parser.add_argument("--density-sweep", action="store_true")
     parser.add_argument("--cuda", action="store_true")
+    parser.add_argument("--online", action="store_true", help="Compare exact eager GPU encoders and preparation costs")
+    parser.add_argument("--allocation-only", action="store_true", help="Record allocation and correctness without timing")
     parser.add_argument("--combine-hidden", type=int, help="Also time fused combine on synthetic rows of this width")
     args = parser.parse_args()
     if args.combine_hidden is not None and (args.combine_hidden <= 0 or not args.cuda):
         parser.error("--combine-hidden requires --cuda and a positive width")
+    if args.online and not args.cuda:
+        parser.error("--online requires --cuda")
+    if args.allocation_only and (not args.online or args.combine_hidden):
+        parser.error("--allocation-only requires --online and excludes combine timing")
     cases = [r for r in qwen_cases(args.qwen_trace) if not args.cuda or len(r[-2]) == 12288]
     if args.density_sweep:
         cases.extend(count_sample_density_cases())
@@ -222,6 +250,8 @@ def main():
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits")
     if args.cuda:
         columns = (*fields, "method", "resident_bytes", "select_us", "rank_us", "fallback", "maps_equal")
+        if args.online:
+            columns += ("prepare_eager_us", "prepare_peak_bytes")
         if args.combine_hidden:
             columns += ("hidden", "combine_us", "output_equal")
         writer.writerow(columns)
@@ -232,7 +262,8 @@ def main():
         for bits in (2, 3) if model == "qwen" else (2,):
             case = (model, sample, offset, layer, *ids.shape, experts, bits)
             if args.cuda:
-                for result in compare_cuda(ids, experts, bits, (2048, 16384), args.combine_hidden):
+                for result in compare_cuda(ids, experts, bits, (2048, 16384), args.combine_hidden,
+                                           args.online, args.allocation_only):
                     writer.writerow((*case, *result))
             else:
                 for window in (1024, 2048, 4096, 8192, 16384, 32768):

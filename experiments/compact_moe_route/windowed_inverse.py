@@ -83,7 +83,7 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
                           output_block: tl.constexpr, candidates: tl.constexpr, top_k: tl.constexpr,
                           rank_bits: tl.constexpr, forecast_windows: tl.constexpr, groups: tl.constexpr,
                           group_tokens: tl.constexpr, slot_certificate: tl.constexpr,
-                          cutoff_bits: tl.constexpr, cutoff_bins: tl.constexpr):
+                          cutoff_bits: tl.constexpr, cutoff_bins: tl.constexpr, residue_only: tl.constexpr):
     tile = tl.program_id(0)
     window = tile // tiles_per_window
     window_routes: tl.constexpr = tile_routes * tiles_per_window
@@ -133,7 +133,9 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
                              boundary & (shift + cutoff_bits > 32), sem="relaxed")
         else:
             tl.store(cutoffs + cutoff_index, token, boundary)
-        code = (expert << rank_bits) | (row & ((1 << rank_bits) - 1))
+        code = row & ((1 << rank_bits) - 1)
+        if not residue_only:
+            code |= expert << rank_bits
         if forecast_windows:
             group = window // forecast_windows
             first_window = group * forecast_windows
@@ -179,7 +181,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False, paired_local_directory=False,
                              interleaved_local_directory=False, ef_bidirectional=False, ef_low_probes=0,
                              ef_count_samples=False, ef_grouped_samples=False, ef_fused_samples=False,
-                             ef_low_adjustment=0):
+                             ef_low_adjustment=0, _residue_only=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
@@ -196,6 +198,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         raise ValueError("Scan, sample and low-width options require Elias–Fano cutoffs")
     if ef_fused_samples and not ef_grouped_samples:
         raise ValueError("Fused sample construction requires grouped samples")
+    if _residue_only and not ef_cutoffs:
+        raise ValueError("The internal residue stream requires Elias–Fano cutoffs")
     if interleaved_local_directory and not paired_local_directory:
         raise ValueError("Interleaving requires paired local directories")
     if paired_local_directory and (not compact_local_directory or wide_local_groups):
@@ -237,13 +241,14 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         bits = max(1, (experts - 1).bit_length()) + rank_bits + int(slot_certificate)
     else:
         bits = max(1, (size - 1).bit_length())
+    stored_bits = rank_bits if _residue_only else bits
     tile_tokens = 1 << ((256 // top_k).bit_length() - 1)
     tile_routes = tile_tokens * top_k
-    if tile_routes * bits % 32:
+    if tile_routes * bits % 32 or tile_routes * stored_bits % 32:
         raise ValueError("Packed route tiles must start on word boundaries")
     window_routes = tile_routes * tiles_per_window
     windows = triton.cdiv(size, window_routes)
-    words = triton.cdiv(size * bits, 32)
+    words = triton.cdiv(size * stored_bits, 32)
     expert_block = triton.next_power_of_2(experts)
     window_block = triton.next_power_of_2(window_routes)
     checkpoints = torch.empty((experts, windows), dtype=torch.uint16, device=ids.device)
@@ -339,10 +344,10 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                                              forecast_stride, row_bits, expert_block)
         _encode_inverse_tiles[(triton.cdiv(size, tile_routes),)](
             ids, checkpoints, totals, ends, packed, cutoffs, cutoff_highs, directory, size, experts, expert_block, tile_routes,
-            triton.next_power_of_2(tile_routes), tiles_per_window, windows, window_block, bits, words,
-            triton.next_power_of_2(tile_routes * bits // 32),
-            triton.next_power_of_2(triton.cdiv(32, bits) + 1), top_k, rank_bits,
-            forecast_stride, groups, group_tokens, slot_certificate, cutoff_bits, cutoff_bins,
+            triton.next_power_of_2(tile_routes), tiles_per_window, windows, window_block, stored_bits, words,
+            triton.next_power_of_2(tile_routes * stored_bits // 32),
+            triton.next_power_of_2(triton.cdiv(32, stored_bits) + 1), top_k, rank_bits,
+            forecast_stride, groups, group_tokens, slot_certificate, cutoff_bits, cutoff_bins, _residue_only,
         )
         if bitmap_cutoffs:
             bitmap_groups = triton.cdiv(high_words, local_group_words if local_bitmap_cutoffs else cutoff_interval)
@@ -453,11 +458,13 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     elif sparse_bitmap_cutoffs:
         cutoff_interval = 0 if sparse_capacity_words is None else -1
     if rank_bits:
-        return QuotientRoute(None, ends, packed, cutoffs, directory, bits, rank_bits, group_tokens,
-                             forecast_row_bits=row_bits if forecast_stride else 0,
-                             slot_certificate=slot_certificate, relative_forecast=relative_forecast,
-                             cutoff_bits=cutoff_bits, cutoff_highs=cutoff_highs, cutoff_samples=cutoff_samples,
-                             cutoff_bins=cutoff_bins, cutoff_interval=cutoff_interval)
+        route = QuotientRoute(None, ends, None if _residue_only else packed, cutoffs, directory,
+                              bits, rank_bits, group_tokens,
+                              forecast_row_bits=row_bits if forecast_stride else 0,
+                              slot_certificate=slot_certificate, relative_forecast=relative_forecast,
+                              cutoff_bits=cutoff_bits, cutoff_highs=cutoff_highs, cutoff_samples=cutoff_samples,
+                              cutoff_bins=cutoff_bins, cutoff_interval=cutoff_interval)
+        return (route, packed) if _residue_only else route
     return PackedInverseRoute(None, ends, packed, bits)
 
 

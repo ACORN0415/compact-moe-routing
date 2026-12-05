@@ -3221,3 +3221,66 @@ Hold the shared RTX 3080 lock for the CUDA runs.
 [CPU encoding sizes](cutoff-local-alphabet-cpu.csv) ·
 [RTX 3080 map timings](cutoff-local-alphabet-cuda.csv) ·
 [Qwen fused timings](cutoff-local-alphabet-combine.csv)
+
+### Exact eager GPU construction of local alphabets
+
+One kernel builds per-window expert histograms and sorts the
+alphabet by count and then expert ID. It compares the aligned
+sizes of plain, single-dictionary and two-class codes. A prefix
+scan assigns offsets and produces two size totals. Eager
+allocation reads these totals on the host. The emitter writes
+the dictionaries, class bitmaps, prefixes and packed symbols.
+Routes whose packed buffers would be larger take the plain path.
+
+The first GPU builder reused the original packed expert and
+residue codes as the emitter input. A second path plans before
+building the cutoff route. When the plan saves space, the cutoff
+builder emits a packed residue stream, and the emitter reads the
+expert IDs from the router's input tensor. This avoids both the
+temporary full-width code array and a redundant expert-ID pack.
+When the plan does not compress or the residue tiles would be
+unaligned, preparation uses the ordinary aligned route path.
+
+The initial locked timing run checked 180 rows across Qwen,
+Granite and six synthetic densities. The GPU builders matched
+the CPU-packed words and both maps. For the two Qwen layer-19
+residue-2 cases, the 2,048-slot GPU encoder used a median of
+140,290 resident bytes, versus 148,480 for EF16. Eager prepare
+included the host size read and rose from 241.497 to 516.780 µs.
+Peak allocation rose from 174,080 to 290,048 bytes while the
+old and new assignment arrays were both live. The optimized
+residue stream removes that particular allocation overlap.
+
+The separate-residue path matched the CPU words and stable maps
+in all 96 allocation-only Qwen rows. Its layer-19 residue-2
+medians were as follows.
+
+| Builder | Window size (assignments) | Resident route (B) | Peak preparation allocation (B) |
+|---|---:|---:|---:|
+| EF16 | | 148,480 | 174,080 |
+| Online alphabet, full-width temporary | 2,048 | 140,290 | 290,048 |
+| Online alphabet, separate residues | 2,048 | 140,290 | 191,744 |
+| Online alphabet, full-width temporary | 16,384 | 140,650 | 268,544 |
+| Online alphabet, separate residues | 16,384 | 140,650 | 170,240 |
+
+The narrower intermediate reduced the preparation peak by
+98,304 bytes at either window size. At 16,384 assignments,
+the resulting peak came in 3,840 bytes below EF16. Tests with
+mixed window modes and a partial tail matched CPU encoding,
+both maps and fused combine on 12 variants. Other checks
+exercised small alphabets and a route with tile alignment
+that selects the full-width path. Utilization stayed above the
+quiet-run threshold during the attempts to retime the
+separate-residue variant. Its timing cells remain empty.
+
+Use `prepare_alphabet_cutoffs(..., separate_residues=True)` for
+the narrower intermediate. The benchmark is
+`bench_cutoff_alphabet QWEN_TRACE --granite MODEL CORPUS
+--density-sweep --cuda --online`. To reproduce the allocation
+table, omit Granite and the density sweep and add
+`--allocation-only`. Run `check_alphabet_builder` for the
+mixed-window and alignment checks. Hold the shared RTX 3080
+lock for all CUDA runs.
+
+[Initial online timings](cutoff-local-alphabet-online.csv) ·
+[Separate-residue allocation checks](cutoff-local-alphabet-residue-allocation.csv)
