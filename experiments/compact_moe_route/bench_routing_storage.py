@@ -2,6 +2,8 @@
 
 import argparse
 import csv
+import random
+import statistics
 from pathlib import Path
 
 import torch
@@ -13,6 +15,7 @@ from experiments.compact_moe_route.bench import bytes_used, capture
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
 from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bitmap_route import BitmapRoute, _rank, prepare_bitmap, prepare_rank_payload
+from experiments.compact_moe_route.bucket_list import BucketListRoute, _list_rank, _list_select, prepare_bucket_list
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, _payload_select
 from moe_forward import prepare_route
 
@@ -27,13 +30,17 @@ def _copy_map(source, destination, size: tl.constexpr, block: tl.constexpr):
 @triton.jit
 def _select_map(source, words, bases, ends, destination, size: tl.constexpr,
                 word_count: tl.constexpr,
-                sample_words: tl.constexpr, block: tl.constexpr, payload_tokens: tl.constexpr = 0):
+                sample_words: tl.constexpr, block: tl.constexpr, payload_tokens: tl.constexpr = 0,
+                anchors=None, select_sample_rows: tl.constexpr = -1):
     expert = tl.program_id(0)
     start = tl.load(ends + expert - 1, expert > 0, 0)
     end = tl.load(ends + expert)
     for step in range(tl.cdiv(end - start, block)):
         row = start + step * block + tl.arange(0, block)
-        if payload_tokens:
+        if select_sample_rows >= 0:
+            token = _list_select(words, bases, anchors, expert, row, row < end, word_count,
+                                 payload_tokens, size, select_sample_rows)
+        elif payload_tokens:
             token = _payload_select(words, bases, ends, expert, row, row < end, word_count, payload_tokens)
         elif source is None:
             token = _bitmap_token_select(words, bases, expert, row, row < end, word_count, sample_words)
@@ -45,10 +52,12 @@ def _select_map(source, words, bases, ends, destination, size: tl.constexpr,
 @triton.jit
 def _rank_map(ids, words, bases, destination, size: tl.constexpr, top_k: tl.constexpr,
               word_count: tl.constexpr, sample_words: tl.constexpr, block: tl.constexpr,
-              ends=None, payload_tokens: tl.constexpr = 0):
+              ends=None, payload_tokens: tl.constexpr = 0, list_route: tl.constexpr = False):
     index = tl.program_id(0) * block + tl.arange(0, block)
     expert = tl.load(ids + index, index < size, 0).to(tl.int32)
-    if payload_tokens:
+    if list_route:
+        row = _list_rank(words, bases, ends, expert, index // top_k, index < size, word_count, payload_tokens)
+    elif payload_tokens:
         row = _payload_rank(words, bases, ends, expert, index // top_k, index < size, word_count, payload_tokens)
     else:
         row = _rank(words, bases, expert, index // top_k, word_count, index < size, sample_words)
@@ -60,8 +69,12 @@ def maps(ids, route):
     block = 128
     grid = (triton.cdiv(size, block),)
     output = torch.empty(size, dtype=torch.int32, device=ids.device)
-    if isinstance(route, (BitmapRoute, RankPayloadRoute)):
-        if isinstance(route, RankPayloadRoute):
+    if isinstance(route, (BitmapRoute, RankPayloadRoute, BucketListRoute)):
+        list_route = isinstance(route, BucketListRoute)
+        if list_route:
+            words, word_count = route.positions, route.bases.shape[1]
+            sample_words, payload_tokens = 1, route.tile_tokens
+        elif isinstance(route, RankPayloadRoute):
             words, word_count = route.payload, route.bases.shape[1]
             sample_words, payload_tokens = 1, route.tile_tokens
         else:
@@ -72,13 +85,15 @@ def maps(ids, route):
             _select_map[(route.offsets.numel(),)](
                 None, words, route.bases, route.offsets, output, size,
                 word_count, sample_words, block, payload_tokens,
+                anchors=route.select_buckets if list_route else None,
+                select_sample_rows=route.sample_rows if list_route else -1,
             )
             return output
 
         def rank():
             _rank_map[grid](
                 ids, words, route.bases, output, size, ids.shape[1], word_count,
-                sample_words, block, ends=route.offsets, payload_tokens=payload_tokens,
+                sample_words, block, ends=route.offsets, payload_tokens=payload_tokens, list_route=list_route,
             )
             return output
     else:
@@ -94,21 +109,71 @@ def maps(ids, route):
     return select, rank
 
 
-def measure(ids, experts, samples, seed, payload_tiles):
+def bucket_list_config(text):
+    try:
+        tokens, rows = map(int, text.split("/"))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("Use TOKENS/ROWS for bucket-list sizes") from exc
+    if tokens not in (32, 64, 128, 256) or rows not in (0, 8, 16, 32):
+        raise argparse.ArgumentTypeError("Expected TOKENS in 32,64,128,256 and ROWS in 0,8,16,32")
+    return tokens, rows
+
+
+def time_batched(calls, seed, repeats=32):
+    """Record timing events and all repeats inside each graph."""
+    graphs = {}
+    for name, call in calls.items():
+        call()
+        start = torch.cuda.Event(enable_timing=True, external=True)
+        end = torch.cuda.Event(enable_timing=True, external=True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            start.record()
+            for _ in range(repeats):
+                call()
+            end.record()
+        graphs[name] = graph, start, end
+    samples = {name: [] for name in graphs}
+    rng = random.Random(seed)
+    for _ in range(9):
+        replay_order = list(graphs)
+        rng.shuffle(replay_order)
+        for name in replay_order:
+            graph, start, end = graphs[name]
+            graph.replay()
+            end.synchronize()
+            samples[name].append(start.elapsed_time(end) * 1000 / repeats)
+    return {name: statistics.median(values) for name, values in samples.items()}
+
+
+def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
+            materialized_bitmap=False):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
+    if materialized_bitmap:
+        calls["mixed_from_bitmap"] = lambda: prepare_bitmap(ids, experts, materialize=True)
     for sample in (1, *samples):
         name = "bitmap" if sample == 1 else f"bitmap_sample_{sample}"
         calls[name] = lambda sample=sample: prepare_bitmap(ids, experts, implicit_gather=True, sample_words=sample)
     for tile in payload_tiles:
         calls[f"rank_payload_{tile}"] = lambda tile=tile: prepare_rank_payload(ids, experts, tile_tokens=tile)
+    for tile, rows in bucket_lists:
+        calls[f"bucket_list_{tile}_{rows}"] = (
+            lambda tile=tile, rows=rows: prepare_bucket_list(ids, experts, tile_tokens=tile, sample_rows=rows)
+        )
     captured = {name: capture(call) for name, call in calls.items()}
-    prepare_us = time_calls({name: graph for name, (graph, _) in captured.items()}, seed)
+    if batched_timing:
+        for graph, _ in captured.values():
+            graph.replay()
+        prepare_us = time_batched(calls, seed)
+    else:
+        prepare_us = time_calls({name: graph for name, (graph, _) in captured.items()}, seed)
     reference = captured["mixed_arrays"][1]
-    select_graphs, rank_graphs = {}, {}
+    select_graphs, rank_graphs, select_calls, rank_calls = {}, {}, {}, {}
     rows = {}
     for name, (_, route) in captured.items():
         torch.testing.assert_close(route.offsets, reference.offsets, rtol=0, atol=0)
         select, rank = maps(ids, route)
+        select_calls[name], rank_calls[name] = select, rank
         select_graphs[name], selected = capture(select)
         select_graphs[name].replay()
         torch.testing.assert_close(selected, reference.tokens.to(torch.int32), rtol=0, atol=0)
@@ -117,8 +182,9 @@ def measure(ids, experts, samples, seed, payload_tiles):
         torch.testing.assert_close(ranked, reference.inverse.flatten().to(torch.int32), rtol=0, atol=0)
         rows[name] = dict(method=name, metadata_bytes=bytes_used(route), prepare_us=prepare_us[name],
                           prepare_peak_bytes=peak_bytes(calls[name]), maps_equal=True)
-    select_us = time_calls(select_graphs, seed + 1)
-    rank_us = time_calls(rank_graphs, seed + 2)
+    select_us = (time_batched(select_calls, seed + 1) if batched_timing
+                 else time_calls(select_graphs, seed + 1))
+    rank_us = (time_batched(rank_calls, seed + 2) if batched_timing else time_calls(rank_graphs, seed + 2))
     for name, row in rows.items():
         yield {**row, "select_us": select_us[name], "rank_us": rank_us[name]}
 
@@ -145,6 +211,9 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", default=(47, 53))
     parser.add_argument("--sample-words", type=int, nargs="+", choices=(2, 4, 8), default=(2, 4, 8))
     parser.add_argument("--rank-payload", type=int, nargs="+", choices=(32, 64, 128, 256), default=())
+    parser.add_argument("--bucket-list", type=bucket_list_config, nargs="+", default=())
+    parser.add_argument("--batched-timing", action="store_true")
+    parser.add_argument("--materialized-bitmap", action="store_true")
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -156,7 +225,9 @@ def main():
                     for pattern in args.patterns:
                         for seed in args.seeds:
                             ids = synthetic_ids(tokens, experts, top_k, pattern, seed)
-                            for row in measure(ids, experts, args.sample_words, seed, args.rank_payload):
+                            for row in measure(ids, experts, args.sample_words, seed, args.rank_payload,
+                                               args.bucket_list, batched_timing=args.batched_timing,
+                                               materialized_bitmap=args.materialized_bitmap):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:

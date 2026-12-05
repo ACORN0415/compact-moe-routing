@@ -10,8 +10,9 @@ from safetensors import safe_open
 from transformers import AutoTokenizer, SwitchTransformersConfig
 from transformers.models.switch_transformers.modeling_switch_transformers import SwitchTransformersStack
 
+from experiments.compact_moe_route.bench_bitmap import compare
 from experiments.compact_moe_route.bench_checkpoint import WINDOWS
-from experiments.compact_moe_route.bench_routing_storage import measure
+from experiments.compact_moe_route.bench_routing_storage import bucket_list_config, measure
 
 
 class CaptureRouter(torch.nn.Module):
@@ -19,11 +20,15 @@ class CaptureRouter(torch.nn.Module):
         super().__init__()
         self.router = router
         self.ids = None
+        self.hidden = None
+        self.probabilities = None
 
     def forward(self, hidden):
         # Use the model's top-1 selection before capacity would drop a route.
-        chosen, _, _ = self.router(hidden)
+        chosen, probabilities, _ = self.router(hidden)
         self.ids = chosen.argmax(-1).reshape(-1, 1).contiguous()
+        self.hidden = hidden.flatten(0, 1).contiguous()
+        self.probabilities = probabilities.reshape(-1, 1).contiguous()
         return torch.zeros_like(hidden)
 
 
@@ -55,6 +60,15 @@ def load_prefix(model_path, capacity):
     return encoder.eval().cuda(), capture, config.num_experts
 
 
+def load_experts(model_path, experts):
+    prefix = "encoder.block.1.layer.1.mlp.experts"
+    with safe_open(model_path / "model.safetensors", framework="pt") as checkpoint:
+        return tuple(torch.stack([
+            checkpoint.get_tensor(f"{prefix}.expert_{expert}.{projection}.weight").to(torch.float16)
+            for expert in range(experts)
+        ]).cuda().transpose(1, 2) for projection in ("wi", "wo"))
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -63,13 +77,18 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--tokens", type=int, nargs="+", default=(33, 128, 513, 2048))
     parser.add_argument("--seeds", type=int, nargs="+", default=(47, 53))
+    parser.add_argument("--bucket-list", type=bucket_list_config, nargs="+", default=())
+    parser.add_argument("--full-layer", action="store_true", help="Also replay FP16 FC1, ReLU, FC2 and combine")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     encoder, capture, experts = load_prefix(args.model, max(args.tokens))
+    weights = load_experts(args.model, experts) if args.full_layer else None
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     corpus = "\n\n".join(pq.read_table(args.corpus, columns=["text"])["text"].to_pylist())
     ids = tokenizer(corpus, return_tensors="pt", truncation=True,
                     max_length=max(WINDOWS.values()) + max(args.tokens)).input_ids.cuda()
+    if args.full_layer:
+        torch.cuda.empty_cache()
     with args.output.open("w", newline="") as output:
         writer = None
         for split, offset in WINDOWS.items():
@@ -78,12 +97,18 @@ def main():
                 route_ids = capture.ids
                 if route_ids.shape != (tokens, 1):
                     raise ValueError("Corpus too short for Switch replay window")
-                quantiles = torch.bincount(route_ids.flatten(), minlength=experts)
+                counts = torch.bincount(route_ids.flatten(), minlength=experts)
+                active_experts, max_expert_tokens = int((counts > 0).sum()), int(counts.max())
                 for seed in args.seeds:
-                    for row in measure(route_ids, experts, (8,), seed, (32, 64, 128, 256)):
+                    if args.full_layer:
+                        inputs = (capture.hidden.half(), route_ids, capture.probabilities)
+                        rows = compare(inputs, weights, seed, upstream=False, blocks=(), sample_words=(8,),
+                                       payload_tiles=(64, 256), bucket_lists=args.bucket_list, activation="relu")
+                    else:
+                        rows = measure(route_ids, experts, (8,), seed, (32, 64, 128, 256), args.bucket_list)
+                    for row in rows:
                         row = dict(split=split, tokens=tokens, experts=experts, top_k=1, seed=seed,
-                                   active_experts=int((quantiles > 0).sum()),
-                                   max_expert_tokens=int(quantiles.max()), **row)
+                                   active_experts=active_experts, max_expert_tokens=max_expert_tokens, **row)
                         if writer is None:
                             writer = csv.DictWriter(output, fieldnames=row, lineterminator="\n")
                             writer.writeheader()

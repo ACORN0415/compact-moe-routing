@@ -17,10 +17,14 @@ class RankPayloadRoute(NamedTuple):
 
 
 @triton.jit
-def _select_bucket(bases, expert, rows, valid, buckets: tl.constexpr):
+def _select_bucket(bases, expert, rows, valid, buckets: tl.constexpr, first=None, limit=None):
     # upper_bound skips empty buckets with repeated prefixes.
-    lo = tl.full(rows.shape, 0, tl.int32)
-    hi = tl.where(valid, buckets, 0)
+    if first is None:
+        lo = tl.full(rows.shape, 0, tl.int32)
+        hi = tl.where(valid, buckets, 0)
+    else:
+        lo = tl.where(valid, first, 0)
+        hi = tl.where(valid, limit, 0)
     while tl.sum((lo < hi).to(tl.int32)) > 0:
         active = lo < hi
         mid = lo + (hi - lo) // 2

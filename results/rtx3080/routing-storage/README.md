@@ -5,7 +5,8 @@ assignments to expert-major row order, preserving token order within each expert
 the original top-k slot order at reduction time. Byte counts include expert offsets
 and resident routing metadata. The top-k expert IDs and probabilities already
 produced by the router are excluded for every format. GPU allocator peak is reported
-separately.
+separately. Experiments use an RTX 3080 (SM86), PyTorch 2.14.0+cu132, Triton 3.8.0,
+and Transformers 5.22.2.
 
 ## 1. Sampled prefixes for the bidirectional bitmap
 
@@ -157,4 +158,68 @@ the table makes comparisons within the matched run only.
 ```sh
 python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
   results/rtx3080/routing-storage/rank-payload-switch.csv
+```
+
+## 3. Build local token lists without a temporary bitmap
+
+The list variant uses one byte for each token's position within its
+32-, 64-, 128- or 256-token bucket. The expert-by-bucket prefixes give
+intervals in one expert-major byte array. To build this layout, a GPU
+histogram writes bucket counts directly into the eventual prefix tensor,
+a scan replaces the counts in place, and a final kernel writes the byte
+positions in token order. The builder reserves no temporary table of
+bitmap words or sorted assignment indices.
+
+FC1 reads the byte at the expert-major row. It locates the bucket using
+the monotone directory, optionally narrowing the search with two
+samples from the expert-major row order. The encoder writes a 16-bit
+bucket ID every `A` rows during the same launch that stores byte
+positions. For combine, short lists use a bounded parallel compare
+and longer lists use binary search. The two prefixes bound each list
+even when a tail bucket is only partially filled or an expert is empty.
+
+With `M = T*k`, bucket size `B`, prefix width `w` bytes and positive
+sample stride `A`, the allocated route size is
+`M + w*E*ceil(T/B) + 4*E + 2*ceil(M/A)` bytes. The final term is zero
+when samples are disabled. This is a tiled CSR-like list representation.
+Compressed CSR and sampled select have precedents in
+[parallel compressed column indices](https://www.cs.uaf.edu/~olawlor/papers/2013/compression/lawlor_compression_2013.pdf)
+and [SPIDER](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.SEA.2024.21).
+[ScatterMoE](https://openreview.net/pdf/cdd88bbc0d93c091465d35a876515b4b02729e41)
+is a related MoE implementation for fusing token gather/scatter into
+expert computation.
+
+### Real Switch expert-layer replay
+
+This replay uses the same frozen Switch router and the actual first sparse
+layer's expert weights. It captures FP32 hidden states and routing scores,
+then executes FC1, ReLU, FC2 and ordered combine with FP16 expert inputs and
+weights. FC1 in the table is measured separately. The 2,048-token medians
+aggregate both WikiText windows and two timing seeds.
+
+| Format | Metadata (B) | Prep peak (B) | Prep (µs) | FC1 (µs) | Combine (µs) | Total (µs) |
+|---|---:|---:|---:|---:|---:|---:|
+| Mixed-width arrays | 8,320 | 49,152 | 39.07 | 438.59 | 20.16 | 735.58 |
+| Mixed-width arrays from bitmap builder | 8,320 | 20,992 | 27.97 | 439.71 | 28.67 | 699.74 |
+| Bidirectional bitmap | 12,416 | 12,800 | 51.94 | 440.19 | 27.46 | 709.18 |
+| Rank-addressed payload, 256-token tiles | 2,688 | 11,264 | 28.22 | 629.70 | 24.54 | 823.38 |
+| Direct 128-token lists, no samples | 3,200 | 3,584 | 16.26 | 553.15 | 21.54 | 826.24 |
+| Direct 256-token lists, samples every 8 rows | 3,200 | 3,584 | 56.90 | 616.80 | 29.65 | 810.37 |
+
+The direct list uses 61.5% fewer persistent bytes and 92.7% less
+preparation peak than stable-sort mixed arrays. Compared with explicit mixed
+arrays built from a bitmap, the peak drops by 82.9%. Compared with the bitmap
+that both consumers read, it uses 74.2% fewer persistent bytes and 72.0% less
+preparation peak. The full expert layer is slower than the baselines in this
+run. All expert ends and both lookup directions matched exactly. Combine
+was bitwise identical when reading the same FC2 tensor. The list and
+rank-addressed payload expert pipelines had small floating-point differences
+starting at FC1. At 2,048 tokens the maximum full-layer relative L2 error
+was below `5.0e-6` for these paths. At 513 tokens it was below `3.8e-5`.
+The CSV records the exact comparison and error magnitude for each stage.
+
+```sh
+python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/bucket-list-switch-layer.csv \
+  --full-layer --tokens 513 2048 --seeds 47 53 --bucket-list 128/0 128/8 256/8
 ```

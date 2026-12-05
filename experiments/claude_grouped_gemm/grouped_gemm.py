@@ -29,6 +29,7 @@ import torch
 import triton
 import triton.language as tl
 
+from experiments.compact_moe_route.bucket_list import _list_select
 from experiments.compact_moe_route.rank_payload import _payload_select, _select_bucket
 
 
@@ -92,7 +93,8 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
                BITMAP_SAMPLE_WORDS: tl.constexpr = 1,
                route_payload=None, route_ends=None, PAYLOAD_BUCKETS: tl.constexpr = 0,
-               PAYLOAD_TOKENS: tl.constexpr = 0,
+               PAYLOAD_TOKENS: tl.constexpr = 0, route_anchors=None, route_rows=0,
+               LIST_SAMPLE_ROWS: tl.constexpr = -1,
                output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -103,7 +105,10 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     safe_rows = tl.where(mask_m, rows, row_start).to(tl.int64)
     bitmap_gather: tl.constexpr = (bitmap_words is not None or route_payload is not None) and output_route_ids is None
     if token_ids is not None or bitmap_gather:
-        if route_payload is not None:
+        if LIST_SAMPLE_ROWS >= 0:
+            tokens = _list_select(route_payload, bitmap_bases, route_anchors, expert, rows, mask_m,
+                                  PAYLOAD_BUCKETS, PAYLOAD_TOKENS, route_rows, LIST_SAMPLE_ROWS)
+        elif route_payload is not None:
             tokens = _payload_select(route_payload, bitmap_bases, route_ends, expert, rows, mask_m,
                                      PAYLOAD_BUCKETS, PAYLOAD_TOKENS)
         elif bitmap_words is not None:
@@ -244,6 +249,7 @@ def grouped_gemm_direct_kernel(
         bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
         BITMAP_SAMPLE_WORDS: tl.constexpr = 1,
         route_payload=None, PAYLOAD_BUCKETS: tl.constexpr = 0, PAYLOAD_TOKENS: tl.constexpr = 0,
+        route_anchors=None, LIST_SAMPLE_ROWS: tl.constexpr = -1,
         output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     e_idx = tl.arange(0, BLOCK_E)
@@ -268,6 +274,7 @@ def grouped_gemm_direct_kernel(
                    BITMAP_SAMPLE_WORDS=BITMAP_SAMPLE_WORDS,
                    route_payload=route_payload, route_ends=offs_ptr,
                    PAYLOAD_BUCKETS=PAYLOAD_BUCKETS, PAYLOAD_TOKENS=PAYLOAD_TOKENS,
+                   route_anchors=route_anchors, route_rows=M, LIST_SAMPLE_ROWS=LIST_SAMPLE_ROWS,
                    output_route_ids=output_route_ids, OUTPUT_SLOT_MAJOR=OUTPUT_SLOT_MAJOR,
                    output_tokens=output_tokens)
 
