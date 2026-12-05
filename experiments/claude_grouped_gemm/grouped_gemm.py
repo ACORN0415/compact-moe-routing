@@ -241,7 +241,8 @@ def grouped_gemm_direct_kernel(
         ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
         bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
         output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0,
-        secondary_a=None, PRIMARY_ROWS: tl.constexpr = 0, tile_owners=None):
+        secondary_a=None, PRIMARY_ROWS: tl.constexpr = 0, tile_owners=None,
+        workspace_slot=None, workspace_slots=0, input_slot_stride=0, output_slot_stride=0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     if tile_owners is None:
         e_idx = tl.arange(0, BLOCK_E)
@@ -258,7 +259,13 @@ def grouped_gemm_direct_kernel(
     if tile_owners is not None:
         own_first = start // BLOCK_M + expert
     row_start = start + (slot - own_first) * BLOCK_M
-    if row_start < end:
+    active = row_start < end
+    if workspace_slot is not None:
+        target = tl.load(workspace_slot).to(tl.int64)
+        active &= (target >= 0) & (target < workspace_slots)
+        a_ptr += target * input_slot_stride
+        c_ptr += target * output_slot_stride
+    if active:
         _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, end, pid_n, N, K,
                    stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
                    BLOCK_M, BLOCK_N, BLOCK_K, token_ids, input_rows, SWIGLU,
@@ -369,10 +376,23 @@ def _strides(a, b, out):
             out.stride(0), out.stride(1))
 
 
+def _check_indexed_workspace(slot, slots, *views):
+    device = views[0][0].device
+    if slot.ndim != 0 or slot.dtype != torch.int32 or slot.device != device or slots < 1:
+        raise ValueError("Expected a scalar CUDA int32 workspace slot and a positive slot count")
+    for matrix, stride in views:
+        if stride == 0:
+            continue
+        extent = (matrix.shape[0] - 1) * matrix.stride(0) + (matrix.shape[1] - 1) * matrix.stride(1) + 1
+        end = matrix.storage_offset() + (slots - 1) * stride + extent
+        if stride < extent or end * matrix.element_size() > matrix.untyped_storage().nbytes():
+            raise ValueError("Indexed matrix workspace exceeds its backing allocation or overlaps slots")
+
+
 def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, swiglu=False,
                         combine_assignments=None, combine_weights=None, weight_scales=None, int4_group=0,
                         activation_scales=None, activation_dtype=None, int4_scale_after_dot=False,
-                        secondary_a=None, tile_owners=None):
+                        secondary_a=None, tile_owners=None, _indexed_workspace=None):
     """Return grouped outputs, optionally gathering token rows inside GEMM.
 
     With token_ids, offs splits the assignments rather than the input rows.
@@ -443,6 +463,10 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
         or tile_owners.dtype != torch.int32 or not tile_owners.is_contiguous()
     ):
         raise ValueError("Expected a device int32 owner for each row tile slot")
+    workspace = (None, 0, 0, 0) if _indexed_workspace is None else _indexed_workspace
+    workspace_slot, workspace_slots, input_slot_stride, output_slot_stride = workspace
+    if workspace_slot is not None:
+        _check_indexed_workspace(workspace_slot, workspace_slots, (a, input_slot_stride), (out, output_slot_stride))
     grid = (slots * triton.cdiv(N, cfg["BLOCK_N"]),)
     with _on(a.device):
         grouped_gemm_direct_kernel[grid](
@@ -458,7 +482,8 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
             scale_group_stride=weight_scales.stride(1) if int4_group else 0,
             activation_scales=activation_scales, INT4_SCALE_AFTER_DOT=int4_scale_after_dot,
             secondary_a=secondary_a, PRIMARY_ROWS=primary_rows if secondary_a is not None else 0,
-            tile_owners=tile_owners,
+            tile_owners=tile_owners, workspace_slot=workspace_slot, workspace_slots=workspace_slots,
+            input_slot_stride=input_slot_stride, output_slot_stride=output_slot_stride,
             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
     return out
 

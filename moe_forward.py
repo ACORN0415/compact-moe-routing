@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct, grouped_gemm_mapped
+from experiments.claude_grouped_gemm.grouped_gemm import _check_indexed_workspace, grouped_gemm_direct, grouped_gemm_mapped
 from moe_tile_policy import select_int8_tile
 from moe_quantization import quantize_activation_rows
 
@@ -198,9 +198,15 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     top_k: tl.constexpr, block: tl.constexpr,
                     secondary_probs=None, PRIMARY_ROWS: tl.constexpr = 0,
                     residual=None, secondary_residual=None, RESIDUAL_SCALE: tl.constexpr = 1.0,
-                    SECONDARY_RAW_SLOTS: tl.constexpr = False, RESIDUAL_STRIDE: tl.constexpr = 0):
+                    SECONDARY_RAW_SLOTS: tl.constexpr = False, RESIDUAL_STRIDE: tl.constexpr = 0,
+                    workspace_slot=None, workspace_slots=0, source_slot_stride=0):
     index = tl.program_id(0) * block + tl.arange(0, block)
     token, column = index // hidden, index % hidden
+    live = index < total
+    if workspace_slot is not None:
+        target = tl.load(workspace_slot).to(tl.int64)
+        live &= (target >= 0) & (target < workspace_slots)
+        source += target * source_slot_stride
     if secondary_probs is not None:
         second = token >= PRIMARY_ROWS
         probability_base = tl.where(second, secondary_probs, probabilities)
@@ -215,12 +221,12 @@ def _combine_kernel(source, inverse, probabilities, output, total,
             row = assignment
         elif SECONDARY_RAW_SLOTS:
             # Only the primary cohort was sorted. Secondary rows follow in raw slot order.
-            sorted_row = tl.load(inverse + assignment, (index < total) & ~second, 0)
+            sorted_row = tl.load(inverse + assignment, (live) & ~second, 0)
             row = tl.where(second, assignment, sorted_row.to(tl.int32))
         else:
-            row = tl.load(inverse + assignment, index < total, 0)
-        value = tl.load(source + row.to(tl.int64) * source_stride + column, index < total, 0)
-        weight = tl.load(probability_base + probability_start + i, index < total, 0)
+            row = tl.load(inverse + assignment, live, 0)
+        value = tl.load(source + row.to(tl.int64) * source_stride + column, live, 0)
+        weight = tl.load(probability_base + probability_start + i, live, 0)
         acc += value.to(tl.float32) * weight.to(tl.float32)
     if residual is not None:
         # Match the FP16 tensor boundaries of combine, scale, and residual add.
@@ -235,9 +241,9 @@ def _combine_kernel(source, inverse, probabilities, output, total,
         else:
             residual_base = residual
             residual_offset = index
-        current = tl.load(residual_base + residual_offset, index < total, 0).to(tl.float32)
+        current = tl.load(residual_base + residual_offset, live, 0).to(tl.float32)
         acc = current + acc
-    tl.store(output + token.to(tl.int64) * output_stride + column, acc, index < total)
+    tl.store(output + token.to(tl.int64) * output_stride + column, acc, live)
 
 
 @triton.jit
@@ -270,20 +276,27 @@ def swiglu(source):
     return out
 
 
-def combine(source, inverse, probabilities, out=None, *, token_tiles=False):
+def combine(source, inverse, probabilities, out=None, *, token_tiles=False, _indexed_workspace=None):
     """Sum expert rows in assignment order; omit inverse for already ordered rows."""
     tokens, top_k = probabilities.shape
     hidden = source.shape[1]
     if out is None:
         out = torch.empty((tokens, hidden), device=source.device, dtype=source.dtype)
-    if out.numel() and token_tiles and triton.cdiv(hidden, 256) <= 65535:
+    if _indexed_workspace is None:
+        workspace = None, 0, 0
+    else:
+        workspace = _indexed_workspace
+        slot, slots, stride = workspace
+        _check_indexed_workspace(slot, slots, (source, stride))
+    if out.numel() and token_tiles and _indexed_workspace is None and triton.cdiv(hidden, 256) <= 65535:
         _combine_token_kernel[(tokens, triton.cdiv(hidden, 256))](
             source, inverse, probabilities, out, source.stride(0), out.stride(0), hidden, top_k, 256,
         )
     elif out.numel():
         _combine_kernel[(triton.cdiv(out.numel(), 256),)](
             source, inverse, probabilities, out, out.numel(), source.stride(0), out.stride(0),
-            hidden, top_k, 256,
+            hidden, top_k, 256, workspace_slot=workspace[0], workspace_slots=workspace[1],
+            source_slot_stride=workspace[2],
         )
     return out
 

@@ -428,6 +428,17 @@ OLMoE의 5요청 조건에서 cuBLAS와 cuBLASLt 작업 공간을 각각 0, 1, 4
 
 시간은 두 입력 그룹의 교체 구간 중앙값이다. 모든 경로의 Graph 풀은 Granite 44 MiB, OLMoE 90 MiB였다. 직접 경로는 Graph 하나로 같은 다섯 요청을 유지하고 교체할 수 있었다. 이 두 입력에서는 슬롯별 다섯 Graph와 재생 속도가 비슷했다. [동일 전문가 계획의 교체 원본](kv-graph-recycle-uniform-held.csv)
 
+#### GPU가 선택한 요청의 향후 KV에 전문가 작업 공간 배치
+
+KV 목적지와 FC1·FC2 작업 공간이 같은 GPU 슬롯 인덱스를 읽는다. 해당 요청에서 현재 레이어의 KV 기록을 마치면 그 뒤 레이어만 작업 공간으로 쓸 수 있다. 선택된 요청의 FC1 기록, FC2 입출력과 병합 읽기에 같은 슬롯 오프셋을 적용한다. 초기 저장 공간, 묶음, 패널, 로짓·토큰 복사를 슬롯별 다섯 Graph와 맞췄다. 두 경로는 어텐션 입력의 저장 위치가 다르다. GPU 인덱스로 KV 목적지를 선택하는 선행 구현도 있다. [FlashInfer의 KV 인덱싱](https://docs.flashinfer.ai/generated/flashinfer.page.append_paged_kv_cache.html)
+
+| 모델 · 향후 KV 활용 | 슬롯별 5 Graph → GPU 슬롯 1 Graph 캡처 시간 | 예약 피크 / Graph 풀 | 교체 지연, 슬롯별 → GPU 슬롯 |
+| --- | ---: | ---: | ---: |
+| Granite | 114.43 → 24.92 ms | 3,122 / 44 MiB | 24.07 → 31.36 ms |
+| OLMoE | 101.96 → 22.95 ms | 14,748 / 90 MiB | 80.96 → 90.48 ms |
+
+다섯 요청 중 슬롯 2를 교체한 개발 입력 하나의 시간이다. GPU 슬롯 경로에서 같은 묶음을 외부에 배치하면 풀은 Granite 44→68 MiB, OLMoE 90→130 MiB였다. 여덟 실행 모두 초기 프리필과 교체 후 후속 디코드가 일치했다. 교체 직전과 직후에 살아 있는 네 요청의 KV 해시도 같았다. 합성 검사에서는 선택되지 않은 슬롯과 경계, 범위를 벗어난 슬롯에서 쓰기가 없음을 확인했다. 이 측정에서 Graph 한 개는 캡처 준비가 빨랐으며 향후 KV 활용의 교체 지연은 더 길었다. [캡처·교체·정확성 원본](kv-graph-indexed-scratch-pilot.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -625,5 +636,7 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 교체 반복은 두 오프셋 188416 및 237568에서 실행했고 `--mode pool`을 추가했다. cuBLAS 진단은 OLMoE의 `bench_kv_graph_capacity --mode lane_pool --offset 188416 --slots 5 --cap-mib 14832 --replay overlap_streams`에 `--lanes 1` 또는 `2`, `--fast-slots 0` 또는 `5`, `--blas-workspace-bytes 0`, `1048576` 또는 `4194304`를 지정했다. 기준 생성에도 같은 cuBLAS 설정을 적용했다. 두 스트림으로 네 요청을 프로파일링할 때에는 오프셋 237568과 `--slots 4 --profile-replay`를 사용했다. `--fast-slots`는 Granite 0, OLMoE 4였다.
 
 GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 --cut 4 --steps 8 --victim 0 --offset 237568`의 `--mode direct`와 `--mode one_layer_staging`을 비교했다.
+
+슬롯에 따라 작업 공간도 이동하는 대조는 `python -m experiments.compact_moe_route.check_indexed_expert_scratch`로 먼저 검사했다. 이어서 같은 `--slots 5 --offset 188416 --victim 2`의 기준 해시를 만들고 `bench_kv_graph_indexed --mode direct --match-static-output-copies`와 `bench_kv_graph_recycle --mode pool --packed-slots`에 `--prefill-policy arena_big_borrow` 또는 `arena_big_same_schedule`을 지정했다. 모델별 M은 Granite 32, OLMoE 16이다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.

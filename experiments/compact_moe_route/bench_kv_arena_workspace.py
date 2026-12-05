@@ -80,6 +80,7 @@ class KVArenaExperts(ExpertPath):
         self.prefill_cache = None
         self.fixed_shapes = {}
         self.shared_workspace = None
+        self.indexed_scratch = None
         self.mode = "arena_uniform"
         self.use_prefill = True
         self.block_m = block_m
@@ -173,7 +174,8 @@ class KVArenaExperts(ExpertPath):
         for start in range(0, a.shape[0], window):
             stop = start + window
             full_route_donor(a[start:stop], ids[start:stop], probs[start:stop], weights,
-                             panel, self.block_m, scratch=scratch, pack_workspace=True, scratch_parts=parts)
+                             panel, self.block_m, scratch=scratch, pack_workspace=True, scratch_parts=parts,
+                             indexed_scratch=self.indexed_scratch if scratch is not None else None)
         return a
 
 

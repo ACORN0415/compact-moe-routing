@@ -36,7 +36,7 @@ class RouteOption:
 
 
 def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pack_workspace=False,
-                     scratch_parts=(True, True)):
+                     scratch_parts=(True, True), indexed_scratch=None):
     """Consume the last-use RMSNorm output with private optional FP16 scratch."""
     up, down = weights
     route = prepare_route(ids, down.shape[0], kernel_sort=True, index_layout="mixed")
@@ -59,15 +59,23 @@ def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pa
             activation = scratch[:assignments * intermediate].view(assignments, intermediate)
         if panel_in_scratch:
             panel = scratch[offset:offset + panel_elements].view(assignments, width)
+    up_index = down_index = None
+    if indexed_scratch is not None:
+        slot, slots, stride = indexed_scratch
+        if scratch is None or scratch_parts != (True, True):
+            raise ValueError("Indexed scratch needs both expert slabs in the same backing")
+        up_index = slot, slots, 0, stride
+        down_index = slot, slots, stride, stride
     activation = grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True,
-                                    out=activation, config=config)
+                                    out=activation, config=config, _indexed_workspace=up_index)
     if panel is None:
         panel = a.new_empty((assignments, width))
     for start in range(0, hidden, width):
         stop = min(start + width, hidden)
         source = panel[:, :stop - start]
-        grouped_gemm_direct(activation, down[..., start:stop], route.offsets, out=source, config=config)
-        combine(source, route.inverse, probs, out=a[:, start:stop])
+        grouped_gemm_direct(activation, down[..., start:stop], route.offsets, out=source, config=config,
+                            _indexed_workspace=down_index)
+        combine(source, route.inverse, probs, out=a[:, start:stop], _indexed_workspace=indexed_scratch)
     return a
 
 

@@ -40,10 +40,29 @@ def _write_slot(key, value, destinations, slot, staging, slots, slot_stride, pai
         tl.store(staging + pair_stride + offset, v, live)
 
 
+class IndexedFutureArena:
+    """Expose the current request's unwritten layers through a slot-zero view and a device slot."""
+
+    def __init__(self, storage, stream):
+        self.storage, self.stream = storage, stream
+        self.visible = 0
+
+    def mark_written(self, index):
+        if index != self.visible or torch.cuda.current_stream(self.storage.device) != self.stream:
+            raise ValueError("Indexed KV writes must use the owning stream in layer order")
+        self.visible += 1
+
+    def scratch_after(self, layer, size):
+        if layer + 1 != self.visible or torch.cuda.current_stream(self.storage.device) != self.stream:
+            raise ValueError("Only the owning stream can borrow the selected request's future layers")
+        return self.storage[0, self.visible:].view(-1)[:size]
+
+
 class IndexedPrefillLayer(DynamicLayer):
-    def __init__(self, destinations, slot, staging):
+    def __init__(self, destinations, slot, staging, arena, index):
         super().__init__()
         self.destinations, self.slot, self.staging = destinations, slot, staging
+        self.arena, self.index = arena, index
         self.length = 0
 
     def get_seq_length(self):
@@ -59,6 +78,8 @@ class IndexedPrefillLayer(DynamicLayer):
             key, value, self.destinations, self.slot, self.staging, slots, self.destinations.stride(0),
             self.destinations.stride(1), length, cap, heads, width, *key.stride()[-3:], *value.stride()[-3:], 256,
         )
+        if self.arena is not None:
+            self.arena.mark_written(self.index)
         if self.staging is not None:
             return self.staging[0, ..., :length, :], self.staging[1, ..., :length, :]
         return key, value
@@ -76,6 +97,10 @@ def main():
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--cap-mib", type=int, required=True)
     parser.add_argument("--mode", choices=("direct", "one_layer_staging"), required=True)
+    parser.add_argument("--prefill-policy", choices=("arena_uniform", "arena_big_borrow", "arena_big_same_schedule"),
+                        default="arena_uniform")
+    parser.add_argument("--match-static-output-copies", action="store_true",
+                        help="Copy logits and token inside the graph as in the static-slot control")
     parser.add_argument("--slots", type=int, default=5)
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--steps", type=int, default=8)
@@ -92,7 +117,9 @@ def main():
     free, total = torch.cuda.mem_get_info()
     row = {"checkpoint": args.model.name, "mode": args.mode, "offset": args.offset, "cap_mib": args.cap_mib,
            "device_free_at_admission": free, "requested_slots": args.slots, "tokens": args.tokens,
-           "steps": args.steps, "retired_slot": args.victim, "retired_after_steps": args.cut, "status": "headroom"}
+           "steps": args.steps, "retired_slot": args.victim, "retired_after_steps": args.cut,
+           "prefill_policy": args.prefill_policy, "packed_slots": True,
+           "match_static_output_copies": args.match_static_output_copies, "status": "headroom"}
     if cap + 512 * 2**20 > free:
         write_csv(args.output, [row])
         return
@@ -107,8 +134,11 @@ def main():
         config = model.config
         if cap_tokens > config.max_position_embeddings:
             raise ValueError("Workload exceeds the checkpoint context")
+        windows = tuple(w for w in (2048, 1536, 1024, 768, 512) if w <= length)
+        if args.prefill_policy != "arena_uniform" and not windows:
+            raise ValueError("The large expert policy requires at least 512 prefill tokens")
         path = KVArenaExperts(model, args.block_m, length, int(args.low_mib * 2**20),
-                              int(args.high_mib * 2**20), 256)
+                              int(args.high_mib * 2**20), 256, windows)
         prompts = [prompt_batch(ids, args.offset + i * length, length, 1) for i in range(count)]
         ref = json.loads(args.oracle.read_text())
         fingerprint = {"model": row["model"], "offset": args.offset, "tokens": length,
@@ -119,7 +149,6 @@ def main():
         expected = ref["outputs"][:count]
         head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         arena_shape = (config.num_hidden_layers, 2, 1, config.num_key_value_heads, cap_tokens, head_dim)
-        row["prefill_policy"] = "arena_uniform"
         stage = "slot_storage"
         storage = torch.empty((args.slots, *arena_shape), device="cuda", dtype=model.dtype)
         staging = torch.empty(arena_shape[1:], device="cuda", dtype=model.dtype) if args.mode == "one_layer_staging" else None
@@ -130,24 +159,43 @@ def main():
         stream = torch.cuda.Stream()
         stream.wait_stream(torch.cuda.current_stream())
 
+        if args.prefill_policy == "arena_big_borrow":
+            path.indexed_scratch = slot, args.slots, storage.stride(0)
+
         def indexed_prefill():
-            cache = Cache(layers=[IndexedPrefillLayer(storage[:, i], slot, staging) for i in range(arena_shape[0])])
+            arena = None if args.prefill_policy == "arena_uniform" else IndexedFutureArena(storage, stream)
+            cache = Cache(layers=[IndexedPrefillLayer(storage[:, i], slot, staging, arena, i)
+                                  for i in range(arena_shape[0])])
             path.use_prefill = True
-            path.mode = "arena_uniform"
+            path.mode, path.arena = args.prefill_policy, arena
             return prefill(model, source, cache=cache)
 
         stage = "capture"
         with torch.cuda.stream(stream):
             for _ in range(3):
-                indexed_prefill()
+                warm, logits = indexed_prefill()
+                output_shapes = logits.shape, warm.token.shape
+                del warm, logits
         stream.synchronize()
+        if args.match_static_output_copies:
+            first = torch.empty(output_shapes[0], device=source.device, dtype=model.dtype)
+            token = torch.empty(output_shapes[1], device=source.device, dtype=torch.int64)
+            stream.wait_stream(torch.cuda.current_stream())
         torch.cuda.empty_cache()
         row["setup_peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
         row["setup_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
         torch.cuda.reset_peak_memory_stats()
         graph = torch.cuda.CUDAGraph()
+        t0 = perf_counter()
         with torch.cuda.graph(graph, stream=stream):
-            captured, first = indexed_prefill()
+            captured, logit = indexed_prefill()
+            if args.match_static_output_copies:
+                first.copy_(logit)
+                token.copy_(captured.token)
+            else:
+                first, token = logit, captured.token
+            del captured, logit
+        row["capture_build_ms"] = 1000 * (perf_counter() - t0)
         row["graph_pool_bytes"] = pool_reserved(graph)
         row["graphs_captured"] = 1
         row["kv_relocation_bytes"] = 0
@@ -158,7 +206,7 @@ def main():
                 slot.fill_(index)
                 source.copy_(prompt)
                 graph.replay()
-                return first.clone(), Cohort(captured.token.clone(), bind_cache(destination, length))
+                return first.clone(), Cohort(token.clone(), bind_cache(destination, length))
 
         stage = "prefill"
         with torch.cuda.stream(stream):
@@ -178,6 +226,8 @@ def main():
                 log.append(decode_step(model, state))
         row["initial_decode_exact"] = sum(log == expected[i][1][:args.cut] for i, log in enumerate(initial))
         stage = "replacement"
+        survivors = tuple((first, state) for i, (first, state) in enumerate(retained) if i != args.victim)
+        survivor_digests = tuple(prefill_digest(state, first) for first, state in survivors)
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
             storage[args.victim].fill_(float("nan"))
@@ -186,6 +236,7 @@ def main():
         retained[args.victim] = replay(args.victim, prompts[-1])
         stream.synchronize()
         row["replacement_wall_ms"] = 1000 * (perf_counter() - t0)
+        row["live_kv_unchanged"] = survivor_digests == tuple(prefill_digest(s, logit) for logit, s in survivors)
         out, state = retained[args.victim]
         row["replacement_prefix_exact"] = prefill_digest(state, out) == expected[-1][0]
         stage = "continuations"
@@ -198,7 +249,7 @@ def main():
             exact += generated == target[1] and prefill_digest(state, out) == target[2]
         row["continuations_exact"] = exact
         row["status"] = ("ok" if row["prefixes_exact"] == row["initial_decode_exact"] == exact == args.slots
-                         and row["replacement_prefix_exact"] else "mismatch")
+                         and row["replacement_prefix_exact"] and row["live_kv_unchanged"] else "mismatch")
     except torch.OutOfMemoryError:
         row["status"] = f"oom_{stage}"
     row.update(cuda_memory())

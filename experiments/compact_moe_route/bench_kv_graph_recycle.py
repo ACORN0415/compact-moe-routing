@@ -32,7 +32,9 @@ def main():
     parser.add_argument("--high-mib", type=float, required=True)
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--mode", choices=("copy", "copy_last", "pool", "remap"), required=True)
-    parser.add_argument("--prefill-policy", choices=("arena_uniform", "arena_big_borrow"), default="arena_big_borrow")
+    parser.add_argument("--prefill-policy", choices=("arena_uniform", "arena_big_borrow", "arena_big_same_schedule"),
+                        default="arena_big_borrow")
+    parser.add_argument("--packed-slots", action="store_true", help="Allocate request slots as one contiguous tensor")
     parser.add_argument("--offset", type=int, default=237568)
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--steps", type=int, default=8)
@@ -43,11 +45,14 @@ def main():
     if not (0 < args.cut < args.steps and 0 <= args.victim < args.slots and args.slots >= 2
             and args.tokens > 0 and args.cap_mib > 0 and args.offset >= 0 and 0 < args.low_mib < args.high_mib):
         parser.error("Use a valid retirement step, slot, memory cap and prompt length")
+    if args.packed_slots and args.mode == "remap":
+        parser.error("Packed native slots and driver-remapped storage are different allocations")
     if torch.cuda.get_allocator_backend() != "native":
         raise RuntimeError("Use the native allocator for the capacity comparison")
     cap = args.cap_mib * 2**20
     free, total = torch.cuda.mem_get_info()
-    row = {"mode": args.mode, "prefill_policy": args.prefill_policy, "checkpoint": args.model.name,
+    row = {"mode": args.mode, "prefill_policy": args.prefill_policy, "packed_slots": args.packed_slots,
+           "checkpoint": args.model.name,
            "offset": args.offset, "prompt_tokens": args.tokens,
            "slots": args.slots, "retired_slot": args.victim, "retired_after_steps": args.cut,
            "steps": args.steps, "cap_bytes": cap, "device_free_at_admission": free, "status": "headroom"}
@@ -88,8 +93,12 @@ def main():
             if [digest((p,)) for p in prompts] != reference["prompts"][:len(offsets)]:
                 raise ValueError("Oracle prompts do not match")
             stage = "arena"
-            arenas = (mapping.retained if mapping is not None else
-                      tuple(torch.empty(shape, device="cuda", dtype=model.dtype) for _ in range(args.slots)))
+            if mapping is not None:
+                arenas = mapping.retained
+            elif args.packed_slots:
+                arenas = torch.empty((args.slots, *shape), device="cuda", dtype=model.dtype).unbind(0)
+            else:
+                arenas = tuple(torch.empty(shape, device="cuda", dtype=model.dtype) for _ in range(args.slots))
             staging = torch.empty_like(arenas[0]) if args.mode == "copy" else arenas[-1]
             windows = tuple(w for w in (2048, 1536, 1024, 768, 512) if w <= length)
             if not windows:
@@ -110,6 +119,7 @@ def main():
             row["setup_peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
             row["setup_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
             torch.cuda.reset_peak_memory_stats()
+            capture_start = perf_counter()
             if args.mode == "pool":
                 # All captures are independent and replay serially. Their durable KV, logits and tokens live outside the pool.
                 pool = torch.cuda.graph_pool_handle()
@@ -118,6 +128,7 @@ def main():
             else:
                 with (mapping.staging(0, stream) if mapping is not None else nullcontext(staging)) as backing:
                     slots = (capture_slot(model, path, prompts[0], policy, capacity, backing, output_shapes, stream, None),)
+            row["capture_build_ms"] = 1000 * (perf_counter() - capture_start)
             row["graphs_captured"] = len(slots)
             row["graph_pool_bytes"] = pool_reserved(slots[0].graph)
             retained = {}
@@ -150,10 +161,15 @@ def main():
                     log[i].append(decode_step(model, state))
             row["retired_steps_exact"] = log[args.victim] == expected[args.victim][1][:args.cut]
             _, _, target = retained.pop(args.victim)
+            survivors = {i: prefill_digest(state, first) for i, (first, state, _) in retained.items()}
             new = args.slots
             staging_owner = args.slots - 1
             torch.cuda.synchronize()
             stream.wait_stream(torch.cuda.current_stream())
+            if args.mode == "pool":
+                with torch.cuda.stream(stream):
+                    target.fill_(float("nan"))
+                stream.synchronize()
             if mapping is not None:
                 mapping.reset_timing()
             stage = "replace"
@@ -170,6 +186,8 @@ def main():
             retained[new] = admit(args.victim, prompts[new], target)
             stream.synchronize()
             row["replacement_wall_ms"] = (perf_counter() - tick) * 1000
+            row["live_kv_unchanged"] = all(prefill_digest(retained[i][1], retained[i][0]) == expected_digest
+                                          for i, expected_digest in survivors.items())
             if mapping is not None:
                 row.update({"map_cpu_ms": 1000 * mapping.map_seconds, "unmap_cpu_ms": 1000 * mapping.unmap_seconds})
             row["kv_relocation_bytes"] = moves
@@ -186,7 +204,8 @@ def main():
                         for i, (first, state, _) in retained.items())
             row["live_continuations_exact"] = exact
             row["status"] = ("ok" if row["initial_prefixes_exact"] == exact == args.slots
-                             and row["replacement_prefix_exact"] and row["retired_steps_exact"] else "mismatch")
+                             and row["replacement_prefix_exact"] and row["retired_steps_exact"]
+                             and row["live_kv_unchanged"] else "mismatch")
         except torch.OutOfMemoryError:
             row["status"] = f"oom_{stage}"
         row.update(cuda_memory())
