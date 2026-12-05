@@ -1,0 +1,7 @@
+capture,model,mode,replay,slots,graph_launches,gpu_streams,kernel_launches,active_union_ns,graph_overlap_ns,max_concurrent_graphs,first_graph_overlap_ns,stream_overlap_ns,max_concurrent_streams
+granite-single_stream,granitemoe,private_borrow,single_stream,4,4,1,6496,113738406,0,1,0,0,1
+granite-serialized_streams,granitemoe,private_borrow,serialized_streams,4,4,4,6496,102381896,0,1,0,0,1
+granite-overlap_streams,granitemoe,private_borrow,overlap_streams,4,4,4,6496,98187663,48390755,4,29295302,48390755,4
+olmoe-single_stream,olmoe,private_borrow,single_stream,4,4,1,5144,353505568,0,1,0,0,1
+olmoe-serialized_streams,olmoe,private_borrow,serialized_streams,4,4,4,5144,353353786,0,1,0,0,1
+olmoe-overlap_streams,olmoe,private_borrow,overlap_streams,4,4,4,5144,356330014,75232717,4,39713458,75232717,4

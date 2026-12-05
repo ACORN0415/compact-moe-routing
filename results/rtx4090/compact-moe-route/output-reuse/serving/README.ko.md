@@ -291,6 +291,21 @@ Nsight로 한 입력에서 큰 묶음과 작은 고정 경로를 각 3회 비교
 
 독립 캡처 원본은 [Granite 외부](granite-kv-arena-graph-arena_big_same_schedule-727.csv) · [Granite KV 활용](granite-kv-arena-graph-arena_big_borrow-727.csv) · [OLMoE 외부](olmoe-kv-arena-graph-arena_big_same_schedule-727.csv) · [OLMoE KV 활용](olmoe-kv-arena-graph-arena_big_borrow-727.csv)이다. 초기 Graph 실험은 [Granite 701](granite-kv-arena-graph-701.csv) · [OLMoE 701](olmoe-kv-arena-graph-701.csv)에 있다.
 
+### 실제 상한에서 유지할 수 있는 Graph 요청과 동시 프리필
+
+서로 다른 프롬프트를 처리하는 Graph들을 하나의 격리 프로세스에 띄웠다. 요청마다 별도 고정 주소의 KV 목적지를 두고 모든 프리필을 먼저 재생했다. 그 상태에서 각 요청의 첫 로짓·토큰·전체 KV를 비교하고 라운드 로빈으로 8토큰을 더 디코드했다. 넉넉한 별도 프로세스의 FP16 해시를 기준으로 모든 디코드 출력과 최종 KV를 검증했다. 각 상한은 native CUDA allocator에 모델 로드 전 적용했다.
+
+| 모델·상한 | Graph별 외부 | Graph별 KV 활용 | Graph별 튜닝 균일 | 공유 외부 공간 | 공유 Graph 풀 | 한 Graph와 KV 복사 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Granite · 3,200 MiB | 3 | 4 | 4 | 4 | 5 | 4 |
+| OLMoE · 14,832 MiB | 3 | 4 | 3 | 4 | 5 | 4 |
+
+값은 새 입력에서 3·4·5개를 각각 시험해 모든 출력을 확인한 가장 큰 요청 수다. 5개는 실험 범위의 끝이다. 앞선 OLMoE 14,688 MiB에서는 두 독립 대조가 4개 구성에서 모두 OOM이었고 공유 풀은 4개를 검증했다. 두 종류의 공유 공간과 KV 복사는 이 실험에서 직렬 재생했다. [첫 상한 원본](kv-graph-capacity.csv) · [새 입력과 좁은 상한](kv-graph-frontier.csv)
+
+별도 조건에서는 각 요청의 Graph를 별개 CUDA 스트림에서 실행했다. Nsight에서 각 CUDA Graph 런치의 상관 ID를 이용해 GPU 커널을 연결했다. Granite의 커널 교차 구간은 48.391 ms였고 최대 네 Graph의 커널이 겹쳤다. 직렬 두 대조의 교차 시간은 0이었다. 비프로파일 실행 두 번에서 전체 4요청의 프리필 중앙값은 같은 스트림 수의 직렬 대조 112.58 ms에서 92.78 ms로 줄었고, 첫 요청 준비는 25.44 ms에서 90.15 ms로 늘었다. Graph 이후 디코드는 라운드 로빈으로 직렬 실행했다.
+
+OLMoE의 초기 실험에서는 같은 스트림에서 캡처한 Graph를 서로 다른 스트림에 동시에 재생할 때 일부 출력이 일치하지 않았다. 타이밍 2회 중 1회에서 1/4개 요청이 일치했고 Nsight 실행에서는 0/4개가 일치했다. 직렬 대조는 두 모델에서 모두 일치했다. [초기 타이밍과 정확성](kv-graph-overlap-timing.csv) · [Graph 런치별 Nsight 교차](kv-graph-overlap-nsight.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -362,3 +377,5 @@ KV 저장 방식 대조에는 같은 상한과 레이어 manifest로 `--compare-
 나중 레이어의 KV 저장소 실험은 `python -m experiments.compact_moe_route.bench_kv_arena_workspace`에 모델·corpus·출력과 Granite `--low-mib 4.5 --high-mib 9 --panel-width 512 --block-m 32`, OLMoE `--low-mib 8.5 --high-mib 18 --panel-width 1024 --block-m 16`를 지정했다. 큰 묶음과 레이어 피크는 `--large-windows 2048 1024 512 --audit` 및 시드 661, 667이다. Nsight는 `--audit` 대신 `--nsight --seed 673 --repeats 3`을 주고 `summarize_output_workspace_trace`에 SQLite를 전달했다.
 
 CUDA Graph 프리필은 `python -m experiments.compact_moe_route.bench_kv_arena_graph`에 모델·corpus·출력 및 같은 패널 인수를 준다. 튜닝 비교는 `--offsets 204800 212992 --decode-steps 8 --catalog-reference`에 개발 CSV를, `--peak-cap-bytes`에는 위 개발 상한을 지정한다. 시드 709와 719를 사용하며 719에는 `--persistent-kv`를 준다. 727은 `--modes`로 각 대조 하나만 넘긴 독립 프로세스다.
+
+동시 유지 실험은 `python -m experiments.compact_moe_route.bench_kv_graph_capacity`에서 `--oracle-mode --slots 5`로 기준 해시를 만든 뒤, 같은 시작 오프셋에서 `--oracle`로 읽고 `--slots` 및 `--cap-mib`를 고정해 독립 프로세스로 실행했다. 표의 새 입력 오프셋은 204800이다. 초기 Nsight 실험은 `--replay`와 `--capture-streams shared --profile-replay`를 주었고, Graph 노드 추적 SQLite를 `summarize_kv_graph_overlap`으로 집계했다.
