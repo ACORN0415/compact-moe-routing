@@ -5,7 +5,8 @@ import triton
 import triton.language as tl
 
 from experiments.compact_moe_route.cutoff_bitmap import (
-    bitmap_group_counts, compact_bitmap_words, pack_bitmap_prefixes, sparse_group_counts, write_bitmap_point,
+    bitmap_group_counts, compact_bitmap_words, pack_bitmap_prefixes, pack_local_cutoffs,
+    sparse_group_counts, write_bitmap_point,
 )
 from experiments.compact_moe_route.ef_cutoffs import write_point, write_zero_samples
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
@@ -173,14 +174,19 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
 
 def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0,
                              forecast_stride=0, slot_certificate=False, relative_forecast=False,
-                             rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0, sparse_bitmap_cutoffs=False, sparse_capacity_words=None):
+                             rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0, sparse_bitmap_cutoffs=False, sparse_capacity_words=None, local_bitmap_cutoffs=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
     fixed capacity. A fixed-capacity route falls back to packed token bins
     on the device when the sparse payload would exceed that capacity.
+    Local bitmaps and key lists share a fixed capacity of one byte per cutoff.
     """
     tokens, top_k = ids.shape
+    if local_bitmap_cutoffs:
+        if sparse_bitmap_cutoffs or sparse_capacity_words is not None:
+            raise ValueError("Local cutoffs use their own fixed capacity")
+        sparse_bitmap_cutoffs = True
     if sparse_capacity_words is not None:
         if not sparse_bitmap_cutoffs or not 1 <= rank_bits <= 8:
             raise ValueError("A fixed capacity requires sparse cutoff bitmaps")
@@ -292,13 +298,18 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                 if bitmap_groups <= 2048:
                     prefix = torch.empty(bitmap_groups, dtype=torch.uint32, device=ids.device)
                     sparse_group_counts[(1,)](cutoff_highs, prefix, high_words, bitmap_groups,
-                                              triton.next_power_of_2(bitmap_groups), True)
+                                              triton.next_power_of_2(bitmap_groups), True, local_bitmap_cutoffs)
                 else:
                     counts = torch.empty(bitmap_groups, dtype=torch.int64, device=ids.device)
-                    sparse_group_counts[grid](cutoff_highs, counts, high_words, bitmap_groups, 128, False)
+                    sparse_group_counts[grid](cutoff_highs, counts, high_words, bitmap_groups, 128,
+                                              False, local_bitmap_cutoffs)
                     prefix = counts.cumsum(0)
                 cutoff_samples = torch.empty(bitmap_groups, dtype=torch.uint64, device=ids.device)
-                if sparse_capacity_words is None:
+                if local_bitmap_cutoffs:
+                    payload = torch.empty(cutoff_count, dtype=torch.uint8, device=ids.device)
+                    pack_local_cutoffs[grid](cutoff_highs, prefix, payload, cutoff_samples,
+                                             high_words, bitmap_groups, 128)
+                elif sparse_capacity_words is None:
                     payload_words = prefix[-1].item() >> 16
                     payload = torch.empty(payload_words, dtype=torch.uint32, device=ids.device)
                     compact_bitmap_words[grid](cutoff_highs, prefix, payload, cutoff_samples,
@@ -345,7 +356,9 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                 checkpoints, ends, directory, windows, groups, directory_stride,
                 rank_bits, triton.next_power_of_2(groups + 1), num_warps=1,
             )
-    if sparse_bitmap_cutoffs:
+    if local_bitmap_cutoffs:
+        cutoff_interval = -2
+    elif sparse_bitmap_cutoffs:
         cutoff_interval = 0 if sparse_capacity_words is None else -1
     if rank_bits:
         return QuotientRoute(None, ends, packed, cutoffs, directory, bits, rank_bits, group_tokens,

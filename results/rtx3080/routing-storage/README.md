@@ -1843,3 +1843,48 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
 ```
 
 [Per-case fixed-capacity benchmark](cutoff-sparse-capacity-qwen36.csv)
+
+### Bounded groups of byte keys and bitmaps
+
+Partition the composite key universe into groups of 128 keys.
+A group with fewer than 16 cutoffs stores the local keys as
+sorted bytes. A group with 16 or more stores a 128-bit bitmap.
+Each payload is therefore at most one byte per cutoff, including
+the last partial group. The sum of those bounds is known from
+the route shape. The CUDA builder preallocates that many bytes
+without reading a device length. Per-group directory entries
+store the prefix cutoff count, payload offset, and payload
+length. A length of 16 identifies a bitmap. The decoder reads
+at most 16 bytes per query and computes the local inclusive
+rank before adding the directory prefix.
+
+One graph built the route, expanded both maps and ran fused
+combine on six aggregated Qwen cases with changing IDs. The
+maps and combine matched the stable reference in every case;
+combine used synthetic expert outputs and equal weights. Across
+those cases the number of bitmap groups varied from 4 to 49.
+Edge checks included a zero-cutoff route, a partial final group,
+and the 65,535-cutoff limit. Benchmarks held the shared lock
+after six one-second samples at 3–4% utilization.
+
+| Qwen, 12,288 tokens, residue width 5 | Cases | Resident (B) | Prepare peak (B) | Graph prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---:|---:|---:|---:|---:|---:|
+| Dense, eight-word sample | 6 | 173,824 | 199,680 | 18.02 | 5.52 | 4.10 |
+| Fixed-capacity sparse path | 4 | 173,312 | 214,528 | 20.88 | 4.64 | 2.83 |
+| Fixed-capacity fallback | 2 | 173,312 | 214,528 | 24.94 | 8.05 | 5.47 |
+| Group-local key lists and bitmaps | 6 | 169,983 | 210,944 | 22.24 | 13.33 | 12.06 |
+
+Local selection saves 3,329 resident bytes against the fixed
+capacity with an all-route fallback. The lookup implementation
+is slower than either path in this run. Its 16-lane byte
+comparison and reduction is a candidate for further work.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_sparse_cutoffs \
+  QWEN_JSONL --qwen-rank-bits 5 --capacity-words 1600 --local-cutoffs --timing
+```
+
+[Qwen timing CSV](cutoff-local-qwen36-timing.csv)
+
+The two routing maps also matched on six Granite CUDA checkpoint
+captures at residue width 2 in an untimed run.
