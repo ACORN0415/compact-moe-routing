@@ -209,6 +209,17 @@ FC1은 각 배정의 코호트에서 정규화 입력과 전문가 ID를 읽고,
 
 Nsight Systems는 모델당 첫 레이어의 한 입력을 독립 캡처했다. 텐서 연결 경로의 세 복사 커널(슬롯 직접 기준 Granite 5.024 µs 합계, OLMoE 5.120 µs 합계)이 사라졌고, FC1·FC2·병합 커널 각각 한 번이 남았다. 개별 커널 시간은 이 한 캡처의 값이며 위 표의 반복 계측과 구분한다. [Nsight 단계별 CSV](joint-expert-nsight.csv)
 
+### 병합에서 잔차까지 쓰는 슬롯 경로
+
+기존 슬롯 병합의 FP32 누적을 FP16으로 반올림하고, Granite는 잔차 배율을 적용한 뒤 다시 FP16으로 반올림한다. 이어서 원래 잔차를 읽어 더하고 최종 상태를 한 번 쓴다. 두 코호트가 함께 실행될 때 잔차도 원래 주소에서 읽는다. 대조는 같은 FC1·FC2·병합 뒤 하나의 Triton 커널로 두 코호트의 스케일과 덧셈을 실행한다. Megatron Core에는 토큰 병합 다음의 공유 전문가 덧셈과 잔차 덧셈을 융합한 선례가 있다. [Megatron Core](https://docs.nvidia.com/megatron-core/developer-guide/0.20.0/apidocs/core/core.fusions.fused_moe_residual_add.html)
+
+| 모델 | Nsight 병합+잔차, 별도 → 융합 | 레이어 Graph 지연 감소 | 두 코호트 전체 디코드 지연 감소 |
+| --- | ---: | ---: | ---: |
+| Granite | 2.240 → 1.376 µs | 3.53% · 6/6쌍 | 2.94% · 16/16쌍 |
+| OLMoE | 3.073 → 1.728 µs | 6.63% · 4/6쌍 | −0.20% · 8/16쌍 |
+
+Nsight는 모델별 첫 레이어 한 입력의 GPU 커널 실행 시간 합계다. 레이어 Graph는 두 입력의 처음·중간·마지막 레이어를 재실행했다. 전체 디코드는 다른 두 입력의 16라운드를 두 독립 프로세스에서 비교했다. 모델당 300행 모두 두 코호트의 전체 로짓과 greedy 토큰이 기준과 비트 단위로 일치했다. 같은 방식의 비교에서 레이어 추가 할당 피크는 같았다. 전체 모델 할당 피크는 Granite에서 같았고 OLMoE에서 459,776 B 줄었다. [Nsight 단계](residual-combine-nsight.csv) · [Granite 레이어](granite-residual-kernels-631.csv) · [OLMoE 레이어](olmoe-residual-kernels-631.csv) · [Granite 641](granite-joint-residual-641.csv) · [643](granite-joint-residual-643.csv) · [OLMoE 641](olmoe-joint-residual-641.csv) · [643](olmoe-joint-residual-643.csv)
+
 ### 일부 레이어의 전문가 배치와 기존 요청의 준비 시간
 
 앞쪽 L개 레이어만 전문가를 함께 실행한 뒤, 기존 요청의 남은 레이어와 출력 헤드를 끝내고 새 요청의 나머지를 실행했다. 경계 L=0은 같은 모델 셸의 기존 요청 우선 순차 실행이다. Granite는 모든 경계에서 direct slots를 사용했다. OLMoE는 함께 실행하는 레이어에서 expert scan을, 나머지 레이어에서는 direct slots를 사용했다. Laser는 서로 다른 서비스 목표를 위한 레이어 단위 스케줄링 선례다. [Laser](https://doi.org/10.1145/3774934.3786413)
@@ -285,3 +296,5 @@ KV 길이가 다른 요청은 `python -m experiments.compact_moe_route.bench_ser
 연결 제거 재현의 독립 시드는 607이며 오프셋은 204800과 212992다. 부분 배치의 엄격한 개발 기준은 기존 개발 CSV를 그대로 사용하고 `--guard-trial-p95 --offsets 221184 229376 --seed 613`을 추가했다.
 
 KV 저장 방식 대조에는 같은 상한과 레이어 manifest로 `--compare-cache-ownership --offsets 188416 196608 --kv-storage dynamic` 또는 `append`를 지정했다. 시드는 617이다. 완료 후 블록 스냅샷은 시드 619에 `--snapshot-pending --repeats 1`을 더했다.
+
+잔차 융합 전체 실험은 `bench_serving_joint_experts --fused-residual --offsets 237568 245760`에 시드 641과 643을 주었다. 레이어 Graph는 `bench_joint_expert_kernels --fused-residual --seed 631`이고, Nsight는 같은 명령에 `--nsight`를 추가했다.

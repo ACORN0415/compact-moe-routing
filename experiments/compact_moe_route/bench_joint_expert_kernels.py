@@ -11,7 +11,9 @@ from experiments.compact_moe_route.bench_decode_workspace import load_inputs, pr
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace import time_graphs
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
-from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder, pack_routed_rows
+from experiments.compact_moe_route.bench_serving_joint_experts import (
+    LayerwiseDecoder, pack_routed_rows, scaled_residual_add,
+)
 from experiments.compact_moe_route.bench_serving_workspace import prefill
 from experiments.compact_moe_route.decode_slots import decode_slot_pair, decode_slots
 
@@ -44,10 +46,39 @@ def calls_for(routed, weights):
     return calls
 
 
+def residual_calls_for(routed, weights, residuals, scale):
+    skips = tuple(residual.flatten(0, 1) for residual in residuals)
+    rows = tuple(skip.shape[0] for skip in skips)
+
+    def run(epilogue, postadd):
+        if epilogue:
+            return decode_slot_pair(*routed, weights, 16, method="direct_slots",
+                                    residuals=skips, residual_scale=scale).split(rows)
+        experts = decode_slot_pair(*routed, weights, 16, method="direct_slots")
+        if postadd:
+            return scaled_residual_add(skips[0], experts, scale, skips[1]).split(rows)
+        outputs = experts.split(rows)
+        if scale == 1.0:
+            return tuple(skip + out for skip, out in zip(skips, outputs, strict=True))
+        return tuple(skip + out * scale for skip, out in zip(skips, outputs, strict=True))
+
+    return {
+        "virtual.eager_residual": lambda: run(False, False),
+        "virtual.postadd": lambda: run(False, True),
+        "virtual.residual_epilogue": lambda: run(True, False),
+    }
+
+
 def sample_pair(calls, label, args):
-    expected = calls["cat.direct_slots"]()
+    expected = next(iter(calls.values()))()
     for call in calls.values():
-        assert_bitwise_equal(call(), expected)
+        actual = call()
+        if isinstance(expected, tuple):
+            for ours, reference in zip(actual, expected, strict=True):
+                assert_bitwise_equal(ours, reference)
+        else:
+            assert_bitwise_equal(actual, expected)
+        del actual
     del expected
     if args.nsight:
         with capture_range(True):
@@ -75,6 +106,7 @@ def main():
     parser.add_argument("--replays", type=int, default=30)
     parser.add_argument("--seed", type=int, default=599)
     parser.add_argument("--nsight", action="store_true")
+    parser.add_argument("--fused-residual", action="store_true")
     args = parser.parse_args()
     if min(args.samples, args.replays) < 1:
         parser.error("Use positive sample and replay counts")
@@ -93,7 +125,11 @@ def main():
             residuals, routed = zip(*(decoder.route(layer, block, state) for state in states), strict=True)
             if index in sample_layers:
                 left_experts, right_experts = (set(x[1].cpu().flatten().tolist()) for x in routed)
-                calls = calls_for(routed, weights)
+                if args.fused_residual:
+                    scale = layer.residual_multiplier if decoder.granite else 1.0
+                    calls = residual_calls_for(routed, weights, residuals, scale)
+                else:
+                    calls = calls_for(routed, weights)
                 label = f"joint-experts/{model.config.model_type}/{split}/{index}"
                 activation_bytes, id_bytes, probability_bytes = map(
                     lambda pair: sum(x.nbytes for x in pair), zip(*routed, strict=True),

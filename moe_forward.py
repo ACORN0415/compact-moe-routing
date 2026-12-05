@@ -144,7 +144,8 @@ def _swiglu_kernel(source, output, total, width: tl.constexpr, block: tl.constex
 def _combine_kernel(source, inverse, probabilities, output, total,
                     source_stride, output_stride, hidden: tl.constexpr,
                     top_k: tl.constexpr, block: tl.constexpr,
-                    secondary_probs=None, PRIMARY_ROWS: tl.constexpr = 0):
+                    secondary_probs=None, PRIMARY_ROWS: tl.constexpr = 0,
+                    residual=None, secondary_residual=None, RESIDUAL_SCALE: tl.constexpr = 1.0):
     index = tl.program_id(0) * block + tl.arange(0, block)
     token, column = index // hidden, index % hidden
     if secondary_probs is not None:
@@ -161,6 +162,19 @@ def _combine_kernel(source, inverse, probabilities, output, total,
         value = tl.load(source + row.to(tl.int64) * source_stride + column, index < total, 0)
         weight = tl.load(probability_base + probability_start + i, index < total, 0)
         acc += value.to(tl.float32) * weight.to(tl.float32)
+    if residual is not None:
+        # Match the FP16 tensor boundaries of combine, scale, and residual add.
+        acc = acc.to(output.dtype.element_ty).to(tl.float32)
+        if RESIDUAL_SCALE != 1.0:
+            acc = (acc * RESIDUAL_SCALE).to(output.dtype.element_ty).to(tl.float32)
+        if secondary_residual is not None:
+            residual_base = tl.where(second, secondary_residual, residual)
+            residual_offset = tl.where(second, token - PRIMARY_ROWS, token) * hidden + column
+        else:
+            residual_base = residual
+            residual_offset = index
+        current = tl.load(residual_base + residual_offset, index < total, 0).to(tl.float32)
+        acc = current + acc
     tl.store(output + token.to(tl.int64) * output_stride + column, acc, index < total)
 
 

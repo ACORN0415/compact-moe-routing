@@ -124,13 +124,34 @@ def _valid_projection(a, up, down, block_m, method):
             and block_m in (16, 32, 64) and method in ("direct_slots", "expert_scan", "first_slot"))
 
 
+def _valid_residual(residual, activation):
+    return (residual.shape == activation.shape and residual.device == activation.device
+            and residual.dtype == activation.dtype and residual.is_contiguous())
+
+
+def _combine_slots(projected, probs, *, secondary_probs=None, residual=None,
+                   secondary_residual=None, residual_scale=1.0):
+    tokens, top_k = probs.shape
+    rows = tokens if secondary_probs is None else tokens + secondary_probs.shape[0]
+    hidden = projected.shape[1]
+    out = projected.new_empty((rows, hidden))
+    _combine_kernel[(triton.cdiv(out.numel(), 256),)](
+        projected, None, probs, out, out.numel(), projected.stride(0), out.stride(0),
+        hidden, top_k, 256, secondary_probs=secondary_probs, PRIMARY_ROWS=tokens,
+        residual=residual, secondary_residual=secondary_residual, RESIDUAL_SCALE=residual_scale,
+    )
+    return out
+
+
 @torch.no_grad()
-def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohort_rows=None):
+def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohort_rows=None,
+                 residual=None, residual_scale=1.0):
     """Compute up to eight tokens with unique, in-range HF top-k IDs per token.
 
     A donated input must be private, at its last use, and otherwise unobserved.
     For first_slot, cohort_rows can restrict expert sharing to either side of
     a row boundary. Passing the full batch keeps every row in the same cohort.
+    A residual input makes the ordered combine write the final decoder state.
     """
     up, down = weights
     if not (_valid_cohort(a, ids, probs) and _valid_projection(a, up, down, block_m, method)):
@@ -139,15 +160,20 @@ def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohor
         raise ValueError("Expected a valid first_slot cohort boundary")
     if donate and (a.requires_grad or not torch.is_inference_mode_enabled()):
         raise ValueError("Input donation requires inference mode and an input without gradients")
+    if residual is not None and (donate or not _valid_residual(residual, a)):
+        raise ValueError("Residual combine requires a contiguous FP16 residual and a fresh output")
     with torch.cuda.device(a.device):
         activation = project(a, up, ids, block_m, swiglu=True, method=method, cohort_rows=cohort_rows)
         projected = project(activation, down, ids, block_m, swiglu=False, method=method, cohort_rows=cohort_rows)
         del activation
-        return combine(projected, None, probs.contiguous(), out=a if donate else None)
+        probs = probs.contiguous()
+        if residual is not None:
+            return _combine_slots(projected, probs, residual=residual, residual_scale=residual_scale)
+        return combine(projected, None, probs, out=a if donate else None)
 
 
 @torch.no_grad()
-def decode_slot_pair(first, second, weights, block_m, *, method):
+def decode_slot_pair(first, second, weights, block_m, *, method, residuals=None, residual_scale=1.0):
     """Read two contiguous cohorts directly while keeping original top-k assignments."""
     a, ids, probs = first
     a2, ids2, probs2 = second
@@ -159,15 +185,12 @@ def decode_slot_pair(first, second, weights, block_m, *, method):
             and ids.shape[1] == ids2.shape[1] and ids.dtype == ids2.dtype
             and probs.dtype == probs2.dtype and probs.is_contiguous() and probs2.is_contiguous()):
         raise ValueError("Expected two nonempty contiguous FP16 cohorts with matched hidden and top-k widths")
-    tokens = a.shape[0] + a2.shape[0]
+    residual, residual2 = (None, None) if residuals is None else residuals
+    if residuals is not None and not (_valid_residual(residual, a) and _valid_residual(residual2, a2)):
+        raise ValueError("Expected a contiguous FP16 residual for each cohort")
     with torch.cuda.device(a.device):
         activation = project(a, up, ids, block_m, swiglu=True, method=method, secondary_a=a2, secondary_ids=ids2)
         projected = project(activation, down, ids, block_m, swiglu=False, method=method, secondary_ids=ids2)
         del activation
-        hidden = projected.shape[1]
-        out = a.new_empty((tokens, hidden))
-        _combine_kernel[(triton.cdiv(out.numel(), 256),)](
-            projected, None, probs, out, out.numel(), projected.stride(0), out.stride(0),
-            hidden, ids.shape[1], 256, secondary_probs=probs2, PRIMARY_ROWS=a.shape[0],
-        )
-        return out
+        return _combine_slots(projected, probs, secondary_probs=probs2, residual=residual,
+                              secondary_residual=residual2, residual_scale=residual_scale)

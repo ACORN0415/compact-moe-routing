@@ -28,6 +28,34 @@ MODES = (
 FUSED_PACK_MODES = ("packed_grouped", "packed_expert_scan")
 COHORT_MODES = ("split_first_slot", "shared_first_slot")
 VIRTUAL_MODES = ("virtual_direct_slots", "virtual_expert_scan", "virtual_first_slot")
+RESIDUAL_MODES = ("epilogue_direct_slots", "postadd_direct_slots", "virtualepilogue_direct_slots",
+                  "virtualpostadd_direct_slots")
+
+
+@triton.jit
+def _scaled_residual_add(residual, experts, output, size, SCALE: tl.constexpr, TILE: tl.constexpr,
+                         secondary=None, FIRST_ELEMENTS: tl.constexpr = 0):
+    index = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    if secondary is not None:
+        other = index >= FIRST_ELEMENTS
+        residual = tl.where(other, secondary, residual)
+        local = tl.where(other, index - FIRST_ELEMENTS, index)
+    else:
+        local = index
+    skip = tl.load(residual + local, index < size, 0).to(tl.float32)
+    expert = tl.load(experts + index, index < size, 0).to(tl.float32)
+    if SCALE != 1.0:
+        expert = (expert * SCALE).to(output.dtype.element_ty).to(tl.float32)
+    tl.store(output + index, skip + expert, index < size)
+
+
+def scaled_residual_add(residual, experts, scale, secondary=None):
+    output = torch.empty_like(residual if secondary is None else experts)
+    _scaled_residual_add[(triton.cdiv(output.numel(), 256),)](
+        residual, experts, output, output.numel(), scale, 256,
+        secondary=secondary, FIRST_ELEMENTS=residual.numel(),
+    )
+    return output
 
 
 @triton.jit
@@ -124,6 +152,10 @@ class LayerwiseDecoder:
 
     def pair(self, cohorts, mode, *, verify=False, ready=None, audit=None):
         packing, method = mode.split("_", 1)
+        epilogue = packing in ("epilogue", "virtualepilogue")
+        postadd = packing in ("postadd", "virtualpostadd")
+        if epilogue or postadd:
+            packing = "virtual" if packing.startswith("virtual") else "separate"
         if packing.startswith("prefix"):
             prefix_layers = int(packing.removeprefix("prefix"))
             packing = "joint"
@@ -136,10 +168,16 @@ class LayerwiseDecoder:
             if audit is not None:
                 a_ids, b_ids = (set(item[1].cpu().flatten().tolist()) for item in routed)
                 audit.append((index, len(a_ids), len(b_ids), len(a_ids & b_ids)))
+            scale = layer.residual_multiplier if self.granite else 1.0
             if packing != "separate":
                 first_rows = routed[0][0].shape[0]
                 if packing == "virtual":
-                    joint_output = decode_slot_pair(*routed, weights, self.block_m, method=slots)
+                    skips = tuple(residual.flatten(0, 1) for residual in residuals) if epilogue else None
+                    joint_output = decode_slot_pair(*routed, weights, self.block_m, method=slots,
+                                                    residuals=skips, residual_scale=scale)
+                    del skips
+                    if postadd:
+                        joint_output = scaled_residual_add(residuals[0], joint_output, scale, residuals[1])
                 else:
                     if packing == "packed":
                         packed = pack_routed_rows(*routed)
@@ -153,11 +191,20 @@ class LayerwiseDecoder:
                     del packed
                 outputs = joint_output[:first_rows], joint_output[first_rows:]
                 del joint_output
+            elif epilogue:
+                outputs = tuple(decode_slots(*item, weights, self.block_m, method=slots,
+                                             residual=residual.flatten(0, 1), residual_scale=scale)
+                                for item, residual in zip(routed, residuals, strict=True))
             else:
                 outputs = tuple(decode_expert(*item, weights, self.block_m, "mixed", False, slots)
                                 for item in routed)
             for state, residual, result in zip(states, residuals, outputs, strict=True):
-                self.finish_layer(layer, state, residual, result)
+                if epilogue or (postadd and packing == "virtual"):
+                    state.hidden = result.view_as(residual)
+                elif postadd:
+                    state.hidden = scaled_residual_add(residual, result, scale)
+                else:
+                    self.finish_layer(layer, state, residual, result)
             del residuals, routed, outputs, residual, result
         results = []
         suffix = self.layers[prefix_layers:]
@@ -267,6 +314,7 @@ def main():
     parser.add_argument("--fused-packing", action="store_true")
     parser.add_argument("--cohort-coalescing", action="store_true")
     parser.add_argument("--virtual-cohorts", action="store_true")
+    parser.add_argument("--fused-residual", action="store_true")
     parser.add_argument("--prefix-cuts", type=int, nargs="+")
     parser.add_argument("--prefix-method", choices=("direct_slots", "expert_scan"), default="direct_slots")
     parser.add_argument("--calibration", type=Path)
@@ -282,8 +330,10 @@ def main():
         modes += FUSED_PACK_MODES
     if args.cohort_coalescing:
         modes += COHORT_MODES
-    if args.virtual_cohorts:
+    if args.virtual_cohorts or args.fused_residual:
         modes += VIRTUAL_MODES
+    if args.fused_residual:
+        modes += RESIDUAL_MODES
     if args.calibration and (not args.prefix_cuts or not isfinite(args.ready_multiplier) or args.ready_multiplier < 1):
         parser.error("Calibration requires prefix cuts and a ready multiplier of at least one")
     if args.guard_trial_p95 and not args.calibration:

@@ -29,10 +29,18 @@ def trace_rows(database):
             if len(expert) != 2 or len({r[2] for r in launches}) != 1 or any(r[1] > end for r in launches):
                 raise ValueError(f"Incomplete expert-pair trace {label}")
             first, second = expert
-            if second != first + 1 or len(launches) != second + 2 or "_combine_kernel" not in launches[-1][3]:
+            combine = second + 1
+            if second != first + 1 or combine >= len(launches) or "_combine_kernel" not in launches[combine][3]:
                 raise ValueError(f"Unexpected expert-pair launches {label}")
+            if mode not in ("virtual.eager_residual", "virtual.postadd") and len(launches) != combine + 1:
+                raise ValueError(f"Unexpected kernel after combine in {label}")
             for i, (gpu_start, gpu_end, stream, name) in enumerate(launches):
-                phase = "pack" if i < first else ("fc1", "fc2", "combine")[i - first]
+                if i < first:
+                    phase = "pack"
+                elif i > combine:
+                    phase = "postadd"
+                else:
+                    phase = ("fc1", "fc2", "combine")[i - first]
                 yield {"model": model, "split": split, "layer": int(layer), "mode": mode,
                        "launch": i, "phase": phase, "kernel": name, "stream": stream,
                        "gpu_ns": gpu_end - gpu_start}

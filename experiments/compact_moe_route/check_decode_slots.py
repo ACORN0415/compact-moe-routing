@@ -23,6 +23,8 @@ def main():
         # case places matches across both words, including bits 31, 32 and 63.
         ids = torch.rand(batch, top_k, device="cuda").argsort(dim=-1).contiguous()
         probs = torch.rand(batch, top_k, **opts)
+        residual = torch.randn_like(a)
+        scale = 0.22 if top_k == 8 else 1.0
         config = {"BLOCK_M": block_m}
 
         def reference():
@@ -60,19 +62,40 @@ def main():
 
                 assert_bitwise_equal(compute_pair(), expected)
                 graph_modes[method, "pair"] = capture(compute_pair)
+        def residual_single():
+            return decode_slots(a, ids, probs, weights, block_m, method="direct_slots",
+                                residual=residual, residual_scale=scale)
+
+        assert_bitwise_equal(residual_single(), residual + expected * scale)
+        residue_graphs = [capture(residual_single)]
+        if batch > 1:
+            first_skip, second_skip = residual[:cut].clone(), residual[cut:].clone()
+
+            def residual_pair():
+                return decode_slot_pair(first, second, weights, block_m, method="expert_scan",
+                                        residuals=(first_skip, second_skip), residual_scale=scale)
+
+            assert_bitwise_equal(residual_pair(), residual + expected * scale)
+            residue_graphs.append(capture(residual_pair))
         # Change to disjoint experts with empty experts between occupied ones.
         ids.copy_((torch.arange(batch * top_k, device="cuda").reshape(batch, top_k) * 5 + 1) % 71)
         a.neg_()
+        residual.neg_()
         probs.copy_(torch.rand_like(probs))
         if batch > 1:
             for original, left, right in zip((a, ids, probs), first, second, strict=True):
                 left.copy_(original[:cut])
                 right.copy_(original[cut:])
+            first_skip.copy_(residual[:cut])
+            second_skip.copy_(residual[cut:])
         _, _, expected = reference()
         for graph, output in graph_modes.values():
             graph.replay()
             assert_bitwise_equal(output, expected)
-    print("FC1, FC2 and combine match with populated/empty experts and changed graph inputs")
+        for graph, output in residue_graphs:
+            graph.replay()
+            assert_bitwise_equal(output, residual + expected * scale)
+    print("FC1, FC2, combine and residual match with populated/empty experts and changed graph inputs")
 
 
 if __name__ == "__main__":
