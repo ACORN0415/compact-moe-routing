@@ -151,6 +151,19 @@ Granite 세 배치와 OLMoE 배치 1에서는 세 경로 모두 16/16쌍에서 �
 
 Granite 배치 1의 expert scan은 8쌍 중 6쌍에서 빨랐다. Eager의 direct slots 이득은 Graph에서 작아지거나 역전됐다. 모델별 배치별 Graph 실행의 할당 피크는 네 경로에서 일치했고 전용 풀 예약량은 모두 22 MiB였다. 동일 고정 캐시의 검증은 모델당 220개 행 모두 비트 단위로 일치했다. [Granite 527](granite-slotgraph-527.csv) · [OLMoE 527](olmoe-slotgraph-527.csv)
 
+## FC2 투영과 병합의 단일 커널 대조
+
+동일 토큰의 모든 top-k FC2 행을 CTA 안의 배치 행렬곱으로 계산한 후 순서대로 FP32 FMA를 적용했다. 병합 전에 각 행을 FP16으로 반올림했다. CUDA Graph에서 두 기존 FC2·병합 경로와 비교했다. 같은 배치 행렬곱을 쓰되 FP16 패널을 별도로 쓴 다음 병합하는 대조도 포함했다. 입력과 가중치는 두 체크포인트의 형상을 따른 합성 FP16 데이터다.
+
+| 형상 | 배치 | 가장 빠른 기존 FC2·병합 | 동일 타일의 분리형 배치 행렬곱 | 가장 빠른 융합 | 추가 할당 피크, 기존 → 융합 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Granite | 1 | 6.144 µs | 14.848 µs | 13.722 µs | 18,432 → 2,048 B |
+| Granite | 4 | 9.523 µs | 21.094 µs | 19.738 µs | 73,728 → 8,192 B |
+| OLMoE | 1 | 10.819 µs | 26.522 µs | 25.459 µs | 36,864 → 4,096 B |
+| OLMoE | 4 | 106.778 µs | 113.526 µs | 111.514 µs | 147,456 → 16,384 B |
+
+같은 타일을 기준으로 패널을 없애면 네 조건에서 1.06–2.01 µs가 줄었다. 네 조건 모두 기존의 최속 FC2·병합보다 느렸다. 일곱 타일·워프·파이프라인 구성 전체에서 FP16 FC2 패널과 병합 출력이 각각 기존 경로와 비트 단위로 일치했다. [FC2 및 병합 원본 CSV](fc2-combine-fusion-529.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -198,3 +211,5 @@ python -m experiments.compact_moe_route.bench_decode_workspace \
 슬롯 경로의 고정 캐시 비교는 `bench_decode_graph`에 `--profiles 1:512 4:512 --slot-methods direct_slots expert_scan first_slot --seed 527`을 추가했다.
 
 첫 CUDA 스트림을 바꾸려면 `bench_serving_overlap`에 `--arrival-first-submit --limit-from-overlap --seed 541`을 지정한다. Nsight 교차 집계의 시드는 547이다. KV 스트림 소유권 비교는 `--compare-cache-ownership --limit-from-overlap --seed 551`을 지정한다.
+
+FC2와 병합의 합성 입력 대조는 `python -m experiments.compact_moe_route.bench_decode_fused_combine "$out/fc2-combine-fusion-529.csv"`로 실행했다.
