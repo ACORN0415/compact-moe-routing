@@ -14,7 +14,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
 from experiments.compact_moe_route.bench_model import ExpertPath, measure
-from experiments.compact_moe_route.workspace_output import plan_workspace, round_allocation, run_output_workspace
+from experiments.compact_moe_route.workspace_output import (
+    plan_workspace, round_allocation, run_output_workspace, workspace_sizes,
+)
 from moe_forward import combine, moe_forward, prepare_route
 
 
@@ -33,14 +35,28 @@ class RouteOption:
     extra_bytes: int
 
 
-def full_route_donor(a, ids, probs, weights, width, block_m):
-    """Consume the already-routed, last-use RMSNorm output in inference."""
+def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pack_workspace=False):
+    """Consume the last-use RMSNorm output with private optional FP16 scratch."""
     up, down = weights
     route = prepare_route(ids, down.shape[0], kernel_sort=True, index_layout="mixed")
     config = {"BLOCK_M": block_m}
-    activation = grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True, config=config)
     rows, hidden = a.shape
-    panel = a.new_empty((rows * ids.shape[1], width))
+    assignments = rows * ids.shape[1]
+    activation = None
+    if scratch is not None or pack_workspace:
+        intermediate = down.shape[1]
+        activation_elements, panel_elements = workspace_sizes(rows, ids.shape[1], intermediate, width)
+        if scratch is None:
+            scratch = a.new_empty(activation_elements + panel_elements)
+        if not (scratch.ndim == 1 and scratch.is_contiguous() and scratch.dtype == a.dtype
+                and scratch.device == a.device and scratch.numel() >= activation_elements + panel_elements):
+            raise ValueError("Expected caller-owned FP16 workspace for FC1 and FC2")
+        activation = scratch[:assignments * intermediate].view(assignments, intermediate)
+        panel = scratch[activation_elements:activation_elements + panel_elements].view(assignments, width)
+    activation = grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True,
+                                    out=activation, config=config)
+    if scratch is None:
+        panel = a.new_empty((assignments, width))
     for start in range(0, hidden, width):
         stop = min(start + width, hidden)
         source = panel[:, :stop - start]

@@ -250,6 +250,34 @@ Nsight는 모델별 첫 레이어 한 입력의 GPU 커널 실행 시간 합계�
 
 개발 입력의 모든 반복별 p95가 상한 이내여야 한다고 제한하면 두 모델 모두 6개 레이어를 골랐다. 세 번째 입력군에서 같은 셸의 순차 실행 대비 지연은 Granite 2.30%, OLMoE 3.42% 줄었다. 상한 준수는 Granite 7/8회, OLMoE 8/8회였다. 중앙값으로 고른 기존 경계는 동일 입력군에서 각각 4/8회와 8/8회였다. 이 측정에서 Granite의 위반은 한 번 남았고, OLMoE의 추가 보수성은 통과 횟수를 바꾸지 않았다. [Granite 613](granite-prefix-guarded-613.csv) · [OLMoE 613](olmoe-prefix-guarded-613.csv)
 
+## 이후 레이어에 예약된 KV 공간을 프리필 작업 공간으로 재사용
+
+한 요청의 모든 레이어 KV를 연속 버퍼에 예약한다. 각 레이어에서 attention이 현재 K/V를 채운 후, 이후 레이어가 아직 쓰지 않은 부분에 MoE의 FC1 활성값과 FC2 패널을 둔다. 같은 CUDA 스트림에서 해당 전문가 호출을 끝내고 다음 레이어가 자기 K/V를 쓴다. 이미 쓰인 KV와 attention에 노출되는 유효 prefix는 별도 영역이다. CUDA 가상 메모리 매핑으로 단계 사이 용량을 옮기는 Elastic KV Cache, 텐서 수명이 겹치지 않는 메모리를 공유하는 TVM 계획 및 부분 실행의 Pex가 인접 선행 연구다. [Elastic KV Cache](https://arxiv.org/abs/2608.23658) · [TVM USMP](https://github.com/apache/tvm-rfcs/blob/main/rfcs/0009_Unified_Static_Memory_Planning.md) · [Pex](https://arxiv.org/abs/2211.17246)
+
+정렬 전용 작은 라우팅 경로에서 Granite 8 MiB, OLMoE 16 MiB까지 빌릴 수 있었고 두 모델의 2,048토큰 전체 할당 피크는 외부 버퍼를 쓴 같은 일정과 같았다. 1,024 및 4,088토큰에서도 출력 로짓과 후속 디코드 토큰, 전체 레이어의 K/V를 비트 단위로 확인했다. [Granite 2048](granite-kv-arena-647.csv) · [1024](granite-kv-arena-1024-653.csv) · [4088](granite-kv-arena-4088-653.csv) · [OLMoE 2048](olmoe-kv-arena-647.csv) · [1024](olmoe-kv-arena-1024-653.csv) · [4088](olmoe-kv-arena-4088-653.csv)
+
+큰 라우팅 경로는 남은 KV 공간에 맞는 최대 묶음 2,048·1,024·512를 레이어마다 고르고, 모두 크면 작은 고정 일정으로 돌아간다. 두 큰 경로는 같은 묶음·패널·정렬·GEMM·병합을 실행하고 작업 공간의 주소만 다르게 했다. 별도 메모리 진단에서 전문가 호출 앞뒤의 피크를 나눠, 보통 경로의 최대치가 attention 등 다른 단계에서 발생하다가 큰 외부 버퍼를 쓰면 전문가 단계로 옮겨감을 확인했다.
+
+| 모델 | 최대 빌린 공간 | 같은 일정의 전체 할당 피크, 외부 → KV 활용 | 같은 일정의 전체 지연 감소 | 기존 작은 균일 대비 지연 감소 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 32 MiB | 2,830,214,656 → 2,812,945,408 B | 2.72% · 9/16쌍 | 49.67% · 16/16쌍 |
+| OLMoE | 64 MiB | 14,219,613,696 → 14,202,344,448 B | −1.68% · 7/16쌍 | 59.91% · 16/16쌍 |
+
+두 모델에서 같은 일정의 할당 피크 감소는 16.47 MiB였다. 모델별 예약 피크는 비교 경로에서 같았다. 작은 균일 대비 속도 차이에는 라우팅 묶음 변경이 포함된다. 같은 일정 비교의 지연 차이는 입력과 실행에 따라 달랐다. 두 모드 모두 프리필 로짓 및 이후 8개 디코드 스텝의 로짓·토큰·전체 KV가 기준과 비트 단위로 일치했다. [Granite 661](granite-kv-large-661.csv) · [667](granite-kv-large-667.csv) · [레이어 피크](granite-kv-large-667.layers.csv) · [OLMoE 661](olmoe-kv-large-661.csv) · [667](olmoe-kv-large-667.csv) · [레이어 피크](olmoe-kv-large-667.layers.csv)
+
+Nsight로 한 입력에서 큰 묶음과 작은 고정 경로를 각 3회 비교했다. Granite는 병합 호출 384→96회, GPU 시간 합계 중앙값 708.928→329.315 µs였다. OLMoE는 256→56회였으나 GPU 시간 합계는 754.566→833.375 µs였다. 큰 묶음·패널을 맞춘 두 경로의 합계는 Granite 외부 323.871 µs, KV 활용 329.315 µs와 OLMoE 외부 833.767 µs, KV 활용 833.375 µs였다. [Nsight 원본 집계](kv-arena-combine-nsight.csv)
+
+### 외부 작업 공간의 튜닝 대조
+
+모델별로 위의 KV 활용 피크를 고정했다. 별도 개발 입력에서 384·512·768·1,024·1,536·2,048토큰과 4개 패널 폭으로, 선할당 또는 레이어별 지연 할당 KV의 외부 작업 공간을 탐색했다. 전체 할당 피크가 개발 반복 모두 상한 이내이고 프리필 중앙값이 가장 낮은 균일 후보를 각 KV 방식에서 하나씩 골랐다. 다른 두 검증 입력을 두 프로세스에서 실행했다.
+
+| 모델 | KV 활용의 프리필 중앙값 | 최속 균일, 선할당 / 지연 할당 | 같은 큰 일정, 지연 할당 | 동결 상한 이내 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 27.029 ms | 29.465 / 29.392 ms | 26.496 ms | 네 경로 각각 20/20 |
+| OLMoE | 85.471 ms | 71.352 / 74.103 ms | 86.436 ms | 네 경로 각각 20/20 |
+
+같은 큰 일정을 레이어별 지연 할당 KV에서 외부 작업 공간으로 실행했을 때도 상한을 맞췄고 지연은 두 모델에서 거의 같았다. OLMoE에서는 튜닝한 선할당 균일 정책이 KV 활용보다 16/16쌍에서 빨랐다. 따라서 고정 KV 버퍼 안의 배치 효과와 최적 실행 정책은 이 실험에서 다른 결론을 준다. [Granite 개발 677](granite-kv-catalog-development-677.csv) · [683](granite-kv-catalog-eval-683.csv) · [691](granite-kv-catalog-eval-691.csv) · [OLMoE 개발 677](olmoe-kv-catalog-development-677.csv) · [683](olmoe-kv-catalog-eval-683.csv) · [691](olmoe-kv-catalog-eval-691.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -317,3 +345,5 @@ KV 저장 방식 대조에는 같은 상한과 레이어 manifest로 `--compare-
 실제 할당 상한의 독립 실행은 `bench_serving_hard_cap`으로 수행했다. 같은 체크포인트·corpus와 419 레이어 manifest를 주고 먼저 `--oracle-mode --execution prefill_first`로 기준을 만든다. 이후 동일 오프셋에서 `--cap-mib`와 해당 CSV의 `--oracle`을 주고 각각 `--execution streams_overlap` 또는 `streams_overlap_local`을 지정했다. 개발 오프셋은 102400, 검증은 188416과 196608이다.
 
 초기 KV 해제 이력은 OLMoE에서 `--trace-kv-retirement --repeats 1 --seed 659`로 수집했다. 낮은 상한 실험은 development 구간에 Granite 2816/2832/2856 MiB, OLMoE 13856/13904/14016 MiB를 적용한 뒤 가장 낮게 두 정책이 모두 검증을 통과했던 기존 상한으로 독립 입력을 비교했다.
+
+나중 레이어의 KV 저장소 실험은 `python -m experiments.compact_moe_route.bench_kv_arena_workspace`에 모델·corpus·출력과 Granite `--low-mib 4.5 --high-mib 9 --panel-width 512 --block-m 32`, OLMoE `--low-mib 8.5 --high-mib 18 --panel-width 1024 --block-m 16`를 지정했다. 큰 묶음과 레이어 피크는 `--large-windows 2048 1024 512 --audit` 및 시드 661, 667이다. Nsight는 `--audit` 대신 `--nsight --seed 673 --repeats 3`을 주고 `summarize_output_workspace_trace`에 SQLite를 전달했다.

@@ -13,7 +13,8 @@ def trace_rows(database):
         requests = connection.execute("""
             SELECT n.start, n.end, COALESCE(n.text, s.value)
             FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId = s.id
-            WHERE n.end IS NOT NULL AND COALESCE(n.text, s.value) LIKE 'output-workspace/%'
+            WHERE n.end IS NOT NULL AND (COALESCE(n.text, s.value) LIKE 'output-workspace/%'
+                                        OR COALESCE(n.text, s.value) LIKE 'kv-arena/%')
             ORDER BY n.start
         """).fetchall()
         kernels = connection.execute("""
@@ -28,12 +29,19 @@ def trace_rows(database):
     starts = [start for start, _ in kernels]
     accounted = 0
     for start, end, label in requests:
-        _, model, split, tokens, seed, repeat, policy, chunks, panels, layers = label.split("/")
+        parts = label.split("/")
+        _, model, split, tokens, seed, repeat, policy, *counts, layers = parts
+        if parts[0] == "kv-arena":
+            expected = int(counts[0])
+            chunks_per_layer = panels_per_layer = None
+        else:
+            chunks, panels = counts
+            chunks_per_layer = int(chunks)
+            # Old captures used a constant number of panels per chunk.
+            panels_per_layer = int(panels[:-1]) if panels.endswith("p") else chunks_per_layer * int(panels)
+            expected = panels_per_layer * int(layers)
         first = bisect_left(starts, start)
         last = bisect_left(starts, end)
-        # Old captures used a constant number of panels per chunk.
-        panels_per_layer = int(panels[:-1]) if panels.endswith("p") else int(chunks) * int(panels)
-        expected = panels_per_layer * int(layers)
         events = kernels[first:last]
         if len(events) != expected or any(finish > end for _, finish in events):
             raise ValueError(f"Expected {expected} enclosed combine launches for {label} in {database}")
@@ -42,7 +50,7 @@ def trace_rows(database):
         yield {
             "capture": database.stem, "model": model, "split": split, "tokens": int(tokens),
             "seed": int(seed), "repeat": int(repeat), "policy": policy, "layers": int(layers),
-            "chunks_per_layer": int(chunks), "panels_per_layer": panels_per_layer,
+            "chunks_per_layer": chunks_per_layer, "panels_per_layer": panels_per_layer,
             "combine_launches": len(events), "combine_sum_ns": sum(durations),
             "combine_median_launch_ns": median(durations),
         }

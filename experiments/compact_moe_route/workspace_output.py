@@ -151,12 +151,15 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
 
 
 @torch.no_grad()
-def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_input=False):
+def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_input=False,
+                         external_scratch=None):
     """Run on one CUDA stream with fixed-order combine and valid in-range IDs.
 
     A donated input must be dead at the call boundary, with no live observers
     or aliases to weights, probabilities or IDs. Return the input storage
     after writing the result. Capture the input producer in a replayable graph.
+    External scratch is caller-owned, writable on the same stream, and
+    cannot overlap live inputs, weights, route tensors, or the returned output.
     """
     up, down = weights
     tokens, hidden = a.shape
@@ -175,7 +178,14 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
             or schedule.shape != (tokens, hidden, intermediate, experts, top_k)):
         raise ValueError("Expected contiguous CUDA FP16 activations and top-k inputs")
     out = a if donate_input else a.new_empty((tokens, hidden))
-    external = a.new_empty(schedule.external_elements)
+    if external_scratch is None:
+        external = a.new_empty(schedule.external_elements)
+    else:
+        if not (external_scratch.ndim == 1 and external_scratch.is_contiguous()
+                and external_scratch.device == a.device and external_scratch.dtype == a.dtype
+                and external_scratch.numel() >= schedule.external_elements):
+            raise ValueError("External scratch must be a large enough contiguous FP16 vector")
+        external = external_scratch
     route_capacity = min(tokens, 4096 // top_k) * top_k
     token_ids = torch.empty(route_capacity, device=a.device, dtype=torch.uint16)
     inverse = torch.empty_like(token_ids)
