@@ -355,7 +355,24 @@ OLMoE의 계측 제외 세 반복에서, 네 요청의 GPU 프리필 중앙값�
 
 Granite 3,904 MiB와 OLMoE 15,872 MiB에서 요청마다 스트림을 분리해 4개 프롬프트를 동시에 유지했다. 각 모델의 16개 실행에서 프리필과 후속 디코드가 모두 일치했다. Granite에서 높은 스트림 우선순위는 전체 네 요청의 프리필 벽시계 시간 109.29 ms를 85.26 ms로 줄였고, 가장 이른 요청 준비는 25.42 ms에서 51.82 ms로 늘었다. OLMoE에서는 각각 355.50→335.13 ms와 88.76→142.22 ms였다. 각 모델의 직렬 대조에서는 Nsight의 Graph 교차가 0이었으며, 높은 우선순위에서는 각각 55.56 ms, 136.27 ms가 겹쳤다. [원본 실행](kv-graph-validated-streams.csv) · [Nsight](kv-graph-validated-nsight.csv)
 
-OLMoE의 14,832 MiB 대조에서는 cuBLAS와 cuBLASLt 작업 공간을 모두 0 B로 고정하고 그 설정에서 정확성 기준을 새로 생성했다. 공유 캡처와 별도 캡처, 직렬과 동시 재생의 조합을 두 번씩 실행해 8/8이 일치했다. 기본 작업 공간의 공유 캡처에서 발견한 불일치를 진단하는 조건이다. [원본](olmoe-graph-zero-blas-workspace.csv) · [NVIDIA의 cuBLAS 재현성 조건](https://docs.nvidia.com/cuda/archive/12.8.1/cublas/index.html#results-reproducibility)
+OLMoE의 14,832 MiB 대조에서는 cuBLAS와 cuBLASLt 작업 공간을 모두 0 B로 고정하고 그 설정에서 정확성 기준을 새로 생성했다. 공유 캡처와 별도 캡처, 직렬과 동시 재생의 조합을 두 번씩 실행해 8/8이 일치했다. 기본 작업 공간과 0 B에서 독립적으로 생성한 기준 해시는 네 요청 모두 서로 달랐다. 기본 작업 공간의 공유 캡처에서 발견한 불일치를 진단하는 조건이다. [원본](olmoe-graph-zero-blas-workspace.csv) · [NVIDIA의 cuBLAS 재현성 조건](https://docs.nvidia.com/cuda/archive/12.8.1/cublas/index.html#results-reproducibility)
+
+### 스트림별 Graph 풀 공유와 KV 주소 재매핑
+
+각 스트림은 자체 Graph 풀에서 여러 요청을 캡처하고, 받은 순서대로 직렬 재생한다. 다른 스트림과는 재생이 겹칠 수 있다. 각 요청의 KV, 첫 로짓, 토큰은 Graph 풀 바깥의 독립 목적지에 유지한다. 단일 스트림에서 모든 작업 공간을 공유하는 대조와 요청마다 별도 스트림·풀을 사용하는 대조 사이에서 스트림 수를 바꿨다. [PyTorch Graph 풀 공유 조건](https://docs.pytorch.org/docs/2.14/notes/cuda.html#sharing-memory-across-captures)
+
+| 모델 · 요청 · 정책 | 스트림 1개 프리필 전체 / 첫 요청 | 스트림 2개 프리필 전체 / 첫 요청 | 전체 예약 피크 |
+| --- | ---: | ---: | ---: |
+| Granite · 4 · KV 활용 | 106.86 / 24.06 ms | 86.02 / 39.86 ms | 3,032 → 3,096 MiB |
+| Granite · 5 · KV 활용 | 128.75 / 26.26 ms | 116.98 / 39.97 ms | 3,132 → 3,196 MiB |
+| OLMoE · 4 · KV 활용 | 339.63 / 89.26 ms | 306.19 / 149.96 ms | 14,494 → 14,604 MiB |
+| OLMoE · 4 · 고정 묶음 | 302.17 / 79.03 ms | 293.75 / 148.19 ms | 14,534 → 14,684 MiB |
+
+표는 개발 입력의 조건별 한 번 실행이다. Granite의 실제 상한은 3,200 MiB, OLMoE는 14,832 MiB였다. OLMoE에서 5개 요청을 유지한 단일 스트림의 고정 묶음은 377.34 ms였고 두 스트림은 캡처 목적지를 확보하지 못했다. 두 모델의 실행 44개 중 24개가 모든 로짓·토큰·KV 및 8스텝 이후 상태까지 일치했고, 나머지는 메모리 부족으로 중단됐다. [스트림·요청·정책별 원본](kv-graph-lane-pilot.csv)
+
+별도 실험에서는 단일 Graph가 사용하는 KV 가상 주소를 해당 요청의 물리 메모리에 매핑한다. 그 Graph의 스트림이 완료된 후 스테이징 매핑을 해제하고, 요청별 고정 별칭에서 KV를 읽어 디코드한다. RTX 4090에서 물리 할당 단위는 2 MiB였다. 요청별 물리 할당을 반올림해 전체 상한에서 먼저 차감하고, 측정한 PyTorch 예약 피크에 더했다. 매핑 해제까지의 호스트 시간과 출력이 준비된 CUDA 이벤트를 따로 저장했다. [CUDA 가상 별칭 일관성 조건](https://docs.nvidia.com/cuda/archive/13.4.2/cuda-programming-guide/04-special-topics/virtual-memory-management.html#virtual-aliasing-support) · [vTensor의 KV 별칭 사용](https://arxiv.org/abs/2407.15309) · [재매핑으로 Graph를 재생한 별도 실험](https://github.com/justinchuby/onnx-genai/pull/727)
+
+두 상한에서 모든 요청의 KV를 복사하는 단일 Graph는 4개를 검증했다. 마지막 요청을 스테이징에 그대로 남기는 복사 대조와 재매핑은 각각 5개를 검증했다. 두 경로의 5요청 전체 예약 피크는 Granite에서 3,132 MiB, OLMoE에서 14,754 MiB로 각각 같았다. 5요청 프리필의 실제 벽시계 시간은 마지막 요청을 그대로 둔 복사와 재매핑 순으로 Granite 128.06/132.45 ms, OLMoE 421.37/417.61 ms였다. 닫힌 요청 묶음에서 복사 대조도 추가 스테이징 물리 공간을 피할 수 있다. [가상 주소 및 복사 대조 원본](kv-graph-vmm-pilot.csv)
 
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
@@ -466,3 +483,5 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 디코드 단계별 선택은 `bench_decode_workspace --stage-dispatch --steps 12 --offsets 155648 163840 172032`에 두 시드 809와 811을 주었다. 전문가 단계는 `bench_decode_kernels --stage-dispatch --block-m 16 --offsets 143360 151552 --seed 797`이다.
 
 타일 여유 행 분석은 `bench_prefill_decode_tile_capacity`에 두 모델의 작업 공간 인수와 `--offsets 270336 278528`을 준다. 전문가 Graph 대조는 `--decode-steps 1 --window 256 1024 2048 --expert-output <출력 CSV>`를 더했다.
+
+스트림별 풀은 `bench_kv_graph_capacity --mode lane_pool --lanes 2 --replay overlap_streams --fast-slots 0 --offset 204800`으로 실행했다. 고정 묶음은 `--fast-slots`에 적용할 요청 수, `--catalog-reference`에 개발 파일, `--catalog-cap-bytes`에 그 파일의 Eager 할당 상한을 넣었다. 모델별 패널은 256이고 묶음 목록은 위의 Graph 튜닝과 같다. 재매핑 비교는 같은 패널·목록과 `--replay single_stream --staging-borrow`를 쓰고 `--mode staging_copy`, `staging_copy_last`, `staging_vmm`으로 실행했다. 마지막 모드는 `cuda-python`의 드라이버 바인딩을 사용한다.
