@@ -31,9 +31,10 @@ POLICIES = ("paged", "contiguous_lease", "matched_external", "transient_external
 
 
 class LayerPageExperts(KVArenaExperts):
-    def __init__(self, *args, policy, page_elements, **kwargs):
+    def __init__(self, *args, policy, page_elements, specialize_page_tables=False, **kwargs):
         self.policy = policy
         self.page_elements = page_elements
+        self.specialize_page_tables = specialize_page_tables
         self.plans = {}
         super().__init__(*args, **kwargs)
 
@@ -74,7 +75,8 @@ class LayerPageExperts(KVArenaExperts):
                     n_panel = triton.cdiv(panel, page_elements)
                     planned_route(x, routes, weights_per_token, weights, x, arena.storage, arena.storage,
                                   self.panel, self.block_m, page_elements=page_elements,
-                                  activation_pages=pages[:n_act], panel_pages=pages[n_act:n_act + n_panel])
+                                  activation_pages=pages[:n_act], panel_pages=pages[n_act:n_act + n_panel],
+                                  specialize_page_tables=self.specialize_page_tables)
                 elif placement == "separate":
                     planned_route(x, routes, weights_per_token, weights, x, arena.storage, arena.storage,
                                   self.panel, self.block_m, page_elements=page_elements,
@@ -172,6 +174,8 @@ def main():
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--window-limit", type=int, choices=WINDOWS, default=2048)
     parser.add_argument("--single-prefill-graph", action="store_true")
+    parser.add_argument("--specialize-page-tables", action="store_true",
+                        help="Use direct page selectors for one-page operands and two-page combine")
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--nsight", action="store_true")
     args = parser.parse_args()
@@ -179,6 +183,8 @@ def main():
         parser.error("Use positive lengths, repetitions and memory cap")
     if args.nsight and args.repeats < 2:
         parser.error("Keep a separate unprofiled replay when collecting Nsight")
+    if args.specialize_page_tables and args.policy != "paged":
+        parser.error("The page table specialization applies to the paged expert path")
     free, total = torch.cuda.mem_get_info()
     cap = args.cap_mib * 2**20
     if torch.cuda.get_allocator_backend() != "native" or cap + 512 * 2**20 > free:
@@ -188,6 +194,7 @@ def main():
     row = {"policy": args.policy, "offset": args.offset, "tokens": args.tokens, "steps": args.steps,
            "cap_mib": args.cap_mib, "window_limit": args.window_limit, "prefill_policy": args.policy,
            "requested_slots": 2, "prefill_graphs": 1 if args.single_prefill_graph else 2,
+           "specialize_page_tables": args.specialize_page_tables,
            "survivor_decode": "overlap", "status": "starting"}
     stage = "model"
     try:
@@ -216,7 +223,7 @@ def main():
         windows = tuple(window for window in WINDOWS if window <= min(args.window_limit, args.tokens))
         path = LayerPageExperts(model, args.block_m, args.tokens, int(args.low_mib * 2**20),
                                 int(args.high_mib * 2**20), 256, windows, policy=args.policy,
-                                page_elements=page_elements)
+                                page_elements=page_elements, specialize_page_tables=args.specialize_page_tables)
         if args.policy == "matched_external":
             _, act, panel, _ = path.choose(stages - 1)
             path.shared_workspace = backing.new_empty(max(act + panel, path.low.external_elements))

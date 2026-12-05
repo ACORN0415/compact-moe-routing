@@ -43,11 +43,17 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
 
 def planned_route(activation, ids, probabilities, weights, out, activated, panel, panel_cols, block_m,
                   *, page_elements, activation_pages=None, panel_pages=None, route=None,
-                  activation_slot=None, panel_slot=None):
+                  activation_slot=None, panel_slot=None, specialize_page_tables=False):
     gate_up, down = weights
     tokens, hidden = activation.shape
     experts, intermediate, _ = down.shape
     assignments, top_k = ids.numel(), ids.shape[1]
+    if specialize_page_tables:
+        if activation_pages is not None and activation_pages.numel() == 1:
+            activation_slot, activation_pages = activation_pages[0], None
+        if panel_pages is not None and panel_pages.numel() == 1:
+            panel_slot, panel_pages = panel_pages[0], None
+    page_pair = specialize_page_tables and panel_pages is not None and panel_pages.numel() == 2
     if route is None:
         route = prepare_route(ids, experts, kernel_sort=True, index_layout="mixed")
     gemm(activation, gate_up, activated, route.offsets, assignments, intermediate, hidden,
@@ -63,6 +69,7 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
             panel, route.inverse, probabilities, out[:, begin:begin + width], total, panel_cols, out.stride(0),
             width, top_k, 256, source_pages=panel_pages, PAGE_ELEMENTS=page_elements,
             workspace_slot=panel_slot, workspace_slots=panel.shape[0], source_slot_stride=page_elements,
+            SOURCE_PAGE_PAIR=page_pair,
         )
     return out
 
