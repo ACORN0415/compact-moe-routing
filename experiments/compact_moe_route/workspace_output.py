@@ -152,7 +152,7 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
 
 @torch.no_grad()
 def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_input=False,
-                         external_scratch=None, fc1_block_n=None):
+                         external_scratch=None, fc1_block_n=None, route_store="sorted"):
     """Run on one CUDA stream with fixed-order combine and valid in-range IDs.
 
     A donated input must be dead at the call boundary, with no live observers
@@ -187,8 +187,10 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
             raise ValueError("External scratch must be a large enough contiguous FP16 vector")
         external = external_scratch
     route_capacity = min(tokens, 4096 // top_k) * top_k
-    token_ids = torch.empty(route_capacity, device=a.device, dtype=torch.uint16)
-    inverse = torch.empty_like(token_ids)
+    scatter = route_store != "sorted"
+    single_map = route_store == "single_map"
+    token_ids = None if single_map else torch.empty(route_capacity, device=a.device, dtype=torch.uint16)
+    positions = torch.empty(route_capacity, device=a.device, dtype=torch.uint16)
     offsets = torch.empty(experts, device=a.device, dtype=torch.int32)
     config = {"BLOCK_M": block_m}
     up_config = config if fc1_block_n is None else {**config, "BLOCK_N": fc1_block_n}
@@ -206,15 +208,20 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
             panel_offset = align(count * intermediate) if act_storage is panel_storage else 0
             panel = panel_storage[panel_offset:panel_offset + count * panel_cols].view(count, panel_cols)
             _route_small[(1,)](
-                ids[start:stop], token_ids, offsets, inverse, None, count,
+                ids[start:stop], token_ids, offsets, None if scatter else positions,
+                positions if scatter else None, count,
                 experts, top_k, max(16, triton.next_power_of_2(count)),
                 max(2, triton.next_power_of_2(experts)),
             )
-            grouped_gemm_direct(a[start:stop], up, offsets, out=activation,
-                                token_ids=token_ids[:count], swiglu=True, config=up_config)
+            gather = positions if single_map else token_ids
+            grouped_gemm_direct(a[start:stop], up, offsets, out=activation, token_ids=gather[:count], swiglu=True,
+                                token_assignment_top_k=top_k if single_map else 1, config=up_config)
+            forward = positions[:count] if scatter else None
+            inverse = None if scatter else positions[:count]
             for col in range(0, hidden, panel_cols):
                 end = min(col + panel_cols, hidden)
                 source = panel[:, :end - col]
-                grouped_gemm_direct(activation, down[..., col:end], offsets, out=source, config=config)
-                combine(source, inverse[:count], probs[start:stop], out=out[start:stop, col:end])
+                grouped_gemm_direct(activation, down[..., col:end], offsets, out=source, config=config,
+                                    output_assignment_rows=forward)
+                combine(source, inverse, probs[start:stop], out=out[start:stop, col:end])
     return out

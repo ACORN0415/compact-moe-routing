@@ -60,6 +60,7 @@ def summarize(database):
            "tokens": int(reference.get("arrival_tokens", reference["tokens"]).split("|")[int(wave)]),
            "lead_count": int(reference.get("decode_lead_count", 0)),
            "prefill_fc1_block_n": int(reference.get("prefill_fc1_block_n", 128)),
+           "prefill_route_store": reference.get("prefill_route_store", "sorted"),
            "offset": int(reference["offset"]), "prefill_kernels": len(graph), "decode_kernels": len(decode),
            "prefill_active_ns": sum(last - first for first, last in prefill_intervals),
            "decode_active_ns": sum(last - first for first, last in decode_intervals), "overlap_ns": overlap,

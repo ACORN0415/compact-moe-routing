@@ -36,10 +36,13 @@ class RouteOption:
 
 
 def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pack_workspace=False,
-                     scratch_parts=(True, True), indexed_scratch=None, fc1_block_n=None):
+                     scratch_parts=(True, True), indexed_scratch=None, fc1_block_n=None, route_store="sorted"):
     """Consume the last-use RMSNorm output with private optional FP16 scratch."""
     up, down = weights
-    route = prepare_route(ids, down.shape[0], kernel_sort=True, index_layout="mixed")
+    scatter = route_store != "sorted"
+    single_map = route_store == "single_map"
+    route = prepare_route(ids, down.shape[0], kernel_sort=True, index_layout="mixed",
+                          keep_assignments=scatter, _keep_inverse=not scatter, _keep_tokens=not single_map)
     config = {"BLOCK_M": block_m}
     rows, hidden = a.shape
     assignments = rows * ids.shape[1]
@@ -67,7 +70,8 @@ def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pa
         up_index = slot, slots, 0, stride
         down_index = slot, slots, stride, stride
     up_config = config if fc1_block_n is None else {**config, "BLOCK_N": fc1_block_n}
-    activation = grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True,
+    activation = grouped_gemm_direct(a, up, route.offsets, token_ids=route.assignments if single_map else route.tokens,
+                                    token_assignment_top_k=ids.shape[1] if single_map else 1, swiglu=True,
                                     out=activation, config=up_config, _indexed_workspace=up_index)
     if panel is None:
         panel = a.new_empty((assignments, width))
@@ -75,7 +79,7 @@ def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pa
         stop = min(start + width, hidden)
         source = panel[:, :stop - start]
         grouped_gemm_direct(activation, down[..., start:stop], route.offsets, out=source, config=config,
-                            _indexed_workspace=down_index)
+                            _indexed_workspace=down_index, output_assignment_rows=route.assignments)
         combine(source, route.inverse, probs, out=a[:, start:stop], _indexed_workspace=indexed_scratch)
     return a
 

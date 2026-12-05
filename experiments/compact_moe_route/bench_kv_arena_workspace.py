@@ -75,7 +75,7 @@ class ArenaKVLayer(CapacityKVLayer):
 
 class KVArenaExperts(ExpertPath):
     def __init__(self, model, block_m, tokens, low, high, panel, large_windows=(), split_workspace=0,
-                 *, prefill_fc1_block_n=None):
+                 *, prefill_fc1_block_n=None, prefill_route_store="sorted"):
         self.layer_index = 0
         self.arena = None
         self.prefill_cache = None
@@ -86,6 +86,7 @@ class KVArenaExperts(ExpertPath):
         self.use_prefill = True
         self.block_m = block_m
         self.prefill_fc1_block_n = prefill_fc1_block_n
+        self.prefill_route_store = prefill_route_store
         self.audit = None
         self.layer_count = len(model.model.layers)
         config = model.config
@@ -149,7 +150,8 @@ class KVArenaExperts(ExpertPath):
                 if self.mode == "arena_borrow" and tail.numel() >= schedule.external_elements:
                     scratch = tail
             return run_output_workspace(a, ids, probs, weights, schedule, self.block_m, donate_input=True,
-                                        external_scratch=scratch, fc1_block_n=self.prefill_fc1_block_n)
+                                        external_scratch=scratch, fc1_block_n=self.prefill_fc1_block_n,
+                                        route_store=self.prefill_route_store)
 
         def forward(a, ids, probs):
             if self.audit is None:
@@ -185,7 +187,7 @@ class KVArenaExperts(ExpertPath):
             full_route_donor(a[start:stop], ids[start:stop], probs[start:stop], weights,
                              panel, self.block_m, scratch=scratch, pack_workspace=True, scratch_parts=parts,
                              indexed_scratch=self.indexed_scratch if scratch is not None else None,
-                             fc1_block_n=self.prefill_fc1_block_n)
+                             fc1_block_n=self.prefill_fc1_block_n, route_store=self.prefill_route_store)
         return a
 
 

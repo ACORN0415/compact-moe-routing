@@ -13,9 +13,9 @@ from moe_quantization import quantize_activation_rows
 
 
 class Route(NamedTuple):
-    tokens: torch.Tensor
+    tokens: torch.Tensor | None
     offsets: torch.Tensor
-    inverse: torch.Tensor
+    inverse: torch.Tensor | None
     assignments: torch.Tensor | None = None
 
 
@@ -63,8 +63,10 @@ def _route_small(ids, tokens, offsets, inverse, assignments, count,
     # The assignment index breaks ties, preserving the stable expert order.
     key = tl.sort(expert * block + row, descending=False)
     permutation = key % block
-    tl.store(tokens + row, permutation // top_k, row < count)
-    tl.store(inverse + permutation, row, row < count)
+    if tokens is not None:
+        tl.store(tokens + row, permutation // top_k, row < count)
+    if inverse is not None:
+        tl.store(inverse + permutation, row, row < count)
     if assignments is not None:
         tl.store(assignments + row, permutation, row < count)
     counts = tl.histogram(expert, expert_block, mask=(row < count) & valid_expert)
@@ -85,8 +87,10 @@ def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, assignmen
     pid = tl.program_id(0)
     i = pid * block + tl.arange(0, block)
     assignment = tl.load(permutation + i, i < count, 0)
-    tl.store(tokens + i, assignment // top_k, i < count)
-    tl.store(inverse + assignment, i, i < count)
+    if tokens is not None:
+        tl.store(tokens + i, assignment // top_k, i < count)
+    if inverse is not None:
+        tl.store(inverse + assignment, i, i < count)
     if assignments is not None:
         tl.store(assignments + i, assignment, i < count)
     if pid == 0:
@@ -116,7 +120,8 @@ def _route_index_dtype(size, index_layout):
 
 
 def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, kernel_sort=False,
-                  index_layout="int32", _decode_metadata=None, _tile_metadata=None):
+                  index_layout="int32", _decode_metadata=None, _tile_metadata=None,
+                  _keep_inverse=True, _keep_tokens=True):
     """Sort assignments by expert and retain the inverse for token-order output.
 
     Compact layouts choose index widths from tensor shape without reading GPU data.
@@ -126,6 +131,8 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     """
     if index_layout not in ("int32", "uint16", "compact", "mixed"):
         raise ValueError("Expected int32, uint16, compact or mixed routing indices")
+    if (not _keep_inverse or not _keep_tokens) and not keep_assignments:
+        raise ValueError("Keep the forward assignment map when omitting another map")
     if (expert_ids.ndim != 2 or not expert_ids.is_cuda
             or expert_ids.dtype not in (torch.int32, torch.int64) or expert_ids.shape[1] == 0
             or not 1 <= experts <= 1024 or expert_ids.numel() > 2**31 - 1):
@@ -135,6 +142,9 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     token_layout = "uint16" if index_layout == "mixed" else index_layout
     token_dtype = _route_index_dtype(expert_ids.shape[0], token_layout)
     position_dtype = _route_index_dtype(count, index_layout)
+    # A shared assignment map is also the input gather. Keep its minimum at 16 bits.
+    assignment_layout = "uint16" if not _keep_tokens and index_layout != "int32" else index_layout
+    assignment_dtype = _route_index_dtype(count, assignment_layout)
     meta_args = (None, None, None, 0)
     if _decode_metadata is not None:
         decode_ids, mask, joint = _decode_metadata
@@ -145,10 +155,10 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     if (_decode_metadata is not None or _tile_metadata is not None) and not fused:
         raise ValueError("Additional device metadata requires fused routing")
     if kernel_sort and count <= 512:
-        tokens = torch.empty(count, device=expert_ids.device, dtype=token_dtype)
+        tokens = torch.empty(count, device=expert_ids.device, dtype=token_dtype) if _keep_tokens else None
         offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
-        inverse = torch.empty_like(tokens, dtype=position_dtype)
-        assignments = torch.empty_like(inverse) if keep_assignments else None
+        inverse = torch.empty(count, device=expert_ids.device, dtype=position_dtype) if _keep_inverse else None
+        assignments = torch.empty(count, device=expert_ids.device, dtype=assignment_dtype) if keep_assignments else None
         with torch.cuda.device(expert_ids.device):
             _route_small[(1,)](
                 expert_ids.flatten(), tokens, offsets, inverse, assignments, count,
@@ -159,12 +169,12 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     sorted_experts, permutation = torch.sort(expert_ids.flatten(), stable=True)
     assignments = permutation if keep_assignments else None
     if fused:
-        tokens = torch.empty_like(permutation, dtype=token_dtype)
+        tokens = torch.empty_like(permutation, dtype=token_dtype) if _keep_tokens else None
         offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
-        inverse = torch.empty_like(tokens, dtype=position_dtype)
+        inverse = torch.empty_like(permutation, dtype=position_dtype) if _keep_inverse else None
         compact_assignments = None
         if keep_assignments and index_layout != "int32":
-            compact_assignments = torch.empty_like(inverse)
+            compact_assignments = torch.empty_like(permutation, dtype=assignment_dtype)
             assignments = compact_assignments
         with torch.cuda.device(expert_ids.device):
             _route_metadata[(max(1, triton.cdiv(permutation.numel(), 256)),)](
@@ -174,11 +184,14 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
         return Route(tokens, offsets, inverse, assignments)
     bounds = torch.arange(experts, device=expert_ids.device, dtype=expert_ids.dtype)
     offsets = torch.searchsorted(sorted_experts, bounds, right=True, out_int32=True)
-    positions = torch.arange(permutation.numel(), device=expert_ids.device, dtype=torch.int32)
-    inverse = torch.empty_like(positions).scatter_(0, permutation, positions)
+    inverse = None
+    if _keep_inverse:
+        positions = torch.arange(permutation.numel(), device=expert_ids.device, dtype=torch.int32)
+        inverse = torch.empty_like(positions).scatter_(0, permutation, positions).to(position_dtype)
     if keep_assignments and index_layout != "int32":
-        assignments = assignments.to(position_dtype)
-    return Route((permutation // top_k).to(token_dtype), offsets, inverse.to(position_dtype), assignments)
+        assignments = assignments.to(assignment_dtype)
+    tokens = (permutation // top_k).to(token_dtype) if _keep_tokens else None
+    return Route(tokens, offsets, inverse, assignments)
 
 
 @triton.jit
@@ -434,6 +447,8 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
         if route is None:
             route = prepare_route(expert_ids, gate_up.shape[0], keep_assignments=fused_combine,
                                   kernel_sort=route_kernel_sort)
+        if route.tokens is None or (route.inverse is None and not fused_combine):
+            raise ValueError("This forward path needs token gathers and an inverse map for ordered combine")
         if fused_combine and route.assignments is None:
             raise ValueError("Prepare the route with keep_assignments=True for fused combine")
         first_input, first_scales = quantize_activation_rows(a) if activation_int8 else (a, None)

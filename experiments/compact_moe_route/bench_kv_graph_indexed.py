@@ -225,6 +225,7 @@ def main():
     parser.add_argument("--high-mib", type=float, required=True)
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--prefill-fc1-block-n", type=int, choices=(64, 128), default=128)
+    parser.add_argument("--prefill-route-store", choices=("sorted", "token_order", "single_map"), default="sorted")
     parser.add_argument("--cap-mib", type=int, required=True)
     parser.add_argument("--mode", choices=("direct", "one_layer_staging"), required=True)
     parser.add_argument("--prefill-policy", choices=("arena_uniform", "arena_big_borrow", "arena_big_same_schedule"),
@@ -328,6 +329,7 @@ def main():
            "prompt_lengths": "|".join(map(str, lengths)), "arrival_tokens": "|".join(map(str, lengths[args.slots:])),
            "prefill_policy": args.prefill_policy, "packed_slots": True,
            "prefill_fc1_block_n": args.prefill_fc1_block_n,
+           "prefill_route_store": args.prefill_route_store,
            "lanes": args.lanes, "overlap_prefills": args.overlap_prefills,
            "shared_external_expert_scratch": args.shared_external_expert_scratch,
            "first_prefill_alone": args.first_prefill_alone,
@@ -360,7 +362,8 @@ def main():
             raise ValueError("The large expert policy requires at least 512 prefill tokens")
         path = KVArenaExperts(model, args.block_m, max_length, int(args.low_mib * 2**20),
                               int(args.high_mib * 2**20), 256, windows[max_length],
-                              prefill_fc1_block_n=args.prefill_fc1_block_n)
+                              prefill_fc1_block_n=args.prefill_fc1_block_n,
+                              prefill_route_store=args.prefill_route_store)
         prompts = [prompt_batch(ids, offset, size, 1) for offset, size in zip(offsets, lengths, strict=True)]
         ref = json.loads(args.oracle.read_text())
         fingerprint = {"model": row["model"], "offset": args.offset, "tokens": max_length,

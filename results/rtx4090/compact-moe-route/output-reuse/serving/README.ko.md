@@ -609,6 +609,19 @@ Nsight는 각 모델의 1,024토큰·2,048토큰 교체를 따로 기록했다. 
 
 Nsight에서 접두부 복사는 GPU 커널, 전체 슬롯 복사는 장치 내부 `memcpy`로 실행됐다. GPU 복사 구간은 Granite 0.110/0.094 ms, OLMoE 0.281/0.278 ms였다. 프로파일 원본의 벽시계 값은 Nsight 캡처 시작 비용을 포함한다. 두 구현의 프리필·디코드 커널 수와 Graph 풀 합은 같았다. 전체 슬롯 구현은 짧은 요청이 두 종류의 슬롯에서 실행될 수 있어 Graph 여섯 개를 캡처했고, 공용 추가 레이어는 네 개를 캡처했다. 이 대조에서 두 배치 모두 최대 길이 슬롯보다 높은 수용 범위를 보였고, 공용 추가 레이어는 교체 시 기존 요청의 복사를 없앴다. [전체 슬롯 대조 원본](kv-graph-indexed-whole-kv-control.csv) · [이동 Nsight](kv-graph-indexed-whole-kv-relocation-nsight.csv) · [이동 이후 프리필과 디코드 Nsight](kv-graph-indexed-whole-kv-prefill-nsight.csv)
 
+#### FC1과 FC2가 공유하는 라우팅 맵
+
+기준은 FC1의 토큰 ID와 병합의 역순열을 저장한다. 토큰 순서 기록 방식은 역순열 대신 전문가 정렬 행에서 원래 라우팅 위치로 가는 맵을 저장한다. FC2가 해당 위치에 직접 기록하면 병합은 토큰의 top-k 순서를 그대로 읽는다. 공유 맵 방식은 FC1도 같은 맵에서 토큰 ID를 계산한다. 전문가 정렬 순서의 FC1 출력과 FP16 병합 순서는 유지한다. 2,048토큰·top-8의 두 벡터 64 KiB가 32 KiB로 줄었다. Int32 전문가 오프셋과 라우팅 중 생성되는 임시 정렬 버퍼는 별도다.
+
+| 모델 | 교체 라운드 중앙값, 기준 / 토큰 순서 / 공유 맵 | Nsight 병합 합, 같은 순서 | Nsight FC1 / FC2, 기준 → 공유 맵 |
+| --- | ---: | ---: | ---: |
+| Granite | 33.70 / 34.29 / 34.14 ms | 0.471 / 0.422 / 0.424 ms | 8.53 / 5.00 → 8.39 / 4.77 ms |
+| OLMoE | 100.88 / 104.82 / 102.12 ms | 0.953 / 0.862 / 0.830 ms | 41.62 / 23.23 → 45.17 / 22.23 ms |
+
+두 모델·두 입력에서 18회 모두 비트 일치했다. 예약 피크와 할당 피크도 각 모델의 세 경로에서 같았다. 공유 맵은 한 프로파일에서 병합 합을 Granite 약 10%, OLMoE 약 13% 줄였고, 전체 라운드는 양쪽 모두 기준보다 빠른 쌍이 3/6이었다. 기본 경로를 유지했다. 8비트 공유 맵은 32토큰·top-8 합성 검사의 FC1에서 일부 값이 1 ULP 달랐다. FC1 입력에도 쓰는 맵을 최소 UInt16으로 바꾼 뒤 폭 경계, 부분 패널, 잘못된 출력 위치의 인접 슬롯 보호와 CUDA Graph 재실행을 검증했다.
+
+ScatterMoE는 이미 행 재배치를 전문가 GEMM에 융합한다. 프로젝트의 bitmap 대조에도 토큰·슬롯 순서의 FC2 기록 경로가 있다. 여기서는 GPU가 선택한 KV 작업 공간 안에 두 경로를 놓고, 맵을 공유하는 효과와 FC2 출력 배치를 바꾸는 효과를 따로 측정했다. [라우팅 맵 원본](kv-graph-indexed-arrival-route-store.csv) · [라우팅·FC1·FC2·병합 Nsight](kv-graph-indexed-arrival-route-store-nsight.csv) · [ScatterMoE](https://openreview.net/pdf?id=YDZ7GeFLxq)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -927,5 +940,7 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 슬롯 수 대조는 오프셋 98304, 176128과 `--long-slot-count 2 --retire-sequence 1 0 3`을 사용했다. 최초 슬롯 1·3만 2,048토큰, 나머지는 1,024토큰으로 채우고, 길이 1,024·2,048·1,024토큰을 차례로 교체했다.
 
 길이별 전체 슬롯에는 `--kv-overflow whole`을 지정했다. 연속 복사에는 `--copy-whole-kv`를 더했다. 오프셋 245760의 16스텝 추적 중 두 번째 교체에서 `--nsight --nsight-wave 1`로 프리필·디코드를, `--nsight-relocation`까지 지정해 이동 자체를 따로 수집했다. 이동 SQLite는 `summarize_indexed_kv_relocation`으로 집계했다.
+
+공유 라우팅 맵은 `python -m experiments.compact_moe_route.check_route_store`로 경계를 검증했다. 5×2048의 오프셋 225280, 258048에 `--prefill-route-store sorted`, `token_order`, `single_map`을 지정했다. 두 번째 오프셋에서 Nsight를 수집했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
