@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import nullcontext
+import csv
 from dataclasses import dataclass, field
 from itertools import accumulate, chain
 import json
@@ -283,7 +284,10 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     fragmentation_blocked_rounds = 0
     relocation_bytes = []
     relocation_times = []
+    short_capacity_blocked_rounds = 0
     idle_wait = 0.0
+    rounds = []
+    scheduled_rounds = args.queue_replay
     decode_stream = streams[0]
     whole = isinstance(kv, WholeKVStorage)
     extents = isinstance(kv, VariableKVStorage)
@@ -300,7 +304,7 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             long = size > kv.short
             now = 1000 * (perf_counter() - begin)
             due = arrivals[next_request]
-            if not active and now < due:
+            if scheduled_rounds is None and not active and now < due:
                 wait_start = perf_counter()
                 sleep((due - now) / 1000)
                 idle_wait += perf_counter() - wait_start
@@ -309,12 +313,23 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 capacity = kv.can_admit(size)
                 fragmentation_blocked_rounds += (now >= due and not capacity
                                                 and kv.pool.pages - kv.pool.used >= kv.extent_pages[size])
+            elif args.queue_whole_spill:
+                capacity = kv.active_longs < len(kv.wide) if long else any(kv.free.values())
             elif whole:
                 capacity = bool(kv.free[long])
             else:
                 capacity = not long or bool(kv.free)
             long_capacity_blocked_rounds += now >= due and long and not capacity
+            short_capacity_blocked_rounds += now >= due and not long and not capacity
             can_admit = now >= due and capacity
+        if scheduled_rounds is not None:
+            if len(rounds) == len(scheduled_rounds):
+                raise RuntimeError("Recorded schedule ended before the queue completed")
+            admit = scheduled_rounds[len(rounds)] == "A"
+            if admit and not can_admit:
+                raise RuntimeError("Recorded admission is incompatible with the request capacity")
+            can_admit = admit
+        rounds.append("A" if can_admit else "D")
         if can_admit:
             logical = next_request
             slot = min(unused)
@@ -329,12 +344,27 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 overflow = kv.assign(slot, size)
             elif whole:
                 location, relocation = kv.assign(slot, size)
-                if relocation is not None:
-                    raise RuntimeError("Queue admission must use an empty size-class slab")
                 overflow = None
             else:
                 overflow = kv.graph_overflow_slot(slot, kv.assign(slot, size))
             owner, local = slot_owner(slot, size)
+            if whole and relocation is not None:
+                moved, source, target = relocation
+                incumbent = active[moved].state
+                written = incumbent.cache.get_seq_length()
+                old_storage, new_storage = kv.view(kv.short, source), kv.view(kv.short, target)
+                if args.copy_whole_kv:
+                    old_prefix, new_prefix = old_storage, new_storage
+                else:
+                    old_prefix = old_storage[..., :written, :]
+                    new_prefix = new_storage[..., :written, :]
+                started = perf_counter()
+                with torch.cuda.stream(owner.stream):
+                    new_prefix.copy_(old_prefix)
+                    incumbent.cache = bind_cache(new_storage, written)
+                owner.stream.synchronize()
+                relocation_bytes.append(old_prefix.nbytes)
+                relocation_times.append(1000 * (perf_counter() - started))
             if not args.timed_queue:
                 with torch.cuda.stream(owner.stream):
                     if whole:
@@ -405,14 +435,17 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     mark_queue_phase(f"{phase}_end", args.phase_log)
     if decode_calls != sum(output_lengths) - len(prompts):
         raise RuntimeError("Some queued requests did not complete their fixed output workload")
+    if scheduled_rounds is not None and rounds != list(scheduled_rounds):
+        raise RuntimeError("The queue completed before the recorded schedule ended")
     row = {"queue_requests": len(prompts), "queue_prompt_tokens": sum(lengths), "queue_decode_calls": decode_calls,
            "queue_generated_tokens": len(prompts) + decode_calls, "queue_peak_active": peak_active,
-           "queue_peak_long": peak_long, "queue_long_capacity_blocked_rounds": long_capacity_blocked_rounds}
+           "queue_peak_long": peak_long, "queue_long_capacity_blocked_rounds": long_capacity_blocked_rounds,
+           "queue_short_capacity_blocked_rounds": short_capacity_blocked_rounds, "queue_rounds": "".join(rounds),
+           "kv_relocation_bytes": sum(relocation_bytes), "queue_kv_relocations": len(relocation_bytes),
+           "queue_kv_relocation_ms": sum(relocation_times)}
     if extents:
         row.update({"queue_fragmentation_blocked_rounds": fragmentation_blocked_rounds,
                     "queue_two_extent_admissions": kv.two_extent_admissions,
-                    "kv_relocation_bytes": sum(relocation_bytes), "queue_kv_relocations": len(relocation_bytes),
-                    "queue_kv_relocation_ms": sum(relocation_times),
                     "queue_peak_extent_bytes": kv.pool.peak_used * kv.page_bytes})
     if args.timed_queue:
         row.update({"queue_wall_ms": elapsed * 1000, "queue_completed_requests_per_s": len(prompts) / elapsed,
@@ -496,6 +529,10 @@ def main():
                         help="Output tokens for each queued request, including its prefill token")
     parser.add_argument("--queue-arrival-ms", type=float, nargs="+",
                         help="FIFO release times from the start of the queue benchmark")
+    parser.add_argument("--queue-replay", type=Path,
+                        help="Verify output using the admission/decode order of a timed CSV run")
+    parser.add_argument("--queue-whole-spill", action="store_true",
+                        help="Let short requests use empty long slabs and move them on long admission")
     parser.add_argument("--cut", type=int, default=4)
     parser.add_argument("--service-rate", action="store_true",
                         help="Time continuous replacement without per-wave validation copies")
@@ -538,6 +575,8 @@ def main():
         parser.error("Time the fixed-output queue with --complete-queue")
     if (args.cpu_delivery or args.queue_warmup or args.phase_log is not None) and not args.timed_queue:
         parser.error("Host delivery, warmup and phase logging apply to the timed queue")
+    if args.queue_whole_spill and not (args.complete_queue and whole_kv):
+        parser.error("Queue slab spill requires the whole-slot KV backing")
     if args.queue_output_lengths is not None and (
         not args.complete_queue or len(args.queue_output_lengths) != count
         or min(args.queue_output_lengths) < 2 or max(args.queue_output_lengths) > args.steps + 1
@@ -549,6 +588,23 @@ def main():
         or sorted(args.queue_arrival_ms) != args.queue_arrival_ms
     ):
         parser.error("The queue needs one finite, nondecreasing arrival time per request")
+    if args.queue_replay is not None:
+        if not args.complete_queue or args.timed_queue or args.queue_arrival_ms is not None:
+            parser.error("Verify a recorded schedule independently of arrival timers")
+        with args.queue_replay.open(newline="") as file:
+            timed = next(csv.DictReader(file))
+        args.queue_replay = timed["queue_rounds"]
+        if (timed["status"] != "timed" or int(timed["offset"]) != args.offset
+                or timed["checkpoint"] != args.model.name or int(timed["cap_mib"]) != args.cap_mib
+                or int(timed["requested_slots"]) != args.slots or timed["kv_overflow"] != args.kv_overflow
+                or int(timed["long_slot_count"]) != args.long_slot_count
+                or str(args.short_limit or min(lengths)) != timed["short_limit"]
+                or timed["survivor_decode"] != args.survivor_decode
+                or timed["queue_whole_spill"] != str(args.queue_whole_spill)
+                or timed["prompt_lengths"] != "|".join(map(str, lengths))
+                or timed.get("queue_output_lengths", "") != "|".join(map(str, args.queue_output_lengths or []))
+                or args.queue_replay.count("A") != count or set(args.queue_replay) - {"A", "D"}):
+            parser.error("Recorded schedule must use the same queue inputs and allocation")
     if len(lengths) != count or min(lengths) < 1:
         parser.error("Map a positive prompt length to every initial and arriving request")
     if args.nsight and not 0 <= args.nsight_wave < len(victims):
@@ -623,12 +679,15 @@ def main():
            "cublaslt_workspace_bytes": torch.backends.cuda.cublaslt_workspace_size(), "status": "headroom"}
     if args.complete_queue:
         row["complete_queue"], row["timed_queue"] = True, args.timed_queue
+        row["queue_whole_spill"] = args.queue_whole_spill
         for field_name in ("retired_slot", "retired_after_steps", "replacements", "retire_sequence", "arrival_tokens"):
             row.pop(field_name)
         if args.queue_output_lengths is not None:
             row["queue_output_lengths"] = "|".join(map(str, args.queue_output_lengths))
         if args.queue_arrival_ms is not None:
             row["queue_arrival_ms"] = "|".join(map(str, args.queue_arrival_ms))
+        if args.queue_replay is not None:
+            row["queue_replayed_schedule"] = True
     if cap + 512 * 2**20 > free:
         write_csv(args.output, [row])
         return
@@ -729,7 +788,7 @@ def main():
             if logical >= args.slots and args.admission_lane is not None:
                 lane_index = args.admission_lane
             owner_index = slot if args.per_slot_graphs else lane_index
-            if whole_kv and args.complete_queue:
+            if whole_kv and args.complete_queue and not args.queue_whole_spill:
                 banks = (size > short,)
             else:
                 banks = ((False, True) if size <= short else (True,)) if whole_kv else (None,)

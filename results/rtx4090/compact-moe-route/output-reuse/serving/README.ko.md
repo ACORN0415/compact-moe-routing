@@ -1071,6 +1071,18 @@ Nsight의 병합 커널 합계는 209920의 모델별 한 쌍이며 각각 54.4%
 
 별도 Nsight의 비연속 선행에서 세 스트림 교차는 Granite 8.66 ms, OLMoE 15.06 ms였다. 첫 디코드 완료 뒤 프리필을 시작하므로 교차는 후속 디코드에서 생긴다. 높은 우선순위의 비연속 중첩에서는 14.11 ms, 35.24 ms였다. 40개 실행에서 세 물리 배치를 순환하고 각 요청의 프리필 로짓·KV, 32스텝 출력, 최종 KV를 검증했다. 표의 시간에는 네트워크 응답이나 새 요청의 후속 디코드가 포함되지 않는다. [Granite 원본](layer-page-burst/granite-32-decode.csv) · [OLMoE 원본](layer-page-burst/olmoe-32-decode.csv) · [Nsight](layer-page-burst/nsight-32-decode.csv)
 
+### Azure 도착 간격과 실제 출력 길이를 사용한 FIFO 재생
+
+Splitwise에 공개된 Azure Code 추적에서 입력 512–2,048과 출력 2–32토큰을 만족하는 요청 2,835개를 골랐다. 그 목록의 1/3과 2/3 위치부터 각각 연속 24개를 사용했다. 입력 길이는 256 단위로 올림하고, 요청의 출력 길이는 추적의 값을 유지했다. 프롬프트 토큰은 WikiText-2에서 해당 길이만큼 가져왔다. 두 슬라이스의 입력은 각각 31,488·30,976토큰, 출력은 337·338토큰이다. 상대 도착 간격을 1/4로 압축한 대조와 모두 즉시 도착하는 대조를 각각 두 번 실행했다. [Azure 추적 설명 및 Splitwise 인용 정보](https://github.com/Azure/AzurePublicDataset/blob/master/AzureLLMInferenceDataset2023.md) · [Code 원본](https://github.com/Azure/AzurePublicDataset/blob/master/data/AzureLLMInferenceTrace_code.csv) · [추적 행·길이·도착 매니페스트](azure-queue/manifest.csv)
+
+| Granite · 정책 | 슬라이스 0, 간격 1/4 (출력 토큰/s) | 슬라이스 1, 간격 1/4 (출력 토큰/s) | 슬라이스 1, 버스트의 최대 동시 요청 |
+|---|---:|---:|---:|
+| 밀집 최대 길이 슬롯 5개 | 80.42–81.42 | 132.60–134.48 | 5 |
+| 분할 KV 슬롯 8개 · 긴 요청 2개 | 78.84–79.64 | 125.90–127.85 | 7 |
+| 전체 길이별 슬롯 8개 · 긴 요청 2개 | 79.66–79.72 | 131.54–134.44 | 7 |
+
+Granite의 3,200 MiB 상한에서 여섯 조합의 첫 도착 간격 실행이 실제로 택한 입장·디코드 라운드를 기록했다. 시간을 재지 않는 별도 재생에서 같은 라운드를 따라 전체 144요청의 프리필과 최종 KV·디코드 해시가 일치했다. 슬라이스 0에는 약 1.4초의 유휴 대기가 있었다. 슬라이스 1은 유휴 대기가 없었다. 버스트에서는 짧은 슬롯을 더 보유한 두 경로가 슬라이스 1의 활성 요청 수를 5에서 7로 늘렸다. 하지만 첫 토큰 준비 p95 및 처리량을 두 슬라이스에서 일관되게 개선하지는 않았다. OLMoE는 14,880 MiB에서 두 슬라이스·세 정책 모두 여러 길이를 캡처하는 동안 OOM이었다. [Granite 30회 원본](azure-queue/granite.csv) · [OLMoE 상한 실패 6회](azure-queue/olmoe.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1230,6 +1242,8 @@ FC1 가중치 배치는 별도 작업 트리의 `bb494e1`에서 [실험 코드 �
 전체 모델 디코드에서는 같은 작업 트리에 [추가 실험 코드](packed-decode/bench-packed-decode.patch)를 `git apply --unidiff-zero`로 적용했다. `python -m experiments.compact_moe_route.bench_packed_decode_model "$model" "$corpus" "$out/decode.json" --layout checkpoint|packed`를 새 프로세스에서 순서를 바꿔 실행했다.
 
 FIFO 완주 대조는 오프셋 65536, 196608에서 `--steps 15 --complete-queue --long-slot-count 2`로 실행했다. 기준 해시에는 같은 `--prompt-lengths`로 요청 24개를 넘겼다. 대조의 상한과 슬롯 수는 표와 같고, 시간 측정에서만 `--timed-queue`를 추가했다.
+
+Azure 추적의 정확성 기준에는 [매니페스트](azure-queue/manifest.csv)의 길이와 출력 쿼터를 그대로 넘겼다. 오프셋은 114688, 204800이다. `bench_kv_graph_indexed --complete-queue --short-limit 1024`에 같은 길이와 `--queue-output-lengths`를 지정했다. 시간 측정에는 `--timed-queue --queue-arrival-ms`를 넘겼다. 첫 간격 실행의 CSV를 `--queue-replay`에 사용했다. 슬롯 5개의 밀집 경로는 긴 슬롯 상한도 5로 두었다. 슬롯 8개는 긴 슬롯 2개와 `--kv-overflow shared` 또는 `whole --queue-whole-spill`을 사용했다. 원본 CSV SHA256은 `54e9a6d2a4bd06ba1e060304b900abbc74cbea53de96506e60fe5bb4f2277fb6`다.
 
 오프라인 엔진 대조는 같은 두 오프셋의 FIFO 설정에 `--queue-warmup --cpu-delivery --phase-log`를 추가했다. `prepare_queue_workload`로 입력 ID와 요청 24개의 출력 길이 16을 내보냈다. vLLM 환경에서 `bench_vllm_queue --oracle <기준 JSON> --bounded-graphs`에 같은 입력과 출력을 넘겼고, 검증 입력에는 `--max-batched-tokens`와 `--gpu-blocks`를 위 설정으로 지정했다. 두 실행은 `monitor_gpu_process_tree`로 감쌌다. vLLM의 초기화 예산은 장치 전체의 사용량을 반영하므로 프로세스 피크는 샘플에서 확인했다. 검증 입력의 별도 스케줄 진단은 `VLLM_ENABLE_V1_MULTIPROCESSING=0`과 `--diagnostic --repeats 1`을 사용했다.
 
