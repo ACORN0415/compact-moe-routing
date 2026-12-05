@@ -280,9 +280,11 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     active = {}
     unused = set(range(args.slots))
     next_request = 0
+    admission_times = [None] * len(prompts)
     first_times = [None] * len(prompts)
     completion_times = [None] * len(prompts)
     sequences = [[] for _ in prompts] if args.cpu_delivery else None
+    delivery_times = [[] for _ in prompts] if args.cpu_delivery else None
     output_lengths = args.queue_output_lengths or [args.steps + 1] * len(prompts)
     arrivals = args.queue_arrival_ms or [0.0] * len(prompts)
     peak_active = peak_long = prefill_matches = completions_exact = 0
@@ -361,6 +363,7 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
         rounds.append("A" if can_admit else "D")
         if can_admit:
             logical = next_request
+            admission_times[logical] = now - arrivals[logical]
             slot = min(unused)
             size = lengths[logical]
             unused.remove(slot)
@@ -452,10 +455,12 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             if can_admit:
                 ready.append((logical, state.token))
             host_tokens = torch.cat([token.view(-1) for _, token in ready]).cpu().tolist()
+            delivered = 1000 * (perf_counter() - begin)
             for (request_index, _), token_id in zip(ready, host_tokens, strict=True):
                 sequences[request_index].append(token_id)
+                delivery_times[request_index].append(delivered - arrivals[request_index])
             if can_admit:
-                first_times[logical] = 1000 * (perf_counter() - begin) - arrivals[logical]
+                first_times[logical] = delivery_times[logical][0]
         for slot, token, logits in decoded:
             request = active[slot]
             request.decoded_steps += 1
@@ -506,12 +511,15 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
         row.update({"queue_wall_ms": elapsed * 1000, "queue_completed_requests_per_s": len(prompts) / elapsed,
                     "queue_output_tokens_per_s": (len(prompts) + decode_calls) / elapsed,
                     "queue_idle_wait_ms": idle_wait * 1000,
+                    "queue_drain_after_last_arrival_ms": elapsed * 1000 - arrivals[-1],
+                    "queue_admission_each_ms": "|".join(map(str, admission_times)),
                     "queue_first_ready_each_ms": "|".join(map(str, first_times)),
                     "queue_completion_each_ms": "|".join(map(str, completion_times)), "status": "timed"})
         if sequences is not None:
             if [len(sequence) for sequence in sequences] != output_lengths:
                 raise RuntimeError("Host delivery did not return every requested token")
             row["queue_generated_token_ids"] = json.dumps(sequences, separators=(",", ":"))
+            row["queue_cpu_delivery_each_ms"] = json.dumps(delivery_times, separators=(",", ":"))
     else:
         row.update({"queue_prefills_exact": prefill_matches, "queue_completions_exact": completions_exact,
                     "status": "ok" if prefill_matches == completions_exact == len(prompts) else "mismatch"})
@@ -588,6 +596,8 @@ def main():
     parser.add_argument("--profile-decode-width", type=int, choices=range(1, 9),
                         help="Profile one decode-only queue round with this many live requests")
     parser.add_argument("--queue-warmup", action="store_true", help="Drain a warmup queue before measuring")
+    parser.add_argument("--queue-warmup-all-ready", action="store_true",
+                        help="Omit waiting for timed arrivals during warmup")
     parser.add_argument("--queue-output-lengths", type=int, nargs="+",
                         help="Output tokens for each queued request, including its prefill token")
     parser.add_argument("--queue-arrival-ms", type=float, nargs="+",
@@ -643,6 +653,8 @@ def main():
         parser.error("Select an available decode-only width in a timed queue")
     if (args.cpu_delivery or args.queue_warmup or args.phase_log is not None) and not args.timed_queue:
         parser.error("Host delivery, warmup and phase logging apply to the timed queue")
+    if args.queue_warmup_all_ready and not args.queue_warmup:
+        parser.error("All-ready warmup requires --queue-warmup")
     if args.queue_whole_spill and not (args.complete_queue and whole_kv):
         parser.error("Queue slab spill requires the whole-slot KV backing")
     if args.queue_output_lengths is not None and (
@@ -983,7 +995,12 @@ def main():
             stage = "queue"
             path.use_prefill = False
             if args.queue_warmup:
-                run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args, "warmup_0")
+                warmup_args = argparse.Namespace(**vars(args))
+                if args.queue_warmup_all_ready:
+                    warmup_args.queue_arrival_ms = None
+                warmup = run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams,
+                                            warmup_args, "warmup_0")
+                row["queue_warmup_width_counts"] = warmup["queue_decode_width_counts"]
             row.update(run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args))
             row.update(cuda_memory())
             write_csv(args.output, [row])

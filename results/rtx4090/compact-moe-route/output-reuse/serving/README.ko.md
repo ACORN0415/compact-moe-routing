@@ -1266,6 +1266,25 @@ RTX 4090에서 vLLM 0.8.5 V1과 프로젝트의 요청별 디코드를 비교했
 
 두 프로젝트 경로는 시간 측정에서 같은 CPU 출력 토큰을 반환했고, 각 입장 이력의 별도 정확성 재생에서 요청 192개의 프리필 및 디코드 이력과 최종 KV 해시가 일치했다. vLLM의 동일 토큰 전체열은 24개 요청 중 Granite 개발·검증 각각 20–21개와 22–23개, OLMoE 각각 21개와 19개였다. 프로젝트의 가변 KV는 밀집 경로 대비 모든 입력에서 첫 토큰 p95를 줄였고, 완료 p95는 Granite 개발 입력을 제외한 세 입력에서 늘었다. vLLM의 우위에는 엔진의 실행·스케줄 차이가 함께 들어 있다. [NVML 샘플](timestamped-vllm/memory-samples.csv.gz) · [샘플 구간 경계](timestamped-vllm/memory-phases.csv)
 
+### 도착 간격에 따른 전문가 묶음 디코드의 효과
+
+RTX 4090의 Granite와 OLMoE에서 같은 24개 요청을 실제 시간 간격으로 투입했다. 요청은 Azure Code의 도착 시각·길이·출력 쿼터와 WikiText 토큰 ID를 사용한다. 8슬롯 가변 레이어 KV, 프리필 Graph와 CPU 토큰 전달을 유지하고 디코드 경로만 바꿨다. 각 경로는 자신의 처리 시간에 따라 입장 순서를 독립적으로 결정했다. 분석용 고정 일정은 위의 시작 시점 24요청 대조를 사용했다. [Granite 원본](joint-queue-live/granite.csv) · [OLMoE 원본](joint-queue-live/olmoe.csv)
+
+도착 간격 ¼에서는 각 입력을 독립 프로세스 두 번에서 정순·역순으로 측정했다. 표는 `serial → layerwise → direct_slots` 순서이며 시간은 각 반복에서 요청 24개의 p95를 계산한 뒤 낸 중앙값이다.
+
+| 모델 · 오프셋 | 출력 토큰/s | CPU 첫 토큰 p95 ms | CPU 완료 p95 ms | Native 예약 / NVML 피크 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Granite · 114688 | 80.6 → 83.0 → 85.3 | 147.5 → 106.5 → 78.7 | 903.4 → 782.0 → 673.8 | 3188 / 3870 |
+| Granite · 204800 | 131.1 → 140.2 → 143.0 | 109.3 → 63.1 → 53.1 | 1169.7 → 845.5 → 639.8 | 3188 / 3798 |
+| OLMoE · 114688 | 73.1 → 73.9 → 75.9 | 703.5 → 672.4 → 613.2 | 1521.5 → 1469.5 → 1351.4 | 14940 / 15600 |
+| OLMoE · 204800 | 106.9 → 106.8 → 115.5 | 685.4 → 681.9 → 486.8 | 1993.3 → 1988.4 → 1836.6 | 14942 / 15536 |
+
+각 요청의 입장 대기와 입장 이후 CPU 첫 토큰 시간을 따로 기록했다. 예를 들어 OLMoE의 두 번째 입력에서 `layerwise → direct_slots`의 입장 대기 p95는 599.5→411.8 ms였고, 입장 이후 첫 토큰 p95는 108.9→106.1 ms였다. 같은 입력의 각 요청 최대 토큰 간격의 p95는 111.8→107.4 ms였다. 위의 vLLM V1 2,048 청크는 같은 속도의 두 입력에서 계속 더 빠르게 완주했고, CPU 첫 토큰 p95와 sampled NVML 피크가 더 낮았다.
+
+원래 도착 간격에서는 요청이 네 배 느리게 들어온다. `serial`과 `direct_slots`를 한 번씩 비교한 네 입력에서 동시 활성 요청은 최고 3개였다. Granite의 처리량은 24.79·40.54–40.57토큰/s였고 OLMoE는 24.62–24.68·40.50–40.51토큰/s였다. `first_slot`의 도착 간격 ¼ 처리량은 같은 연결을 사용하는 `direct_slots`에 비해 입력에 따라 작게 오르거나 내렸으며 NVML 피크가 일부 경우 2 MiB 늘었다.
+
+40개의 시간 실행은 같은 입력에서 같은 전체 CPU 토큰열을 반환했다. 각자의 입장 이력을 다시 재생해 총 960개 요청의 프리필, 토큰·로짓 이력과 최종 KV가 비트 일치했다. 모든 시간 실행의 디코드 폭은 전체 대기 상태의 워밍업에서 한 번 이상 사용됐다. CPU 시각은 프로세스가 토큰을 읽은 시점으로, 실제 네트워크 연결 지연은 포함하지 않았다. [Granite NVML 구간](joint-queue-live/granite-memory-phases.csv) · [OLMoE NVML 구간](joint-queue-live/olmoe-memory-phases.csv)
+
 ### 프리필 FC1의 CTA를 나눠 제출하는 대조
 
 2,048토큰 프리필 두 개와 디코드 32스텝에서 프리필 FC1의 CTA를 한 번에 512·1,024·2,048개까지만 실행하도록 Graph 노드를 나눴다. CTA 내부 계산, 순서, FC2·병합 커널, 두 스트림의 높은 디코드 우선순위와 KV 배치는 유지했다. 개발 입력에서 기존 최대 토큰 간격과 두 도착 중 늦은 준비시간을 각각 기준으로 나눈 뒤 큰 쪽이 최소인 1,024개를 두 모델에 적용해 검증했다. 각 모델의 예약 피크는 Granite 3,002 MiB, OLMoE 14,358 MiB로 같았고 16회 각각에서 입장 역할 세 가지의 출력이 비트 일치했다. [버스트 원본](fc1-cta-slicing/bursts.csv)
@@ -1472,3 +1491,5 @@ FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --pre
 8요청 디코드 프로파일은 같은 FIFO 검증 설정에 `--profile-decode-width 8`을 추가하고 Nsight CUDA profiler API 범위에서 캡처했다. `summarize_queue_decode`는 SQLite와 실행 CSV의 모델·경로·오프셋을 대조하고, attention의 split-KV 감소 커널과 전문가 병합을 구분한다.
 
 포인터와 병합 잔차 대조는 별도 작업 트리의 `e52f72a`에 [실험 패치](joint-queue-epilogue/virtual-epilogue.patch)를 `git apply --unidiff-zero`로 적용했다. 같은 두 FIFO 입력에 `--queue-decode-plan`을 원본 행의 값으로 지정하고, 같은 시간 또는 정확성 플래그로 실행했다.
+
+실시간 전문가 묶음은 같은 Azure 매니페스트에 `--queue-arrival-ms`로 원래 상대 시각 또는 0.25배 시각을 지정했다. `--queue-warmup --queue-warmup-all-ready --cpu-delivery --phase-log`를 적용했고, 각 시간 행의 이력을 같은 `--queue-decode-plan`으로 `--queue-replay` 했다. 원본 실행 CSV에 전체 요청별 CPU 토큰 시각과 세 구간의 sampled NVML 피크가 있다. 압축 CSV의 샘플 시각은 모니터 시작을 기준으로 한다.
