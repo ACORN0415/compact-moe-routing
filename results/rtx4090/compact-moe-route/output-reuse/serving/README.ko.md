@@ -190,6 +190,8 @@ FC1은 각 배정의 코호트에서 정규화 입력과 전문가 ID를 읽고,
 
 레이어 비교는 두 프롬프트의 처음·중간·마지막 레이어에서 실제 입력, 경로 및 가중치를 추출해 같은 데이터를 반복하는 CUDA Graph 실험이다. 같은 슬롯 직접 경로에서 텐서를 연결한 대조를 기준으로 한다. 전체 비교는 다른 두 입력에서 16라운드를 실행했다. 모든 레이어의 병합 출력과 전체 디코드의 FP16 로짓·greedy 토큰이 각 비교의 기준과 비트 단위로 일치했다. 전체 모델의 슬롯 직접 할당 피크는 Granite에서 동일했고 OLMoE에서 868,352 B 줄었다. 전문가 스캔은 레이어 재실행에서 두 모델 모두 느려졌고 전체 디코드에서 이득은 작았다. [Granite 레이어](granite-joint-kernels-599.csv) · [OLMoE 레이어](olmoe-joint-kernels-599.csv) · [Granite 전체 디코드](granite-joint-virtual-601.csv) · [OLMoE 전체 디코드](olmoe-joint-virtual-601.csv)
 
+또 다른 입력 두 개와 독립 프로세스에서 재현했다. 합친 16쌍에서 슬롯 직접 경로의 전체 지연 감소 중앙값은 Granite 2.36%·16/16쌍, OLMoE 0.94%·11/16쌍이었다. 전체 로짓과 토큰은 새 실행에서도 기준과 비트 단위로 일치했다. [Granite 607](granite-joint-virtual-607.csv) · [OLMoE 607](olmoe-joint-virtual-607.csv)
+
 Nsight Systems는 모델당 첫 레이어의 한 입력을 독립 캡처했다. 텐서 연결 경로의 세 복사 커널(슬롯 직접 기준 Granite 5.024 µs 합계, OLMoE 5.120 µs 합계)이 사라졌고, FC1·FC2·병합 커널 각각 한 번이 남았다. 개별 커널 시간은 이 한 캡처의 값이며 위 표의 반복 계측과 구분한다. [Nsight 단계별 CSV](joint-expert-nsight.csv)
 
 ### 일부 레이어의 전문가 배치와 기존 요청의 준비 시간
@@ -204,6 +206,8 @@ Nsight Systems는 모델당 첫 레이어의 한 입력을 독립 캡처했다. 
 | OLMoE | 8/16 | 20.267 ms | 16/16 → 15/16 → 0/16 | 4.47% | 3.93% |
 
 같은 셸의 순차 실행 대비 최대 할당 피크는 Granite 591,360 B, OLMoE 640,512 B 늘었다. 기존 요청은 한 라운드에서 더 오래 기다려도, 라운드 전체가 빨라지면서 연속 토큰 간격은 줄 수 있다. 표는 GPU 실행 구간을 측정하며 클라이언트 서비스 수준 목표를 검증하지 않는다. 모든 검증의 FP16 로짓과 생성 토큰은 기준과 비트 단위로 일치했다. [Granite 개발](granite-prefix-development-577.csv) · [587](granite-prefix-validated-587.csv) · [593](granite-prefix-validated-593.csv) · [OLMoE 개발](olmoe-prefix-development-577.csv) · [587](olmoe-prefix-validated-587.csv) · [593](olmoe-prefix-validated-593.csv)
+
+개발 입력의 모든 반복별 p95가 상한 이내여야 한다고 제한하면 두 모델 모두 6개 레이어를 골랐다. 세 번째 입력군에서 같은 셸의 순차 실행 대비 지연은 Granite 2.30%, OLMoE 3.42% 줄었다. 상한 준수는 Granite 7/8회, OLMoE 8/8회였다. 중앙값으로 고른 기존 경계는 동일 입력군에서 각각 4/8회와 8/8회였다. 이 측정에서 Granite의 위반은 한 번 남았고, OLMoE의 추가 보수성은 통과 횟수를 바꾸지 않았다. [Granite 613](granite-prefix-guarded-613.csv) · [OLMoE 613](olmoe-prefix-guarded-613.csv)
 
 ## 재현
 
@@ -262,3 +266,5 @@ KV 길이가 다른 요청은 `python -m experiments.compact_moe_route.bench_ser
 부분 배치는 `bench_serving_joint_experts`에 `--offsets 155648 163840 --prefix-cuts 0 2 4 6 8 12 18 24 --seed 577`을 추가해 개발 입력에서 비교했다. OLMoE는 `--prefix-method expert_scan --prefix-cuts 0 1 2 4 6 8 12 16`을 사용했다. 검증은 같은 경계 목록에 `--calibration`으로 해당 모델의 개발 CSV를 넘기고 `--offsets 172032 180224`와 시드 587, 593을 주었다.
 
 두 코호트의 입력을 연결하지 않는 전체 모델 실험은 `--virtual-cohorts --offsets 188416 196608 --seed 601`이다. 레이어 실험은 `python -m experiments.compact_moe_route.bench_joint_expert_kernels "$model" "$corpus" "$out/granite-joint-kernels-599.csv"`로 재현한다. 같은 명령에 `--nsight`를 주어 CUDA Profiler API 범위를 캡처하고 `summarize_joint_expert_kernels`에 SQLite를 전달한다.
+
+연결 제거 재현의 독립 시드는 607이며 오프셋은 204800과 212992다. 부분 배치의 엄격한 개발 기준은 기존 개발 CSV를 그대로 사용하고 `--guard-trial-p95 --offsets 221184 229376 --seed 613`을 추가했다.
