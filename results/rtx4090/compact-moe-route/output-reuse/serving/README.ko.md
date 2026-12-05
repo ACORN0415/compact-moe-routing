@@ -59,6 +59,22 @@ DynamicCache와 StaticCache의 어텐션 실행 경로는 별도로 비교했다
 - Granite Graph [443](granite-graph-443.csv) · [449](granite-graph-449.csv).
 - OLMoE Graph [443](olmoe-graph-443.csv) · [449](olmoe-graph-449.csv).
 
+### 전체 모델의 타일형 FC1 가중치와 고정 Graph 디코드
+
+단일 요청 디코드에서는 체크포인트의 FC1 gate·up 가중치와 두 값을 128열 × 32입력 타일 단위로 함께 저장한 배열을 비교했다. 라우팅, FC1의 누적 순서, FC2, KV, Graph 구성과 모델 파라미터 바이트를 고정했다. 두 경로 모두 체크포인트 가중치로 실제 프리필을 실행해 CPU에 KV와 첫 토큰을 저장한 뒤 하나의 FP16 가중치 배열만 GPU에 상주시켰다. 같은 KV를 복원해 16스텝을 반복했고, 각 경로를 별도 프로세스에서 A→B와 B→A 순으로 측정했다. 각 길이의 네 쌍은 프롬프트 오프셋 두 개와 실행 순서 두 개다.
+
+| 모델 | 프롬프트 토큰 | 스텝당 CUDA 시간 감소 중앙값 | 개선 쌍 |
+|---|---:|---:|---:|
+| Granite | 512 | 3.56% | 2/4 |
+| Granite | 2,048 | 6.25% | 4/4 |
+| OLMoE | 512 | 21.25% | 4/4 |
+| OLMoE | 2,048 | 12.38% | 4/4 |
+
+16쌍 모두 전체 FP16 디코드 로짓, greedy 토큰 및 최종 KV의 해시가 일치했고, 재생 예약 피크도 쌍별로 같았다. 실험의 CPU 경유 변환은 Granite 0.69–0.70초, OLMoE 3.44–3.45초 걸렸고, 변환 중 GPU 할당 피크는 각각 64·512 MiB 높았다. 변환은 디코드 시간 밖이다. OLMoE의 단일 레이어 마이크로벤치에서는 1토큰 타일 배치가 더 느렸으므로, 전체 모델 차이의 원인을 해당 커널 하나의 지연으로 귀속할 수 없다. 이 경로는 변환 이후 디코드 전용이며, 같은 배열을 사용하는 프리필 성능은 검증 범위 밖이다.
+
+- Granite 체크포인트 [A→B](packed-decode/granite-checkpoint-counter0.json) · [B→A](packed-decode/granite-checkpoint-counter1.json), 타일 [A→B](packed-decode/granite-packed-counter0.json) · [B→A](packed-decode/granite-packed-counter1.json).
+- OLMoE 체크포인트 [A→B](packed-decode/olmoe-checkpoint-counter0.json) · [B→A](packed-decode/olmoe-checkpoint-counter1.json), 타일 [A→B](packed-decode/olmoe-packed-counter0.json) · [B→A](packed-decode/olmoe-packed-counter1.json).
+
 ## 두 CUDA 스트림의 첫 토큰 실행
 
 앞 실험에서 고정한 레이어 일정으로 4개 기존 요청을 유지한 채 새 프리필과 기존 배치의 첫 디코드를 두 스트림에 제출했다. 기존 디코드를 먼저 제출하되 GPU 완료를 기다린 뒤 프리필을 시작하는 경로와, 그 이벤트 대기를 생략하는 경로를 비교했다. 단일 스트림에서 프리필을 먼저 하는 실행도 기록했다. 두 분기의 결과를 기다린 후 나머지 스텝은 모두 같은 순서로 실행했다. 장치 첫 토큰 지연은 공통 CUDA 이벤트부터 계산했으며, 요청 관측창 전체의 동기화 wall time도 수집했다. 새 입력 구간 두 개와 두 독립 실행에서 각 정책을 네 번 비교했다. 모든 logits와 토큰은 같은 캐시 및 단일 스트림 기준과 비트 단위로 일치했다.
@@ -1187,6 +1203,8 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 연속 교체는 원본의 `offset`, `prompt_lengths`, `retire_sequence`를 각각 `--offset`, `--prompt-lengths`, `--retire-sequence`로 사용했다. 입력 도착 오프셋은 104448과 207872다. `--steps 32 --cut 1 --survivor-decode overlap --long-slot-count 2`를 지정하고, 시간 측정에만 `--service-rate`를 추가했다.
 
 FC1 가중치 배치는 별도 작업 트리의 `bb494e1`에서 [실험 코드 패치](fc1-gate-up-layout.patch)를 `git apply --unidiff-zero`로 적용하고 `python -m experiments.compact_moe_route.bench_fc1_weight_layout "$model" "$corpus" "$out/fc1-gate-up-layout.csv"`로 실행했다.
+
+전체 모델 디코드에서는 같은 작업 트리에 [추가 실험 코드](packed-decode/bench-packed-decode.patch)를 `git apply --unidiff-zero`로 적용했다. `python -m experiments.compact_moe_route.bench_packed_decode_model "$model" "$corpus" "$out/decode.json" --layout checkpoint|packed`를 새 프로세스에서 순서를 바꿔 실행했다.
 
 FIFO 완주 대조는 오프셋 65536, 196608에서 `--steps 15 --complete-queue --long-slot-count 2`로 실행했다. 기준 해시에는 같은 `--prompt-lengths`로 요청 24개를 넘겼다. 대조의 상한과 슬롯 수는 표와 같고, 시간 측정에서만 `--timed-queue`를 추가했다.
 
