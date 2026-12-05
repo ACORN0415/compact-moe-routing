@@ -2002,3 +2002,58 @@ bitmap. It takes longer to prepare and expand the combine map.
 On the Granite cases the dense bitmap remains smaller and faster.
 
 [Per-case compact directory A/B](cutoff-local-compact-ab.csv)
+
+### Residue-width sweep for graph-capturable cutoff formats
+
+This sweep varies the row residue width over 3–7 for aggregated
+Qwen and 1–5 for Granite checkpoint captures. It compares the
+local directories to rounded and Elias–Fano cutoffs, sampled
+dense cutoff bitmaps, and the windowed packed inverse. It also
+records eager exact-length sparse bitmaps separately because
+their preparation reads a device length on the host.
+
+The local array/bitmap selection uses an established hybrid
+bitmap technique. The cutoff representation adds the
+assignment's row residue to a quotient recovered from the rank
+of its adjusted key, and uses the known number of cutoffs to
+bound CUDA payload allocation before observing the input.
+The packed-word comparator and in-word rank are related to
+prior broadword rank/select implementations.
+[Roaring](https://arxiv.org/abs/1402.6407) ·
+[Broadword rank/select](https://vigna.di.unimi.it/ftp/papers/Broadword.pdf)
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_sparse_cutoffs \
+  QWEN_JSONL --granite GRANITE_MODEL WIKITEXT_PARQUET \
+  --qwen-rank-bits 3 4 5 6 7 --granite-rank-bits 1 2 3 4 5 \
+  --local-cutoffs --compact-local-directory --comparison-formats --timing
+```
+
+The RTX 3080 run held the shared lock after six one-second
+GPU samples at 2–3% utilization. Every row reproduced both
+stable maps. The table reports selected median configurations
+from identical Qwen or Granite input cases within the run.
+
+| Input | Format | Residue bits | Resident (B) | Prepare peak (B) | Graph prepare (µs) | Combine map (µs) |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | Elias–Fano, interval 16 | 3 | 148,480 | 174,080 | 26.78 | 9.95 |
+| | Local, 32-bit directory | 4 | 160,768 | 217,088 | 30.70 | 5.79 |
+| | Local, 32-bit directory | 5 | 166,912 | 207,872 | 26.43 | 5.90 |
+| | Four-word dense | 5 | 174,592 | 200,192 | 20.13 | 3.29 |
+| | Windowed packed inverse | — | 209,920 | 235,520 | 16.13 | 2.03 |
+| Granite, 2,048 tokens | Four-word dense | 2 | 16,768 | 18,432 | 22.72 | 4.22 |
+| | Eight-word dense | 2 | 16,640 | 18,432 | 23.02 | 4.69 |
+| | Local, 32-bit directory | 3 | 18,816 | 22,016 | 29.49 | 6.40 |
+| | Windowed packed inverse | — | 28,800 | 30,208 | 16.98 | 2.46 |
+
+The smallest local directory in Qwen uses residue width 4.
+It saves 6,144 resident bytes against width 5 but uses 9,216
+more bytes during preparation. Its combine-map latency was
+lower on four of the six paired inputs and higher on the
+other two. In Granite, residue width 3 minimizes the size of
+the compact local family, and the sampled dense bitmap still
+beats it on both size and combine-map latency. The CSV includes
+each case, width, and format so the choice can also be evaluated
+with preparation and FC1 costs.
+
+[Complete RTX 3080 residue-width sweep](cutoff-width-sweep-rtx3080.csv)

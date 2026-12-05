@@ -37,7 +37,7 @@ def eager_times(calls):
 
 
 def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False,
-            compact_local_directory=False):
+            compact_local_directory=False, comparison_formats=False):
     gpu_ids = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     def build(**options):
         return prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits, **options)
@@ -53,6 +53,12 @@ def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False
         builders["local4"] = lambda: build(local_bitmap_cutoffs=True)
     if compact_local_directory:
         builders["local4_compact"] = lambda: build(local_bitmap_cutoffs=True, compact_local_directory=True)
+    if comparison_formats:
+        builders.update({
+            "rounded": lambda: build(rounded_cutoffs=True),
+            "ef16": lambda: build(ef_cutoffs=16),
+            "packed_inverse": lambda: prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8),
+        })
     routes = {name: call() for name, call in builders.items()}
     order = torch.argsort(gpu_ids.flatten(), stable=True)
     tokens = (order // ids.shape[1]).int()
@@ -83,7 +89,9 @@ def main():
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
     parser.add_argument("--timing", action="store_true")
-    parser.add_argument("--qwen-rank-bits", type=int, nargs="+", default=(4, 5))
+    parser.add_argument("--qwen-rank-bits", type=int, choices=range(1, 9), nargs="+", default=(4, 5))
+    parser.add_argument("--granite-rank-bits", type=int, choices=range(1, 9), nargs="+", default=(2,))
+    parser.add_argument("--comparison-formats", action="store_true")
     parser.add_argument("--capacity-words", type=int)
     parser.add_argument("--local-cutoffs", action="store_true")
     parser.add_argument("--compact-local-directory", action="store_true")
@@ -96,9 +104,9 @@ def main():
     if args.granite:
         cases.extend(granite_cases(*args.granite, device="cuda"))
     for model, sample, offset, layer, ids, experts in cases:
-        for bits in (args.qwen_rank_bits if model == "qwen" else (2,)):
+        for bits in (args.qwen_rank_bits if model == "qwen" else args.granite_rank_bits):
             for result in compare(ids, experts, bits, args.timing, args.capacity_words, args.local_cutoffs,
-                                  args.compact_local_directory):
+                                  args.compact_local_directory, args.comparison_formats):
                 writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 
