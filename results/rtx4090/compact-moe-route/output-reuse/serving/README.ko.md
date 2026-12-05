@@ -71,6 +71,8 @@ DynamicCache와 StaticCache의 어텐션 실행 경로는 별도로 비교했다
 - OLMoE 스트림 비교 [461](olmoe-overlap-461.csv) · [463](olmoe-overlap-463.csv).
 - [요청별 Nsight 교차 집계](overlap-nsight.csv).
 
+별도 개발 입력에서 두 스트림을 사용하는 사전 지정 대조의 피크로 상한을 다시 정했다. 검증에서 레이어별 계획과 가장 빠른 균일 정책은 새 할당 상한(Granite 2,927,077,376 B, OLMoE 14,470,937,088 B)을 10/10개 무대기 실행에서 지켰다. 할당이 끝난 뒤 스트림 작업을 기다리는 블록도 포함하는 native allocator의 활성 상한은 Granite 2,927,077,376 B, OLMoE 14,538,205,696 B였다. 레이어별 계획은 이 상한을 Granite 10/10개, OLMoE 2/10개에서 지켰다. 동일 상한을 정하는 데 사용한 대조도 OLMoE 검증에서는 5/10개만 맞췄다. 활성 블록은 실행 간 달라질 수 있는 관측값이다. [Granite 재설정](granite-overlap-recap-503.csv) · [OLMoE 재설정](olmoe-overlap-recap-503.csv).
+
 ## 정렬 없는 FP16 소배치 전문가 디스패치
 
 작은 디코드 배치에서 라우터의 top-k ID를 양쪽 투영이 직접 읽는다. FC1은 토큰 행을 읽고 원래 배정 슬롯에 활성값을 쓴다. FC2도 같은 슬롯 순서로 읽고 쓴다. 병합은 기존 FP16 경계, 원래 top-k 합산 순서와 FP32 누적을 유지하고 역위치 조회 없이 슬롯을 읽는다. 실험은 유효하고 토큰별로 서로 다른 최대 8개 전문가 ID, 최대 8개 토큰을 지원한다.
@@ -93,6 +95,24 @@ DynamicCache와 StaticCache의 어텐션 실행 경로는 별도로 비교했다
 | OLMoE · 8 | −2.83% | 1.54% | −9.39% | 1,536 B |
 
 각 행은 같은 캡처 입력 6개의 쌍별 중앙값이다. 세 경로 모두 별도의 라우팅 배열을 할당하지 않았다. 개별 레이어의 절약이 곧 모델 전체 할당 피크 절약으로 이어진다는 의미는 아니다. 각 경로는 같은 레이어에서 병합 출력을 비트 단위로 재현했다. 별도 경계 검사는 슬롯 31/32/63, 일부 비어 있는 전문가, 여러 토큰의 공통 전문가, 홀수 top-k, 새 ID로 그래프를 다시 실행하는 조건에서 FC1·FC2·병합을 확인한다. [Granite 커널 CSV](granite-slot-kernels-491.csv) · [OLMoE 커널 CSV](olmoe-slot-kernels-491.csv)
+
+### 모델 디코드 경로
+
+같은 M 타일의 정렬 실행을 기준으로, 세 경로를 앞서 사용한 두 디코드 검증 구간과 두 독립 프로세스에서 비교했다. 스텝마다 성장하는 동일한 가변 KV 캐시를 사용했다. 모든 스텝의 전체 FP16 로짓과 greedy 토큰은 프로젝트 기준과 일치했다.
+
+| 모델 · 배치 | 슬롯 직접 쌍별 감소 | 전문가 스캔 감소 | 첫 슬롯 소유 감소 |
+|---|---:|---:|---:|
+| Granite · 1 | 13.40% | 13.86% | 13.62% |
+| Granite · 4 | 14.91% | 14.37% | 14.27% |
+| Granite · 8 | 12.34% | 13.64% | 15.06% |
+| OLMoE · 1 | 8.37% | 6.87% | 7.80% |
+| OLMoE · 4 | 0.48% | 0.06% | 0.20% |
+| OLMoE · 8 | −2.15% | 0.08% | 0.28% |
+
+Granite 세 배치와 OLMoE 배치 1에서는 세 경로 모두 16/16쌍에서 개선됐다. Granite 배치 8에서 첫 슬롯 소유는 단순 슬롯 직접 실행보다 12/16쌍에서 빠르고 중앙값은 2.15% 낮았다. OLMoE 배치 8에서 첫 슬롯 소유는 슬롯 직접 실행보다 14/16쌍에서 빨랐지만 정렬 경로와는 ±1% 내였다. 모든 배치에서 전체 모델의 절대 할당 피크는 기준과 같았다.
+
+- Granite 모델 디코드 [479](granite-slots-479.csv) · [487](granite-slots-487.csv).
+- OLMoE 모델 디코드 [479](olmoe-slots-479.csv) · [487](olmoe-slots-487.csv).
 
 ## 재현
 
@@ -122,3 +142,16 @@ python -m experiments.compact_moe_route.bench_decode_graph \
 ```
 
 독립 실행은 시드 449를 썼다.
+
+
+정렬 없는 경로의 경계 검사, 실측 전문가 커널 및 전체 디코드 재현 명령이다.
+
+```bash
+python -m experiments.compact_moe_route.check_decode_slots
+python -m experiments.compact_moe_route.bench_decode_kernels \
+  "$model" "$corpus" "$out/granite-slot-kernels-491.csv"
+python -m experiments.compact_moe_route.bench_decode_workspace \
+  "$model" "$corpus" "$out/granite-slots-479.csv" --steps 16 --seed 479 --compare-slot-dispatch
+```
+
+두 CUDA 스트림의 할당 재검증은 `bench_serving_overlap`에 원본 서빙의 `*.layers.csv`를 주고 `--limit-from-overlap --seed 503`으로 실행했다. 기존 상한과 비교할 때에는 `--limit-bytes 2909455872`(Granite) 또는 `--limit-bytes 14453003776`(OLMoE)를 사용한다. Nsight는 `--nsight --repeats 2 --seed 467`을 추가하고, 결과 SQLite 두 개를 `summarize_serving_overlap`에 전달해 집계했다.
