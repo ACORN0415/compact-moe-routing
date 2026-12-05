@@ -19,6 +19,7 @@ from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_ra
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute, expand_packed_inverse
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, _payload_select
 from experiments.compact_moe_route.tile_ticket import TicketRoute, expand_tickets, prepare_tickets
+from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
 from moe_forward import prepare_route
 
 
@@ -204,7 +205,7 @@ def coded_route_metrics(ids, route):
 
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
-            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False, ticket_byte_ends=False):
+            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False, ticket_byte_ends=False, windowed_inverse=()):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
     if inverse_only:
         calls["inverse_sort"] = lambda: prepare_route(
@@ -286,7 +287,16 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                             compact_scan=True, narrow_deltas=True, ticket_cutoff=True,
                         )
                     )
-    coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse)
+    if windowed_inverse:
+        top_k = ids.shape[1]
+        bits = max(1, (ids.numel() - 1).bit_length())
+        tile_tokens = 1 << ((256 // top_k).bit_length() - 1)
+        if tile_tokens * top_k * bits % 32 == 0:
+            for window in windowed_inverse:
+                calls[f"windowed_inverse_{window}"] = (
+                    lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
+                )
+    coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse or windowed_inverse)
     captured = {name: capture(call) for name, call in calls.items()}
     if batched_timing:
         for graph, _ in captured.values():
@@ -355,6 +365,7 @@ def main():
     parser.add_argument("--inverse-only", action="store_true")
     parser.add_argument("--packed-inverse", action="store_true")
     parser.add_argument("--ticket-byte-ends", action="store_true")
+    parser.add_argument("--windowed-inverse", type=int, choices=(2, 4, 8), nargs="+", default=())
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -381,7 +392,8 @@ def main():
                                                bitmap_scan_block=args.bitmap_scan_block,
                                                ticket_narrow_scans=args.ticket_narrow_scans,
                                                ticket_cutoff_scans=args.ticket_cutoff_scans, inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
-                                               ticket_byte_ends=args.ticket_byte_ends):
+                                               ticket_byte_ends=args.ticket_byte_ends,
+                                               windowed_inverse=args.windowed_inverse):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:

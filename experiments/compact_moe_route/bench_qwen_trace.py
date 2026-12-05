@@ -29,6 +29,7 @@ def main():
     parser.add_argument("--combine-topics", action="store_true", help="Concatenate an equal window from each topic")
     parser.add_argument("--inverse-only", action="store_true")
     parser.add_argument("--packed-inverse", action="store_true")
+    parser.add_argument("--windowed-inverse", type=int, choices=(2, 4, 8), nargs="+", default=())
     args = parser.parse_args()
     if any(i < 0 or i >= 40 for i in args.layers):
         parser.error("Expected Qwen layers in [0, 39]")
@@ -72,7 +73,8 @@ def main():
                                            bitmap_scan_block=args.bitmap_scan_block,
                                            ticket_narrow_scans=args.ticket_narrow_scans,
                                            ticket_cutoff_scans=args.ticket_cutoff_scans,
-                                           inverse_only=args.inverse_only, packed_inverse=args.packed_inverse):
+                                           inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
+                                           windowed_inverse=args.windowed_inverse):
                             result = dict(trace_sha256=sha, topic=label, offset=offset, tokens=tokens, layer=layer,
                                           experts=256, top_k=8, seed=args.seed, **row)
                             if writer is None:

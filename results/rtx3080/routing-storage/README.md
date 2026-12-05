@@ -845,3 +845,47 @@ python -m experiments.compact_moe_route.bench_jetmoe JETMOE_PREFIX WIKITEXT_PARQ
   results/rtx3080/routing-storage/ticket-jetmoe.csv --download-prefix \
   --sizes 512 2048 --seeds 47 53
 ```
+
+### Packed inverse construction without a dense bitmap
+
+The packed inverse above allocates a dense expert-by-token bitmap
+and a temporary scan before writing the inverse. A stronger builder
+keeps one expert histogram per window of 2, 4 or 8 consecutive
+tiles and scans each expert's histogram in place. One CTA per tile
+then recounts the earlier assignments in its own window. A local
+stable sort supplies within-tile rank, and a sort back to slot order
+lets each CTA write its own packed words directly. No dense bitmap
+or full inverse array is allocated. The resident format and consumers
+are shared with the previous packed inverse.
+
+| Qwen recorded rows | Builder | Resident (B) | Prepare peak (B) | Prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---:|---|---:|---:|---:|---:|---:|
+| 2,048 | Bitmap to packed inverse | 29,696 | 128,000 | 7.05 | 1.70 | 1.25 |
+| 2,048 | 8-tile windows to packed inverse | 29,696 | 34,816 | 7.87 | 1.73 | 1.26 |
+| 2,048 | Tile permutation | 52,992 | 56,832 | 8.78 | 2.02 | 1.65 |
+| 4,096 | Bitmap to packed inverse | 62,464 | 259,072 | 8.35 | 2.01 | 1.36 |
+| 4,096 | 8-tile windows to packed inverse | 62,464 | 71,680 | 8.86 | 1.98 | 1.33 |
+| 4,096 | Tile permutation | 104,960 | 111,104 | 11.04 | 2.38 | 1.78 |
+| 12,288 aggregated | Bitmap to packed inverse | 209,920 | 996,352 | 12.54 | 3.69 | 1.64 |
+| 12,288 aggregated | 8-tile windows to packed inverse | 209,920 | 235,520 | 12.82 | 3.74 | 1.63 |
+| 12,288 aggregated | Narrow tile permutation | 314,368 | 332,800 | 19.70 | 4.20 | 2.69 |
+
+Both map directions agreed exactly in all 24 trace cases for each
+builder. The 8-tile builder eliminates the earlier preparation-peak
+advantage of tile permutations across all three Qwen sizes. At
+12,288 rows it uses 76.4% less preparation peak than the bitmap-based
+packer and 29.2% less than the narrow tile permutation. The
+parallel sampled bitmap still prepares fastest (9.26 µs at
+12,288 rows). These runs time routing only.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/windowed-qwen36.csv --tokens 2048 4096 \
+  --layers 0 19 39 --offsets 64 --bitmap-scan-block 256 \
+  --ticket-compact-scans 256 --inverse-only --packed-inverse --windowed-inverse 2 4 8
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/windowed-qwen36-aggregated.csv --tokens 4096 \
+  --layers 0 19 39 --offsets 64 256 --combine-topics --bitmap-scan-block 256 \
+  --ticket-compact-scans 256 --ticket-narrow-scans 256 --inverse-only --packed-inverse \
+  --windowed-inverse 2 4 8
+```

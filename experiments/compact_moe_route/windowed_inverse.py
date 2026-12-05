@@ -1,0 +1,119 @@
+"""Build a bit-packed inverse with expert checkpoints and tile-local recounts."""
+
+import torch
+import triton
+import triton.language as tl
+
+from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
+
+
+@triton.jit
+def _max_pair(left, right):
+    return tl.maximum(left, right)
+
+
+@triton.jit
+def _checkpoint_counts(ids, checkpoints, size: tl.constexpr, experts: tl.constexpr,
+                       window_routes: tl.constexpr, windows: tl.constexpr,
+                       expert_block: tl.constexpr, window_block: tl.constexpr):
+    group = tl.program_id(0)
+    local = tl.arange(0, window_block)
+    index = group * window_routes + local
+    valid = (local < window_routes) & (index < size)
+    expert = tl.load(ids + index, valid, 0).to(tl.int32)
+    count = tl.histogram(expert, expert_block, mask=valid)
+    e = tl.arange(0, expert_block)
+    tl.store(checkpoints + e * windows + group, count, e < experts)
+
+
+@triton.jit
+def _checkpoint_scan(checkpoints, totals, windows: tl.constexpr, block: tl.constexpr):
+    expert = tl.program_id(0)
+    i = tl.arange(0, block)
+    count = tl.load(checkpoints + expert * windows + i, i < windows, 0).to(tl.int32)
+    tl.store(checkpoints + expert * windows + i, tl.cumsum(count) - count, i < windows)
+    tl.store(totals + expert, tl.sum(count))
+
+
+@triton.jit
+def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, size: tl.constexpr,
+                          experts: tl.constexpr, expert_block: tl.constexpr,
+                          tile_routes: tl.constexpr, tile_block: tl.constexpr,
+                          tiles_per_window: tl.constexpr, windows: tl.constexpr,
+                          window_block: tl.constexpr, bits: tl.constexpr, words: tl.constexpr,
+                          output_block: tl.constexpr, candidates: tl.constexpr):
+    tile = tl.program_id(0)
+    window = tile // tiles_per_window
+    window_routes: tl.constexpr = tile_routes * tiles_per_window
+    earlier = tl.arange(0, window_block)
+    prior = earlier < (tile % tiles_per_window) * tile_routes
+    prior_expert = tl.load(ids + window * window_routes + earlier, prior, 0).to(tl.int32)
+    extra = tl.histogram(prior_expert, expert_block, mask=prior)
+    e = tl.arange(0, expert_block)
+    counts = tl.load(totals + e, e < experts, 0)
+    checkpoint = tl.load(checkpoints + e * windows + window, e < experts, 0).to(tl.int32)
+    final = tl.cumsum(counts)
+    base = final - counts + checkpoint + extra
+    if tile == 0:
+        tl.store(ends + e, final, e < experts)
+
+    local = tl.arange(0, tile_block)
+    index = tile * tile_routes + local
+    valid = (local < tile_routes) & (index < size)
+    selected = tl.load(ids + index, valid, experts).to(tl.int32)
+    expert_order = tl.sort(selected * tile_block + local, descending=False)
+    expert = expert_order // tile_block
+    slot = expert_order % tile_block
+    previous = tl.gather(expert, tl.maximum(local - 1, 0), 0)
+    run_start = tl.where((local == 0) | (previous != expert), local, 0)
+    before = tl.associative_scan(run_start, 0, _max_pair)
+    row = tl.gather(base, tl.minimum(expert, experts - 1), 0) + local - before
+    slot_key = tl.where(expert < experts, ((slot << bits) | row).to(tl.uint32), 0xffffffff)
+    ordered = tl.sort(slot_key, descending=False)
+
+    local_word = tl.arange(0, output_block)
+    code_index = local_word[:, None] * 32 // bits + tl.arange(0, candidates)[None, :]
+    offset = code_index * bits - local_word[:, None] * 32
+    candidates_mask = (offset < 32) & (tile * tile_routes + code_index < size) & (code_index < tile_routes)
+    fetched = tl.gather(ordered, tl.minimum(code_index, tile_block - 1).reshape((output_block * candidates,)), 0)
+    value = fetched.reshape((output_block, candidates)) & ((1 << bits) - 1)
+    shifted = tl.where(offset < 0, value >> ((-offset) & 31), value << (offset & 31))
+    result = tl.reduce_or(tl.where(candidates_mask, shifted, 0), 1)
+    tile_words: tl.constexpr = tile_routes * bits // 32
+    output_word = tile * tile_words + local_word
+    tl.store(packed + output_word, result, (local_word < tile_words) & (output_word < words))
+
+
+def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4):
+    """Pack stable rows without materializing a bitmap or an inverse array."""
+    tokens, top_k = ids.shape
+    if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
+            or not 1 <= top_k <= min(32, experts) or not 1 <= experts <= 1024
+            or not 1 <= tokens <= 16384 or tiles_per_window not in (2, 4, 8)):
+        raise ValueError("Unsupported packed inverse checkpoint shape")
+    size = ids.numel()
+    bits = max(1, (size - 1).bit_length())
+    tile_tokens = 1 << ((256 // top_k).bit_length() - 1)
+    tile_routes = tile_tokens * top_k
+    if tile_routes * bits % 32:
+        raise ValueError("Packed route tiles must start on word boundaries")
+    window_routes = tile_routes * tiles_per_window
+    windows = triton.cdiv(size, window_routes)
+    words = triton.cdiv(size * bits, 32)
+    expert_block = triton.next_power_of_2(experts)
+    window_block = triton.next_power_of_2(window_routes)
+    checkpoints = torch.empty((experts, windows), dtype=torch.uint16, device=ids.device)
+    totals = torch.empty(experts, dtype=torch.int32, device=ids.device)
+    ends = torch.empty_like(totals)
+    packed = torch.empty(words, dtype=torch.uint32, device=ids.device)
+    with torch.cuda.device(ids.device):
+        _checkpoint_counts[(windows,)](ids, checkpoints, size, experts, window_routes, windows,
+                                      expert_block, window_block)
+        _checkpoint_scan[(experts,)](checkpoints, totals, windows, triton.next_power_of_2(windows))
+        _encode_inverse_tiles[(triton.cdiv(size, tile_routes),)](
+            ids, checkpoints, totals, ends, packed, size, experts, expert_block, tile_routes,
+            triton.next_power_of_2(tile_routes), tiles_per_window, windows, window_block, bits, words,
+            triton.next_power_of_2(tile_routes * bits // 32),
+            triton.next_power_of_2(triton.cdiv(32, bits) + 1),
+        )
+    return PackedInverseRoute(None, ends, packed, bits)
