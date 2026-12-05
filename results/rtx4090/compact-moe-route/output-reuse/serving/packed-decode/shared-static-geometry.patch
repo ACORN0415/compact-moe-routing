@@ -1,0 +1,168 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index fb0dddb..4629207 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -26,0 +27 @@ import contextlib
++from typing import NamedTuple
+@@ -298 +299,8 @@ def grouped_gemm_direct_kernel(
+-        PACKED_GATE_UP: tl.constexpr = False):
++        PACKED_GATE_UP: tl.constexpr = False, HAS_STATIC_GEOMETRY: tl.constexpr = False,
++        STATIC_GEOMETRY: tl.constexpr = ()):
++    if HAS_STATIC_GEOMETRY:
++        N = STATIC_GEOMETRY[0]
++        K = STATIC_GEOMETRY[1]
++        stride_be = STATIC_GEOMETRY[2]
++        stride_bk = STATIC_GEOMETRY[3]
++        stride_bn = STATIC_GEOMETRY[4]
+@@ -461,0 +470,26 @@ def _check_indexed_workspace(slot, slots, *views, lease=None):
++class FC1Layout(NamedTuple):
++    tiles: torch.Tensor | None
++    separate: bool = False
++    static: bool = False
++
++
++def fc1_launch(weight, layout, columns, reduction, block_n, block_k):
++    if not isinstance(layout, FC1Layout):
++        layout = FC1Layout(layout)
++    tiles = layout.tiles
++    order = 0
++    if tiles is not None:
++        ntiles, ktiles = columns // block_n, reduction // block_k
++        experts = weight.shape[0]
++        shape = ((experts, 2, ntiles, ktiles, block_n, block_k) if layout.separate
++                 else (experts, ntiles, ktiles, 2, block_n, block_k))
++        if (columns % block_n or reduction % block_k or tiles.shape != shape
++                or tiles.device != weight.device or not tiles.is_contiguous() or tiles.dtype != weight.dtype):
++            raise ValueError("Expected contiguous gate and up tiles matching the GEMM geometry")
++        order = 2 if layout.separate else 1
++    geometry = (columns, reduction, *weight.stride()) if layout.static else ()
++    return (weight if tiles is None else tiles), {
++        "PACKED_GATE_UP": order, "HAS_STATIC_GEOMETRY": layout.static, "STATIC_GEOMETRY": geometry,
++    }
++
++
+@@ -541,7 +575,3 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-    if _packed_gate_up is not None:
+-        block_n, block_k = cfg["BLOCK_N"], cfg["BLOCK_K"]
+-        if (not swiglu or weight_scales is not None or activation_scales is not None
+-                or N % block_n or K % block_k or _packed_gate_up.device != a.device
+-                or not _packed_gate_up.is_contiguous() or _packed_gate_up.dtype != a.dtype
+-                or _packed_gate_up.shape != (E, N // block_n, K // block_k, 2, block_n, block_k)):
+-            raise ValueError("Expected contiguous FP16/BF16 gate and up tiles matching the GEMM geometry")
++    if _packed_gate_up is not None and (not swiglu or weight_scales is not None or activation_scales is not None):
++        raise ValueError("FC1 layouts require unquantized SwiGLU")
++    backing, fc1 = fc1_launch(b, _packed_gate_up, N, K, cfg["BLOCK_N"], cfg["BLOCK_K"])
+@@ -566 +596 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-            a, b if _packed_gate_up is None else _packed_gate_up, out, offs, M, N, K, E, slots, *_strides(a, b, out),
++            a, backing, out, offs, M, N, K, E, slots, *_strides(a, b, out),
+@@ -582 +612 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-            PACKED_GATE_UP=_packed_gate_up is not None,
++            **fc1,
+diff --git a/experiments/compact_moe_route/bench_layer_page_burst.py b/experiments/compact_moe_route/bench_layer_page_burst.py
+index 8200a8b..cf80722 100644
+--- a/experiments/compact_moe_route/bench_layer_page_burst.py
++++ b/experiments/compact_moe_route/bench_layer_page_burst.py
+@@ -5,0 +6 @@ from dataclasses import dataclass
++from functools import partial
+@@ -106 +107,3 @@ def main():
+-    parser.add_argument("--weight-layout", choices=("checkpoint", "packed"), default="checkpoint")
++    parser.add_argument("--weight-layout", choices=("checkpoint", "packed", "checkpoint-static",
++                                                     "packed-static", "split-static"), default="checkpoint")
++    parser.add_argument("--static-prefill-geometry", action="store_true")
+@@ -136 +139,2 @@ def main():
+-           "decode_priority": args.decode_priority, "weight_layout": args.weight_layout, "status": "starting"}
++           "decode_priority": args.decode_priority, "weight_layout": args.weight_layout,
++           "static_prefill_geometry": args.static_prefill_geometry, "status": "starting"}
+@@ -139,3 +143,5 @@ def main():
+-        packed = args.weight_layout == "packed"
+-        model, token_ids = load_inputs(args.model, args.corpus, args.offset + requests * tokens,
+-                                       prepare_model=pack_model if packed else None)
++        packed = args.weight_layout in ("packed", "packed-static", "split-static")
++        separate = args.weight_layout == "split-static"
++        static_decode = args.weight_layout.endswith("-static")
++        prepare = partial(pack_model, separate=separate) if packed else None
++        model, token_ids = load_inputs(args.model, args.corpus, args.offset + requests * tokens, prepare_model=prepare)
+@@ -170 +176,3 @@ def main():
+-                                256, windows, policy=policy, page_elements=page_elements, packed_gate_up=packed)
++                                256, windows, policy=policy, page_elements=page_elements, packed_gate_up=packed,
++                                separate_gate_up=separate, static_decode_geometry=static_decode,
++                                static_prefill_geometry=args.static_prefill_geometry)
+diff --git a/experiments/compact_moe_route/bench_layer_pages.py b/experiments/compact_moe_route/bench_layer_pages.py
+index 6cc13a3..e3afd2d 100644
+--- a/experiments/compact_moe_route/bench_layer_pages.py
++++ b/experiments/compact_moe_route/bench_layer_pages.py
+@@ -14,0 +15 @@ from transformers.cache_utils import Cache
++from experiments.claude_grouped_gemm.grouped_gemm import FC1Layout
+@@ -35 +36,2 @@ class LayerPageExperts(KVArenaExperts):
+-    def __init__(self, *args, policy, page_elements, specialize_page_tables=False, packed_gate_up=False, **kwargs):
++    def __init__(self, *args, policy, page_elements, specialize_page_tables=False, packed_gate_up=False,
++                 separate_gate_up=False, static_decode_geometry=False, static_prefill_geometry=False, **kwargs):
+@@ -39,0 +42,3 @@ class LayerPageExperts(KVArenaExperts):
++        self.separate_gate_up = separate_gate_up
++        self.static_decode_geometry = static_decode_geometry
++        self.static_prefill_geometry = static_prefill_geometry
+@@ -64 +69,7 @@ class LayerPageExperts(KVArenaExperts):
+-            packed = experts.gate_up_proj.view(expert_count, doubled // 256, hidden // 32, 2, 128, 32)
++            nt, kt = doubled // 256, hidden // 32
++            shape = ((expert_count, 2, nt, kt, 128, 32) if self.separate_gate_up
++                     else (expert_count, nt, kt, 2, 128, 32))
++            packed = experts.gate_up_proj.view(shape)
++        layout = FC1Layout(packed, self.separate_gate_up, self.static_prefill_geometry)
++        if packed is None and not self.static_prefill_geometry:
++            layout = None
+@@ -68 +79 @@ class LayerPageExperts(KVArenaExperts):
+-                if packed is not None:
++                if packed is not None or self.static_decode_geometry:
+@@ -70 +81,2 @@ class LayerPageExperts(KVArenaExperts):
+-                                        _packed_gate_up=packed)
++                                        _packed_gate_up=packed, _static_gate_up=self.static_decode_geometry,
++                                        _separate_gate_up=self.separate_gate_up)
+@@ -78 +90 @@ class LayerPageExperts(KVArenaExperts):
+-                                            external_scratch=self.shared_workspace, packed_gate_up=packed)
++                                            external_scratch=self.shared_workspace, packed_gate_up=layout)
+@@ -88 +100 @@ class LayerPageExperts(KVArenaExperts):
+-                                  specialize_page_tables=self.specialize_page_tables, packed_gate_up=packed)
++                                  specialize_page_tables=self.specialize_page_tables, packed_gate_up=layout)
+@@ -92 +104 @@ class LayerPageExperts(KVArenaExperts):
+-                                  activation_slot=pages[0], panel_slot=pages[1], packed_gate_up=packed)
++                                  activation_slot=pages[0], panel_slot=pages[1], packed_gate_up=layout)
+@@ -99 +111 @@ class LayerPageExperts(KVArenaExperts):
+-                                     pack_workspace=external and scratch is None, packed_gate_up=packed)
++                                     pack_workspace=external and scratch is None, packed_gate_up=layout)
+diff --git a/experiments/compact_moe_route/bench_paged_expert_scratch.py b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+index de754f7..6276390 100644
+--- a/experiments/compact_moe_route/bench_paged_expert_scratch.py
++++ b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+@@ -11 +11 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
+-    DEFAULT_CONFIG, grouped_gemm_direct_kernel, num_row_slots,
++    DEFAULT_CONFIG, fc1_launch, grouped_gemm_direct_kernel, num_row_slots,
+@@ -29,0 +30 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
++    backing, fc1 = fc1_launch(b, packed_gate_up, cols, inner, config["BLOCK_N"], config["BLOCK_K"])
+@@ -31 +32 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-        a, b if packed_gate_up is None else packed_gate_up, out, offsets, rows, cols, inner, experts, row_slots,
++        a, backing, out, offsets, rows, cols, inner, experts, row_slots,
+@@ -40 +41 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-        num_warps=config["num_warps"], num_stages=config["num_stages"], PACKED_GATE_UP=packed_gate_up is not None,
++        num_warps=config["num_warps"], num_stages=config["num_stages"], **fc1,
+diff --git a/experiments/compact_moe_route/summarize_layer_page_burst.py b/experiments/compact_moe_route/summarize_layer_page_burst.py
+index ef2b43d..9499013 100644
+--- a/experiments/compact_moe_route/summarize_layer_page_burst.py
++++ b/experiments/compact_moe_route/summarize_layer_page_burst.py
+@@ -80,0 +81,17 @@ def summarize(database):
++    if "static_prefill_geometry" in reference:
++        row["weight_layout"] = reference["weight_layout"]
++        row["incumbent_steps"] = int(reference["incumbent_steps"])
++        row["static_prefill_geometry"] = reference["static_prefill_geometry"]
++        row["decode_gpu_span_ns"] = max(end for _, end, *_ in decode) - min(start for start, *_ in decode)
++        projections = [event for event in decode if event[4] == "_slot_project"]
++        merged = [event for event in decode if event[4] == "_combine_kernel"]
++        expected = {"granitemoe": 24, "olmoe": 16}[model] * row["incumbent_steps"]
++        if len(projections) != 2 * expected or len(merged) != expected:
++            raise ValueError(f"Unexpected decode expert stage count in {database.name}")
++        for index, combine in enumerate(merged):
++            first, second = projections[2 * index:2 * index + 2]
++            if not first[0] < second[0] < combine[0]:
++                raise ValueError(f"Unexpected decode expert order in {database.name}")
++        for stage, stage_events in (("fc1", projections[::2]), ("fc2", projections[1::2]), ("combine", merged)):
++            row[f"decode_{stage}_launches"] = len(stage_events)
++            row[f"decode_{stage}_kernel_ns"] = sum(end - start for start, end, *_ in stage_events)
