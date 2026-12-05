@@ -10,28 +10,35 @@ from pathlib import Path
 import numpy as np
 
 
-def check(ids, experts, rank_bits):
+def cutoff_inputs(ids, experts, rank_bits):
     tokens, top_k = ids.shape
-    ordered = np.sort(ids, axis=1)
-    assert np.all(ordered[:, 1:] > ordered[:, :-1])
-    assert ordered.min() >= 0 and ordered.max() < experts
     expert = ids.ravel()
     token = np.arange(expert.size) // top_k
     permutation = np.argsort(expert, kind="stable")
     row = np.argsort(permutation)
-
     stride = 1 << rank_bits
     bins = (tokens + stride - 1) // stride
     cutoffs = permutation[stride::stride]
     keys = expert[cutoffs] * bins + token[cutoffs] // stride
-    assert np.all(keys[1:] > keys[:-1])
     residue = row % stride
     query = expert * bins + (token - residue) // stride
+    return keys, query, experts * bins, residue, row, permutation
+
+
+def check(ids, experts, rank_bits):
+    top_k = ids.shape[1]
+    ordered = np.sort(ids, axis=1)
+    assert np.all(ordered[:, 1:] > ordered[:, :-1])
+    assert ordered.min() >= 0 and ordered.max() < experts
+    keys, query, universe, residue, row, permutation = cutoff_inputs(ids, experts, rank_bits)
+    stride = 1 << rank_bits
+    bins = universe // experts
+    token = np.arange(ids.size) // top_k
+    assert np.all(keys[1:] > keys[:-1])
     assert np.array_equal(np.searchsorted(keys, query, side="right") * stride + residue, row)
 
     # Elias–Fano sets one bit at (upper key + ordinal). Selecting consecutive
     # zeros gives the slice of stored lows that share the query's upper key.
-    universe = experts * bins
     count = len(keys)
     low_bits = (universe // count).bit_length() - 1
     bucket_count = (universe + (1 << low_bits) - 1) >> low_bits
@@ -56,7 +63,7 @@ def check(ids, experts, rank_bits):
     def packed(bits):
         return 4 * ((bits + 31) // 32)
 
-    common = packed(expert.size * (max(1, (experts - 1).bit_length()) + rank_bits)) + 4 * experts
+    common = packed(ids.size * (max(1, (experts - 1).bit_length()) + rank_bits)) + 4 * experts
     rounded_bits = max(1, (bins - 1).bit_length())
     rounded = count * (rounded_bits // 8) if rounded_bits in (8, 16) else packed(count * rounded_bits)
     sample_bytes = (2 if highs.size <= 65535 else 4) * ((bucket_count + 31) // 32)
@@ -148,20 +155,11 @@ def check_cuda(ids, experts, sizes_by_bits, *, intervals=(32,)):
 
 def bucket_stats(ids, experts, rank_bits):
     """Count lookup work on actual queries, including the zero sample index."""
-    tokens, top_k = ids.shape
-    flat = ids.ravel()
-    order = np.argsort(flat, kind="stable")
-    row = np.argsort(order)
-    stride = 1 << rank_bits
-    bins = (tokens + stride - 1) // stride
-    i = order[stride::stride]
-    keys = flat[i] * bins + (i // top_k) // stride
-    universe = experts * bins
+    keys, query, universe, _, _, _ = cutoff_inputs(ids, experts, rank_bits)
     low_bits = (universe // len(keys)).bit_length() - 1
     bucket_count = (universe + (1 << low_bits) - 1) >> low_bits
     occupancy = np.bincount(keys >> low_bits, minlength=bucket_count)
     delimiter = np.cumsum(occupancy) + np.arange(bucket_count)
-    query = flat * bins + (np.arange(flat.size) // top_k - row % stride) // stride
     bucket = query[query >= 0] >> low_bits
     capacity = occupancy[bucket]
     stats = [float(np.mean(capacity <= 2)), float(np.mean(capacity <= 4)), int(capacity.max())]
@@ -174,6 +172,36 @@ def bucket_stats(ids, experts, rank_bits):
     return tuple(stats)
 
 
+def bitmap_stats(ids, experts, rank_bits):
+    """Verify a packed cutoff bitmap with a sampled prefix popcount."""
+    keys, query, universe, residue, row, permutation = cutoff_inputs(ids, experts, rank_bits)
+    words = np.zeros((universe + 31) // 32, dtype=np.uint32)
+    np.bitwise_or.at(words, keys // 32, np.uint32(1) << (keys % 32).astype(np.uint32))
+
+    def popcount(values):
+        return np.unpackbits(values.view(np.uint8).reshape(-1, 4), axis=1).sum(axis=1, dtype=np.int64)
+
+    prefix = np.r_[0, np.cumsum(popcount(words), dtype=np.int64)]
+    assert prefix[-1] == len(keys)
+    tokens = np.arange(ids.size) // ids.shape[1]
+    word, bit = np.divmod(np.maximum(query, 0), 32)
+    mask = ((np.uint64(1) << (bit + 1).astype(np.uint64)) - 1).astype(np.uint32)
+    stats = []
+    for interval in (1, 2, 4, 8):
+        directory = prefix[:-1:interval].astype(np.uint16 if len(keys) <= 65535 else np.uint32)
+        start = (word // interval) * interval
+        rank = directory[word // interval].astype(np.int64) + popcount(words[word] & mask)
+        for offset in range(interval - 1):
+            previous = start + offset
+            needed = previous < word
+            rank[needed] += popcount(words[previous[needed]])
+        decoded = (np.where(query >= 0, rank, 0) << rank_bits) + residue
+        assert np.array_equal(decoded, row)
+        assert np.array_equal(tokens[np.argsort(decoded)], tokens[permutation])
+        stats.extend((words.nbytes + directory.nbytes, float((word - start + 1)[query >= 0].mean())))
+    return tuple(stats)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
@@ -181,6 +209,7 @@ def main():
     parser.add_argument("--cuda", action="store_true", help="Check CUDA maps without timing")
     parser.add_argument("--bucket-stats", action="store_true", help="Report Elias–Fano lookup work")
     parser.add_argument("--ef-intervals", type=int, choices=(8, 16, 32), nargs="+", default=(32,))
+    parser.add_argument("--bitmap-stats", action="store_true", help="Verify and model a sampled cutoff bitmap")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
@@ -189,6 +218,9 @@ def main():
         fields += ("fraction_at_most_2_lows", "fraction_at_most_4_lows", "max_bucket_lows")
         fields += tuple(f"{metric}_{interval}" for interval in (32, 16, 8)
                         for metric in ("mean_high_word_reads", "max_high_word_reads", "sample_bytes"))
+    if args.bitmap_stats:
+        fields += tuple(f"{metric}_{interval}" for interval in (1, 2, 4, 8)
+                        for metric in ("bitmap_metadata_bytes", "bitmap_mean_word_reads"))
     writer.writerow(fields)
 
     def write(model, sample, offset, layer, ids, experts):
@@ -200,6 +232,8 @@ def main():
                       True if args.cuda else "")
             if args.bucket_stats:
                 result += bucket_stats(ids, experts, bits)
+            if args.bitmap_stats:
+                result += bitmap_stats(ids, experts, bits)
             writer.writerow(result)
         sys.stdout.flush()
 

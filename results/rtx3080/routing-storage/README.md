@@ -1382,3 +1382,38 @@ checks covered residue widths 1, 2, and 3 and directory intervals
 8, 16, and 32. Fused combine matched the reference in all nine
 cases at residue width 2 for every interval, with synthetic
 expert outputs and equal routing weights.
+
+### Bitmap over rounded cutoff keys
+
+A second representation sets bit `k` for every composite rounded
+cutoff key `k`. The inclusive prefix popcount at a query key is
+the stable row quotient. Store one prefix per group of 1, 2, 4,
+or 8 32-bit words, then popcount the complete words in the group
+before the query and the inclusive prefix of the query word.
+The bitmap represents only the cutoffs. The packed assignment
+codes and expert ends still account for the common part of storage.
+
+The CPU reference verified both maps for all four directory intervals
+and residue widths 1–5 on 24 Qwen trace cases and six Granite CPU
+captures. Use `--bitmap-stats` to reproduce the comparison.
+The byte columns specific to the bitmap in the CSV charge the
+bitmap and its prefix directory; the table adds the common storage
+and minimizes over residue widths for each representation.
+
+| Input | Elias–Fano, 32-zero sample (B) | Bitmap, 1-word prefix (B) | Bitmap, 4-word prefix (B) | Bitmap, 8-word prefix (B) |
+|---|---:|---:|---:|---:|
+| Qwen, 2,048 tokens | 25,344 | 30,720 | 29,952 | 29,824 |
+| Qwen, 4,096 tokens | 49,664 | 60,416 | 58,880 | 58,624 |
+| Qwen, 12,288 tokens | 146,944 | 179,200 | 174,592 | 173,824 |
+| Granite, 2,048 tokens | 16,768 | 17,536 | 16,768 | 16,640 |
+
+In Granite, a four-word prefix matches Elias–Fano's resident
+bytes and uses a mean of about 2.5 bitmap word reads per query.
+The addresses within the group can be issued together. In Qwen,
+the best bitmap occupies 18.3% more bytes at 12,288 tokens. At
+a given residue width, the cutoff key density is approximately
+`top_k / experts`: 25% for Granite and 3.125% for Qwen.
+These results describe storage and modeled reads. The cutoff
+bitmap has yet to be implemented or timed on CUDA.
+
+[Per-case bitmap sweep](cutoff-bitmap-cpu.csv)
