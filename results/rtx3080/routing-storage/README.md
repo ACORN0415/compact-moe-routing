@@ -2513,3 +2513,37 @@ indexed variants.
 Additional CUDA checks covered zero cutoffs, 31/32/33 cutoffs
 around the block boundary, and wide headers. Fused synthetic
 combine matched the reference on the small cases.
+
+### Invert affine prediction bounds before local search
+
+Within a selected frame, a local ordinal `i` has rounded
+token bin `base + floor(i*n/d) + error` with
+`0 <= error <= 2^width - 1`. Therefore every ordinal below
+`ceil(max(query-base+1-error_max, 0)*d/n)` is a predecessor,
+and no ordinal at or above
+`ceil(max(query-base+1, 0)*d/n)` is a predecessor. Clip both
+bounds to the selected expert and block. Only the uncertain
+ordinals require residual unpacking. Raw frames and zero
+endpoint slopes still use the ordinary local search.
+
+The shared-lock run started after six consecutive GPU samples
+at 2–4% utilization. All 96 results recovered both stable maps
+across six cases each for Qwen and Granite. Additional checks
+covered empty frames, cutoffs 31/32/33 around the boundary,
+wide headers, and small fused synthetic combine cases.
+
+| Input | Predictor | Resident bytes, both | Combine map µs, maxima only | Combine map µs, prediction bounds |
+|---|---|---:|---:|---:|
+| Qwen, 12,288 tokens, residue 3 | Expert slope | 153,110 | 12.24 | 11.98 |
+| | Endpoint slope | 152,606 | 12.99 | 13.46 |
+| Granite, 2,048 tokens, residue 2 | Expert slope | 17,884 | 12.88 | 12.05 |
+| | Endpoint slope | 17,990 | 13.06 | 12.48 |
+
+Bounds helped the expert predictor by 0.8–3.3% on the paired
+Qwen cases, while slowing the endpoint predictor by 0.7–5.5%.
+Both predictors were faster with bounds on Granite. Elias–Fano
+still combined higher compression with faster lookup in this run.
+Use `--prediction-bounds` to add the indexed variants with and
+without this arithmetic to the offline frame benchmark.
+
+[Per-case prediction-bound timings](cutoff-affine-prediction-bounds-cuda.csv)

@@ -14,7 +14,9 @@ from experiments.compact_moe_route.check_cutoffs import cutoff_inputs, encode_cu
 from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
 
 
-def affine_route(ids, experts, bits, route, slope, *, block_maxima=False):
+def affine_route(ids, experts, bits, route, slope, *, block_maxima=False, prediction_bounds=False):
+    if prediction_bounds and not block_maxima:
+        raise ValueError("Prediction bounds require the block maxima index")
     keys, _, universe, _, _, _ = cutoff_inputs(ids, experts, bits)
     bins = universe // experts
     expert, local = np.divmod(keys, bins)
@@ -27,11 +29,11 @@ def affine_route(ids, experts, bits, route, slope, *, block_maxima=False):
         directory=torch.as_tensor(maxima, device=device) if maxima is not None else None,
         cutoff_samples=torch.as_tensor(spans, device=device) if spans is not None else None,
         cutoff_bits=max(1, (bins - 1).bit_length()), cutoff_bins=bins,
-        cutoff_interval=-6, group_tokens=len(keys),
+        cutoff_interval=-7 if prediction_bounds else -6, group_tokens=len(keys),
     )
 
 
-def compare(ids, experts, bits, block_maxima=False):
+def compare(ids, experts, bits, block_maxima=False, prediction_bounds=False):
     x = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     rounded = prepare_windowed_inverse(x, experts, rank_bits=bits, tiles_per_window=8, rounded_cutoffs=True)
     routes = {
@@ -40,9 +42,14 @@ def compare(ids, experts, bits, block_maxima=False):
         "expert": affine_route(ids, experts, bits, rounded, "expert"),
         "endpoints": affine_route(ids, experts, bits, rounded, "endpoints"),
     }
-    if block_maxima:
+    if block_maxima or prediction_bounds:
         for slope in ("expert", "endpoints"):
             routes[f"{slope}_maxima"] = affine_route(ids, experts, bits, rounded, slope, block_maxima=True)
+    if prediction_bounds:
+        for slope in ("expert", "endpoints"):
+            routes[f"{slope}_bounds"] = affine_route(
+                ids, experts, bits, rounded, slope, block_maxima=True, prediction_bounds=True,
+            )
     order = torch.argsort(x.flatten(), stable=True)
     expected_tokens = (order // x.shape[1]).int()
     expected_rows = torch.argsort(order).int()
@@ -62,6 +69,7 @@ def main():
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
     parser.add_argument("--block-maxima", action="store_true")
+    parser.add_argument("--prediction-bounds", action="store_true")
     args = parser.parse_args()
     cases = [case for case in qwen_cases(args.qwen_trace) if len(case[-2]) == 12288]
     if args.granite:
@@ -71,7 +79,7 @@ def main():
                      "resident_bytes", "select_us", "rank_us", "maps_equal"))
     for model, sample, offset, layer, ids, experts in cases:
         bits = 3 if model == "qwen" else 2
-        for result in compare(ids, experts, bits, args.block_maxima):
+        for result in compare(ids, experts, bits, args.block_maxima, args.prediction_bounds):
             writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 

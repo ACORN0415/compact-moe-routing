@@ -7,7 +7,7 @@ import triton.language as tl
 @triton.jit
 def frame_predecessor(payload, headers, spans, maxima, ends, expert, query, valid,
                       rank_bits: tl.constexpr, bins: tl.constexpr,
-                      raw_width: tl.constexpr, total: tl.constexpr):
+                      raw_width: tl.constexpr, total: tl.constexpr, prediction_bounds: tl.constexpr):
     first = tl.load(ends + expert - 1, valid & (expert > 0), 0)
     last = tl.load(ends + expert, valid, 1) - 1
     lo = first >> rank_bits
@@ -38,6 +38,30 @@ def frame_predecessor(payload, headers, spans, maxima, ends, expert, query, vali
         fixed_header = tl.load(headers + lower_block, selected, 0)
         if spans is not None:
             fixed_span = tl.load(spans + lower_block, selected, 0).to(tl.int32)
+
+        if prediction_bounds:
+            mode = ((fixed_header >> 14) & 15).to(tl.int32)
+            base = (fixed_header & 16383).to(tl.int32)
+            base = tl.where(base >= 8192, base - 16384, base)
+            if spans is None:
+                numerator = bins
+                divisor = denominator
+                use_prediction = selected & (mode != 15)
+            else:
+                numerator = tl.maximum(fixed_span, 1)
+                divisor = tl.maximum(tl.minimum(total - 32 * lower_block, 32) - 1, 1)
+                use_prediction = selected & (mode != 15) & (fixed_span > 0)
+            # For local ordinal i the key is base + floor(i*n/d) plus
+            # a residual in [0, 2**mode - 1]. Invert both endpoint tests.
+            residual_max = (1 << mode) - 1
+            delta = query - base + 1
+            certain_left = tl.cdiv(tl.maximum(delta - residual_max, 0) * divisor, numerator)
+            possible_left = tl.cdiv(tl.maximum(delta, 0) * divisor, numerator)
+            block_start = lower_block * 32
+            narrowed_lo = tl.minimum(hi, tl.maximum(lo, block_start + certain_left))
+            narrowed_hi = tl.minimum(hi, tl.maximum(lo, block_start + possible_left))
+            lo = tl.where(use_prediction, narrowed_lo, lo)
+            hi = tl.where(use_prediction, narrowed_hi, hi)
 
     active = lo < hi
     while tl.max(active.to(tl.int32), 0) > 0:
