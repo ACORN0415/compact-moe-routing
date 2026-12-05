@@ -230,6 +230,7 @@ def main():
     parser.add_argument("--mode", choices=("direct", "one_layer_staging"), required=True)
     parser.add_argument("--prefill-policy", choices=("arena_uniform", "arena_big_borrow", "arena_big_same_schedule"),
                         default="arena_uniform")
+    parser.add_argument("--prefill-window-limit", type=int, choices=(512, 768, 1024, 1536, 2048), default=2048)
     parser.add_argument("--match-static-output-copies", action="store_true",
                         help="Copy logits and token inside the graph as in the static-slot control")
     parser.add_argument("--slots", type=int, default=5)
@@ -328,6 +329,7 @@ def main():
            "replacements": len(victims), "retire_sequence": "|".join(map(str, victims)),
            "prompt_lengths": "|".join(map(str, lengths)), "arrival_tokens": "|".join(map(str, lengths[args.slots:])),
            "prefill_policy": args.prefill_policy, "packed_slots": True,
+           "prefill_window_limit": args.prefill_window_limit,
            "prefill_fc1_block_n": args.prefill_fc1_block_n,
            "prefill_route_store": args.prefill_route_store,
            "lanes": args.lanes, "overlap_prefills": args.overlap_prefills,
@@ -357,7 +359,8 @@ def main():
         config = model.config
         if cap_tokens > config.max_position_embeddings:
             raise ValueError("Workload exceeds the checkpoint context")
-        windows = {size: tuple(w for w in (2048, 1536, 1024, 768, 512) if w <= size) for size in set(lengths)}
+        windows = {size: tuple(w for w in (2048, 1536, 1024, 768, 512) if w <= min(size, args.prefill_window_limit))
+                   for size in set(lengths)}
         if args.prefill_policy != "arena_uniform" and not all(windows.values()):
             raise ValueError("The large expert policy requires at least 512 prefill tokens")
         path = KVArenaExperts(model, args.block_m, max_length, int(args.low_mib * 2**20),
