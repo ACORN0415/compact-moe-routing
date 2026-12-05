@@ -1466,3 +1466,48 @@ after choosing formats. It does not measure GPU lookup latency.
 
 Run the CPU verification with `--partitioned-stats`.
 [Per-case expert-local results](cutoff-expert-partition-cpu.csv)
+
+### Shared-lock RTX 3080 timing
+
+The Qwen run replays the six aggregated 12,288-token cases and
+checks both routing maps for every row. Measurements started after
+six consecutive one-second GPU utilization samples of at most 5%
+(3%, 3%, 3%, 4%, 2%, and 5%). The benchmark held the shared lock
+through the full run. Timing uses the existing randomized, batched
+CUDA graph measurements. The table shows medians across the six
+cases and compares formats measured in this same run.
+
+| Qwen route | Resident (B) | Prepare peak (B) | Prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---:|---:|---:|---:|---:|
+| Mixed arrays | 590,848 | 3,187,200 | 53.70 | 3.89 | 1.69 |
+| Windowed packed inverse | 209,920 | 235,520 | 13.62 | 3.70 | 1.63 |
+| Rounded cutoffs, 2 residue bits | 160,768 | 186,368 | 15.60 | 8.14 | 6.54 |
+| Elias–Fano, 2 residue bits, interval 16 | 148,480 | 174,080 | 21.92 | 8.26 | 7.71 |
+| Cutoff bitmap, 5 residue bits, interval 4 | 174,592 | 200,192 | 17.07 | 4.40 | 2.59 |
+| Cutoff bitmap, 5 residue bits, interval 8 | 173,824 | 199,680 | 17.01 | 5.06 | 3.71 |
+
+Compared with the windowed inverse, the four-word cutoff bitmap
+uses 16.8% fewer resident bytes and takes 58.8% longer to produce
+the combine map. Compared with the two-bit Elias–Fano variant it
+uses 17.6% more resident bytes and takes 66.4% less time to produce
+that map.
+
+[Qwen timing CSV](cutoff-bitmap-qwen36-timing.csv)
+
+The Granite run captured routing and expert inputs on CUDA for
+layers 0, 12, and 23 on both 2,048-token corpus windows. It held
+the same lock after six preflight samples of 4%, 4%, 4%, 3%,
+4%, and 3%. This benchmark times full FC1, weighted combine and
+end-to-end MoE layer execution. Every cutoff variant produced
+bitwise-exact outputs at each stage.
+
+| Granite route | Resident (B) | Prepare peak (B) | Prepare (µs) | FC1 (µs) | Combine (µs) | Whole layer (µs) |
+|---|---:|---:|---:|---:|---:|---:|
+| Mixed stable sort | 65,664 | 677,376 | 72.45 | 633.54 | 58.05 | 1,100.48 |
+| Windowed packed inverse | 28,800 | 30,208 | 7.94 | 650.04 | 57.59 | 1,046.98 |
+| Rounded cutoffs, residue 3 | 18,559 | 19,968 | 8.06 | 637.57 | 60.73 | 1,041.34 |
+| Elias–Fano, residue 2, interval 16 | 17,024 | 18,432 | 11.65 | 637.57 | 60.03 | 1,039.55 |
+| Cutoff bitmap, residue 2, interval 4 | 16,768 | 18,432 | 10.24 | 636.35 | 58.18 | 1,026.11 |
+| Cutoff bitmap, residue 2, interval 8 | 16,640 | 18,432 | 10.49 | 639.74 | 58.30 | 1,026.88 |
+
+[Granite timing CSV](cutoff-bitmap-granite-timing.csv)
