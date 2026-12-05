@@ -2192,3 +2192,68 @@ bitmap uses less resident memory and takes less median
 full-layer time than either fused local variant in the table.
 
 [Granite layer timings](cutoff-local-granite-layer.csv)
+
+### Reuse decoded rows across combine columns
+
+The quotient combine kernel can decode once per CTA and use the
+same rows and weights for several adjacent output tiles. The
+Granite benchmark compares a single wider tile with a sequence of
+256-column tiles. Each CTA retains the original reduction order.
+This does not materialize an inverse map.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_bitmap \
+  GRANITE_MODEL WIKITEXT_PARQUET OUTPUT_CSV --sizes 2048 --batched-timing \
+  --windowed-inverse 8 --quotient-bits 3 --bitmap-cutoffs 4 --local-cutoffs 128 256 \
+  --local-combine-blocks 512 1024 --local-combine-reuse 2 4 --staged-local-rank
+```
+
+The Granite run used the shared lock after six 4% GPU samples.
+All 114 method-case rows produced bitwise-identical FC1, expert,
+combine, and final outputs on the six checkpoint captures.
+
+| Granite, residue width 3 | Resident (B) | Combine (µs) | Whole layer (µs) |
+|---|---:|---:|---:|
+| Four-word dense, 256 columns | 17,664 | 58.18 | 1,037.38 |
+| 128-key local, 256 columns | 18,816 | 59.07 | 1,030.77 |
+| 128-key local, 512 columns | 18,816 | 57.21 | 1,025.86 |
+| 128-key local, 1,024 columns | 18,816 | 56.96 | 1,056.06 |
+| 128-key local, four successive 256-column tiles | 18,816 | 57.09 | 1,023.16 |
+| 256-key local, 256 columns | 18,688 | 59.13 | 1,050.75 |
+| 256-key local, 512 columns | 18,688 | 57.34 | 1,045.75 |
+| 256-key local, four successive 256-column tiles | 18,688 | 57.09 | 1,051.20 |
+
+The local routes improved their combine medians by about 2 µs
+with wider or reused tiles. These results do not show a
+consistent full-layer improvement for every setting. Each fused
+variant had the same 4 MiB combine peak as its 256-column
+baseline. The staged inverse used an additional 32 KiB.
+
+[Granite layer timings](cutoff-local-tiles-granite.csv)
+
+The Qwen combine-only check used authentic routing IDs at 12,288
+tokens with synthetic 2,048-channel FP16 expert rows and equal
+routing weights. The shared-lock benchmark started after six
+one-second samples at 0–2% GPU utilization. All 60 graph cases
+matched the bitwise reference.
+
+| Columns per tile × tiles per CTA | 128-key local combine (µs) | 256-key local combine (µs) |
+|---|---:|---:|
+| 256 × 1 | 673.81 | 677.57 |
+| 512 × 1 | 667.36 | 669.17 |
+| 1,024 × 1 | 658.10 | 658.02 |
+| 256 × 2 | 666.13 | 667.79 |
+| 256 × 4 | 657.94 | 658.17 |
+
+A single wide tile and four successive narrower tiles had
+similar medians at the same coverage. Both lowered combine time
+by about 2–3% relative to one 256-column tile. The routing format,
+resident bytes, and weighted sum are identical across schedules.
+These measurements cover combine rather than the full Qwen layer.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_qwen_cutoff_combine \
+  QWEN_JSONL --hidden 2048
+```
+
+[Qwen combine timings](cutoff-local-tiles-qwen36.csv)

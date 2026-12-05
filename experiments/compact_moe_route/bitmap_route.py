@@ -298,9 +298,8 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       slot_certificate: tl.constexpr = False, relative_forecast: tl.constexpr = False,
                       cutoff_bits: tl.constexpr = 0, cutoff_highs=None, cutoff_samples=None,
                       cutoff_bins: tl.constexpr = 0, cutoff_high_words: tl.constexpr = 0,
-                      cutoff_interval: tl.constexpr = 32):
+                      cutoff_interval: tl.constexpr = 32, column_tiles: tl.constexpr = 1):
     token = tl.program_id(0)
-    cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
     assignments = token * top_k + slot
     if rank_bits:
@@ -335,22 +334,27 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
     else:
         rows = tl.load(inverse + assignments, slot < top_k, 0).to(tl.int32)
     weights = tl.load(probs + assignments, slot < top_k, 0).to(tl.float32)
-    if preload_rows:
-        values = tl.load(source + rows[:, None].to(tl.int64) * source_stride + cols[None, :],
-                         (slot[:, None] < top_k) & (cols[None, :] < hidden), 0)
-    acc = tl.full((block,), 0, tl.float32)
-    for i in tl.static_range(top_k):
-        weight = tl.gather(weights, tl.full((1,), i, tl.int32), 0).reshape(())
+    for tile_offset in range(column_tiles):
+        cols = (tl.program_id(1) * column_tiles + tile_offset) * block + tl.arange(0, block)
         if preload_rows:
-            value = tl.gather(values, tl.full((1, block), i, tl.int32), 0).reshape((block,))
-        else:
-            row = tl.gather(rows, tl.full((1,), i, tl.int32), 0).reshape(())
-            value = tl.load(source + row.to(tl.int64) * source_stride + cols, cols < hidden, 0)
-        acc = tl.fma(value.to(tl.float32), weight, acc)
-    tl.store(out + token.to(tl.int64) * hidden + cols, acc, cols < hidden)
+            values = tl.load(source + rows[:, None].to(tl.int64) * source_stride + cols[None, :],
+                             (slot[:, None] < top_k) & (cols[None, :] < hidden), 0)
+        acc = tl.full((block,), 0, tl.float32)
+        for i in tl.static_range(top_k):
+            weight = tl.gather(weights, tl.full((1,), i, tl.int32), 0).reshape(())
+            if preload_rows:
+                value = tl.gather(values, tl.full((1, block), i, tl.int32), 0).reshape((block,))
+            else:
+                row = tl.gather(rows, tl.full((1,), i, tl.int32), 0).reshape(())
+                value = tl.load(source + row.to(tl.int64) * source_stride + cols, cols < hidden, 0)
+            acc = tl.fma(value.to(tl.float32), weight, acc)
+        tl.store(out + token.to(tl.int64) * hidden + cols, acc, cols < hidden)
 
 
-def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedule="serial"):
+def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedule="serial", column_tiles=1):
+    """Combine expert rows, optionally sharing one quotient lookup across output tiles."""
+    if column_tiles < 1 or (column_tiles != 1 and not isinstance(route, QuotientRoute)):
+        raise ValueError("Multiple column tiles require a quotient route")
     codes = route.codes if isinstance(route, (BucketListRoute, TicketRoute)) else None
     # Encoded formats infer the shape without reading the original expert IDs.
     if isinstance(route, (PackedInverseRoute, PlaneRoute, QuotientRoute)):
@@ -363,7 +367,7 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
     hidden = source.shape[1]
     out = source.new_empty((tokens, hidden))
     with torch.cuda.device(lookup.device):
-        grid = (tokens, triton.cdiv(hidden, block))
+        grid = (tokens, triton.cdiv(hidden, block * column_tiles))
         if isinstance(route, PackedInverseRoute):
             _combine_parallel[grid](
                 source, None, route.words, probs, None, None, out, source.stride(0), 0, hidden, top_k,
@@ -383,7 +387,7 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
                 cutoff_bits=route.cutoff_bits, cutoff_highs=route.cutoff_highs, cutoff_samples=route.cutoff_samples,
                 cutoff_bins=route.cutoff_bins, cutoff_interval=route.cutoff_interval,
                 cutoff_high_words=route.cutoff_highs.numel() if route.cutoff_highs is not None else 0,
-                num_warps=num_warps,
+                column_tiles=column_tiles, num_warps=num_warps,
             )
         elif isinstance(route, PlaneRoute):
             _combine_parallel[grid](
