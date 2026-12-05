@@ -77,6 +77,40 @@ def pending_free_metrics():
     return {"ingress_pending_blocks": len(blocks), "ingress_pending_bytes": sum(b["size"] for b in blocks)}
 
 
+def kv_retirement_metrics(trace, original_sizes):
+    """Track the first retirement of each KV allocation present at ingress."""
+    outstanding = {}
+    retired = set()
+    delayed = set()
+    maximum = 0
+    pending_bytes = 0
+    for index, record in enumerate(trace):
+        address = record.get("addr")
+        if address not in original_sizes:
+            continue
+        action = record["action"]
+        if action == "free_requested" and address not in retired:
+            retired.add(address)
+            next_event = trace[index + 1] if index + 1 < len(trace) else {}
+            if next_event.get("addr") == address and next_event.get("action") == "free_completed":
+                continue
+            size = original_sizes[address]
+            outstanding[address] = size
+            pending_bytes += size
+            delayed.add(address)
+            maximum = max(maximum, pending_bytes)
+        elif action == "free_completed" and address in outstanding:
+            pending_bytes -= outstanding.pop(address)
+    return {
+        "initial_kv_allocations": len(original_sizes),
+        "retired_initial_kv_allocations": len(retired),
+        "nonadjacent_initial_kv_frees": len(delayed),
+        "retired_initial_kv_bytes": sum(original_sizes[address] for address in retired),
+        "peak_nonadjacent_kv_bytes": maximum,
+        "end_nonadjacent_kv_bytes": pending_bytes,
+    }
+
+
 def record_cohort(cohort, stream):
     cohort.token.record_stream(stream)
     for layer in cohort.cache.layers:
@@ -258,10 +292,12 @@ def main():
     parser.add_argument("--compare-cache-ownership", action="store_true")
     parser.add_argument("--kv-storage", choices=("dynamic", "append"), default="dynamic")
     parser.add_argument("--snapshot-pending", action="store_true")
+    parser.add_argument("--trace-kv-retirement", action="store_true")
     args = parser.parse_args()
     if args.steps < 1 or args.repeats < 1:
         parser.error("Steps and repetitions must be positive")
-    if args.snapshot_pending and args.nsight:
+    allocator_diagnostic = args.snapshot_pending or args.trace_kv_retirement
+    if allocator_diagnostic and args.nsight:
         parser.error("Use separate runs for allocator diagnostics and Nsight")
     if len(set(args.offsets)) != 2 or min(args.offsets) < 0:
         parser.error("Use two distinct nonnegative evaluation offsets")
@@ -309,17 +345,35 @@ def main():
         if memory:
             torch.cuda.empty_cache()
         baseline = torch.cuda.memory_stats()
-        output, stats = measure(
-            lambda: request(model, path, prompt, incumbents, streams, execution, args.steps,
-                            verify=verify, trace=args.nsight and not verify, arrival_first=args.arrival_first_submit,
-                            stream_local=stream_local, arrival_cache=make_cache(PROMPT + args.steps, storage),
-                            snapshot_pending=args.snapshot_pending and not verify),
-            label, args.nsight and not verify, False,
-        )
+        record_retirement = args.trace_kv_retirement and not verify
+        retirement = {}
+        if record_retirement:
+            original_sizes = {t.data_ptr(): t.nbytes for layer in incumbents.cache.layers
+                              for t in (layer.keys, layer.values)}
+            torch.cuda.memory._record_memory_history(context=None, max_entries=250000, clear_history=True)
+
+        try:
+            output, stats = measure(
+                lambda: request(model, path, prompt, incumbents, streams, execution, args.steps,
+                                verify=verify, trace=args.nsight and not verify, arrival_first=args.arrival_first_submit,
+                                stream_local=stream_local, arrival_cache=make_cache(PROMPT + args.steps, storage),
+                                snapshot_pending=args.snapshot_pending and not verify),
+                label, args.nsight and not verify, False,
+            )
+            if record_retirement:
+                device = torch.cuda.current_device()
+                trace = torch.cuda.memory._snapshot(device=device)["device_traces"][device]
+                if len(trace) >= 250000:
+                    raise ValueError("Allocator history exceeded capacity")
+                retirement = kv_retirement_metrics(trace, original_sizes)
+        finally:
+            if record_retirement:
+                torch.cuda.memory._record_memory_history(enabled=None)
         tokens, trace, timing = output
         end = torch.cuda.memory_stats()
         return tuple(t.cpu() for t in tokens), trace, {
-            **stats, **timing, "incumbent_kv_bytes": prior_cache, "incumbent_kv_capacity_bytes": prior_capacity,
+            **stats, **timing, **retirement, "incumbent_kv_bytes": prior_cache,
+            "incumbent_kv_capacity_bytes": prior_capacity,
             "resident_active_bytes": baseline["active_bytes.all.current"],
             "resident_reserved_bytes": baseline["reserved_bytes.all.current"],
             "peak_active_bytes": end["active_bytes.all.peak"],
@@ -397,7 +451,7 @@ def main():
                                     "kv_storage": args.kv_storage, "submission": "arrival_first" if execution == "prefill_first"
                                     or args.arrival_first_submit else "incumbent_first",
                                     "trace_label": label, "trial": "nsight" if args.nsight else
-                                    ("diagnostic" if args.snapshot_pending else ("memory" if memory else "timing")),
+                                    ("diagnostic" if allocator_diagnostic else ("memory" if memory else "timing")),
                                     "steps": args.steps,
                                     "limit_bytes": args.limit_bytes, "active_limit_bytes": active_limit,
                                     "bitwise_equal": True,

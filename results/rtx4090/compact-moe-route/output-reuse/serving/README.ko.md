@@ -103,6 +103,8 @@ OLMoE의 재할당 캐시에서 원래 스트림을 유지하면 활성 블록 �
 
 별도 진단은 첫 두 분기의 완료를 기다린 직후 PyTorch가 해제 대기로 기록한 블록을 읽었다. 레이어별 계획의 이 시점에서는 네 경우 모두 0 B였다. 이 스냅샷은 그 전에 기록된 활성 피크의 개별 블록을 식별하지 않는다. 스트림 소유권과 KV 저장 방식의 교차 대조가 위 피크 차이를 보여준다. [Granite 재할당 진단](granite-pending-dynamic-619.csv) · [Granite append 진단](granite-pending-append-619.csv) · [OLMoE 재할당 진단](olmoe-pending-dynamic-619.csv) · [OLMoE append 진단](olmoe-pending-append-619.csv)
 
+OLMoE에서는 기존 KV 32개 할당을 allocator 이벤트로 추적했다. 재할당 캐시를 옮겼을 때 32개 모두 해제 요청과 완료 사이에 다른 allocator 이벤트가 있었고, 그 구간이 겹친 초기 KV의 논리 크기 피크는 96.375–144.563 MiB였다. 같은 스트림을 유지하면 32개 해제 요청과 완료가 각각 연속 이벤트로 기록됐다. append에서는 초기 KV 할당이 요청 동안 해제되지 않았다. 추적 CSV에는 주소 대신 크기와 이벤트 수를 기록했다. [재할당 추적](olmoe-kv-retirement-dynamic-659.csv) · [append 추적](olmoe-kv-retirement-append-659.csv)
+
 ### 실제 native allocator 상한의 요청 실행
 
 독립 프로세스마다 CUDA 모델 로드 전에 PyTorch native allocator 상한을 설정했다. 같은 레이어별 MoE 계획과 재할당 KV로, 기존 4요청과 신규 1요청을 처리했다. 상한의 범위는 PyTorch native가 확보하는 CUDA 세그먼트다. GPU의 가용 메모리를 읽고 다른 작업을 위한 512 MiB 여유를 두었다. 별도 넉넉한 프로세스에서 기준 로짓·토큰 해시를 만들고, 각 상한 실행 뒤 같은 상한으로 한 번 더 계산해 확인했다. [PyTorch allocator 상한](https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.set_per_process_memory_fraction.html)
@@ -113,6 +115,8 @@ OLMoE의 재할당 캐시에서 원래 스트림을 유지하면 활성 블록 �
 | OLMoE | 14,224, 14,464, 14,720 MiB | 14,464 MiB | 14,454 → 14,174 MiB | 1 → 0 |
 
 개발과 검증의 상한 실행 20회 모두 완료했고 기준과 비트 단위로 일치했다. 표의 피크와 재시도 횟수는 새 입력 두 개에서 동일했다. 실행별 상태·입력 해시·메모리·로짓 해시를 공개했다. [격리 프로세스 원본 CSV](hard-cap-cases.csv)
+
+상한을 더 낮추면 Granite의 2,816·2,832 MiB와 OLMoE의 13,856·13,904·14,016 MiB는 양쪽 모두 측정 요청 중 OOM이었다. Granite 2,856 MiB에서는 양쪽 모두 첫 요청을 완료했고, 새 스트림에서 별도로 실행한 출력 검증이 OOM이었다. 앞서 검증한 낮은 상한인 2,896과 14,224 MiB에서는 두 새 입력 모두 양쪽에서 4/4회 완료하고 비트 단위로 일치했다. 동일 상한에서 요청 수용 여부는 두 정책에 공통이었다. [낮은 상한 원본 CSV](hard-cap-tight.csv)
 
 ## 정렬 없는 FP16 소배치 전문가 디스패치
 
@@ -311,3 +315,5 @@ KV 저장 방식 대조에는 같은 상한과 레이어 manifest로 `--compare-
 잔차 융합 전체 실험은 `bench_serving_joint_experts --fused-residual --offsets 237568 245760`에 시드 641과 643을 주었다. 레이어 Graph는 `bench_joint_expert_kernels --fused-residual --seed 631`이고, Nsight는 같은 명령에 `--nsight`를 추가했다.
 
 실제 할당 상한의 독립 실행은 `bench_serving_hard_cap`으로 수행했다. 같은 체크포인트·corpus와 419 레이어 manifest를 주고 먼저 `--oracle-mode --execution prefill_first`로 기준을 만든다. 이후 동일 오프셋에서 `--cap-mib`와 해당 CSV의 `--oracle`을 주고 각각 `--execution streams_overlap` 또는 `streams_overlap_local`을 지정했다. 개발 오프셋은 102400, 검증은 188416과 196608이다.
+
+초기 KV 해제 이력은 OLMoE에서 `--trace-kv-retirement --repeats 1 --seed 659`로 수집했다. 낮은 상한 실험은 development 구간에 Granite 2816/2832/2856 MiB, OLMoE 13856/13904/14016 MiB를 적용한 뒤 가장 낮게 두 정책이 모두 검증을 통과했던 기존 상한으로 독립 입력을 비교했다.
