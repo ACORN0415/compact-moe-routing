@@ -13,17 +13,18 @@ from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bench_routing_storage import bucket_list_config, coded_route_metrics, maps, time_batched
 from experiments.compact_moe_route.bucket_list import BucketListRoute, prepare_bucket_list
 from experiments.compact_moe_route.bitmap_route import (
-    BitmapRoute, bitmap_down_slot_order, bitmap_up, combine_bitmap, combine_slot_order, prepare_bitmap,
+    BitmapRoute, bitmap_down_slot_order, bitmap_up, combine_bitmap, combine_slot_order, combine_ticket_output,
+    prepare_bitmap,
     prepare_rank_payload,
 )
 from experiments.compact_moe_route.bitmap_upstream import upstream_input, upstream_route
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute
-from experiments.compact_moe_route.tile_ticket import TicketRoute, prepare_tickets
+from experiments.compact_moe_route.tile_ticket import TicketRoute, prepare_tickets, ticket_output_maps
 from moe_forward import combine, prepare_route
 
 
 def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=(), ticket_tiles=(),
-            batched_timing=False):
+            batched_timing=False, ticket_output=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -61,6 +62,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
                 preparations[name] = lambda tile=tile, mode=mode: prepare_tickets(
                     ids, experts, tile_tokens=tile, packed=mode == "packed", direct=mode == "direct",
                 )
+                if mode == "direct" and ticket_output:
+                    preparations[name + "_tile_output"] = preparations[name]
     if payload_tiles or bucket_lists or ticket_tiles:
         preparations["bitmap_parallel_ranks"] = preparations["bitmap_bidir"]
     if upstream:
@@ -97,7 +100,15 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             return bitmap_up(a, up, route, ids.numel(), swiglu=swiglu)
         return grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=swiglu)
 
+    def project_ticket_order(token_map, scatter_map, offsets):
+        first = grouped_gemm_direct(a, up, offsets, token_ids=token_map, swiglu=swiglu)
+        if activation == "relu":
+            first.relu_()
+        return grouped_gemm_direct(first, down, offsets, output_row_ids=scatter_map)
+
     def expert_rows(name, route, *, slot_order=False, slot_major=False):
+        if name.endswith("_tile_output"):
+            return project_ticket_order(*ticket_output_maps(route), route.offsets)
         first = fc1(name, route)
         if activation == "relu":
             first.relu_()
@@ -106,6 +117,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         return grouped_gemm_direct(first, down, route.offsets)
 
     def reduce(name, source, route):
+        if name.endswith("_tile_output"):
+            return combine_ticket_output(source, probs, route.codes, route.tile_tokens)
         if name.startswith("bitmap_slot_"):
             return combine_slot_order(source, probs, slot_major="major" in name,
                                       block=1024 if name.endswith("n1024") else 256)
@@ -128,7 +141,15 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         if slot_sweep:
             slot_major_source = source.index_select(0, order.T.flatten())
 
+    ticket_sources = {}
+    for name, route in routes.items():
+        if name.endswith("_tile_output"):
+            _, scatter = ticket_output_maps(route)
+            ticket_sources[name] = torch.empty_like(source).index_copy_(0, scatter.long(), source)
+
     def source_for(name):
+        if name in ticket_sources:
+            return ticket_sources[name]
         if name.startswith("bitmap_slot_major"):
             return slot_major_source
         if name.startswith("bitmap_slot_output"):
@@ -141,6 +162,13 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
 
     def total(name, prep):
         route = prep()
+        if name.endswith("_tile_output"):
+            token_map, scatter_map = ticket_output_maps(route)
+            offsets, codes, tile_tokens = route.offsets, route.codes, route.tile_tokens
+            del route
+            values = project_ticket_order(token_map, scatter_map, offsets)
+            del token_map, scatter_map
+            return combine_ticket_output(values, probs, codes, tile_tokens)
         return reduce(name, run_expert(name, route), route)
 
     functions = {
@@ -170,7 +198,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
                 max_abs, rel_l2 = (0.0, 0.0) if exact else error(output, expected_output)
                 normalized_max = (0.0 if exact else
                                   max_abs / expected_output.abs().max().float().clamp_min(1e-12).item())
-                payload_format = isinstance(routes[name], (RankPayloadRoute, BucketListRoute))
+                payload_format = isinstance(routes[name], (RankPayloadRoute, BucketListRoute, TicketRoute))
                 if not exact and (stage == "combine" or not payload_format
                                   or normalized_max > 0.002 or rel_l2 > 0.001):
                     try:
@@ -208,6 +236,7 @@ def main():
     parser.add_argument("--rank-codes", choices=("escape", "modulo", "exact"), nargs="+", default=())
     parser.add_argument("--ticket-tiles", choices=(32, 64, 128, 256), type=int, nargs="+", default=())
     parser.add_argument("--batched-timing", action="store_true")
+    parser.add_argument("--ticket-output", action="store_true")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -222,7 +251,7 @@ def main():
                                         args.combine_blocks, args.slot_output, args.slot_sweep, args.sample_words,
                                         args.rank_payload, args.bucket_list, staged_select=args.staged_select,
                                         rank_codes=args.rank_codes, ticket_tiles=args.ticket_tiles,
-                                        batched_timing=args.batched_timing):
+                                        batched_timing=args.batched_timing, ticket_output=args.ticket_output):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

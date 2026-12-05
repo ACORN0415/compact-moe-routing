@@ -723,3 +723,35 @@ python -m experiments.compact_moe_route.bench_routing_storage \
   --bitmap-scan-block 256 --ticket-compact-scans 256 --ticket-narrow-scans 256 \
   --ticket-cutoff-scans 256 --batched-timing --materialized-bitmap
 ```
+
+### Compare tile-major FC2 output with direct rank lookup
+
+The FC1 gather and FC2 destination map are expanded together from the
+byte permutation. FC1 retains the same grouped schedule. FC2 writes
+to tile-local expert order, then combine addresses each row directly as
+`tile_base + code`. The route directory may be released after the
+two temporary maps are constructed. This tests whether the remaining
+combine lookup justifies changing output placement.
+
+| Workload | Paired combine change vs direct ticket rank | Paired layer change |
+|---|---:|---:|
+| Switch, 2,048 tokens, top-1 | −7.34% | −0.96% |
+| Granite, 512 tokens, top-8 | −2.87% | +0.06% |
+| Granite, 2,048 tokens, top-8 | −2.30% | +0.32% |
+
+The combine timing improved in all 18 paired cases, and every
+full-layer result matched bitwise. The extra placement work absorbed
+the gain at layer level. This variant also increases the measured
+full-layer peak by 0.05–0.12% relative to its direct ticket controls
+due to the larger pair of temporary maps. It gives no consistent
+layer-level win over direct ticket rank or the fastest explicit
+mixed-array baseline.
+
+```sh
+python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/ticket-output-switch.csv --full-layer --tokens 2048 \
+  --seeds 47 53 71 --ticket-tiles 256 --ticket-output --batched-timing
+python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/ticket-output-granite.csv --sizes 512 2048 \
+  --sample-words 8 --ticket-tiles 32 --ticket-output --batched-timing
+```

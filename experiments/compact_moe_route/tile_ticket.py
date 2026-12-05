@@ -301,7 +301,7 @@ def _expand_tickets(codes, boundaries, active, bases, dest, size: tl.constexpr, 
                     buckets: tl.constexpr, tile_tokens: tl.constexpr, ticket_words: tl.constexpr,
                     expert_words: tl.constexpr, experts: tl.constexpr, block: tl.constexpr,
                     expert_order: tl.constexpr, direct: tl.constexpr, high_cut=None, bands: tl.constexpr = 0,
-                    cutoff_kind: tl.constexpr = ""):
+                    cutoff_kind: tl.constexpr = "", output_map=None):
     index = tl.program_id(0) * block + tl.arange(0, block)
     valid = index < size
     token = index // top_k
@@ -310,6 +310,9 @@ def _expand_tickets(codes, boundaries, active, bases, dest, size: tl.constexpr, 
                        ticket_words, expert_words, experts, direct, high_cut, bands, cutoff_kind)
     if expert_order:
         tl.store(dest + row, token, valid)
+        if output_map is not None:
+            physical = (token // tile_tokens) * tile_tokens * top_k + code
+            tl.store(output_map + row, physical, valid)
     else:
         tl.store(dest + index, row, valid)
 
@@ -395,7 +398,7 @@ def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False, sc
     return TicketRoute(offsets, codes, bases, boundaries, active, tile_tokens, direct, high_cut, cutoff_kind)
 
 
-def expand_tickets(route, out, *, expert_order):
+def expand_tickets(route, out, *, expert_order, output_map=None):
     size = route.codes.numel()
     block = 64
     with torch.cuda.device(out.device):
@@ -404,6 +407,14 @@ def expand_tickets(route, out, *, expert_order):
             route.bases.shape[1], route.tile_tokens, route.boundaries.shape[1],
             0 if route.active_experts is None else route.active_experts.shape[1],
             route.bases.shape[0], block, expert_order, route.direct, route.high_cut,
-            0 if route.high_cut is None else route.high_cut.shape[1], route.cutoff_kind,
+            0 if route.high_cut is None else route.high_cut.shape[1], route.cutoff_kind, output_map,
         )
     return out
+
+
+def ticket_output_maps(route):
+    size = route.codes.numel()
+    tokens = torch.empty(size, dtype=torch.uint16, device=route.codes.device)
+    output_map = torch.empty_like(tokens, dtype=torch.uint16 if size <= 65536 else torch.int32)
+    expand_tickets(route, tokens, expert_order=True, output_map=output_map)
+    return tokens, output_map

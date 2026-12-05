@@ -252,14 +252,16 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       ticket_boundaries=None, ticket_active=None, ticket_words: tl.constexpr = 0,
                       ticket_expert_words: tl.constexpr = 0, ticket_experts: tl.constexpr = 0,
                       ticket_direct: tl.constexpr = False, ticket_high_cut=None, ticket_bands: tl.constexpr = 0,
-                      ticket_cutoff_kind: tl.constexpr = ""):
+                      ticket_cutoff_kind: tl.constexpr = "", tile_output: tl.constexpr = False):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
     assignments = token * top_k + slot
     if inverse is None:
         expert = tl.load(ids + assignments, slot < top_k, 0).to(tl.int32)
-        if ticket_boundaries is not None:
+        if tile_output:
+            rows = (token // payload_tokens) * payload_tokens * top_k + expert
+        elif ticket_boundaries is not None:
             rows = _ticket_rows(ticket_boundaries, ticket_active, bases, expert,
                                 token + tl.zeros(slot.shape, tl.int32), slot < top_k,
                                 word_count, payload_tokens, ticket_words, ticket_expert_words, ticket_experts, ticket_direct,
@@ -339,4 +341,16 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
             )
         else:
             raise ValueError(f"Unknown combine schedule {schedule}")
+    return out
+
+def combine_ticket_output(source, probs, codes, tile_tokens):
+    tokens, top_k = codes.shape
+    hidden = source.shape[1]
+    out = source.new_empty((tokens, hidden))
+    block = 256
+    with torch.cuda.device(codes.device):
+        _combine_parallel[(tokens, triton.cdiv(hidden, block))](
+            source, codes, None, probs, None, None, out, source.stride(0), 0, hidden, top_k,
+            block, triton.next_power_of_2(top_k), False, payload_tokens=tile_tokens, tile_output=True,
+        )
     return out

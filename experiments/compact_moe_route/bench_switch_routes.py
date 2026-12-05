@@ -83,6 +83,7 @@ def main():
     parser.add_argument("--rank-codes", choices=("escape", "modulo", "exact"), nargs="+", default=())
     parser.add_argument("--ticket-tiles", choices=(32, 64, 128, 256), type=int, nargs="+", default=())
     parser.add_argument("--batched-timing", action="store_true")
+    parser.add_argument("--ticket-output", action="store_true")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     encoder, capture, experts = load_prefix(args.model, max(args.tokens))
@@ -109,7 +110,7 @@ def main():
                         rows = compare(inputs, weights, seed, upstream=False, blocks=(), sample_words=(8,),
                                        payload_tiles=(64, 256), bucket_lists=args.bucket_list, activation="relu", staged_select=args.staged_select,
                                        rank_codes=args.rank_codes, ticket_tiles=args.ticket_tiles,
-                                       batched_timing=args.batched_timing)
+                                       batched_timing=args.batched_timing, ticket_output=args.ticket_output)
                     else:
                         rows = measure(route_ids, experts, (8,), seed, (32, 64, 128, 256), args.bucket_list,
                                        batched_timing=bool(args.batched_timing or args.rank_codes or args.ticket_tiles),
