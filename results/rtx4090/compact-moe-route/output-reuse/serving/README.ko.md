@@ -1188,6 +1188,23 @@ Granite에서 같은 측정 피크로 두 새 요청을 비슷한 시점에 준�
 
 모든 정책의 예약 피크가 Granite 3,002 MiB, OLMoE 14,358 MiB로 같았다. OLMoE의 두 그룹 한도는 동일 그룹·제출 순서의 무제한 대조보다 기존 최대 대기를 개발·검증에서 1.16·1.11 ms 줄였고, 검증에서 두 신규 준비는 4.81 ms 늦었다. Granite는 두 입력 모두 전체 프리필 Graph가 두 새 요청을 더 빨리 준비했다. 별도 Nsight에서 OLMoE 검증의 두 그룹 한도는 프리필 두 개와 디코드가 37.77 ms 겹쳤고, 양방향 대기에서는 8.49 ms였다. 28개 실행에서 세 물리 배치의 프리필·32스텝 디코드 및 최종 KV가 일치했다. [Granite 실행](layer-event-flow/granite.csv) · [OLMoE 실행](layer-event-flow/olmoe.csv) · [그룹별 Nsight](layer-event-flow/nsight.csv)
 
+### 요청별 attention을 유지한 FIFO 디코드의 전문가 묶음
+
+Granite와 OLMoE의 FP16 전체 모델을 RTX 4090에서 실행했다. 각 입력에는 Azure Code 추적에서 길이와 출력 쿼터를 가져온 요청 24개가 있으며, 내용은 WikiText다. 요청은 모두 시작 시점부터 대기했다. 두 입력은 각각 출력 315개와 338개를 생성했다. 8슬롯 가변 레이어 KV 배치, 프리필 Graph, CPU 토큰 전달 정책을 공유했다. [입력 매니페스트](joint-queue-decode/manifest.csv)
+
+`serial`은 한 요청의 전체 레이어를 돌고 다음 요청으로 넘어간다. `layerwise`는 모든 요청이 같은 레이어까지 진행하되 각 요청의 attention, 라우터, 전문가를 따로 실행한다. `direct_slots`는 같은 레이어 순서에서 활성값과 라우팅 결과를 모아 FC1·FC2·병합을 한 번씩 실행하고 top-k 슬롯 순서로 각 요청 결과를 돌려준다. `first_slot`과 `expert_scan`은 같은 전문가의 행을 한 타일에 배정한다. `fused_first_slot`은 입력 결합 방식만 바꾸며 `grouped`는 정렬된 전문가 배치를 사용한다.
+
+| 모델 · 오프셋 | Serial 토큰/s | Layerwise 토큰/s | Direct slots 토큰/s | Layerwise 대비 | 할당 / 예약 피크 MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Granite · 131072 | 139.73 | 147.88 | 172.58 | +16.7% | 3086 / 3186 |
+| Granite · 204800 | 138.22 | 151.79 | 180.29 | +18.8% | 3089 / 3188 |
+| OLMoE · 131072 | 96.09 | 94.67 | 103.13 | +8.9% | 14603 / 14936 |
+| OLMoE · 204800 | 107.21 | 106.10 | 117.39 | +10.6% | 14610 / 14942 |
+
+같은 입력의 일곱 경로는 A/D 순서, 동시 디코드 폭, CPU 출력 토큰 ID, native 할당·예약 피크가 같았다. 표의 MiB는 정수 부분이다. 정확성 실행은 각 시간 측정의 순서를 재생했으며, 28개 실행에서 각각 요청 24개의 프리필 해시, 토큰·로짓 이력, 최종 KV 해시가 일치했다. 시간은 입력과 경로마다 워밍업 후 한 번 측정했고, 두 번째 입력에서는 실행 순서를 뒤집었다. [Granite 원본](joint-queue-decode/granite.csv) · [OLMoE 원본](joint-queue-decode/olmoe.csv)
+
+같은 경로에서 전문가 타일 공유를 추가한 `first_slot`은 `direct_slots` 대비 Granite에서 −0.8%, −6.3%, OLMoE에서 +2.4%, +0.2%였다. 이 차이는 두 관측값이며 증분 효과의 반복 분산은 아직 측정하지 않았다. ORCA는 요청별 attention과 선택적 배치를 제안했다. Bevy는 전문가 가중치를 오프로딩하는 환경에서 준비된 요청을 레이어별로 모은다. 이 실험은 고정 입장 순서와 KV 배치를 공유하는 단일 GPU FP16 구현에서 전문가 배치가 더하는 효과를 측정한다. [ORCA](https://www.usenix.org/conference/osdi22/presentation/yu) · [Bevy](https://arxiv.org/abs/2611.04794)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1369,3 +1386,5 @@ Azure 추적의 정확성 기준에는 [매니페스트](azure-queue/manifest.cs
 디코드 우선순위는 위의 추가 KV 레이어 대조 입력에서 `--admission-lane 1`을 공통으로 주고 `--decode-priority` 유무를 비교했다. 기존 요청 한 개 선행에는 `--survivor-decode lead --decode-lead-count 1`을, Nsight에는 오프셋 221184와 `--nsight --nsight-wave 1`을 지정했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
+
+전문가 배치 FIFO 대조는 [요청 매니페스트](joint-queue-decode/manifest.csv)의 길이·쿼터·오프셋을 가변 레이어 페이지 실행에 넘겼다. 모델별 native 상한은 Granite 3,400 MiB, OLMoE 15,420 MiB이며 `--kv-overflow layer_pages --layer-page-runs 0 --extent-page-bytes 256 --slots 8 --long-slot-count 2 --survivor-decode overlap`을 공통으로 사용했다. `--queue-decode-plan`에는 원본 행의 경로를 지정했다. 시간 측정에는 `--timed-queue --queue-warmup --cpu-delivery`를, 정확성에는 해당 시간 측정 CSV와 `--queue-replay`를 넘겼다. 입력마다 시차 인수는 생략했다.

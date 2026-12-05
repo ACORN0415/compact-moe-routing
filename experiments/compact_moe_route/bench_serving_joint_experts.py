@@ -92,6 +92,36 @@ def pack_routed_rows(a, b):
     return out
 
 
+@triton.jit
+def _pack_queue_rows(activations, expert_ids, probabilities, out_x, out_ids, out_probs,
+                     ROWS: tl.constexpr, HIDDEN: tl.constexpr, TOP_K: tl.constexpr, TILE: tl.constexpr):
+    row = tl.program_id(0)
+    activation, ids, probs = activations[0], expert_ids[0], probabilities[0]
+    for index in tl.static_range(1, ROWS):
+        selected = row == index
+        activation = tl.where(selected, activations[index], activation)
+        ids = tl.where(selected, expert_ids[index], ids)
+        probs = tl.where(selected, probabilities[index], probs)
+    columns = tl.arange(0, TILE)
+    x = tl.load(activation + columns, columns < HIDDEN, 0)
+    selected_ids = tl.load(ids + columns, columns < TOP_K, 0)
+    scores = tl.load(probs + columns, columns < TOP_K, 0)
+    tl.store(out_x + row * HIDDEN + columns, x, columns < HIDDEN)
+    tl.store(out_ids + row * TOP_K + columns, selected_ids, columns < TOP_K)
+    tl.store(out_probs + row * TOP_K + columns, scores, columns < TOP_K)
+
+
+def pack_queue_rows(routed):
+    activations, expert_ids, probabilities = zip(*routed, strict=True)
+    rows = len(routed)
+    hidden, top_k = activations[0].shape[1], expert_ids[0].shape[1]
+    out = (activations[0].new_empty((rows, hidden)), expert_ids[0].new_empty((rows, top_k)),
+           probabilities[0].new_empty((rows, top_k)))
+    _pack_queue_rows[(rows,)](activations, expert_ids, probabilities, *out, rows, hidden, top_k,
+                             triton.next_power_of_2(max(hidden, top_k)), num_warps=4)
+    return out
+
+
 @dataclass
 class StepInputs:
     hidden: torch.Tensor
@@ -150,6 +180,31 @@ class LayerwiseDecoder:
             logits = logits / self.model.config.logits_scaling
         cohort.token = logits.argmax(dim=-1)
         return logits
+
+    def advance_many(self, cohorts, method):
+        """Share experts for several independent, one-token attention calls."""
+        if not 2 <= len(cohorts) <= 8 or any(cohort.token.shape != (1, 1) for cohort in cohorts):
+            raise ValueError("Use two to eight single-token requests")
+        states = [self.inputs(cohort) for cohort in cohorts]
+        use_fused_pack = method == "fused_first_slot"
+        if use_fused_pack:
+            method = "first_slot"
+        for layer, block, weights in self.layers:
+            residuals, routed = zip(*(self.route(layer, block, state) for state in states), strict=True)
+            if method == "layerwise":
+                results = [decode_slots(*item, weights, self.block_m, method="direct_slots") for item in routed]
+            else:
+                packed = (pack_queue_rows(routed) if use_fused_pack
+                          else tuple(torch.cat(parts, dim=0) for parts in zip(*routed, strict=True)))
+                projected = (decode_expert(*packed, weights, self.block_m, "mixed", False)
+                             if method == "grouped" else decode_slots(*packed, weights, self.block_m, method=method))
+                results = projected.split(1)
+                del projected
+                del packed
+            for state, residual, result in zip(states, residuals, results, strict=True):
+                self.finish_layer(layer, state, residual, result)
+            del residuals, routed, results, residual, result
+        return [self.output(state, cohort, last_only=True) for state, cohort in zip(states, cohorts, strict=True)]
 
     def pair(self, cohorts, mode, *, verify=False, ready=None, audit=None):
         packing, method = mode.split("_", 1)

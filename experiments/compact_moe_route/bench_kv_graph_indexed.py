@@ -193,7 +193,7 @@ def verify_continuations(model, retained, requests, history, expected, steps, st
 
 
 def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *,
-                       order, lead_count=0, overflow_index=None):
+                       order, lead_count=0, overflow_index=None, group_decode=None):
     start = torch.cuda.Event(enable_timing=True)
     prefill_ready = torch.cuda.Event(enable_timing=True)
     survivor_ready = [torch.cuda.Event(enable_timing=True) for _ in survivors]
@@ -216,13 +216,20 @@ def replay_with_decode(model, target, local_slot, prompt, length, peer, survivor
         peer.wait_event(prefill_ready)
     with torch.cuda.stream(peer):
         decoded = []
-        for position, ((index, state), ready) in enumerate(zip(survivors, survivor_ready, strict=True), 1):
-            logits = advance(model, state)
-            ready.record()
-            decoded.append((index, state.token, logits))
-            if position == lead_count:
-                target.stream.wait_event(ready if order == "lead" else start)
-                arrival = launch_prefill()
+        if group_decode is not None and len(survivors) > 1:
+            if lead_count:
+                raise ValueError("Joint decode cannot publish a survivor before the group finishes")
+            decoded = group_decode(survivors)
+            for ready in survivor_ready:
+                ready.record()
+        else:
+            for position, ((index, state), ready) in enumerate(zip(survivors, survivor_ready, strict=True), 1):
+                logits = advance(model, state)
+                ready.record()
+                decoded.append((index, state.token, logits))
+                if position == lead_count:
+                    target.stream.wait_event(ready if order == "lead" else start)
+                    arrival = launch_prefill()
     if order == "decode_first":
         target.stream.wait_event(survivor_ready[-1])
         arrival = launch_prefill()
@@ -280,6 +287,8 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     arrivals = args.queue_arrival_ms or [0.0] * len(prompts)
     peak_active = peak_long = prefill_matches = completions_exact = 0
     decode_calls = 0
+    decode_widths = [0] * (args.slots + 1)
+    admission_decode_widths = [0] * (args.slots + 1)
     long_capacity_blocked_rounds = 0
     fragmentation_blocked_rounds = 0
     run_limit_blocked_rounds = 0
@@ -298,6 +307,17 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
         kv.pool.peak_used = kv.pool.used
     if args.steps < 1:
         raise ValueError("At least one token after prefill is needed for this queue workload")
+    group_decode = None
+    if args.queue_decode_plan != "serial":
+        from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
+
+        layerwise = LayerwiseDecoder(model, args.block_m)
+
+        def group_decode(survivors):
+            indices, states = zip(*survivors, strict=True)
+            logits = layerwise.advance_many(states, args.queue_decode_plan)
+            return [(index, state.token, output) for index, state, output in zip(indices, states, logits, strict=True)]
+
     torch.cuda.synchronize()
     mark_queue_phase(f"{phase}_start", args.phase_log)
     begin = perf_counter()
@@ -384,7 +404,7 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 survivors = [(i, request.state) for i, request in active.items()]
                 (first, state), decoded, _, _, _ = replay_with_decode(
                     model, owner, local, prompts[logical], size, peer, survivors,
-                    order=args.survivor_decode, overflow_index=overflow,
+                    order=args.survivor_decode, overflow_index=overflow, group_decode=group_decode,
                 )
             else:
                 first, state = owner.replay(local, prompts[logical], size, overflow)
@@ -406,13 +426,20 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 raise RuntimeError("The queue cannot admit its next request")
             prior_tokens = [request.state.token for request in active.values()]
             with torch.cuda.stream(decode_stream):
-                decoded = []
-                for slot, request in active.items():
-                    logits = advance(model, request.state)
-                    decoded.append((slot, request.state.token, logits))
+                if group_decode is not None and len(active) > 1:
+                    decoded = group_decode([(slot, request.state) for slot, request in active.items()])
+                else:
+                    decoded = []
+                    for slot, request in active.items():
+                        logits = advance(model, request.state)
+                        decoded.append((slot, request.state.token, logits))
             decode_stream.synchronize()
             del prior_tokens
 
+        if decoded:
+            decode_widths[len(decoded)] += 1
+            if can_admit:
+                admission_decode_widths[len(decoded)] += 1
         if sequences is not None:
             ready = [(active[index].logical, token) for index, token, _ in decoded]
             if can_admit:
@@ -447,6 +474,8 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
         raise RuntimeError("The queue completed before the recorded schedule ended")
     row = {"queue_requests": len(prompts), "queue_prompt_tokens": sum(lengths), "queue_decode_calls": decode_calls,
            "queue_generated_tokens": len(prompts) + decode_calls, "queue_peak_active": peak_active,
+           "queue_decode_width_counts": "|".join(map(str, decode_widths[1:])),
+           "queue_admission_decode_width_counts": "|".join(map(str, admission_decode_widths[1:])),
            "queue_peak_long": peak_long, "queue_long_capacity_blocked_rounds": long_capacity_blocked_rounds,
            "queue_short_capacity_blocked_rounds": short_capacity_blocked_rounds, "queue_rounds": "".join(rounds),
            "kv_relocation_bytes": sum(relocation_bytes), "queue_kv_relocations": len(relocation_bytes),
@@ -543,6 +572,10 @@ def main():
                         help="Time the queue without copying tensors for verification")
     parser.add_argument("--phase-log", type=Path, help="Append monotonic timestamps for an external memory sampler")
     parser.add_argument("--cpu-delivery", action="store_true", help="Deliver generated token IDs to the host")
+    parser.add_argument("--queue-decode-plan",
+                        choices=("serial", "layerwise", "direct_slots", "first_slot", "fused_first_slot",
+                                 "grouped", "expert_scan"),
+                        default="serial")
     parser.add_argument("--queue-warmup", action="store_true", help="Drain a warmup queue before measuring")
     parser.add_argument("--queue-output-lengths", type=int, nargs="+",
                         help="Output tokens for each queued request, including its prefill token")
@@ -593,6 +626,8 @@ def main():
         parser.error("The fixed-output queue needs both dynamic lanes, size-aware KV and more requests than slots")
     if args.timed_queue and not args.complete_queue:
         parser.error("Time the fixed-output queue with --complete-queue")
+    if args.queue_decode_plan != "serial" and (not args.complete_queue or args.slots > 8):
+        parser.error("Layerwise queue decode supports the complete queue with up to eight live requests")
     if (args.cpu_delivery or args.queue_warmup or args.phase_log is not None) and not args.timed_queue:
         parser.error("Host delivery, warmup and phase logging apply to the timed queue")
     if args.queue_whole_spill and not (args.complete_queue and whole_kv):
@@ -620,6 +655,7 @@ def main():
                 or int(timed["long_slot_count"]) != args.long_slot_count
                 or str(args.short_limit or min(lengths)) != timed["short_limit"]
                 or timed["survivor_decode"] != args.survivor_decode
+                or timed.get("queue_decode_plan", "serial") != args.queue_decode_plan
                 or timed["queue_whole_spill"] != str(args.queue_whole_spill)
                 or (page_layers and (timed.get("kv_layer_page_runs") != str(args.layer_page_runs)
                                     or timed.get("kv_extent_page_bytes") != str(args.extent_page_bytes or 256)))
@@ -683,6 +719,7 @@ def main():
     row = {"checkpoint": args.model.name, "mode": args.mode, "offset": args.offset, "cap_mib": args.cap_mib,
            "device_free_at_admission": free, "requested_slots": args.slots, "tokens": max_length,
            "steps": args.steps, "retired_slot": victims[0], "retired_after_steps": args.cut,
+           "queue_decode_plan": args.queue_decode_plan,
            "service_rate": args.service_rate,
            "replacements": len(victims), "retire_sequence": "|".join(map(str, victims)),
            "prompt_lengths": "|".join(map(str, lengths)), "arrival_tokens": "|".join(map(str, lengths[args.slots:])),
