@@ -27,7 +27,8 @@ from experiments.compact_moe_route.indexed_kv_extents import VariableKVStorage
 from experiments.compact_moe_route.indexed_kv_storage import OverflowCapacityError, SplitKVStorage, WholeKVStorage
 
 
-EXTENT_LAYOUTS = ("split_extents", "whole_extents_matched", "whole_extents")
+EXTENT_LAYOUTS = ("split_extents", "whole_extents_matched", "whole_extents",
+                  "whole_extents_compact", "split_on_fragmentation")
 
 
 @triton.jit
@@ -241,6 +242,25 @@ class QueuedRequest:
     digests: list = field(default_factory=list)
 
 
+def relocate_one_extent(kv, plan, active, stream):
+    _, moved, source, target = plan
+    incumbent = active[moved].state
+    written = incumbent.cache.get_seq_length()
+    home, tail = kv.graph_storage(kv.sizes[moved])
+    stores = (home,) if tail is None else (home, tail)
+    copied = 0
+    tick = perf_counter()
+    with torch.cuda.stream(stream):
+        for store in stores:
+            prefix = store[source, ..., :written, :]
+            store[target, ..., :written, :].copy_(prefix)
+            copied += prefix.nbytes
+        incumbent.cache = bind_cache(home[target], written, () if tail is None else tail[target])
+    stream.synchronize()
+    kv.finish_relocation(plan)
+    return copied, 1000 * (perf_counter() - tick)
+
+
 def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args):
     """Drain the same FIFO arrival trace and output quotas."""
     active = {}
@@ -254,6 +274,8 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     decode_calls = 0
     long_capacity_blocked_rounds = 0
     fragmentation_blocked_rounds = 0
+    relocation_bytes = []
+    relocation_times = []
     idle_wait = 0.0
     decode_stream = streams[0]
     whole = isinstance(kv, WholeKVStorage)
@@ -291,6 +313,11 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             size = lengths[logical]
             unused.remove(slot)
             if extents:
+                move = kv.reserve_relocation(size)
+                if move is not None:
+                    copied, elapsed = relocate_one_extent(kv, move, active, streams[slot % args.lanes])
+                    relocation_bytes.append(copied)
+                    relocation_times.append(elapsed)
                 overflow = kv.assign(slot, size)
             elif whole:
                 location, relocation = kv.assign(slot, size)
@@ -365,6 +392,9 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
            "queue_peak_long": peak_long, "queue_long_capacity_blocked_rounds": long_capacity_blocked_rounds}
     if extents:
         row.update({"queue_fragmentation_blocked_rounds": fragmentation_blocked_rounds,
+                    "queue_two_extent_admissions": kv.two_extent_admissions,
+                    "kv_relocation_bytes": sum(relocation_bytes), "queue_kv_relocations": len(relocation_bytes),
+                    "queue_kv_relocation_ms": sum(relocation_times),
                     "queue_peak_extent_bytes": kv.pool.peak_used * kv.page_bytes})
     if args.timed_queue:
         row.update({"queue_wall_ms": elapsed * 1000, "queue_completed_requests_per_s": len(prompts) / elapsed,
@@ -425,6 +455,8 @@ def main():
                         help="Long request quota, or maximum-length reference count for the extent budget")
     parser.add_argument("--short-limit", type=int,
                         help="Reserve a short KV class up to this prompt length")
+    parser.add_argument("--extent-page-bytes", type=int, choices=(256, 4096, 65536))
+    parser.add_argument("--extent-placement", choices=("first_fit", "best_fit", "two_ended", "alternating", "slot_ends"))
     parser.add_argument("--copy-whole-kv", action="store_true",
                         help="Relocate the contiguous short slab including its unused decode tail")
     parser.add_argument("--tokens", type=int, default=2048)
@@ -500,6 +532,8 @@ def main():
         parser.error("Whole-slab copy applies to the relocating baseline")
     if extent_kv and not args.complete_queue:
         parser.error("Variable KV extents require the complete queue")
+    if not extent_kv and (args.extent_page_bytes is not None or args.extent_placement is not None):
+        parser.error("Extent alignment and placement require variable KV storage")
     if split_kv or whole_kv or extent_kv:
         if (args.mode != "direct" or (args.short_limit is None and len(set(lengths)) != 2)
                 or (args.short_limit is not None and not min(lengths) <= args.short_limit < max_length)):
@@ -613,9 +647,12 @@ def main():
                                     model.dtype, model.device)
             elif extent_kv:
                 kv = VariableKVStorage(args.slots, short, short_shape, arena_shape, lengths, args.steps,
-                                       args.long_slot_count, model.dtype, model.device, layout=args.kv_overflow)
+                                       args.long_slot_count, model.dtype, model.device, layout=args.kv_overflow,
+                                       page_bytes=args.extent_page_bytes or 65536,
+                                       placement=args.extent_placement or "first_fit")
                 row["kv_extent_page_bytes"] = kv.page_bytes
                 row["kv_extent_pool_bytes"] = kv.pool.pages * kv.page_bytes
+                row["kv_extent_placement"] = kv.placement
                 row["kv_extent_pages_by_length"] = "|".join(
                     f"{size}:{pages}" for size, pages in sorted(kv.extent_pages.items())
                 )

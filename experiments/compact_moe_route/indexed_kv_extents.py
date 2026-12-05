@@ -17,6 +17,19 @@ def contiguous_strides(shape):
     return tuple(reversed(tuple(accumulate(reversed(shape[1:]), mul, initial=1))))
 
 
+def coalesce(extents):
+    merged = []
+    for base, length in sorted(extents):
+        if not length:
+            continue
+        if merged and merged[-1][0] + merged[-1][1] == base:
+            previous, size = merged[-1]
+            merged[-1] = (previous, size + length)
+        else:
+            merged.append((base, length))
+    return merged
+
+
 class ExtentPool:
     """First-fit contiguous leases. Only the owning, joined request can release its pages."""
 
@@ -29,36 +42,52 @@ class ExtentPool:
     def fits(self, pages):
         return any(length >= pages for _, length in self.free)
 
-    def take(self, pages):
+    def reserve(self, page, pages):
         for index, (start, length) in enumerate(self.free):
-            if pages <= length:
-                self.free[index:index + 1] = [(start + pages, length - pages)] if pages < length else []
+            end = start + length
+            stop = page + pages
+            if start <= page and stop <= end:
+                remainders = [(start, page - start), (stop, end - stop)]
+                self.free[index:index + 1] = [(base, count) for base, count in remainders if count]
                 self.used += pages
                 self.peak_used = max(self.peak_used, self.used)
-                return start
+                return page
         raise OverflowCapacityError("No contiguous KV extent can hold the request")
+
+    def take(self, pages, *, high=False, best_fit=False):
+        fits = [(start, length) for start, length in self.free if pages <= length]
+        if not fits:
+            raise OverflowCapacityError("No contiguous KV extent can hold the request")
+        if best_fit:
+            start, length = min(fits, key=lambda item: (item[1], item[0]))
+        else:
+            start, length = fits[-1] if high else fits[0]
+        return self.reserve(start + length - pages if high else start, pages)
+
+    def pair(self, left, right):
+        candidates = [(left_space + right_space, begin, end)
+                      for begin, left_space in self.free if left <= left_space
+                      for end, right_space in self.free if right <= right_space and end != begin]
+        if not candidates:
+            return None
+        _, begin, end = min(candidates)
+        return begin, end
 
     def release(self, start, pages):
         self.used -= pages
-        merged = []
-        for base, length in sorted([*self.free, (start, pages)]):
-            if merged and merged[-1][0] + merged[-1][1] == base:
-                previous, size = merged[-1]
-                merged[-1] = (previous, size + length)
-            else:
-                merged.append((base, length))
-        self.free = merged
+        self.free = coalesce([*self.free, (start, pages)])
 
 
 class VariableKVStorage:
     """Use private home slots and pooled tails, or allocate each complete KV in the same byte budget."""
 
     def __init__(self, slots, short, short_shape, long_shape, lengths, steps, reference_longs, dtype, device, *,
-                 layout):
+                 layout, page_bytes=64 * 1024, placement="first_fit"):
         self.short = short
         self.layout = layout
         element_bytes = dtype.itemsize
-        self.page_elements = (64 * 1024) // element_bytes
+        self.page_elements = page_bytes // element_bytes
+        self.placement = placement
         home_elements = prod(short_shape)
         home_pages = ceil_pages(slots * home_elements, self.page_elements)
         long_home_layers = home_elements // prod(long_shape[1:])
@@ -69,9 +98,12 @@ class VariableKVStorage:
         self.tail_backing = self.backing[pool_offset * self.page_elements:]
         self.pool = ExtentPool(total_pages - pool_offset)
         self.assignments = [None] * slots
+        self.leases = [()] * slots
         self.sizes = [None] * slots
         self.extent_pages = {}
+        self.extent_parts = {}
         self.views = {}
+        self.admissions = self.two_extent_admissions = 0
         for size in set(lengths):
             shape = (*long_shape[:-2], size + steps, long_shape[-1])
             home_layers = min(shape[0], home_elements // prod(shape[1:]))
@@ -88,7 +120,14 @@ class VariableKVStorage:
                 self.views[size] = home, tail
             else:
                 whole, pages = self.extent_view(shape)
-                if layout == "whole_extents_matched" and home_layers < shape[0]:
+                if layout == "split_on_fragmentation" and home_layers < shape[0]:
+                    home, left = self.extent_view((home_layers, *shape[1:]))
+                    tail, right = self.extent_view((shape[0] - home_layers, *shape[1:]))
+                    if left + right != pages:
+                        raise ValueError("The home KV layer boundary must be page-aligned for this comparison")
+                    self.extent_parts[size] = left, right
+                    self.views[size] = home, tail
+                elif layout in ("whole_extents_matched", "whole_extents_compact") and home_layers < shape[0]:
                     self.views[size] = whole[:, :home_layers], whole[:, home_layers:]
                 else:
                     self.views[size] = whole, None
@@ -113,21 +152,77 @@ class VariableKVStorage:
 
     def can_admit(self, size):
         pages = self.extent_pages[size]
-        return not pages or self.pool.fits(pages)
+        return not pages or self.pool.fits(pages) or (
+            size in self.extent_parts and self.pool.pair(*self.extent_parts[size]) is not None
+        ) or (self.layout == "whole_extents_compact" and self.relocation_plan(size) is not None)
+
+    def relocation_plan(self, size):
+        needed = self.extent_pages[size]
+        candidates = []
+        for slot, leases in enumerate(self.leases):
+            if not leases:
+                continue
+            (source, pages), = leases
+            for hole, (start, length) in enumerate(self.pool.free):
+                if length < pages:
+                    continue
+                keep = self.pool.free[:hole] + self.pool.free[hole + 1:]
+                remaining = length - pages
+                for target, tail in ((start, start + pages), (start + remaining, start)):
+                    possible = coalesce([*keep, (source, pages), (tail, remaining)])
+                    if any(count >= needed for _, count in possible):
+                        candidates.append((pages, slot, source, target))
+        return min(candidates, default=None)
+
+    def reserve_relocation(self, size):
+        if self.layout != "whole_extents_compact" or self.pool.fits(self.extent_pages[size]):
+            return None
+        plan = self.relocation_plan(size)
+        if plan is not None:
+            pages, _, _, target = plan
+            self.pool.reserve(target, pages)
+        return plan
+
+    def finish_relocation(self, plan):
+        pages, slot, source, target = plan
+        self.pool.release(source, pages)
+        self.assignments[slot] = target
+        self.leases[slot] = ((target, pages),)
 
     def assign(self, slot, size):
         if self.sizes[slot] is not None:
             raise RuntimeError("Release an occupied request before reassigning its KV")
         pages = self.extent_pages[size]
-        page = self.pool.take(pages) if pages else None
+        overflow = None
+        leases = ()
+        if size in self.extent_parts and not self.pool.fits(pages):
+            pair = self.pool.pair(*self.extent_parts[size])
+            if pair is None:
+                raise OverflowCapacityError("Neither one nor two free extents can hold the request")
+            page, overflow = pair
+            leases = tuple(zip(pair, self.extent_parts[size], strict=True))
+            for begin, length in leases:
+                self.pool.reserve(begin, length)
+            self.two_extent_admissions += 1
+        else:
+            high = ((self.placement == "two_ended" and size <= self.short)
+                    or (self.placement == "alternating" and self.admissions % 2 == 1)
+                    or (self.placement == "slot_ends" and slot % 2 == 1))
+            page = self.pool.take(pages, high=high, best_fit=self.placement == "best_fit") if pages else None
+            if page is not None:
+                leases = ((page, pages),)
+            if self.views[size][1] is not None:
+                overflow = page + self.extent_parts[size][0] if size in self.extent_parts else page
         self.assignments[slot], self.sizes[slot] = page, size
-        return page if self.views[size][1] is not None else None
+        self.leases[slot] = leases
+        self.admissions += 1
+        return overflow
 
     def release(self, slot):
-        page, size = self.assignments[slot], self.sizes[slot]
-        if page is not None:
-            self.pool.release(page, self.extent_pages[size])
+        for begin, length in self.leases[slot]:
+            self.pool.release(begin, length)
         self.assignments[slot], self.sizes[slot] = None, None
+        self.leases[slot] = ()
 
     def home_index(self, slot):
         return slot if self.layout == "split_extents" else self.assignments[slot]
