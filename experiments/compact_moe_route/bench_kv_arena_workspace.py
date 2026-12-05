@@ -45,9 +45,11 @@ class KVArena:
         shape = (*keys.shape[:-2], self.capacity, keys.shape[-1])
         stream = torch.cuda.current_stream(keys.device)
         if self.storage is None:
-            self.owner = stream
             self.storage = keys.new_empty((self.layers, 2, *shape))
-        elif stream != self.owner or self.storage.shape[2:] != shape or self.storage.dtype != keys.dtype:
+        if self.owner is None:
+            self.owner = stream
+        if (stream != self.owner or self.storage.shape != (self.layers, 2, *shape)
+                or self.storage.dtype != keys.dtype or self.storage.device != keys.device):
             raise ValueError("All first KV writes must match the arena layout and stream")
         self.visible_layers += 1
         return self.storage[index, 0], self.storage[index, 1]
@@ -67,11 +69,7 @@ class ArenaKVLayer(CapacityKVLayer):
         self.index = index
 
     def lazy_initialization(self, key_states, value_states):
-        self.dtype, self.device = key_states.dtype, key_states.device
-        self.key_storage, self.value_storage = self.arena.layer_storage(self.index, key_states, value_states)
-        self.keys = self.key_storage[..., :0, :]
-        self.values = self.value_storage[..., :0, :]
-        self.is_initialized = True
+        self.bind_storage(*self.arena.layer_storage(self.index, key_states, value_states))
 
 
 class KVArenaExperts(ExpertPath):
@@ -80,6 +78,7 @@ class KVArenaExperts(ExpertPath):
         self.arena = None
         self.prefill_cache = None
         self.fixed_shapes = {}
+        self.shared_workspace = None
         self.mode = "arena_uniform"
         self.use_prefill = True
         self.block_m = block_m
@@ -107,8 +106,8 @@ class KVArenaExperts(ExpertPath):
                 return decode_expert(a, ids, probs, weights, self.block_m, "mixed", False, "direct_slots")
             if self.mode in self.fixed_shapes:
                 window, panel = self.fixed_shapes[self.mode]
-                return self.run_windows(a, ids, probs, weights, window, panel)
-            scratch = None
+                return self.run_windows(a, ids, probs, weights, window, panel, self.shared_workspace)
+            scratch = self.shared_workspace
             schedule = self.low
             if self.mode in (*LARGE_MODES, LAZY_MATCHED):
                 if self.arena is None:
@@ -121,7 +120,7 @@ class KVArenaExperts(ExpertPath):
                     available = tail.numel()
                 window = next((size for size, elements in self.window_elements if elements <= available), None)
                 if window is not None:
-                    scratch = tail if self.mode == "arena_big_borrow" else None
+                    scratch = tail if self.mode == "arena_big_borrow" else self.shared_workspace
                     return self.run_windows(a, ids, probs, weights, window, self.panel, scratch)
             if self.mode in ("arena_same_schedule", "arena_borrow"):
                 tail = self.arena.scratch_after(index, self.high.external_elements)
@@ -154,13 +153,17 @@ class KVArenaExperts(ExpertPath):
         return a
 
 
-def make_prefill_cache(path, mode, capacity):
+def make_prefill_cache(path, mode, capacity, persistent=None):
     path.mode = mode
     if mode in ("layer_append", LAZY_MATCHED) or mode.startswith("fixed_lazy_"):
         path.arena = None
         cache = Cache(layers=[CapacityKVLayer(capacity) for _ in range(path.layer_count)])
+        if persistent is not None:
+            for layer, (keys, values) in zip(cache.layers, persistent, strict=True):
+                layer.bind_storage(keys, values)
     else:
         path.arena = KVArena(path.layer_count, capacity)
+        path.arena.storage = persistent
         cache = Cache(layers=[ArenaKVLayer(path.arena, index) for index in range(path.layer_count)])
     path.prefill_cache = cache
     return cache

@@ -1,0 +1,4 @@
+model,offset,input_order,mode,prompt_tokens,decode_steps_verified,seed,persistent_kv,prefill_graph_us,bitwise_equal,capture_order,capture_additional_peak_bytes,graph_pool_reserved_bytes,outside_kv_bytes,pool_and_outside_kv_bytes,prefill_kv_bytes
+granitemoe,204800,0,arena_big_same_schedule,2048,8,727,True,27111.013793945312,True,0,51364352,79691776,101056512,180748288,100663296
+granitemoe,212992,1,arena_big_same_schedule,2048,8,727,True,27433.779907226562,True,0,51364352,79691776,101056512,180748288,100663296
+granitemoe,204800,2,arena_big_same_schedule,2048,8,727,True,27589.84375,True,0,51364352,79691776,101056512,180748288,100663296

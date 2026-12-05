@@ -35,13 +35,17 @@ class CapacityKVLayer(DynamicLayer):
         self.capacity = capacity
 
     def lazy_initialization(self, key_states, value_states):
-        self.dtype, self.device = key_states.dtype, key_states.device
-        self.key_storage = key_states.new_empty((*key_states.shape[:-2], self.capacity, key_states.shape[-1]))
-        self.value_storage = value_states.new_empty(
-            (*value_states.shape[:-2], self.capacity, value_states.shape[-1]),
-        )
-        self.keys = self.key_storage[..., :0, :]
-        self.values = self.value_storage[..., :0, :]
+        keys = key_states.new_empty((*key_states.shape[:-2], self.capacity, key_states.shape[-1]))
+        values = value_states.new_empty((*value_states.shape[:-2], self.capacity, value_states.shape[-1]))
+        self.bind_storage(keys, values)
+
+    def bind_storage(self, keys, values):
+        if keys.shape[-2] != self.capacity or values.shape[-2] != self.capacity:
+            raise ValueError("KV storage does not match the configured capacity")
+        self.dtype, self.device = keys.dtype, keys.device
+        self.key_storage, self.value_storage = keys, values
+        self.keys = keys[..., :0, :]
+        self.values = values[..., :0, :]
         self.is_initialized = True
 
     def update(self, key_states, value_states, *args, **kwargs):

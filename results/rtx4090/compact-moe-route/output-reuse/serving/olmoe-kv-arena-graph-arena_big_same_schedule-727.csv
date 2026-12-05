@@ -1,0 +1,4 @@
+model,offset,input_order,mode,prompt_tokens,decode_steps_verified,seed,persistent_kv,prefill_graph_us,bitwise_equal,capture_order,capture_additional_peak_bytes,graph_pool_reserved_bytes,outside_kv_bytes,pool_and_outside_kv_bytes,prefill_kv_bytes
+olmoe,204800,0,arena_big_same_schedule,2048,8,727,True,85779.04052734375,True,0,102220288,161480704,269484032,430964736,268435456
+olmoe,212992,1,arena_big_same_schedule,2048,8,727,True,85776.99584960938,True,0,102220288,161480704,269484032,430964736,268435456
+olmoe,204800,2,arena_big_same_schedule,2048,8,727,True,84844.17114257812,True,0,102220288,161480704,269484032,430964736,268435456

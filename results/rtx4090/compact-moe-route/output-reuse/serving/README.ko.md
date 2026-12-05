@@ -278,6 +278,19 @@ Nsight로 한 입력에서 큰 묶음과 작은 고정 경로를 각 3회 비교
 
 같은 큰 일정을 레이어별 지연 할당 KV에서 외부 작업 공간으로 실행했을 때도 상한을 맞췄고 지연은 두 모델에서 거의 같았다. OLMoE에서는 튜닝한 선할당 균일 정책이 KV 활용보다 16/16쌍에서 빨랐다. 따라서 고정 KV 버퍼 안의 배치 효과와 최적 실행 정책은 이 실험에서 다른 결론을 준다. [Granite 개발 677](granite-kv-catalog-development-677.csv) · [683](granite-kv-catalog-eval-683.csv) · [691](granite-kv-catalog-eval-691.csv) · [OLMoE 개발 677](olmoe-kv-catalog-development-677.csv) · [683](olmoe-kv-catalog-eval-683.csv) · [691](olmoe-kv-catalog-eval-691.csv)
 
+### CUDA Graph 프리필에서 KV 버퍼 재사용
+
+같은 고정 길이 프리필을 서로 다른 두 입력으로 A→B→A 재실행했다. 프리필 로짓과 첫 토큰, 모든 레이어의 KV, 그리고 뒤따르는 eager 디코드의 토큰·로짓·최종 KV를 기준과 비트 단위로 비교했다. 각 Graph가 고정 주소의 KV 한 세트를 보유하는 설정이다. PyTorch는 Graph별 전용 풀을 유지하며, Graph들이 메모리를 공유할 때에는 실행 순서와 결과의 수명을 관리해야 한다. [PyTorch Graph 메모리 관리](https://docs.pytorch.org/docs/2.15/notes/cuda.html#graph-memory-management)
+
+| 모델 | 캡처 밖에 확보한 KV | 같은 일정 전용 풀, 외부 → KV 활용 | KV 활용 Graph 프리필 중앙값 | 가장 빠른 튜닝 균일의 전용 풀 / 시간 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 96.375 MiB | 76 → 44 MiB | 26.270 ms | 44 MiB / 26.267 ms |
+| OLMoE | 257 MiB | 154 → 90 MiB | 85.858 ms | 130 MiB / 72.702 ms |
+
+같은 묶음과 패널을 쓰는 외부 대조의 중앙값은 Granite 26.216 ms, OLMoE 85.731 ms였다. 캡처마다 새 프로세스를 사용한 비교에서도 전용 풀의 감소량은 각각 32 MiB와 64 MiB였다. KV를 Graph 안에서 확보한 조건의 동일 일정 풀은 Granite 174→142 MiB, OLMoE 412→348 MiB였다. Granite에서는 튜닝 균일 경로도 같은 크기의 전용 풀에 들어갔다. OLMoE에서는 튜닝 균일이 빠르고 KV 활용이 풀을 적게 썼다. [Granite Graph 내 할당](granite-kv-arena-graph-709.csv) · [캡처 밖 KV](granite-kv-arena-graph-persistent-719.csv) · [OLMoE Graph 내 할당](olmoe-kv-arena-graph-709.csv) · [캡처 밖 KV](olmoe-kv-arena-graph-persistent-719.csv)
+
+독립 캡처 원본은 [Granite 외부](granite-kv-arena-graph-arena_big_same_schedule-727.csv) · [Granite KV 활용](granite-kv-arena-graph-arena_big_borrow-727.csv) · [OLMoE 외부](olmoe-kv-arena-graph-arena_big_same_schedule-727.csv) · [OLMoE KV 활용](olmoe-kv-arena-graph-arena_big_borrow-727.csv)이다. 초기 Graph 실험은 [Granite 701](granite-kv-arena-graph-701.csv) · [OLMoE 701](olmoe-kv-arena-graph-701.csv)에 있다.
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -347,3 +360,5 @@ KV 저장 방식 대조에는 같은 상한과 레이어 manifest로 `--compare-
 초기 KV 해제 이력은 OLMoE에서 `--trace-kv-retirement --repeats 1 --seed 659`로 수집했다. 낮은 상한 실험은 development 구간에 Granite 2816/2832/2856 MiB, OLMoE 13856/13904/14016 MiB를 적용한 뒤 가장 낮게 두 정책이 모두 검증을 통과했던 기존 상한으로 독립 입력을 비교했다.
 
 나중 레이어의 KV 저장소 실험은 `python -m experiments.compact_moe_route.bench_kv_arena_workspace`에 모델·corpus·출력과 Granite `--low-mib 4.5 --high-mib 9 --panel-width 512 --block-m 32`, OLMoE `--low-mib 8.5 --high-mib 18 --panel-width 1024 --block-m 16`를 지정했다. 큰 묶음과 레이어 피크는 `--large-windows 2048 1024 512 --audit` 및 시드 661, 667이다. Nsight는 `--audit` 대신 `--nsight --seed 673 --repeats 3`을 주고 `summarize_output_workspace_trace`에 SQLite를 전달했다.
+
+CUDA Graph 프리필은 `python -m experiments.compact_moe_route.bench_kv_arena_graph`에 모델·corpus·출력 및 같은 패널 인수를 준다. 튜닝 비교는 `--offsets 204800 212992 --decode-steps 8 --catalog-reference`에 개발 CSV를, `--peak-cap-bytes`에는 위 개발 상한을 지정한다. 시드 709와 719를 사용하며 719에는 `--persistent-kv`를 준다. 727은 `--modes`로 각 대조 하나만 넘긴 독립 프로세스다.
