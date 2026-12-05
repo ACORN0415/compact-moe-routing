@@ -22,7 +22,7 @@ from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_hard_cap import cuda_memory, digest
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
-from experiments.compact_moe_route.indexed_kv_storage import OverflowCapacityError, SplitKVStorage
+from experiments.compact_moe_route.indexed_kv_storage import OverflowCapacityError, SplitKVStorage, WholeKVStorage
 
 
 @triton.jit
@@ -249,10 +249,12 @@ def main():
                         help="Capture one indexed-shaped graph per fixed slot with a shared pool on each lane")
     parser.add_argument("--share-shape-pools", action="store_true",
                         help="Share a graph pool across prompt lengths on each prefill stream")
-    parser.add_argument("--kv-overflow", choices=("none", "dense", "shared"), default="none",
-                        help="Bind long requests to a second contiguous group of KV layers")
+    parser.add_argument("--kv-overflow", choices=("none", "dense", "shared", "whole"), default="none",
+                        help="Compare dense, split KV, and whole size-class KV backing")
     parser.add_argument("--long-slot-count", type=int,
                         help="Maximum simultaneous long requests with split KV")
+    parser.add_argument("--copy-whole-kv", action="store_true",
+                        help="Relocate the contiguous short slab including its unused decode tail")
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--prompt-lengths", type=int, nargs="+",
                         help="List the lengths for initial requests followed by replacement requests")
@@ -267,13 +269,16 @@ def main():
     trace.add_argument("--nsight", action="store_true", help="Profile only the replacement prefill")
     trace.add_argument("--profile-prefills", action="store_true", help="Profile the initial prefill group")
     parser.add_argument("--nsight-wave", type=int, default=0, help="Index of the replacement to profile")
+    parser.add_argument("--nsight-relocation", action="store_true",
+                        help="Capture the whole-slab relocation at the selected replacement")
     args = parser.parse_args()
     victims = args.retire_sequence if args.retire_sequence else (args.victim,)
     count = args.slots + len(victims)
     lengths = args.prompt_lengths or [args.tokens] * count
     max_length = max(lengths, default=0)
     extra_decode = args.survivor_decode != "none"
-    split_kv = args.kv_overflow != "none"
+    whole_kv = args.kv_overflow == "whole"
+    split_kv = args.kv_overflow in ("dense", "shared")
     if (min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0
             or not 0 < (args.cut + extra_decode) * len(victims) < args.steps
             or any(not 0 <= slot < args.slots for slot in victims)):
@@ -282,11 +287,17 @@ def main():
         parser.error("Map a positive prompt length to every initial and arriving request")
     if args.nsight and not 0 <= args.nsight_wave < len(victims):
         parser.error("Choose an existing replacement wave for profiling")
-    if split_kv:
+    if args.nsight_relocation and (not args.nsight or not whole_kv):
+        parser.error("Relocation capture requires one profiled replacement with whole slabs")
+    if args.copy_whole_kv and not whole_kv:
+        parser.error("Whole-slab copy applies to the relocating baseline")
+    if split_kv or whole_kv:
         if len(set(lengths)) != 2 or args.mode != "direct":
-            parser.error("Split KV uses two exact prompt lengths and direct layer views")
+            parser.error("The KV backing comparisons use two exact prompt lengths and direct layer views")
         if args.long_slot_count is None or not 1 <= args.long_slot_count <= args.slots:
             parser.error("Choose a positive number of overflow slots up to the active slot count")
+        if whole_kv and args.long_slot_count == args.slots:
+            parser.error("The whole-slab comparison needs some dedicated short slots")
     elif args.long_slot_count is not None:
         parser.error("The long-slot limit needs split KV")
     if args.lanes > args.slots or (args.overlap_prefills and args.lanes == 1):
@@ -325,6 +336,7 @@ def main():
            "per_slot_graphs": args.per_slot_graphs,
            "share_shape_pools": args.share_shape_pools,
            "kv_overflow": args.kv_overflow, "long_slot_count": args.long_slot_count,
+           "copy_whole_kv": args.copy_whole_kv,
            "slot_lanes": "|".join(str(i % args.lanes) for i in range(args.slots)),
            "match_static_output_copies": args.match_static_output_copies,
            "cublas_workspace_bytes": torch.backends.cuda.cublas_workspace_size(),
@@ -362,16 +374,20 @@ def main():
         head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         arena_shape = (config.num_hidden_layers, 2, 1, config.num_key_value_heads, cap_tokens, head_dim)
         stage = "slot_storage"
-        if split_kv:
+        if split_kv or whole_kv:
             short = min(lengths)
             short_shape = (*arena_shape[:-2], short + args.steps, head_dim)
-            kv = SplitKVStorage(args.slots, short, short_shape, arena_shape, args.long_slot_count,
-                                model.dtype, model.device, dense=(args.kv_overflow == "dense"))
-            if args.prefill_policy != "arena_uniform" and path.window_elements[0][1] > kv.overflow[0].numel():
-                raise ValueError("Overflow layers must fit the largest long-context expert workspace")
+            if whole_kv:
+                kv = WholeKVStorage(args.slots, short, short_shape, arena_shape, args.long_slot_count,
+                                    model.dtype, model.device)
+            else:
+                kv = SplitKVStorage(args.slots, short, short_shape, arena_shape, args.long_slot_count,
+                                    model.dtype, model.device, dense=(args.kv_overflow == "dense"))
+                if args.prefill_policy != "arena_uniform" and path.window_elements[0][1] > kv.overflow[0].numel():
+                    raise ValueError("Overflow layers must fit the largest long-context expert workspace")
+                row["long_kv_home_layers"] = kv.long_view.shape[1]
+                row["long_kv_overflow_layers"] = kv.overflow.shape[1]
             row["durable_kv_bytes"] = kv.nbytes
-            row["long_kv_home_layers"] = kv.long_view.shape[1]
-            row["long_kv_overflow_layers"] = kv.overflow.shape[1]
         else:
             storage = torch.empty((args.slots, *arena_shape), device="cuda", dtype=model.dtype)
             row["durable_kv_bytes"] = storage.nbytes
@@ -379,7 +395,9 @@ def main():
             needed = 0
             for size, shape_windows in windows.items():
                 path.set_prefill_shape(size, shape_windows)
-                if split_kv:
+                if whole_kv:
+                    available = kv.graph_storage(size, True)[0, 1:].numel()
+                elif split_kv:
                     home, overflow = kv.graph_storage(size)
                     available = home[0, 1:].numel() if overflow is None else overflow[0].numel()
                 else:
@@ -400,9 +418,15 @@ def main():
         for slot, size, prompt in zip(slots, lengths, prompts, strict=True):
             lane_index = slot % args.lanes
             owner_index = slot if args.per_slot_graphs else lane_index
-            if (owner_index, size) not in by_shape:
+            banks = ((False, True) if size == short else (True,)) if whole_kv else (None,)
+            for bank in banks:
+                key = owner_index, size, bank
+                if key in by_shape:
+                    continue
                 overflow, overflow_selector = None, None
-                if split_kv:
+                if whole_kv:
+                    destinations = kv.graph_storage(size, bank)
+                elif split_kv:
                     destinations, overflow = kv.graph_storage(size)
                     if overflow is not None:
                         overflow_selector = torch.zeros((), device="cuda", dtype=torch.int32)
@@ -411,16 +435,20 @@ def main():
                 owner = IndexedLane(destinations, prompt.clone(), torch.zeros((), device="cuda", dtype=torch.int32),
                                     staging[lane_index], streams[lane_index], overflow=overflow,
                                     overflow_slot=overflow_selector)
-                by_shape[owner_index, size] = owner, shared_pools[lane_index]
+                by_shape[key] = owner, shared_pools[lane_index]
         captures = sorted(by_shape.values(), key=lambda entry: -entry[0].prompt.shape[-1])
 
         def slot_owner(index, size):
             owner = index if args.per_slot_graphs else index % args.lanes
-            if split_kv:
+            bank = None
+            if whole_kv:
+                location = kv.locations[index]
+                bank, local = location.wide, location.index
+            elif split_kv:
                 local = index
             else:
                 local = 0 if args.per_slot_graphs else index // args.lanes
-            return by_shape[owner, size][0], local
+            return by_shape[owner, size, bank][0], local
 
         row["attention_staging_bytes"] = sum(tensor.nbytes for tensor in staging if tensor is not None)
 
@@ -472,13 +500,19 @@ def main():
 
         stage = "prefill"
         main_stream = torch.cuda.current_stream()
-        if split_kv:
+        overflow_ids = [None] * args.slots
+        if whole_kv:
+            for i, size in enumerate(lengths[:args.slots]):
+                location, relocation = kv.assign(i, size)
+                if relocation is not None:
+                    raise RuntimeError("Initial admission must use empty slabs")
+                kv.view(size, location).fill_(float("nan"))
+        elif split_kv:
             overflow_ids = [kv.graph_overflow_slot(i, kv.assign(i, size))
                             for i, size in enumerate(lengths[:args.slots])]
             for i, size in enumerate(lengths[:args.slots]):
                 kv.poison(i, size, overflow_ids[i])
         else:
-            overflow_ids = [None] * args.slots
             storage.fill_(float("nan"))
         main_stream.synchronize()
         start = torch.cuda.Event(enable_timing=True)
@@ -529,6 +563,8 @@ def main():
         replacement_times = []
         arrival_groups, prefill_times, survivor_times = [], [], []
         arrival_overflow_slots = []
+        relocations, relocate_times, relocate_gpu_times = [], [], []
+        admission_times = []
         replacement_matches = 0
         prefix_matches = 0
         unchanged = True
@@ -552,18 +588,56 @@ def main():
             survivor_digests = survivor_signature(survivors, allow_append=extra_decode)
             arriving = args.slots + wave
             size = lengths[arriving]
-            target, local_slot = slot_owner(victim, size)
-            if split_kv:
+            begin_admission = perf_counter()
+            profile = args.nsight and wave == args.nsight_wave
+            relocation = None
+            if split_kv or whole_kv:
                 try:
-                    overflow_ids[victim] = kv.graph_overflow_slot(victim, kv.assign(victim, size))
+                    if whole_kv:
+                        location, relocation = kv.assign(victim, size)
+                    else:
+                        overflow_ids[victim] = kv.graph_overflow_slot(victim, kv.assign(victim, size))
                 except OverflowCapacityError:
                     row["rejected_admission_continuations_exact"] = verify_continuations(
                         model, retained, requests, history, expected, args.steps, decode_stream,
                     )
                     raise
+            target, local_slot = slot_owner(victim, size)
             target.stream.wait_stream(decode_stream)
             with torch.cuda.stream(target.stream):
-                if split_kv:
+                if relocation is not None:
+                    moved, source, destination = relocation
+                    _, incumbent = retained[moved]
+                    written = incumbent.cache.get_seq_length()
+                    orig = kv.view(short, source)
+                    dest = kv.view(short, destination)
+                    if args.copy_whole_kv:
+                        copy_from, copy_to = orig, dest
+                    else:
+                        copy_from, copy_to = orig[..., :written, :], dest[..., :written, :]
+                    tick = perf_counter()
+                    copy_start = torch.cuda.Event(enable_timing=True)
+                    copy_end = torch.cuda.Event(enable_timing=True)
+                    trace_copy = profile and args.nsight_relocation
+                    label = f"kv-indexed-relocation/{row['model']}/{wave}"
+                    with capture_range(trace_copy), torch.cuda.nvtx.range(label) if trace_copy else nullcontext():
+                        copy_start.record()
+                        copy_to.copy_(copy_from)
+                        copy_end.record()
+                        incumbent.cache = bind_cache(dest, written)
+                        target.stream.synchronize()
+                    relocate_times.append(1000 * (perf_counter() - tick))
+                    relocate_gpu_times.append(copy_start.elapsed_time(copy_end))
+                    relocations.append(copy_from.nbytes)
+                else:
+                    relocations.append(0)
+                    relocate_times.append(0)
+                    relocate_gpu_times.append(0)
+                    if profile and args.nsight_relocation:
+                        raise ValueError("The selected wave does not relocate an existing request")
+                if whole_kv:
+                    kv.view(size, location).fill_(float("nan"))
+                elif split_kv:
                     kv.poison(victim, size, overflow_ids[victim])
                 else:
                     storage[victim].fill_(float("nan"))
@@ -571,7 +645,7 @@ def main():
             target.stream.synchronize()
             label = (f"kv-indexed-arrival/{row['model']}/{args.survivor_decode}/{wave}" if extra_decode else
                      f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}")
-            profile = args.nsight and wave == args.nsight_wave
+            profile = profile and not args.nsight_relocation
             with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
                 if extra_decode:
                     peer = streams[1 - victim % args.lanes]
@@ -590,6 +664,7 @@ def main():
                     retained[victim] = target.replay(local_slot, prompts[arriving], size, overflow_ids[victim])
                     target.stream.synchronize()
                     replacement_times.append(1000 * (perf_counter() - tick))
+            admission_times.append(1000 * (perf_counter() - begin_admission))
             if extra_decode:
                 for index, token, logits in outputs:
                     history[index].append(digest((token, logits)))
@@ -610,6 +685,11 @@ def main():
             row["replacement_wall_ms"] = median(replacement_times)
             row["replacement_wall_each_ms"] = "|".join(map(str, replacement_times))
         row["decode_round_prefix_matches"] = prefix_matches
+        row["kv_relocation_bytes"] = sum(relocations)
+        row["kv_relocation_each_bytes"] = "|".join(map(str, relocations))
+        row["kv_relocation_wall_each_ms"] = "|".join(map(str, relocate_times))
+        row["kv_relocation_gpu_each_ms"] = "|".join(map(str, relocate_gpu_times))
+        row["arrival_preparation_and_group_each_ms"] = "|".join(map(str, admission_times))
         if split_kv:
             row["arrival_overflow_slots"] = "|".join("-" if slot is None else str(slot) for slot in arrival_overflow_slots)
         row["live_kv_unchanged"] = unchanged

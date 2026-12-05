@@ -1,0 +1,5 @@
+capture,model,offset,wave,whole_slab_copy,relocated_bytes,copy_event_ms,copy_wall_ms,kernel_count,kernel_names,memcpy_count,memcpy_bytes,memcpy_kinds,gpu_span_ns
+granite-245760-16-b5-3270-whole-l2-wave1-nsys-relocation-contiguous,granitemoe,245760,1,True,51118080,0.22224000096321106,3088.5464437305927,0,,1,51118080,8,93856
+granite-245760-16-b5-3270-whole-l2-wave1-nsys-relocation,granitemoe,245760,1,False,50380800,0.23430399596691132,3100.6499268114567,1,elementwise_kernel,0,0,,109952
+olmoe-245760-16-b5-15100-whole-l2-wave1-nsys-relocation-contiguous,olmoe,245760,1,True,136314880,0.4099839925765991,3117.93552339077,0,,1,136314880,8,277504
+olmoe-245760-16-b5-15100-whole-l2-wave1-nsys-relocation,olmoe,245760,1,False,134348800,0.40351998805999756,3296.7425398528576,1,elementwise_kernel,0,0,,281057

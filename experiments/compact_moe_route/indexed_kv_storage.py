@@ -1,5 +1,6 @@
 """Contiguous per-layer request KV storage with owned overflow slots."""
 
+from dataclasses import dataclass
 from math import prod
 
 import torch
@@ -65,3 +66,68 @@ class SplitKVStorage:
 
     def graph_overflow_slot(self, slot, assigned):
         return slot if assigned is not None and self.dense else assigned
+
+
+@dataclass(frozen=True)
+class WholeKVSlot:
+    wide: bool
+    index: int
+
+
+class WholeKVStorage:
+    """Use short and long whole-request banks, compacting a short survivor on promotion."""
+
+    def __init__(self, slots, short, short_shape, long_shape, long_slots, dtype, device):
+        self.short = short
+        self.narrow = torch.empty((slots - long_slots, *short_shape), device=device, dtype=dtype)
+        self.wide = torch.empty((long_slots, *long_shape), device=device, dtype=dtype)
+        self.short_in_wide = self.wide.flatten(1)[:, :prod(short_shape)].unflatten(1, short_shape)
+        self.free = {False: set(range(len(self.narrow))), True: set(range(len(self.wide)))}
+        self.sizes = [None] * slots
+        self.locations = [None] * slots
+        self.active_longs = 0
+        self.shorts_in_wide = set()
+
+    @property
+    def nbytes(self):
+        return self.narrow.nbytes + self.wide.nbytes
+
+    def allocate(self, wide):
+        index = min(self.free[wide])
+        self.free[wide].remove(index)
+        return WholeKVSlot(wide, index)
+
+    def assign(self, slot, size):
+        old = self.locations[slot]
+        long_request = size != self.short
+        was_long = self.sizes[slot] is not None and self.sizes[slot] != self.short
+        active_longs = self.active_longs + long_request - was_long
+        if active_longs > len(self.wide):
+            raise OverflowCapacityError("All long-context KV slots are occupied")
+        if old is not None:
+            self.free[old.wide].add(old.index)
+            self.shorts_in_wide.discard(slot)
+        relocation = None
+        if long_request and not self.free[True]:
+            other = min(self.shorts_in_wide)
+            source = self.locations[other]
+            target = self.allocate(False)
+            relocation = other, source, target
+            self.free[True].add(source.index)
+            self.locations[other] = target
+            self.shorts_in_wide.remove(other)
+        wide_bank = long_request or not self.free[False]
+        location = self.allocate(wide_bank)
+        if not long_request and wide_bank:
+            self.shorts_in_wide.add(slot)
+        self.sizes[slot], self.locations[slot] = size, location
+        self.active_longs = active_longs
+        return location, relocation
+
+    def graph_storage(self, size, wide):
+        if size != self.short:
+            return self.wide
+        return self.short_in_wide if wide else self.narrow
+
+    def view(self, size, location):
+        return self.graph_storage(size, location.wide)[location.index]
