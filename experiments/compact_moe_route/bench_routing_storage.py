@@ -17,6 +17,7 @@ from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bitmap_route import BitmapRoute, _rank, prepare_bitmap, prepare_rank_payload
 from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank, _list_select, prepare_bucket_list
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, _payload_select
+from experiments.compact_moe_route.tile_ticket import TicketRoute, expand_tickets, prepare_tickets
 from moe_forward import prepare_route
 
 
@@ -73,7 +74,13 @@ def maps(ids, route, *, output_dtype=torch.int32):
     block = 128
     grid = (triton.cdiv(size, block),)
     output = torch.empty(size, dtype=output_dtype, device=ids.device)
-    if isinstance(route, (BitmapRoute, RankPayloadRoute, BucketListRoute)):
+    if isinstance(route, TicketRoute):
+        def select():
+            return expand_tickets(route, output, expert_order=True)
+
+        def rank():
+            return expand_tickets(route, output, expert_order=False)
+    elif isinstance(route, (BitmapRoute, RankPayloadRoute, BucketListRoute)):
         list_route = isinstance(route, BucketListRoute)
         if list_route:
             words, word_count = route.positions, route.bases.shape[1]
@@ -179,7 +186,7 @@ def coded_route_metrics(ids, route):
 
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
-            materialized_bitmap=False, rank_codes=()):
+            materialized_bitmap=False, rank_codes=(), ticket_tiles=()):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
     if materialized_bitmap:
         calls["mixed_from_bitmap"] = lambda: prepare_bitmap(ids, experts, materialize=True)
@@ -196,6 +203,14 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                     ids, experts, tile_tokens=tile, sample_rows=rows, code_mode=code,
                 )
             )
+    for tile in ticket_tiles:
+        if tile * ids.shape[1] <= 256:
+            for mode in ("bitmap", "packed", "direct"):
+                name = f"ticket_{tile}" + (f"_{mode}" if mode != "bitmap" else "")
+                calls[name] = lambda tile=tile, mode=mode: prepare_tickets(
+                    ids, experts, tile_tokens=tile, packed=mode == "packed", direct=mode == "direct",
+                )
+    coded_bench = bool(rank_codes or ticket_tiles)
     captured = {name: capture(call) for name, call in calls.items()}
     if batched_timing:
         for graph, _ in captured.values():
@@ -206,7 +221,7 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
     reference = captured["mixed_arrays"][1]
     select_graphs, rank_graphs, select_calls, rank_calls = {}, {}, {}, {}
     rows = {}
-    lookup_ids = ids.to(torch.uint8) if rank_codes else ids
+    lookup_ids = ids.to(torch.uint8) if coded_bench else ids
     for name, (_, route) in captured.items():
         torch.testing.assert_close(route.offsets, reference.offsets, rtol=0, atol=0)
         select, rank = maps(lookup_ids, route)
@@ -219,7 +234,7 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
         torch.testing.assert_close(ranked, reference.inverse.flatten().to(torch.int32), rtol=0, atol=0)
         rows[name] = dict(method=name, metadata_bytes=bytes_used(route), prepare_us=prepare_us[name],
                           prepare_peak_bytes=peak_bytes(calls[name]), maps_equal=True)
-        if rank_codes:
+        if coded_bench:
             rows[name].update(coded_route_metrics(lookup_ids, route))
     select_us = (time_batched(select_calls, seed + 1) if batched_timing
                  else time_calls(select_graphs, seed + 1))
@@ -254,6 +269,7 @@ def main():
     parser.add_argument("--batched-timing", action="store_true")
     parser.add_argument("--materialized-bitmap", action="store_true")
     parser.add_argument("--rank-codes", choices=("escape", "modulo", "exact"), nargs="+", default=())
+    parser.add_argument("--ticket-tiles", choices=(32, 64, 128, 256), type=int, nargs="+", default=())
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -267,7 +283,8 @@ def main():
                             ids = synthetic_ids(tokens, experts, top_k, pattern, seed)
                             for row in measure(ids, experts, args.sample_words, seed, args.rank_payload,
                                                args.bucket_list, batched_timing=args.batched_timing,
-                                               materialized_bitmap=args.materialized_bitmap, rank_codes=args.rank_codes):
+                                               materialized_bitmap=args.materialized_bitmap, rank_codes=args.rank_codes,
+                                               ticket_tiles=args.ticket_tiles):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:

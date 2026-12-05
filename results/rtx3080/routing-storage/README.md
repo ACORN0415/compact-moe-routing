@@ -380,3 +380,59 @@ python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEX
   results/rtx3080/routing-storage/rank-codes-switch.csv --full-layer --tokens 2048 \
   --seeds 47 53 --bucket-list 128/0 --rank-codes escape modulo exact --staged-select
 ```
+
+## 5. Tile-local permutations with run translation
+
+A tile of `B` tokens has exactly `B*k` assignments (the final tile may be
+shorter). Choose `B*k <= 256`. A byte in each original top-k slot now stores
+that assignment's position in the tile's stable expert order. This is a
+permutation of the consecutive integers from zero to the number of tile
+assignments minus one, regardless of expert skew. Both original expert IDs
+and the expert-major token list can be released after construction. FC1
+temporarily expands an expert-to-token array; ordered combine decodes
+directly from the byte stream. The two layers of indexing preserve the
+global stable expert-major row order.
+
+The first version uses one bitmap marking the beginning of each occupied
+expert run in local ticket order and a second bitmap naming the active
+experts. The packed version stores absolute bases in run order and drops
+the active-expert bitmap. A third version stores the unsigned displacement
+`d = global_start - local_start` for each occupied run. Every assignment
+in that run translates as `global_row = ticket + d`. A 32-bit word covers
+24 tickets with 24 run-start bits and an 8-bit prefix, making lookup one
+header load, one population count and one displacement load. The
+two-launch builder sorts each tile independently to write the byte
+permutation. It packs temporary inclusive endpoints in the eventual
+displacement tensor, scans the counts and overwrites that tensor in place
+with the displacements.
+
+[Barbay and Navarro](https://arxiv.org/abs/1108.4408) developed compressed
+permutations using run-start bitmaps and studied both permutation
+directions. The MoE-specific construction here uses the fixed top-k bound
+for independent byte permutations and exploits unit-stride expert runs to
+make GPU lookup an indexed translation. The antecedent applies to the
+general principle of representing a permutation by runs.
+
+Initial 32-ticket-word prototypes, with 2,048 tokens, 128 experts and
+top-2, gave the following matched medians.
+
+| Format | Resident bytes | Prep peak (B) | Prepare (µs) | Gather-map pass (µs) | Rank pass (µs) |
+|---|---:|---:|---:|---:|---:|
+| Mixed arrays from a bitmap | 16,896 | 66,048 | 19.54 | 1.60 | 1.28 |
+| Bidirectional bitmap and UInt8 IDs | 53,760 | 49,664 | 14.40 | 3.46 | 1.58 |
+| List plus modulo rank code | 12,800 | 12,800 | 18.54 | 2.72 | 2.77 |
+| 128-token permutation, two masks | 9,472 | 11,776 | 19.55 | 2.03 | 1.94 |
+| 128-token permutation, bases in run order | 9,216 | 13,312 | 23.90 | 1.68 | 1.60 |
+
+The gather-map pass for permutations scatters all tokens into expert-major
+order. It is measured against the full expert-major map read for other
+formats. All 32 synthetic routes reconstructed both mappings exactly. On
+the actual Switch layer, the 256-token packed version used 2,944 resident
+bytes and 4,096 preparation-peak bytes. Its final outputs were bitwise
+equal in both windows and both timing seeds.
+
+A changing-input graph test also checked all three versions. It replays
+uniform routing and routes where every token selects the same experts,
+with a partially filled tile, 61 experts (including a partial expert
+word), and exactly 65,536 assignments. All 27 graph replays reproduced
+both mappings and the expert end offsets exactly.

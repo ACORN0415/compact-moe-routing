@@ -15,6 +15,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
 )
 from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, encode_rank_payload
+from experiments.compact_moe_route.tile_ticket import TicketRoute, _ticket_rows
 from moe_forward import Route, _combine_token_kernel, _route_index_dtype
 
 
@@ -227,14 +228,21 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       block: tl.constexpr, slot_block: tl.constexpr, preload_rows: tl.constexpr,
                       sample_words: tl.constexpr = 1, ends=None,
                       payload_tokens: tl.constexpr = 0, list_route: tl.constexpr = False,
-                      code_mode: tl.constexpr = "", expert_bits: tl.constexpr = 0):
+                      code_mode: tl.constexpr = "", expert_bits: tl.constexpr = 0,
+                      ticket_boundaries=None, ticket_active=None, ticket_words: tl.constexpr = 0,
+                      ticket_expert_words: tl.constexpr = 0, ticket_experts: tl.constexpr = 0,
+                      ticket_direct: tl.constexpr = False):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
     assignments = token * top_k + slot
     if inverse is None:
         expert = tl.load(ids + assignments, slot < top_k, 0).to(tl.int32)
-        if code_mode != "":
+        if ticket_boundaries is not None:
+            rows = _ticket_rows(ticket_boundaries, ticket_active, bases, expert,
+                                token + tl.zeros(slot.shape, tl.int32), slot < top_k,
+                                word_count, payload_tokens, ticket_words, ticket_expert_words, ticket_experts, ticket_direct)
+        elif code_mode != "":
             rows = _coded_rank(words, bases, ends, expert, token + tl.zeros(slot.shape, tl.int32),
                                slot < top_k, word_count, payload_tokens, expert_bits, code_mode)
         elif list_route:
@@ -264,19 +272,34 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
 
 
 def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedule="serial"):
-    tokens, top_k = ids.shape
+    codes = route.codes if isinstance(route, (BucketListRoute, TicketRoute)) else None
+    lookup = codes if codes is not None else ids
+    if lookup is None:
+        raise ValueError("Uncoded routing requires expert IDs")
+    tokens, top_k = lookup.shape
     hidden = source.shape[1]
     out = source.new_empty((tokens, hidden))
-    with torch.cuda.device(ids.device):
+    with torch.cuda.device(lookup.device):
         grid = (tokens, triton.cdiv(hidden, block))
-        if isinstance(route, (RankPayloadRoute, BucketListRoute)):
+        if isinstance(route, TicketRoute):
+            if schedule not in ("parallel_ranks", "parallel_rows"):
+                raise ValueError("Tile tickets require parallel rank decoding")
+            active = route.active_experts
+            _combine_parallel[grid](
+                source, route.codes, None, probs, None, route.bases, out, source.stride(0),
+                route.bases.shape[1], hidden, top_k, block, triton.next_power_of_2(top_k),
+                schedule == "parallel_rows", payload_tokens=route.tile_tokens,
+                ticket_boundaries=route.boundaries, ticket_active=active, ticket_words=route.boundaries.shape[1],
+                ticket_expert_words=0 if active is None else active.shape[1],
+                ticket_experts=route.offsets.numel(), ticket_direct=route.direct, num_warps=num_warps,
+            )
+        elif isinstance(route, (RankPayloadRoute, BucketListRoute)):
             list_route = isinstance(route, BucketListRoute)
             payload = route.positions if list_route else route.payload
             if schedule not in ("parallel_ranks", "parallel_rows"):
                 raise ValueError("Rank-addressed payloads require parallel rank decoding")
-            codes = route.codes if list_route else None
             _combine_parallel[grid](
-                source, ids if codes is None else codes, None, probs, payload, route.bases, out, source.stride(0),
+                source, lookup, None, probs, payload, route.bases, out, source.stride(0),
                 route.bases.shape[1], hidden, top_k, block, triton.next_power_of_2(top_k),
                 schedule == "parallel_rows", 1, route.offsets, route.tile_tokens, list_route,
                 route.code_mode if list_route else "", (route.offsets.numel() - 1).bit_length(), num_warps=num_warps,

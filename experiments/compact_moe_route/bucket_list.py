@@ -49,7 +49,7 @@ def _scan_counts(bases, ends, experts: tl.constexpr, buckets: tl.constexpr, bloc
 def _encode_positions(ids, bases, positions, anchors, codes, tokens: tl.constexpr, experts: tl.constexpr,
                       top_k: tl.constexpr, tile_tokens: tl.constexpr, buckets: tl.constexpr,
                       sample_rows: tl.constexpr, plane_width: tl.constexpr, k_block: tl.constexpr,
-                      expert_bits: tl.constexpr, code_mode: tl.constexpr):
+                      expert_bits: tl.constexpr, code_mode: tl.constexpr, local_starts=None):
     bucket = tl.program_id(0)
     plane = tl.program_id(1) * plane_width
     lane = tl.arange(0, tile_tokens)
@@ -65,12 +65,13 @@ def _encode_positions(ids, bases, positions, anchors, codes, tokens: tl.constexp
     expert = plane + expert_lane
     directory_entry = expert * buckets + bucket
     rank = tl.cumsum(membership, 1) - 1
-    bases_for_expert = tl.load(bases + directory_entry, expert < experts, 0).to(tl.int32)
-    row = bases_for_expert[:, None] + rank
     valid = (expert < experts)[:, None] & (membership != 0)
-    tl.store(positions + row, lane[None, :], valid)
-    if sample_rows:
-        tl.store(anchors + row // sample_rows, directory_entry[:, None], valid & (row % sample_rows == 0))
+    if positions is not None:
+        bases_for_expert = tl.load(bases + directory_entry, expert < experts, 0).to(tl.int32)
+        row = bases_for_expert[:, None] + rank
+        tl.store(positions + row, lane[None, :], valid)
+        if sample_rows:
+            tl.store(anchors + row // sample_rows, directory_entry[:, None], valid & (row % sample_rows == 0))
     if codes is not None:
         matches = selected[None, :, :] == expert[:, None, None]
         route_slot = tl.sum(tl.where(matches, slot[None, None, :], 0), 2)
@@ -78,7 +79,11 @@ def _encode_positions(ids, bases, positions, anchors, codes, tokens: tl.constexp
             rank = tl.minimum(rank, (1 << (8 - expert_bits)) - 1)
         elif code_mode == "modulo":
             rank = rank & ((1 << (8 - expert_bits)) - 1)
-        code = (rank << expert_bits) | expert[:, None]
+        if local_starts is None:
+            code = (rank << expert_bits) | expert[:, None]
+        else:
+            start = tl.load(local_starts + directory_entry, expert < experts, 0).to(tl.int32)
+            code = (start[:, None] & 255) + rank
         tl.store(codes + token[None, :] * top_k + route_slot, code, valid)
 
 
