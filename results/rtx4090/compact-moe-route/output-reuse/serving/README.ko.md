@@ -1132,6 +1132,33 @@ Granite의 3,200 MiB 상한에서 여섯 조합의 첫 도착 간격 실행이 �
 
 이상적 배치의 평균 개선 한계는 이 추적과 라운드 모델에서 Granite 0.89%, OLMoE 1.28%였다. GPU 시간이나 개별 요청 지연의 한계는 별개의 측정이다. [118개 구간의 CPU 원본](variable-layer-pages/simulated-118.csv)
 
+### 동일 버스트에서 vLLM 청크 프리필과 CPU 토큰 전달
+
+프로젝트와 vLLM 0.8.5 V1에서 같은 2,048토큰 프롬프트 세 개를 사용했다. 기존 요청은 첫 토큰을 반환한 뒤 동일 GPU에서 두 새 요청을 받는다. 시간창 안에서 기존 요청 32개와 각 신규 요청 1개로 총 토큰 ID 34개를 CPU에 전달했다. 두 엔진 모두 이미 전처리한 토큰 ID를 받고 디토크나이즈와 네트워크 통신을 제외했다. vLLM은 인프로세스 `step()`을 사용해 첫 토큰 반환과 두 요청 투입 사이에 다음 스텝이 선행하지 않도록 했다. 프로젝트는 GPU 스트림에 고정 호스트 버퍼 복사를 넣고 별도 호스트 독자가 완료 이벤트 순서대로 토큰 ID를 읽었다. 기존 첫 후속 지연은 버스트 시간창 시작부터 계산했다. [Sarathi-Serve의 디코드 우선 청크 프리필](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [vLLM 0.8.5 V1 스케줄러](https://github.com/vllm-project/vllm/blob/v0.8.5/vllm/v1/core/sched/scheduler.py)
+
+개발 입력의 두 프로젝트 정책 중 높은 NVML 프로세스 트리 피크를 모델별 대조 상한으로 고정했다. 검증에서 vLLM의 KV 블록 수는 고정 416개, 블록 크기는 16토큰이었다. 청크 프리필의 배치 토큰 예산을 개발 입력에서 128·256·512·1,024·2,048로 바꾼 후 같은 설정을 검증에 적용했다. 아래는 검증 입력 225280의 반복 중앙값이다.
+
+| 모델 · 경로 | NVML 프로세스 피크 (MiB) | 기존 최악 대기 (ms) | 두 신규 준비 (ms) |
+|---|---:|---:|---:|
+| Granite · 비연속 병렬 | 3,520 | 12.59 | 51.60 |
+| Granite · 외부 공유 순차 | 3,460 | 11.06 | 58.21 |
+| Granite · vLLM 128 | 3,474 | 10.61 | 231.57 |
+| Granite · vLLM 256 | 3,476 | 11.04 | 130.57 |
+| Granite · vLLM 512 | 3,478 | 12.88 | 80.66 |
+| Granite · vLLM 1,024 | 3,498 | 16.12 | 62.07 |
+| Granite · vLLM 2,048 | 3,520 | 26.36 | 52.84 |
+| OLMoE · 비연속 병렬 | 14,870 | 20.04 | 203.00 |
+| OLMoE · 외부 공유 순차 | 14,782 | 15.08 | 216.94 |
+| OLMoE · vLLM 128 | 14,632 | 23.77 | 625.66 |
+| OLMoE · vLLM 256 | 14,636 | 24.27 | 345.82 |
+| OLMoE · vLLM 512 | 14,666 | 28.78 | 201.94 |
+| OLMoE · vLLM 1,024 | 14,690 | 32.28 | 126.53 |
+| OLMoE · vLLM 2,048 | 14,790 | 49.05 | 100.49 |
+
+Granite에서 같은 측정 피크로 두 새 요청을 비슷한 시점에 준비한 비연속 병렬과 vLLM 2,048 사이의 기존 최악 대기는 12.59 ms와 26.36 ms였다. OLMoE에서 비연속 병렬과 vLLM 512의 두 신규 준비는 203.00 ms와 201.94 ms, 기존 최악 대기는 20.04 ms와 28.78 ms였다. OLMoE의 더 큰 청크는 더 적은 측정 메모리로 두 신규 요청을 일찍 준비시키며 기존 토큰의 최악 대기는 늘었다. 이전 24요청 워크로드에서의 vLLM 처리량 우위와 함께 해석해야 한다. 비교에는 런타임, 스케줄, attention과 MoE 커널 차이가 포함된다.
+
+프로젝트 내부에서는 8회 실행의 세 물리 배치가 동일 FP16 기준과 정확히 일치했다. CPU 전달 토큰도 프로젝트 두 정책에서 모든 반복 동일했다. 외부 대조에서 Granite는 두 입력의 모든 요청 수열이 일치했다. OLMoE 검증의 청크 128과 512에서는 기존 요청 수열이 다르고 두 신규 수열은 일치했다. 각 모델의 별도 스케줄 추적에서 버스트 내 처리 위치는 청크 재계산 없이 4,128개였다. NVML은 10 ms 간격을 요청한 프로세스 트리 샘플 피크이며, 메모리 초기화에 사용한 vLLM의 장치 예산과 구분했다. [프로젝트 CPU 전달 원본](staged-vllm/native.csv) · [vLLM CPU 전달과 수열 비교](staged-vllm/vllm.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1277,6 +1304,8 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 좁은 버스트 상한에서는 원본의 `cap_mib`와 `window_limit`을 적용했다. 파일 이름의 `-serial`은 `--serial-arrivals`, `-priority`는 `--decode-priority`다. 주소 선택 대조는 `bench_layer_pages --policy paged`에서 `--specialize-page-tables`를 교차했다. 비프로파일 상한은 Granite 2,882 MiB, OLMoE 14,072 MiB이고 Nsight에서는 3,040 MiB, 14,540 MiB다.
 
 32스텝 버스트에는 동일한 오프셋에서 `bench_kv_graph_capacity --oracle-mode --slots 3 --steps 32`와 `bench_layer_page_burst --steps 32 --incumbent-steps 32`를 사용했다. 상한은 Granite 3,200 MiB와 OLMoE 14,880 MiB였다. Nsight는 검증 입력 225280의 두 선행과 두 높은 우선순위 조건에서 수집했다.
+
+CPU 전달 비교의 프로젝트 실행에는 `--cpu-delivery --decode-priority`를 추가했다. 같은 모델·오프셋에서 `prepare_queue_workload --prompt-lengths 2048 2048 2048 --output-lengths 33 1 1`로 vLLM 입력을 만들었다. `bench_vllm_queue --staged-incumbent --gpu-blocks 416 --bounded-graphs --repeats 5`에 위 토큰 예산을 넘기고 양쪽에 `monitor_gpu_process_tree`를 적용했다. 별도 스케줄 계측에서는 `--diagnostic --repeats 1`을 사용했다.
 
 공유 라우팅 맵은 `python -m experiments.compact_moe_route.check_route_store`로 경계를 검증했다. 5×2048의 오프셋 225280, 258048에 `--prefill-route-store sorted`, `token_order`, `single_map`을 지정했다. 두 오프셋에서 Nsight를 수집했다.
 

@@ -5,15 +5,17 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 from math import lcm, prod
+from os import environ
 from pathlib import Path
 from statistics import median
+from threading import Event, Thread
 from time import perf_counter
 
 import torch
 import triton
 
 from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
-from experiments.compact_moe_route.bench_kv_graph_indexed import prefix_digest
+from experiments.compact_moe_route.bench_kv_graph_indexed import mark_queue_phase, prefix_digest
 from experiments.compact_moe_route.bench_layer_pages import LayerPageExperts, PagedPrefill, WINDOWS, capture, finish
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
@@ -31,43 +33,115 @@ class Burst:
     older_ms: tuple
     arrival_ms: tuple
     wall_ms: float
+    host_ms: tuple = ()
+    host_tokens: tuple = ()
 
 
-def submit_decode(model, incumbent, events, outputs):
-    for event in events:
-        logits = advance(model, incumbent)
+class HostDelivery:
+    """Read completed token copies without placing a wait on any GPU stream."""
+
+    def __init__(self, steps, arrivals):
+        count = steps + arrivals
+        self.steps = steps
+        self.values = torch.empty(count, dtype=torch.int64, pin_memory=True)
+        self.events = [None] * count
+        self.timestamps = [None] * count
+        self.tokens = [None] * count
+        self.closed = Event()
+        self.started = Event()
+        self.thread = Thread(target=self.observe)
+
+    def __enter__(self):
+        self.thread.start()
+        self.started.wait()
+        return self
+
+    def __exit__(self, exc_type, _value, _traceback):
+        if exc_type is not None:
+            self.closed.set()
+        self.thread.join()
+
+    def publish(self, index, token, event):
+        self.values[index:index + 1].copy_(token.flatten(), non_blocking=True)
         event.record()
+        self.events[index] = event
+
+    def observe(self):
+        self.started.set()
+        incumbent = 0
+        pending = list(range(self.steps, len(self.events)))
+        while (incumbent < self.steps or pending) and not self.closed.is_set():
+            while incumbent < self.steps and self.deliver_if_ready(incumbent):
+                incumbent += 1
+            pending = [index for index in pending if not self.deliver_if_ready(index)]
+            if incumbent < self.steps or pending:
+                self.closed.wait(0.0001)
+
+    def deliver_if_ready(self, index):
+        event = self.events[index]
+        if event is None or not event.query():
+            return False
+        self.tokens[index] = self.values[index].item()
+        self.timestamps[index] = perf_counter()
+        return True
+
+
+def submit_decode(model, incumbent, events, outputs, delivery=None, start_index=0, lead_gate=None):
+    for index, event in enumerate(events, start_index):
+        logits = advance(model, incumbent)
+        if lead_gate is not None:
+            lead_gate.record()
+        if delivery is None:
+            event.record()
+        else:
+            delivery.publish(index, incumbent.token, event)
         if outputs is not None:
             outputs.append((incumbent.token, logits))
 
 
-def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order, *, steps, verify=False):
+def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order, *, steps, verify=False,
+                    cpu_delivery=False):
     main = torch.cuda.current_stream()
     start = torch.cuda.Event(enable_timing=True)
     decoded = tuple(torch.cuda.Event(enable_timing=True) for _ in range(steps))
     first_events = [torch.cuda.Event(enable_timing=True) for _ in lanes]
     outputs = [] if verify else None
     old_token = incumbent.token
-    begin = perf_counter()
-    start.record()
-    peer.wait_event(start)
-    if order == "lead":
+    context = HostDelivery(steps, len(lanes)) if cpu_delivery else nullcontext()
+    with context as delivery:
+        begin = perf_counter()
+        start.record()
+        peer.wait_event(start)
+        lead = order == "lead"
+        tail = 1 if lead else 0
+        gate = decoded[0]
+        if lead:
+            with torch.cuda.stream(peer):
+                if cpu_delivery:
+                    gate = torch.cuda.Event()
+                submit_decode(model, incumbent, decoded[:1], outputs, delivery,
+                              lead_gate=gate if cpu_delivery else None)
+        states = []
+        for index, (lane, slot, prompt, ready) in enumerate(zip(lanes, memberships, prompts, first_events, strict=True)):
+            lane.stream.wait_event(gate if lead else start)
+            states.append(lane.replay(slot, prompt, prompt.shape[-1]))
+            if delivery is None:
+                ready.record(lane.stream)
+            else:
+                with torch.cuda.stream(lane.stream):
+                    delivery.publish(steps + index, states[-1][1].token, ready)
         with torch.cuda.stream(peer):
-            submit_decode(model, incumbent, decoded[:1], outputs)
-    states = []
-    for lane, slot, prompt, ready in zip(lanes, memberships, prompts, first_events, strict=True):
-        lane.stream.wait_event(decoded[0] if order == "lead" else start)
-        states.append(lane.replay(slot, prompt, prompt.shape[-1]))
-        ready.record(lane.stream)
-    with torch.cuda.stream(peer):
-        submit_decode(model, incumbent, decoded[1:] if order == "lead" else decoded, outputs)
-    for ready in (*first_events, decoded[-1]):
-        main.wait_event(ready)
-    main.synchronize()
+            submit_decode(model, incumbent, decoded[tail:], outputs, delivery, start_index=tail)
+        for ready in (*first_events, decoded[-1]):
+            main.wait_event(ready)
+        main.synchronize()
     wall_ms = 1000 * (perf_counter() - begin)
     del old_token
+    host_ms = () if delivery is None else tuple(1000 * (stamp - begin) for stamp in delivery.timestamps)
+    host_tokens = () if delivery is None else tuple(delivery.tokens)
     return Burst(states, outputs, tuple(start.elapsed_time(event) for event in decoded),
-                 tuple(start.elapsed_time(ready) for ready in first_events), wall_ms)
+                 tuple(start.elapsed_time(ready) for ready in first_events), wall_ms, host_ms, host_tokens)
+
 
 def intervals(times):
     return [next_time - previous for previous, next_time in zip(times, times[1:])]
@@ -99,12 +173,15 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--steps", type=int, default=8, help="Number of reference decode steps per request")
     parser.add_argument("--incumbent-steps", type=int, default=1, help="Existing request steps in the timed burst")
+    parser.add_argument("--cpu-delivery", action="store_true", help="Deliver token IDs to an in-process host reader")
     parser.add_argument("--nsight", action="store_true")
     args = parser.parse_args()
     if min(args.cap_mib, args.repeats) < 1 or args.offset < 0:
         parser.error("Use a positive cap and number of repetitions with a valid offset")
     if args.nsight and args.repeats < 2:
         parser.error("Keep a separate unprofiled replay when collecting Nsight")
+    if args.nsight and args.cpu_delivery:
+        parser.error("Profile the GPU observation separately from host delivery")
     if not 1 <= args.incumbent_steps <= args.steps:
         parser.error("The timed decode must fit within the reference steps")
     tokens, steps, requests = 2048, args.steps, 3
@@ -116,9 +193,13 @@ def main():
     torch.cuda.reset_peak_memory_stats()
     row = {"policy": args.policy, "order": args.order, "offset": args.offset, "tokens": tokens,
            "steps": steps, "incumbent_steps": args.incumbent_steps,
+           "cpu_delivery": args.cpu_delivery,
            "cap_mib": args.cap_mib, "window_limit": args.window_limit,
            "block_m": args.block_m, "low_mib": args.low_mib, "panel_cols": 256,
            "decode_priority": args.decode_priority, "status": "starting"}
+    phase_log = environ.get("MOE_PHASE_LOG")
+    phase_log = Path(phase_log) if phase_log else None
+    mark_queue_phase("construction_start", phase_log)
     stage = "model"
     try:
         model, token_ids = load_inputs(args.model, args.corpus, args.offset + requests * tokens)
@@ -172,19 +253,29 @@ def main():
         arrival_lanes = lanes if prefill_graphs == 2 else [lanes[0], lanes[0]]
         path.use_prefill = False
         row["setup_peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
+        mark_queue_phase("construction_end", phase_log)
         torch.cuda.reset_peak_memory_stats()
         stage = "verify"
         permutations = ((0, 1, 2), (1, 2, 0), (2, 0, 1))
+        expected_host = None
+        expected_initial = None
         for permutation in permutations:
             older_first, incumbent = lanes[0].replay(permutation[0], prompts[0], tokens)
             lanes[0].stream.synchronize()
             if prefix_digest(incumbent, older_first) != expected[0][0]:
                 raise AssertionError("The incumbent prefill differs from its eager oracle")
+            if args.cpu_delivery and expected_initial is None:
+                expected_initial = incumbent.token.item()
             burst = replay_arrivals(arrival_lanes, permutation[1:], prompts[1:], incumbent, model, peer, args.order,
                                     steps=args.incumbent_steps, verify=True)
             if any(prefix_digest(state, output) != expected[i][0]
                    for i, (output, state) in enumerate(burst.states, 1)):
                 raise AssertionError("An admitted request differs from its eager oracle")
+            if args.cpu_delivery and expected_host is None:
+                expected_host = (
+                    *(token.item() for token, _ in burst.older_outputs),
+                    *(state.token.item() for _, state in burst.states),
+                )
             with torch.cuda.stream(peer):
                 history = [digest(output) for output in burst.older_outputs]
                 exact = finish(model, older_first, incumbent, history, expected[0], steps)
@@ -202,23 +293,39 @@ def main():
         measured = []
         decode_timelines = []
         alone_timelines = []
+        host_timelines = []
+        host_tokens = []
         for index in range(args.repeats):
             profile = args.nsight and index == 0
             measure_alone = not profile and args.incumbent_steps > 1
             alone_first = len(measured) % 2 == 0
             if measure_alone and alone_first:
                 alone = replay_incumbent(lanes[0], prompts[0], model, peer, tokens, args.incumbent_steps)
+            mark_queue_phase(f"timed_{index}_incumbent_start", phase_log)
             _, incumbent = lanes[0].replay(0, prompts[0], tokens)
             lanes[0].stream.synchronize()
+            if args.cpu_delivery and incumbent.token.item() != expected_initial:
+                raise AssertionError("The timed incumbent prompt differs from its verified token")
+            mark_queue_phase(f"timed_{index}_incumbent_end", phase_log)
             label = f"kv-layer-page-burst/{row['model']}/{args.policy}/{args.order}/{args.offset}"
+            mark_queue_phase(f"timed_{index}_start", phase_log)
             with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
                 burst = replay_arrivals(arrival_lanes, (1, 2), prompts[1:], incumbent, model, peer, args.order,
-                                        steps=args.incumbent_steps)
+                                        steps=args.incumbent_steps, cpu_delivery=args.cpu_delivery)
+            mark_queue_phase(f"timed_{index}_end", phase_log)
             if profile:
                 row["profiled_group_ms"] = burst.wall_ms
             else:
                 measured.append((burst.wall_ms, burst.older_ms[0], *burst.arrival_ms))
                 decode_timelines.append(burst.older_ms)
+                if args.cpu_delivery:
+                    if burst.host_tokens != expected_host:
+                        raise AssertionError("Host delivery differs from the verified burst")
+                    if any(gap < 0 for gap in intervals(burst.host_ms[:args.incumbent_steps])):
+                        raise AssertionError("Incumbent host delivery must preserve token order")
+                    host_timelines.append(burst.host_ms)
+                    host_tokens.append([(expected_initial, *burst.host_tokens[:args.incumbent_steps]),
+                                        *((token,) for token in burst.host_tokens[args.incumbent_steps:])])
             del burst, incumbent
             if measure_alone:
                 if not alone_first:
@@ -234,6 +341,9 @@ def main():
                 row[f"{label}_median_itl_ms"] = median(median(intervals(timeline)) for timeline in timelines)
                 row[f"{label}_max_itl_ms"] = median(max(intervals(timeline)) for timeline in timelines)
                 row[f"{label}_worst_wait_ms"] = median(max(timeline[0], *intervals(timeline)) for timeline in timelines)
+        if host_timelines:
+            row["host_token_timelines_ms"] = json.dumps(host_timelines)
+            row["host_generated_token_ids"] = json.dumps(host_tokens)
         row["status"] = "ok"
     except torch.OutOfMemoryError:
         row["status"] = f"oom_{stage}"

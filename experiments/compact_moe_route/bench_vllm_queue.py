@@ -9,14 +9,68 @@ from time import perf_counter, perf_counter_ns
 
 import pynvml as nvml
 import torch
-import vllm
-from vllm import LLM, SamplingParams
 
 
 def mark(phase, path):
     if path:
         with Path(path).open("a") as file:
             file.write(f"{perf_counter_ns()} {phase}\n")
+
+
+def staged_burst(engine, requests, outputs, phase_log, phase, schedule_samples=None):
+    incumbent, *arrivals = requests
+    mark(f"{phase}_incumbent_start", phase_log)
+    engine.add_request(*incumbent)
+    initial = ()
+    while engine.has_unfinished_requests() and not initial:
+        for result in engine.step():
+            if result.request_id != incumbent[0]:
+                raise RuntimeError("Received a request before its arrival")
+            initial = tuple(result.outputs[0].token_ids)
+    if len(initial) != 1 or not engine.has_unfinished_requests():
+        raise RuntimeError("The incumbent must have exactly one token before the other arrivals")
+    mark(f"{phase}_incumbent_end", phase_log)
+    names = [entry[0] for entry in requests]
+    timelines = [[] for _ in requests]
+    sequences = [initial, *(() for _ in arrivals)]
+    schedule_start = len(schedule_samples) if schedule_samples is not None else 0
+    mark(f"{phase}_start", phase_log)
+    start = perf_counter()
+    for request in arrivals:
+        engine.add_request(*request)
+    while engine.has_unfinished_requests():
+        ready = engine.step()
+        when = (perf_counter() - start) * 1000
+        for result in ready:
+            index = names.index(result.request_id)
+            sequence = tuple(result.outputs[0].token_ids)
+            previous = sequences[index]
+            if sequence[:len(previous)] != previous:
+                raise RuntimeError("The vLLM output must accumulate from the first token")
+            timelines[index].extend([when] * (len(sequence) - len(previous)))
+            sequences[index] = sequence
+    wall_ms = (perf_counter() - start) * 1000
+    mark(f"{phase}_end", phase_log)
+    if [len(ids) for ids in sequences] != outputs:
+        raise RuntimeError("The actual and requested generation lengths differ")
+    old_times, *new_times = timelines
+    item = {
+        "wall_ms": wall_ms,
+        "first_ready_each_ms": [times[0] for times in timelines],
+        "completion_each_ms": [times[-1] for times in timelines],
+        "generated_token_ids": sequences,
+        "incumbent_timeline_ms": old_times,
+        "incumbent_worst_wait_ms": max(old_times[0], *(b - a for a, b in zip(old_times, old_times[1:]))),
+        "both_arrivals_ready_ms": max(times[0] for times in new_times),
+    }
+    if schedule_samples is not None:
+        execution = schedule_samples[schedule_start:]
+        if not execution:
+            raise RuntimeError("The staged scheduler hook did not execute in this process")
+        item.update({"scheduled_tokens": sum(count for count, _, _ in execution),
+                     "preemptions": sum(returns for _, returns, _ in execution),
+                     "peak_scheduled_requests": max(count for _, _, count in execution)})
+    return item
 
 
 def main():
@@ -30,19 +84,31 @@ def main():
     parser.add_argument("--eager", action="store_true")
     parser.add_argument("--bounded-graphs", action="store_true")
     parser.add_argument("--diagnostic", action="store_true")
+    parser.add_argument("--staged-incumbent", action="store_true",
+                        help="Add two newcomers after the first output of the resident request")
     parser.add_argument("--gpu-blocks", type=int)
     parser.add_argument("--gpu-uuid", required=True)
     parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
+    if args.staged_incumbent:
+        environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+    import vllm
+    from vllm import LLM, SamplingParams
+
     phase_log = environ.get("MOE_PHASE_LOG")
     payload = args.workload.read_bytes()
     workload = json.loads(payload)
     tokens = workload["prompts"]
     outputs = workload["outputs"]
     assert len(tokens) == len(outputs) and min(outputs) > 0
+    if args.staged_incumbent and (len(outputs) != 3 or outputs[0] < 2 or outputs[1:] != [1, 1]):
+        parser.error("The staggered burst uses one longer generation and two single-token arrivals")
     reference = json.loads(args.oracle.read_text())
-    assert reference["offset"] == workload["offset"] and reference["prompt_lengths"] == list(map(len, tokens))
+    lengths = reference.get("prompt_lengths")
+    if lengths is None:
+        lengths = [reference["tokens"]] * len(reference["prompts"])
+    assert reference["offset"] == workload["offset"] and lengths == list(map(len, tokens))
     prompt_hashes = []
     for prompt in tokens:
         tensor = torch.tensor([prompt], dtype=torch.int64)
@@ -108,7 +174,15 @@ def main():
         sequences = [None] * len(tokens)
         preemptions_before = sum(scheduler.num_cumulative_preemption for scheduler in schedulers)
         schedule_start = len(schedule_samples)
-        mark(f"{'timed' if repeat else 'warmup'}_{repeat}_start", phase_log)
+        phase = f"{'timed' if repeat else 'warmup'}_{repeat}"
+        if args.staged_incumbent:
+            requests = tuple(zip(request_names, prompt_inputs, sampling, strict=True))
+            item = staged_burst(engine, requests, outputs, phase_log, phase,
+                                schedule_samples if args.diagnostic else None)
+            if repeat:
+                samples.append(item)
+            continue
+        mark(f"{phase}_start", phase_log)
         start = perf_counter()
         for name, prompt, params in zip(request_names, prompt_inputs, sampling, strict=True):
             engine.add_request(name, prompt, params)
@@ -124,7 +198,7 @@ def main():
                     sequences[index] = list(sequence)
                     finished[index] = when
         elapsed = perf_counter() - start
-        mark(f"{'timed' if repeat else 'warmup'}_{repeat}_end", phase_log)
+        mark(f"{phase}_end", phase_log)
         assert [len(ids) for ids in sequences] == outputs
         if repeat:
             item = {
@@ -151,6 +225,7 @@ def main():
         "enforce_eager": args.eager, "budget_mib": args.budget_mib, "max_seqs": args.max_seqs,
         "background_device_used_mib": info.used / 2**20, "bounded_graphs": args.bounded_graphs,
         "scheduler_diagnostic": args.diagnostic,
+        "staged_incumbent": args.staged_incumbent,
         "max_batched_tokens": args.max_batched_tokens, "max_model_len": max_model_len,
         "gpu_blocks_override": args.gpu_blocks, "startup_ms": init_ms, "offset": workload["offset"],
         "input_tokens": sum(map(len, tokens)), "output_tokens": sum(outputs), "runs": samples,
