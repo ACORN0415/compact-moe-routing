@@ -336,6 +336,25 @@ OLMoE의 계측 제외 세 반복에서, 네 요청의 GPU 프리필 중앙값�
 
 두 입력과 두 반복 순서에서 모든 구성의 전체 디코드 로짓·토큰·최종 KV를 별도 검증했다. 최초 CSV의 일부 타이밍 행은 구성 검증을 나타낸다. OLMoE의 120개 행은 계측 직후 실제 요청의 최종 KV·토큰·로짓 해시도 일치했다. [Granite KV 활용 757](granite-mixed-graph-arena_big_borrow-757.csv) · [761](granite-mixed-graph-arena_big_borrow-761.csv) · [같은 일정 외부 757](granite-mixed-graph-arena_big_same_schedule-757.csv) · [761](granite-mixed-graph-arena_big_same_schedule-761.csv) · [OLMoE KV 활용 757](olmoe-mixed-graph-arena_big_borrow-757.csv) · [761](olmoe-mixed-graph-arena_big_borrow-761.csv) · [같은 일정 외부 757](olmoe-mixed-graph-arena_big_same_schedule-757.csv) · [761](olmoe-mixed-graph-arena_big_same_schedule-761.csv) · [Nsight](kv-mixed-graph-nsight.csv)
 
+### FC1 활성값과 FC2 패널의 분리 배치
+
+같은 토큰 묶음의 FC1 활성값과 FC2 패널은 FC2 실행 중 함께 살아 있다. 기존에는 둘을 함께 다음 레이어의 미기록 KV에 넣거나, 두 공간을 모두 외부에서 할당했다. 분리 배치에서는 각 후보 묶음에 대해 두 작업 공간이 KV와 외부 메모리 중 어디에 들어가는지 계산한다. 외부 한도 안에 드는 가장 큰 묶음을 선택하고, 그 묶음에서는 외부 할당이 가장 적은 배치를 택한다. 두 배치 모두 같은 라우팅, 전문가 연산, 순서가 고정된 병합을 실행한다.
+
+| 모델 | 외부 한도 | 분리하지 않는 Graph → 분리 Graph | 전용 풀 | 같은 묶음을 외부에 배치한 풀 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 4.5 MiB | 24.904 → 24.317 ms | 44 MiB | 68 MiB |
+| Granite | 16 MiB | 23.525 → 22.957 ms | 44 MiB | 68 MiB |
+| OLMoE | 8.5 MiB | 79.301 → 78.024 ms | 90 MiB | 130 MiB |
+| OLMoE | 16 MiB | 76.453 → 75.270 ms | 90 MiB | 130 MiB |
+
+표는 두 고유 입력에서 따로 계산한 중앙값이다. 모든 조합에서 A→B→A로 같은 주소에 재생했고 프리필 로짓·토큰과 모든 KV, 후속 8토큰이 일치했다. 16 MiB 분리 배치는 Graph 예약량을 늘리지 않았고, Granite의 Graph 캡처 및 eager 할당 피크는 492,032 B 늘었다. 나머지 세 조합은 각 모델 내 할당 피크도 같았다. Eager에서 분리하지 않는 모드 대비 병합 호출 수는 네 조건 모두 16회 줄었다. 같은 묶음의 외부 배치는 이 단계의 실행 시간을 따로 비교하기 위한 대조다. [Granite 4.5 MiB Graph](granite-kv-graph-split-4.5-777.csv) · [16 MiB Graph](granite-kv-graph-split-16-777.csv) · [Eager 4.5 MiB](granite-kv-split-4.5-773.csv) · [16 MiB](granite-kv-split-16-773.csv) · [OLMoE 8.5 MiB Graph](olmoe-kv-graph-split-8.5-777.csv) · [16 MiB Graph](olmoe-kv-graph-split-16-777.csv) · [Eager 8.5 MiB](olmoe-kv-split-8.5-773.csv) · [16 MiB](olmoe-kv-split-16-773.csv)
+
+### 별도 스트림 캡처의 반복과 cuBLAS 작업 공간 대조
+
+Granite 3,904 MiB와 OLMoE 15,872 MiB에서 요청마다 스트림을 분리해 4개 프롬프트를 동시에 유지했다. 각 모델의 16개 실행에서 프리필과 후속 디코드가 모두 일치했다. Granite에서 높은 스트림 우선순위는 전체 네 요청의 프리필 벽시계 시간 109.29 ms를 85.26 ms로 줄였고, 가장 이른 요청 준비는 25.42 ms에서 51.82 ms로 늘었다. OLMoE에서는 각각 355.50→335.13 ms와 88.76→142.22 ms였다. 각 모델의 직렬 대조에서는 Nsight의 Graph 교차가 0이었으며, 높은 우선순위에서는 각각 55.56 ms, 136.27 ms가 겹쳤다. [원본 실행](kv-graph-validated-streams.csv) · [Nsight](kv-graph-validated-nsight.csv)
+
+OLMoE의 14,832 MiB 대조에서는 cuBLAS와 cuBLASLt 작업 공간을 모두 0 B로 고정하고 그 설정에서 정확성 기준을 새로 생성했다. 공유 캡처와 별도 캡처, 직렬과 동시 재생의 조합을 두 번씩 실행해 8/8이 일치했다. 기본 작업 공간의 공유 캡처에서 발견한 불일치를 진단하는 조건이다. [원본](olmoe-graph-zero-blas-workspace.csv) · [NVIDIA의 cuBLAS 재현성 조건](https://docs.nvidia.com/cuda/archive/12.8.1/cublas/index.html#results-reproducibility)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -413,3 +432,5 @@ CUDA Graph 프리필은 `python -m experiments.compact_moe_route.bench_kv_arena_
 Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 각각 주고 `--panel-width`를 탐색했다. 검증은 오프셋 237568과 245760에서 선택한 목록을 고정하고 `--persistent-kv`로 재실행했다. 이전 구성의 별도 비교는 `--modes arena_big_borrow`를 사용했다.
 
 혼합 프리필·디코드는 `bench_kv_graph_mixed_service`에 같은 모델과 패널 설정, `--prefill-mode arena_big_borrow` 또는 `arena_big_same_schedule`, 시드 757과 761을 주었다. Nsight는 `--nsight --seed 769 --repeats 2`로 노드를 캡처해 `summarize_kv_graph_overlap`으로 집계했다.
+
+분리 배치의 Eager 실행은 `bench_kv_arena_workspace`에 `--panel-width 256 --large-windows 2048 1536 1024 768 512 --split-workspace-mib 16 --offsets 237568 245760 --seed 773 --audit`를 주었다. 작은 한도는 Granite 4.5 MiB, OLMoE 8.5 MiB다. Graph는 `bench_kv_arena_graph`에서 `--windows 2048 1536 1024 768 512 --split-workspace-mib 16 --persistent-kv --decode-steps 8 --seed 777 --modes arena_big_borrow arena_unsplit_budget arena_split_borrow arena_split_same_schedule`로 재생했다. cuBLAS 대조는 `bench_kv_graph_capacity`의 기준과 두 재생 조건 모두에 `--blas-workspace-bytes 0`을 주었다.

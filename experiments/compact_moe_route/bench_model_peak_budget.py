@@ -35,27 +35,33 @@ class RouteOption:
     extra_bytes: int
 
 
-def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pack_workspace=False):
+def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pack_workspace=False,
+                     scratch_parts=(True, True)):
     """Consume the last-use RMSNorm output with private optional FP16 scratch."""
     up, down = weights
     route = prepare_route(ids, down.shape[0], kernel_sort=True, index_layout="mixed")
     config = {"BLOCK_M": block_m}
     rows, hidden = a.shape
     assignments = rows * ids.shape[1]
-    activation = None
+    activation = panel = None
     if scratch is not None or pack_workspace:
         intermediate = down.shape[1]
         activation_elements, panel_elements = workspace_sizes(rows, ids.shape[1], intermediate, width)
+        activation_in_scratch, panel_in_scratch = scratch_parts
+        offset = activation_elements if activation_in_scratch else 0
+        needed = offset + (panel_elements if panel_in_scratch else 0)
         if scratch is None:
-            scratch = a.new_empty(activation_elements + panel_elements)
+            scratch = a.new_empty(needed)
         if not (scratch.ndim == 1 and scratch.is_contiguous() and scratch.dtype == a.dtype
-                and scratch.device == a.device and scratch.numel() >= activation_elements + panel_elements):
-            raise ValueError("Expected caller-owned FP16 workspace for FC1 and FC2")
-        activation = scratch[:assignments * intermediate].view(assignments, intermediate)
-        panel = scratch[activation_elements:activation_elements + panel_elements].view(assignments, width)
+                and scratch.device == a.device and scratch.numel() >= needed):
+            raise ValueError("Expected sufficient caller-owned FP16 workspace")
+        if activation_in_scratch:
+            activation = scratch[:assignments * intermediate].view(assignments, intermediate)
+        if panel_in_scratch:
+            panel = scratch[offset:offset + panel_elements].view(assignments, width)
     activation = grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True,
                                     out=activation, config=config)
-    if scratch is None:
+    if panel is None:
         panel = a.new_empty((assignments, width))
     for start in range(0, hidden, width):
         stop = min(start + width, hidden)

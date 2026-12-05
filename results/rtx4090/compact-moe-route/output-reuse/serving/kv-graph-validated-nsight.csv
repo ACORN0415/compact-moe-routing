@@ -1,0 +1,9 @@
+capture,model,mode,replay,slots,offset,repeat,graph_launches,gpu_streams,kernel_launches,active_union_ns,graph_overlap_ns,max_concurrent_graphs,first_graph_overlap_ns,stream_overlap_ns,max_concurrent_streams
+granite-front_then_overlap,granitemoe,private_borrow,front_then_overlap,4,,,4,4,6496,84855739,28322877,3,0,28322877,3
+granite-overlap_streams,granitemoe,private_borrow,overlap_streams,4,,,4,4,6496,83403134,42780691,4,24932579,42780691,4
+granite-priority_overlap,granitemoe,private_borrow,priority_overlap,4,,,4,4,6496,84571895,55556759,4,30190315,55556759,4
+granite-serialized_streams,granitemoe,private_borrow,serialized_streams,4,,,4,4,6496,107734498,0,1,0,0,1
+olmoe-front_then_overlap,olmoe,private_borrow,front_then_overlap,4,,,4,4,5144,355177920,49553687,3,0,49553687,3
+olmoe-overlap_streams,olmoe,private_borrow,overlap_streams,4,,,4,4,5144,355972376,69036409,4,39686548,69036409,4
+olmoe-priority_overlap,olmoe,private_borrow,priority_overlap,4,,,4,4,5144,335597074,136271489,4,94873716,136271489,4
+olmoe-serialized_streams,olmoe,private_borrow,serialized_streams,4,,,4,4,5144,358916121,0,1,0,0,1

@@ -9,7 +9,7 @@ import torch
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
 from experiments.compact_moe_route.bench_decode_workspace import cache_bytes, load_inputs, prompt_batch
 from experiments.compact_moe_route.bench_kv_arena_workspace import (
-    LAZY_MATCHED, ArenaKVLayer, KVArenaExperts, compare_cache, make_prefill_cache, select_catalog,
+    LAZY_MATCHED, SPLIT_MODES, ArenaKVLayer, KVArenaExperts, compare_cache, make_prefill_cache, select_catalog,
 )
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace import time_graphs
@@ -68,12 +68,15 @@ def main():
     parser.add_argument("--offsets", type=int, nargs=2, default=OFFSETS)
     parser.add_argument("--persistent-kv", action="store_true")
     parser.add_argument("--windows", type=int, nargs="+")
+    parser.add_argument("--split-workspace-mib", type=float)
     parser.add_argument("--catalog-reference", type=Path)
     parser.add_argument("--peak-cap-bytes", type=int)
     parser.add_argument("--modes", nargs="+")
     args = parser.parse_args()
     if min(args.tokens, args.decode_steps) < 1 or not 0 < args.low_mib < args.high_mib:
         parser.error("Use positive lengths and an ordered low and high budget")
+    if args.split_workspace_mib is not None and args.split_workspace_mib <= 0:
+        parser.error("Split placement requires a positive external scratch budget")
     if bool(args.catalog_reference) != bool(args.peak_cap_bytes):
         parser.error("Specify both the development catalog and its eager peak cap")
     if min(args.offsets) < 0 or abs(args.offsets[0] - args.offsets[1]) < args.tokens:
@@ -87,8 +90,11 @@ def main():
     if not windows or windows[-1] < 1 or windows[0] > args.tokens:
         parser.error("Large windows must be positive and fit the prompt")
     path = KVArenaExperts(model, args.block_m, args.tokens, int(args.low_mib * 2**20),
-                          int(args.high_mib * 2**20), args.panel_width, windows)
+                          int(args.high_mib * 2**20), args.panel_width, windows,
+                          int((args.split_workspace_mib or 0) * 2**20))
     modes = list(MODES)
+    if args.split_workspace_mib is not None:
+        modes.extend(SPLIT_MODES)
     if args.catalog_reference:
         selected = select_catalog(args.catalog_reference, args.offsets, args.tokens, args.decode_steps, args.block_m,
                                   model.config.model_type, args.peak_cap_bytes)
@@ -176,6 +182,8 @@ def main():
                 "mode": mode, "prompt_tokens": args.tokens, "decode_steps_verified": args.decode_steps,
                 "seed": args.seed, "block_m": args.block_m, "panel_width": args.panel_width,
                 "windows": "|".join(map(str, windows)), "persistent_kv": args.persistent_kv,
+                **({"split_workspace_bytes": int(args.split_workspace_mib * 2**20)}
+                   if args.split_workspace_mib is not None else {}),
                 "prefill_graph_us": micros, "bitwise_equal": True, **capture_metrics[mode],
             })
         print(f"{model.config.model_type} graph prefill offset {args.offsets[split_index]} exact", flush=True)

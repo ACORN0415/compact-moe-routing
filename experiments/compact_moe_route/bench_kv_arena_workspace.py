@@ -24,6 +24,7 @@ from experiments.compact_moe_route.workspace_output import plan_workspace, run_o
 OFFSETS = (188416, 196608)
 MODES = ("layer_append", "arena_uniform", "arena_same_schedule", "arena_borrow")
 LARGE_MODES = ("arena_big_same_schedule", "arena_big_borrow")
+SPLIT_MODES = ("arena_split_same_schedule", "arena_split_borrow", "arena_unsplit_budget")
 LAZY_MATCHED = "layer_big_same_schedule"
 
 
@@ -73,7 +74,7 @@ class ArenaKVLayer(CapacityKVLayer):
 
 
 class KVArenaExperts(ExpertPath):
-    def __init__(self, model, block_m, tokens, low, high, panel, large_windows=()):
+    def __init__(self, model, block_m, tokens, low, high, panel, large_windows=(), split_workspace=0):
         self.layer_index = 0
         self.arena = None
         self.prefill_cache = None
@@ -90,8 +91,10 @@ class KVArenaExperts(ExpertPath):
         top_k = config.num_experts_per_tok
         shape = (tokens, hidden, intermediate, count, top_k)
         self.panel = min(hidden, panel)
-        self.window_elements = tuple((window, sum(workspace_sizes(window, top_k, intermediate, self.panel)))
-                                     for window in large_windows)
+        self.window_slabs = tuple((window, workspace_sizes(window, top_k, intermediate, self.panel))
+                                  for window in large_windows)
+        self.window_elements = tuple((window, sum(parts)) for window, parts in self.window_slabs)
+        self.split_external_elements = split_workspace // 512 * 256
         self.low = plan_workspace(*shape, panel, low, reuse=False, donate_input=True)
         self.high = plan_workspace(*shape, panel, high, reuse=False, donate_input=True)
         super().__init__(model, False)
@@ -109,6 +112,13 @@ class KVArenaExperts(ExpertPath):
                 return self.run_windows(a, ids, probs, weights, window, panel, self.shared_workspace)
             scratch = self.shared_workspace
             schedule = self.low
+            if self.mode in SPLIT_MODES:
+                tail = self.arena.scratch_after(index, self.window_elements[0][1])
+                window, parts = self.split_window(tail.numel(), allow_split=self.mode != "arena_unsplit_budget")
+                if window:
+                    if self.mode != "arena_split_same_schedule" and any(parts):
+                        return self.run_windows(a, ids, probs, weights, window, self.panel, tail, parts)
+                    return self.run_windows(a, ids, probs, weights, window, self.panel)
             if self.mode in (*LARGE_MODES, LAZY_MATCHED):
                 if self.arena is None:
                     layer = self.prefill_cache.layers[index]
@@ -145,11 +155,25 @@ class KVArenaExperts(ExpertPath):
 
         return forward
 
-    def run_windows(self, a, ids, probs, weights, window, panel, scratch=None):
+    def split_window(self, available, *, allow_split=True):
+        for window, (act, panel) in self.window_slabs:
+            candidates = [(act + panel, (False, False))]
+            if act + panel <= available:
+                candidates.append((0, (True, True)))
+            if allow_split and act <= available:
+                candidates.append((panel, (True, False)))
+            if allow_split and panel <= available:
+                candidates.append((act, (False, True)))
+            need, placement = min(candidates)
+            if need <= self.split_external_elements:
+                return window, placement
+        return 0, (False, False)
+
+    def run_windows(self, a, ids, probs, weights, window, panel, scratch=None, parts=(True, True)):
         for start in range(0, a.shape[0], window):
             stop = start + window
             full_route_donor(a[start:stop], ids[start:stop], probs[start:stop], weights,
-                             panel, self.block_m, scratch=scratch, pack_workspace=True)
+                             panel, self.block_m, scratch=scratch, pack_workspace=True, scratch_parts=parts)
         return a
 
 
@@ -233,6 +257,7 @@ def main():
     parser.add_argument("--seed", type=int, default=647)
     parser.add_argument("--large-windows", type=int, nargs="+")
     parser.add_argument("--lazy-control", action="store_true")
+    parser.add_argument("--split-workspace-mib", type=float)
     parser.add_argument("--catalog-windows", type=int, nargs="+")
     parser.add_argument("--catalog-panels", type=int, nargs="+")
     parser.add_argument("--offsets", type=int, nargs=2, default=OFFSETS)
@@ -248,6 +273,10 @@ def main():
     if large_windows and (large_windows[-1] < 1 or large_windows[0] > args.tokens):
         parser.error("Large windows must be positive and no longer than the prompt")
     modes = MODES + LARGE_MODES if large_windows else MODES
+    if args.split_workspace_mib is not None:
+        if not large_windows or args.split_workspace_mib <= 0:
+            parser.error("Split placement requires large windows and a positive external scratch budget")
+        modes += SPLIT_MODES
     if args.lazy_control:
         if not large_windows:
             parser.error("The matched lazy-KV control requires --large-windows")
@@ -265,7 +294,8 @@ def main():
     if capacity > model.config.max_position_embeddings:
         parser.error("Requested sequence exceeds the checkpoint context")
     path = KVArenaExperts(model, args.block_m, args.tokens, int(args.low_mib * 2**20),
-                          int(args.high_mib * 2**20), args.panel_width, large_windows)
+                          int(args.high_mib * 2**20), args.panel_width, large_windows,
+                          int((args.split_workspace_mib or 0) * 2**20))
     rows = []
     audits = []
     if args.catalog_windows:
@@ -318,6 +348,14 @@ def main():
                      for size in future_elements]
             if mode == "arena_big_borrow":
                 borrowed_elements = dict(path.window_elements).get(max(there), 0)
+        if mode in SPLIT_MODES:
+            plans = [path.split_window(size, allow_split=mode != "arena_unsplit_budget")
+                     for size in future_elements]
+            there = [window for window, _ in plans]
+            if mode != "arena_split_same_schedule":
+                slabs = dict(path.window_slabs)
+                borrowed_elements = max((sum(size for size, borrowed in zip(slabs[window], parts, strict=True)
+                                             if borrowed) for window, parts in plans if window), default=0)
         hidden = path.low.shape[1]
         low_launches = sum(ceil(hidden / chunk.panel_cols) for chunk in path.low.chunks)
         high_launches = sum(ceil(hidden / chunk.panel_cols) for chunk in path.high.chunks)
@@ -396,6 +434,7 @@ def main():
                         "low_external_bytes": path.low.external_elements * 2,
                         "high_external_bytes": path.high.external_elements * 2,
                         "low_chunks": len(path.low.chunks), "high_chunks": len(path.high.chunks),
+                        "split_workspace_bytes": int((args.split_workspace_mib or 0) * 2**20),
                         "fixed_window_tokens": window, "fixed_panel_cols": panel,
                         "eligible_cap_bytes": args.peak_cap_bytes,
                         "selected_uniform_modes": "|".join(mode for mode, _ in selected),
