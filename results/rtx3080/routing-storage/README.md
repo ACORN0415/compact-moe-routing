@@ -2431,3 +2431,47 @@ latency remain unmeasured.
 
 Use `--frame-stats --affine-stats` with the CPU verification command.
 [Per-case affine results](cutoff-affine-frame-cpu.csv)
+
+### Direct CUDA lookup of offline-built affine frames
+
+The frame benchmark uploads the CPU-packed payload and directory
+and uses the same GPU assignment codes and expert ends as the
+rounded control. The CUDA lookup binary-searches the cutoff range
+of the selected expert. It unpacks only the probed residual and
+evaluates that block's integer predictor. It never expands the
+cutoff array before lookup. This isolates lookup cost and resident
+bytes from online encoding. Both maps were exact on six aggregated
+Qwen trace cases at residue width 3 and six Granite CUDA captures
+at width 2.
+
+Timing held the shared RTX 3080 lock after six consecutive 3%
+GPU utilization samples. These are same-run medians for 32-cutoff
+frames and the corresponding fixed-width and Elias–Fano controls.
+
+| Input | Format | Resident (B) | FC1 map (µs) | Combine map (µs) |
+|---|---|---:|---:|---:|
+| Qwen, 12,288 tokens | Fixed-width rounded | 153,088 | 8.42 | 6.69 |
+| | Elias–Fano, interval 16 | 148,480 | 8.58 | 7.77 |
+| | Expert-slope frames | 152,344 | 12.16 | 11.79 |
+| | Endpoint-slope frames | 151,840 | 13.01 | 12.75 |
+| Granite, 2,048 tokens | Fixed-width rounded | 19,072 | 7.36 | 7.25 |
+| | Elias–Fano, interval 16 | 17,024 | 5.71 | 5.50 |
+| | Expert-slope frames | 17,630 | 8.74 | 8.59 |
+| | Endpoint-slope frames | 17,736 | 9.15 | 8.98 |
+
+In this sweep the affine frames improve storage relative to fixed
+width, with a higher direct lookup cost. Elias–Fano uses less
+storage and produces both maps faster than either frame.
+Preparation is offline; no comparison of CUDA construction
+latency or preparation peaks is implied.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_cutoff_frames \
+  QWEN_JSONL --granite GRANITE_MODEL WIKITEXT_PARQUET
+```
+
+[Per-case affine lookup timings](cutoff-affine-frame-cuda.csv)
+
+Additional untimed CUDA checks covered empty and partial
+frames, 64-bit headers, and exact fused combine on synthetic
+expert outputs.
