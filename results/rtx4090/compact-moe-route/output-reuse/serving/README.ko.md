@@ -448,6 +448,21 @@ KV 목적지와 FC1·FC2 작업 공간이 같은 GPU 슬롯 인덱스를 읽는�
 
 캡처와 교체 시간은 두 검증 입력의 중앙값이고 병합은 조건별 Nsight 재생 한 번이다. 동일한 예약 피크에서 Graph 캡처 시간이 Granite 79.55%, OLMoE 77.41% 줄었다. 교체 구간은 Granite에서 비슷했고, OLMoE에서는 GPU 슬롯 경로가 4.98 ms 더 걸렸다. 동일 일정의 GPU 슬롯 경로에서 작업 공간을 외부에 두면 예약 피크가 Granite 3,122→3,146 MiB, OLMoE 14,748→14,788 MiB였다. [별도 입력 원본](kv-graph-indexed-scratch-held.csv) · [Nsight 단계](kv-graph-indexed-scratch-held-nsight.csv)
 
+#### 슬롯 인덱스가 있는 Graph 두 개와 첫 요청 우선
+
+두 CUDA 스트림이 각각 Graph 하나를 받아 자신에게 속한 슬롯만 선택한다. 슬롯과 입력 갱신, KV 기록, 전문가 작업 공간 접근과 로짓 복사는 같은 스트림에서 진행한다. 최초 다섯 프리필의 종료를 기다린 뒤 디코드한다. 교체 시에는 해당 슬롯의 디코드를 마친 뒤 같은 슬롯에 새 KV를 쓴다.
+
+| 모델 · 상한 | 두 스트림 재생 | 다섯 프리필 시간 | 슬롯 0 준비 |
+| --- | --- | ---: | ---: |
+| Granite · 3,200 MiB | 직렬 / 처음부터 중첩 / 첫 요청 이후 중첩 | 129.01 / 113.17 / 111.64 ms | 24.03 / 39.97 / 24.03 ms |
+| OLMoE · 14,864 MiB | 직렬 / 처음부터 중첩 / 첫 요청 이후 중첩 | 410.97 / 394.58 / 394.75 ms | 79.82 / 153.99 / 74.25 ms |
+
+시간은 별도 두 입력의 중앙값이다. 각 모델의 세 조건에서 Graph 풀 및 전체 예약 피크는 각각 Granite 88/3,188 MiB, OLMoE 180/14,860 MiB로 같았다. Nsight에서 직렬의 Graph 교차는 0이었다. 첫 요청 이후 중첩의 전체 교차는 Granite 38.43 ms, OLMoE 78.51 ms였고 슬롯 0은 두 모델 모두 다른 Graph와 겹치지 않았다. 슬롯 3·4의 별도 교체에서 최초 프리필, 종료된 요청의 디코드, 새 요청의 로짓·토큰 및 살아 있는 모든 유효 KV가 일치했다. [재생과 정확성](kv-graph-indexed-lanes.csv) · [Graph별 Nsight 교차](kv-graph-indexed-lanes-nsight.csv)
+
+#### 프리필 스트림을 디코드에 재사용
+
+다섯 프리필을 모두 마친 뒤 이미 워밍업한 첫 프리필 스트림에서 디코드했다. OLMoE의 14,840 MiB 상한에서 세 입력 모두 기본 스트림은 초기 디코드 실행 중 OOM이었고, 프리필 스트림에서는 교체와 후속 디코드까지 정확히 완료했다. 마지막 입력의 기본 스트림에서는 완료한 디코드 호출이 0개였으며 실패한 할당 크기는 20 MiB였다. Granite에서는 두 경로가 모두 완료했고, 준비 단계와 캡처 이후를 합친 예약 피크가 3,188→3,166 MiB였다. 스트림을 바꾸면 라이브러리 작업 공간과 allocator의 스트림별 재사용 조건이 함께 달라진다. 확인용 KV 접두부 해시는 연속된 전체 보관 텐서를 CPU로 옮겨 해당 범위를 자르는 방식으로 계산했다. [같은 상한의 디코드 비교](kv-graph-indexed-lane-decode-stream.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -729,5 +744,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 정규화 버퍼의 FC2 재사용은 `--donate-residual --virtual-tail`을 공통으로 주고 `--reuse-input-panel` 유무를 비교했다. 같은 일정은 `--kv-arena external_plan --external-mib 96 --fc2-panel 512 --seed 957 --offsets 172032 229376`이다. 적응형 대조는 `--kv-arena borrow --fc2-panels 128 256 512 1024`에 OLMoE는 2048을 더했다. 외부 한도는 Granite 16 MiB, OLMoE 24 MiB다. 시드 947에서 시간, 시드 953에서 Nsight를 수집했다.
 
 분할 패널의 실제 상한 사다리는 같은 2,048토큰·512열 일정에 `--offsets 135168 200704 --seed 971`을 썼다. `--cap-mib`는 Granite 2858~2866, OLMoE 14008~14026에서 각각 2 MiB씩 변화시켰다.
+
+두 슬롯 스트림에는 `--lanes 2 --overlap-prefills`를 지정했다. 첫 요청을 먼저 실행하는 대조는 `--first-prefill-alone`을, 초기 프리필 Nsight는 `--profile-prefills`를 추가했다. 기존 Graph 교차 집계기는 `summarize_kv_graph_overlap`이다. 디코드 배치 대조는 `--decode-on-prefill-stream`을 추가했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.

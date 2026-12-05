@@ -60,6 +60,12 @@ def trace_rows(database):
                     WHERE a.start >= ? AND a.end <= ? AND lower(s.value) LIKE '%graphlaunch%'
                 """, (start, end)):
                     launches[correlation] = min(timestamp, launches.get(correlation, timestamp))
+            non_graph_kernels = 0
+            if policy == "indexed_lane":
+                # Input copies and slot selection precede each graph on its own stream.
+                graph_kernels = [kernel for kernel in kernels if kernel[5] in launches]
+                non_graph_kernels = len(kernels) - len(graph_kernels)
+                kernels = graph_kernels
             graphs = defaultdict(list)
             streams = defaultdict(list)
             for first, last, _, _, stream, correlation, _ in kernels:
@@ -79,7 +85,8 @@ def trace_rows(database):
             yield {"capture": database.stem, "model": model, "mode": policy, "replay": schedule,
                    "slots": int(slots), "offset": offset, "repeat": repeat,
                    "graph_launches": len(graphs), "gpu_streams": len(streams),
-                   "kernel_launches": len(kernels), "active_union_ns": active, "graph_overlap_ns": concurrent,
+                   "kernel_launches": len(kernels), "non_graph_kernels": non_graph_kernels,
+                   "active_union_ns": active, "graph_overlap_ns": concurrent,
                    "max_concurrent_graphs": peak_graphs, "first_graph_overlap_ns": head_overlap,
                    "stream_overlap_ns": stream_overlap,
                    "max_concurrent_streams": peak_streams}

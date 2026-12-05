@@ -2,6 +2,8 @@
 
 import argparse
 from contextlib import nullcontext
+from dataclasses import dataclass
+from itertools import chain
 import json
 from pathlib import Path
 from time import perf_counter
@@ -13,7 +15,7 @@ from transformers.cache_utils import Cache, DynamicLayer
 
 from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
 from experiments.compact_moe_route.bench_kv_arena_workspace import KVArenaExperts
-from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, decode_step, prefill_digest
+from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, decode_step
 from experiments.compact_moe_route.bench_kv_graph_mixed_service import pool_reserved
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
@@ -87,6 +89,46 @@ class IndexedPrefillLayer(DynamicLayer):
         return key, value
 
 
+@dataclass
+class IndexedLane:
+    storage: torch.Tensor
+    prompt: torch.Tensor
+    slot: torch.Tensor
+    staging: torch.Tensor | None
+    stream: torch.cuda.Stream
+    graph: torch.cuda.CUDAGraph | None = None
+    first: torch.Tensor | None = None
+    token: torch.Tensor | None = None
+
+    def prefill(self, model, path, policy):
+        path.indexed_scratch = ((self.slot, self.storage.shape[0], self.storage.stride(0))
+                                if policy == "arena_big_borrow" else None)
+        arena = None if policy == "arena_uniform" else IndexedFutureArena(self.storage, self.stream)
+        cache = Cache(layers=[IndexedPrefillLayer(self.storage[:, i], self.slot, self.staging, arena, i)
+                              for i in range(self.storage.shape[1])])
+        path.use_prefill = True
+        path.mode, path.arena = policy, arena
+        return prefill(model, self.prompt, cache=cache)
+
+    def replay(self, index, prompt, length):
+        with torch.cuda.stream(self.stream):
+            self.slot.fill_(index)
+            self.prompt.copy_(prompt)
+            self.graph.replay()
+            return self.first.clone(), Cohort(self.token.clone(), bind_cache(self.storage[index], length))
+
+
+def prefix_digest(state, logits):
+    def cpu_prefixes():
+        for layer in state.cache.layers:
+            length = layer.get_seq_length()
+            for storage in (layer.key_storage, layer.value_storage):
+                # Move the contiguous backing first so the CUDA allocator does not pack each strided prefix.
+                yield storage.detach().cpu()[..., :length, :]
+
+    return digest(chain((state.token, logits), cpu_prefixes()))
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -104,16 +146,28 @@ def main():
     parser.add_argument("--match-static-output-copies", action="store_true",
                         help="Copy logits and token inside the graph as in the static-slot control")
     parser.add_argument("--slots", type=int, default=5)
+    parser.add_argument("--lanes", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--overlap-prefills", action="store_true")
+    parser.add_argument("--first-prefill-alone", action="store_true",
+                        help="Finish slot zero before overlapping the remaining prefills")
+    parser.add_argument("--decode-on-prefill-stream", action="store_true",
+                        help="Reuse lane zero for drained-group decode and its library workspaces")
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--cut", type=int, default=4)
     parser.add_argument("--victim", type=int, default=0)
     parser.add_argument("--offset", type=int, default=237568)
-    parser.add_argument("--nsight", action="store_true", help="Profile only the replacement prefill")
+    trace = parser.add_mutually_exclusive_group()
+    trace.add_argument("--nsight", action="store_true", help="Profile only the replacement prefill")
+    trace.add_argument("--profile-prefills", action="store_true", help="Profile the initial prefill group")
     args = parser.parse_args()
     if (min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0
             or not 0 < args.cut < args.steps or not 0 <= args.victim < args.slots):
         parser.error("Use positive workload lengths, capacity, and a valid offset")
+    if args.lanes > args.slots or (args.overlap_prefills and args.lanes == 1):
+        parser.error("Overlap needs two occupied prefill lanes")
+    if args.first_prefill_alone and not args.overlap_prefills:
+        parser.error("The first-prefill policy extends overlapped replay")
     if torch.cuda.get_allocator_backend() != "native":
         raise RuntimeError("Use the native allocator for capacity experiments")
     cap = args.cap_mib * 2**20
@@ -122,7 +176,13 @@ def main():
            "device_free_at_admission": free, "requested_slots": args.slots, "tokens": args.tokens,
            "steps": args.steps, "retired_slot": args.victim, "retired_after_steps": args.cut,
            "prefill_policy": args.prefill_policy, "packed_slots": True,
-           "match_static_output_copies": args.match_static_output_copies, "status": "headroom"}
+           "lanes": args.lanes, "overlap_prefills": args.overlap_prefills,
+           "first_prefill_alone": args.first_prefill_alone,
+           "decode_on_prefill_stream": args.decode_on_prefill_stream,
+           "slot_lanes": "|".join(str(i % args.lanes) for i in range(args.slots)),
+           "match_static_output_copies": args.match_static_output_copies,
+           "cublas_workspace_bytes": torch.backends.cuda.cublas_workspace_size(),
+           "cublaslt_workspace_bytes": torch.backends.cuda.cublaslt_workspace_size(), "status": "headroom"}
     if cap + 512 * 2**20 > free:
         write_csv(args.output, [row])
         return
@@ -154,109 +214,143 @@ def main():
         arena_shape = (config.num_hidden_layers, 2, 1, config.num_key_value_heads, cap_tokens, head_dim)
         stage = "slot_storage"
         storage = torch.empty((args.slots, *arena_shape), device="cuda", dtype=model.dtype)
-        staging = torch.empty(arena_shape[1:], device="cuda", dtype=model.dtype) if args.mode == "one_layer_staging" else None
-        source = prompts[0].clone()
-        slot = torch.zeros((), device="cuda", dtype=torch.int32)
+        lanes = [
+            IndexedLane(storage[i::args.lanes], prompts[i].clone(), torch.zeros((), device="cuda", dtype=torch.int32),
+                        torch.empty(arena_shape[1:], device="cuda", dtype=model.dtype)
+                        if args.mode == "one_layer_staging" else None, torch.cuda.Stream())
+            for i in range(args.lanes)
+        ]
         row["durable_kv_bytes"] = storage.nbytes
-        row["attention_staging_bytes"] = staging.nbytes if staging is not None else 0
-        stream = torch.cuda.Stream()
-        stream.wait_stream(torch.cuda.current_stream())
+        row["attention_staging_bytes"] = sum(lane.staging.nbytes for lane in lanes if lane.staging is not None)
 
-        if args.prefill_policy == "arena_big_borrow":
-            path.indexed_scratch = slot, args.slots, storage.stride(0)
+        stage = "warmup"
+        for lane in lanes:
+            lane.stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(lane.stream):
+                for _ in range(3):
+                    warm, logits = lane.prefill(model, path, args.prefill_policy)
+                    output_shapes = logits.shape, warm.token.shape
+                    del warm, logits
+            lane.stream.synchronize()
+            if args.match_static_output_copies:
+                lane.first = torch.empty(output_shapes[0], device=lane.prompt.device, dtype=model.dtype)
+                lane.token = torch.empty(output_shapes[1], device=lane.prompt.device, dtype=torch.int64)
+                lane.stream.wait_stream(torch.cuda.current_stream())
 
-        def indexed_prefill():
-            arena = None if args.prefill_policy == "arena_uniform" else IndexedFutureArena(storage, stream)
-            cache = Cache(layers=[IndexedPrefillLayer(storage[:, i], slot, staging, arena, i)
-                                  for i in range(arena_shape[0])])
-            path.use_prefill = True
-            path.mode, path.arena = args.prefill_policy, arena
-            return prefill(model, source, cache=cache)
-
-        stage = "capture"
-        with torch.cuda.stream(stream):
-            for _ in range(3):
-                warm, logits = indexed_prefill()
-                output_shapes = logits.shape, warm.token.shape
-                del warm, logits
-        stream.synchronize()
-        if args.match_static_output_copies:
-            first = torch.empty(output_shapes[0], device=source.device, dtype=model.dtype)
-            token = torch.empty(output_shapes[1], device=source.device, dtype=torch.int64)
-            stream.wait_stream(torch.cuda.current_stream())
         torch.cuda.empty_cache()
         row["setup_peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
         row["setup_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
+        row["post_warmup_reserved_bytes"] = torch.cuda.memory_reserved()
+        row["post_warmup_allocated_bytes"] = torch.cuda.memory_allocated()
         torch.cuda.reset_peak_memory_stats()
-        graph = torch.cuda.CUDAGraph()
-        t0 = perf_counter()
-        with torch.cuda.graph(graph, stream=stream):
-            captured, logit = indexed_prefill()
-            if args.match_static_output_copies:
-                first.copy_(logit)
-                token.copy_(captured.token)
-            else:
-                first, token = logit, captured.token
-            del captured, logit
-        row["capture_build_ms"] = 1000 * (perf_counter() - t0)
-        row["graph_pool_bytes"] = pool_reserved(graph)
-        row["graphs_captured"] = 1
+        stage = "capture"
+        build_seconds = 0.0
+        for lane in lanes:
+            lane.graph = torch.cuda.CUDAGraph()
+            t0 = perf_counter()
+            with torch.cuda.graph(lane.graph, stream=lane.stream):
+                captured, logit = lane.prefill(model, path, args.prefill_policy)
+                if args.match_static_output_copies:
+                    lane.first.copy_(logit)
+                    lane.token.copy_(captured.token)
+                else:
+                    lane.first, lane.token = logit, captured.token
+                del captured, logit
+            build_seconds += perf_counter() - t0
+        row["capture_build_ms"] = 1000 * build_seconds
+        row["graph_pool_bytes"] = sum(pool_reserved(lane.graph) for lane in lanes)
+        row["graphs_captured"] = len(lanes)
         row["kv_relocation_bytes"] = 0
 
-        def replay(index, prompt):
-            with torch.cuda.stream(stream):
-                destination = storage[index]
-                slot.fill_(index)
-                source.copy_(prompt)
-                graph.replay()
-                return first.clone(), Cohort(token.clone(), bind_cache(destination, length))
-
         stage = "prefill"
-        with torch.cuda.stream(stream):
-            storage.fill_(float("nan"))
-        stream.synchronize()
-        t0 = perf_counter()
-        retained = [replay(i, p) for i, p in enumerate(prompts[:args.slots])]
-        stream.synchronize()
-        row["prefill_wall_ms"] = 1000 * (perf_counter() - t0)
-        row["prefixes_exact"] = sum(prefill_digest(state, out) == expected[i][0]
+        main_stream = torch.cuda.current_stream()
+        storage.fill_(float("nan"))
+        main_stream.synchronize()
+        start = torch.cuda.Event(enable_timing=True)
+        ready = [torch.cuda.Event(enable_timing=True) for _ in range(args.slots)]
+        if args.first_prefill_alone:
+            replay_mode = "front_then_overlap"
+        else:
+            replay_mode = "overlap_streams" if args.overlap_prefills else "serialized_streams"
+        trace_label = f"kv-graph-prefill/{row['model']}/indexed_lane/{replay_mode}/{args.slots}/{args.offset}/0"
+        with capture_range(args.profile_prefills), torch.cuda.nvtx.range(trace_label) if args.profile_prefills else nullcontext():
+            t0 = perf_counter()
+            start.record(main_stream)
+            for lane in lanes:
+                lane.stream.wait_event(start)
+            retained = []
+            for i, prompt in enumerate(prompts[:args.slots]):
+                target = lanes[i % args.lanes]
+                if i > 0 and args.lanes > 1:
+                    if args.first_prefill_alone:
+                        target.stream.wait_event(ready[0])
+                    elif not args.overlap_prefills:
+                        target.stream.wait_event(ready[i - 1])
+                tag = f"kv-indexed-lane/{i % args.lanes}/{i}"
+                with torch.cuda.nvtx.range(tag) if args.profile_prefills else nullcontext():
+                    retained.append(target.replay(i // args.lanes, prompt, length))
+                ready[i].record(target.stream)
+            for event in ready:
+                main_stream.wait_event(event)
+            main_stream.synchronize()
+            row["prefill_wall_ms"] = 1000 * (perf_counter() - t0)
+        ready_ms = [start.elapsed_time(event) for event in ready]
+        row["slot_prefill_ready_ms"] = "|".join(map(str, ready_ms))
+        row["first_prefill_ready_ms"] = min(ready_ms)
+        row["slot_zero_ready_ms"] = ready_ms[0]
+        row["all_prefill_gpu_ms"] = max(ready_ms)
+        stage = "initial_verification"
+        row["prefixes_exact"] = sum(prefix_digest(state, out) == expected[i][0]
                                      for i, (out, state) in enumerate(retained))
         stage = "first_decode"
         path.use_prefill = False
+        decode_stream = lanes[0].stream if args.decode_on_prefill_stream else main_stream
+        row["before_decode_reserved_bytes"] = torch.cuda.memory_reserved()
+        row["before_decode_allocated_bytes"] = torch.cuda.memory_allocated()
+        row["first_decode_completed_calls"] = 0
         initial = [[] for _ in retained]
-        for _ in range(args.cut):
-            for log, (_, state) in zip(initial, retained, strict=True):
-                log.append(decode_step(model, state))
+        with torch.cuda.stream(decode_stream):
+            for _ in range(args.cut):
+                for log, (_, state) in zip(initial, retained, strict=True):
+                    log.append(decode_step(model, state))
+                    row["first_decode_completed_calls"] += 1
+        decode_stream.synchronize()
         row["initial_decode_exact"] = sum(log == expected[i][1][:args.cut] for i, log in enumerate(initial))
         stage = "replacement"
         survivors = tuple((first, state) for i, (first, state) in enumerate(retained) if i != args.victim)
-        survivor_digests = tuple(prefill_digest(state, first) for first, state in survivors)
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
+        survivor_digests = tuple(prefix_digest(state, first) for first, state in survivors)
+        target = lanes[args.victim % args.lanes]
+        target.stream.wait_stream(decode_stream)
+        with torch.cuda.stream(target.stream):
             storage[args.victim].fill_(float("nan"))
-        stream.synchronize()
+        target.stream.synchronize()
         label = f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}"
         with capture_range(args.nsight), torch.cuda.nvtx.range(label) if args.nsight else nullcontext():
             t0 = perf_counter()
-            retained[args.victim] = replay(args.victim, prompts[-1])
-            stream.synchronize()
+            retained[args.victim] = target.replay(args.victim // args.lanes, prompts[-1], length)
+            target.stream.synchronize()
             row["replacement_wall_ms"] = 1000 * (perf_counter() - t0)
-        row["live_kv_unchanged"] = survivor_digests == tuple(prefill_digest(s, logit) for logit, s in survivors)
+        stage = "replacement_verification"
+        row["live_kv_unchanged"] = survivor_digests == tuple(prefix_digest(s, logit) for logit, s in survivors)
         out, state = retained[args.victim]
-        row["replacement_prefix_exact"] = prefill_digest(state, out) == expected[-1][0]
+        row["replacement_prefix_exact"] = prefix_digest(state, out) == expected[-1][0]
         stage = "continuations"
         exact = 0
-        for slot_index, (out, state) in enumerate(retained):
-            replaced = slot_index == args.victim
-            target = expected[-1] if replaced else expected[slot_index]
-            generated = [] if replaced else initial[slot_index]
-            generated.extend(decode_step(model, state) for _ in range(args.steps - len(generated)))
-            exact += generated == target[1] and prefill_digest(state, out) == target[2]
+        with torch.cuda.stream(decode_stream):
+            for slot_index, (out, state) in enumerate(retained):
+                replaced = slot_index == args.victim
+                target = expected[-1] if replaced else expected[slot_index]
+                generated = [] if replaced else initial[slot_index]
+                generated.extend(decode_step(model, state) for _ in range(args.steps - len(generated)))
+                exact += generated == target[1] and prefix_digest(state, out) == target[2]
+        decode_stream.synchronize()
         row["continuations_exact"] = exact
         row["status"] = ("ok" if row["prefixes_exact"] == row["initial_decode_exact"] == exact == args.slots
                          and row["replacement_prefix_exact"] and row["live_kv_unchanged"] else "mismatch")
-    except torch.OutOfMemoryError:
+    except torch.OutOfMemoryError as error:
         row["status"] = f"oom_{stage}"
+        row["oom_allocation_detail"] = str(error).split(". GPU", 1)[0]
+        print(f"{args.model.name}: {row['status']}: {error}", flush=True)
     row.update(cuda_memory())
     write_csv(args.output, [row])
     print(f"{row.get('model')}: {args.mode}, {row['status']}", flush=True)
