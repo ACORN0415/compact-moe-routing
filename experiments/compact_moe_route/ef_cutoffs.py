@@ -35,28 +35,30 @@ def write_point(lows, highs, index, key, valid, low_bits: tl.constexpr):
 
 @triton.jit
 def write_zero_samples(highs, samples, words: tl.constexpr, sample_count: tl.constexpr,
-                       block: tl.constexpr):
+                       block: tl.constexpr, interval: tl.constexpr):
     index = tl.arange(0, block)
     zeros = ~tl.load(highs + index, index < words, 0)
     count = _popcount(zeros)
     before = tl.cumsum(count) - count
-    target = tl.cdiv(before + 1, 32) * 32
-    sample = target // 32
-    position = 32 * index + _find_bit(zeros, target - before)
-    active = (index < words) & (target <= before + count) & (sample < sample_count)
-    tl.store(samples + sample, position + 1, active)
+    first = tl.cdiv(before + 1, interval)
+    for step in tl.static_range(32 // interval):
+        sample = first + step
+        ordinal = sample * interval - before
+        position = 32 * index + _find_bit(zeros, ordinal)
+        active = (index < words) & (ordinal <= count) & (sample < sample_count)
+        tl.store(samples + sample, position + 1, active)
     tl.store(samples, 0)
 
 
 @triton.jit
-def _bucket_bounds(highs, samples, bucket, active, high_words: tl.constexpr):
-    previous = tl.load(samples + bucket // 32, active, 0).to(tl.int32) - 1
+def _bucket_bounds(highs, samples, bucket, active, high_words: tl.constexpr, interval: tl.constexpr):
+    previous = tl.load(samples + bucket // interval, active, 0).to(tl.int32) - 1
     cursor = previous + 1
     word = cursor // 32
     leading_mask = tl.full(word.shape, 0xffffffff, tl.uint32) << (cursor % 32)
     zeros = (~tl.load(highs + word, active, 0)) & leading_mask
     available = _popcount(zeros)
-    needed = (bucket % 32) + 1
+    needed = (bucket % interval) + 1
 
     advance = active & (needed > available)
     while tl.max(advance.to(tl.int32), 0) > 0:
@@ -78,11 +80,11 @@ def _bucket_bounds(highs, samples, bucket, active, high_words: tl.constexpr):
 
 
 @triton.jit
-def cutoff_predecessor(lows, highs, samples, key, valid, low_bits: tl.constexpr, high_words: tl.constexpr):
+def cutoff_predecessor(lows, highs, samples, key, valid, low_bits: tl.constexpr, high_words: tl.constexpr, interval: tl.constexpr):
     active = valid & (key >= 0)
     safe_key = tl.maximum(key, 0)
     bucket = safe_key >> low_bits
-    start, end = _bucket_bounds(highs, samples, bucket, active, high_words)
+    start, end = _bucket_bounds(highs, samples, bucket, active, high_words, interval)
     if low_bits:
         target = safe_key & ((1 << low_bits) - 1)
         open_range = start < end

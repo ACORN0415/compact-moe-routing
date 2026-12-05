@@ -1347,3 +1347,19 @@ and the small-bucket search separately on GPU. The sweep models
 word reads and storage and contains no measured CUDA timings.
 
 [Per-case sampling sweep](cutoff-ef-sampling-cpu.csv)
+
+The CUDA builder and both lookup paths now accept intervals 8, 16,
+and 32. Benchmark commands take `--ef-cutoffs 8` or
+`--ef-cutoffs 16`; `--ef-cutoffs` alone retains interval 32.
+Add `--ef-intervals 32 16 8` to the CUDA verification command
+to check all three. The byte columns in that command continue
+to report the interval-32 baseline; `--bucket-stats` adds the
+directory sizes at the other intervals.
+
+Untimed RTX 3080 checks covered all six aggregated Qwen cases
+and six Granite CPU-captured routing cases at residue widths
+2 and 3. All intervals reproduced both maps and the expert
+ends, with measured tensor sizes matching CPU byte accounting.
+The fused parallel-ranks combine also matched an exact
+reference at width 2, using one routing case from each model
+with synthetic expert outputs and equal routing weights.

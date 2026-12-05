@@ -118,7 +118,7 @@ def granite_cases(model_path, corpus, device):
     return cases
 
 
-def check_cuda(ids, experts, sizes_by_bits):
+def check_cuda(ids, experts, sizes_by_bits, *, intervals=(32,)):
     import torch
 
     from experiments.compact_moe_route.bench import bytes_used
@@ -132,7 +132,12 @@ def check_cuda(ids, experts, sizes_by_bits):
         inverse = torch.argsort(order).to(torch.int32)
         ends = torch.bincount(gpu_ids.flatten(), minlength=experts).cumsum(0).to(torch.int32)
         for bits, sizes in sizes_by_bits.items():
-            for expected, options in zip(sizes, ({}, {"rounded_cutoffs": True}, {"ef_cutoffs": True})):
+            variants = [(sizes[0], {}), (sizes[1], {"rounded_cutoffs": True})]
+            stats = bucket_stats(ids, experts, bits)
+            directory_bytes = dict(zip((32, 16, 8), stats[5::3], strict=True))
+            variants.extend((sizes[2] + directory_bytes[interval] - directory_bytes[32],
+                             {"ef_cutoffs": interval}) for interval in intervals)
+            for expected, options in variants:
                 route = prepare_windowed_inverse(gpu_ids, experts, rank_bits=bits, **options)
                 select, rank = maps(gpu_ids, route)
                 torch.testing.assert_close(route.offsets, ends, rtol=0, atol=0)
@@ -175,6 +180,7 @@ def main():
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
     parser.add_argument("--cuda", action="store_true", help="Check CUDA maps without timing")
     parser.add_argument("--bucket-stats", action="store_true", help="Report Elias–Fano lookup work")
+    parser.add_argument("--ef-intervals", type=int, choices=(8, 16, 32), nargs="+", default=(32,))
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
@@ -188,7 +194,7 @@ def main():
     def write(model, sample, offset, layer, ids, experts):
         sizes_by_bits = {bits: check(ids, experts, bits) for bits in range(1, 6)}
         if args.cuda:
-            check_cuda(ids, experts, sizes_by_bits)
+            check_cuda(ids, experts, sizes_by_bits, intervals=args.ef_intervals)
         for bits, sizes in sizes_by_bits.items():
             result = (model, sample, offset, layer, *ids.shape, experts, bits, *sizes, True,
                       True if args.cuda else "")

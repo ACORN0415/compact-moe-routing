@@ -297,7 +297,8 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       quotient_max: tl.constexpr = 0, forecast_row_bits: tl.constexpr = 0,
                       slot_certificate: tl.constexpr = False, relative_forecast: tl.constexpr = False,
                       cutoff_bits: tl.constexpr = 0, cutoff_highs=None, cutoff_samples=None,
-                      cutoff_bins: tl.constexpr = 0, cutoff_high_words: tl.constexpr = 0):
+                      cutoff_bins: tl.constexpr = 0, cutoff_high_words: tl.constexpr = 0,
+                      cutoff_interval: tl.constexpr = 32):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
@@ -306,7 +307,7 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
         rows = _quotient_row(inverse, ends, words, quotient_directory, cutoff_highs, cutoff_samples,
                              assignments, slot < top_k, top_k, packed_bits, rank_bits, quotient_group,
                              quotient_stride, quotient_leaf, quotient_max, forecast_row_bits, slot_certificate,
-                             relative_forecast, cutoff_bits, cutoff_bins, cutoff_high_words)
+                             relative_forecast, cutoff_bits, cutoff_bins, cutoff_high_words, cutoff_interval)
     elif plane_routes:
         rows = _plane_row(words, bases, assignments, slot < top_k, expert_bits, plane_routes)
     elif inverse is None:
@@ -380,7 +381,7 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
                 quotient_max=triton.cdiv(route.group_tokens or tokens, 1 << route.rank_bits),
                 forecast_row_bits=route.forecast_row_bits, slot_certificate=route.slot_certificate, relative_forecast=route.relative_forecast,
                 cutoff_bits=route.cutoff_bits, cutoff_highs=route.cutoff_highs, cutoff_samples=route.cutoff_samples,
-                cutoff_bins=route.cutoff_bins,
+                cutoff_bins=route.cutoff_bins, cutoff_interval=route.cutoff_interval,
                 cutoff_high_words=route.cutoff_highs.numel() if route.cutoff_highs is not None else 0,
                 num_warps=num_warps,
             )

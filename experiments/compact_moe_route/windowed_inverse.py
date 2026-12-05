@@ -203,7 +203,10 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     cutoff_count = (size - 1) >> rank_bits
     cutoff_bits = max(1, ((tokens - 1) >> rank_bits).bit_length()) if rounded_cutoffs else 0
     cutoff_highs, cutoff_samples, cutoff_bins = None, None, 0
+    cutoff_interval = 32 if isinstance(ef_cutoffs, bool) else ef_cutoffs
     if ef_cutoffs:
+        if cutoff_interval not in (8, 16, 32):
+            raise ValueError("Elias–Fano sampling interval must be 8, 16, or 32")
         cutoff_bins = triton.cdiv(tokens, 1 << rank_bits)
         universe = experts * cutoff_bins
         cutoff_bits = (universe // cutoff_count).bit_length() - 1
@@ -212,7 +215,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         cutoffs = torch.zeros(triton.cdiv(cutoff_count * cutoff_bits, 32), dtype=torch.uint32, device=ids.device)
         cutoff_highs = torch.zeros(triton.cdiv(high_bits, 32), dtype=torch.uint32, device=ids.device)
         sample_dtype = torch.uint16 if high_bits <= 65535 else torch.int32
-        cutoff_samples = torch.empty(triton.cdiv(buckets, 32), dtype=sample_dtype, device=ids.device)
+        cutoff_samples = torch.empty(triton.cdiv(buckets, cutoff_interval), dtype=sample_dtype, device=ids.device)
     elif not rank_bits:
         cutoffs = None
     elif cutoff_bits == 8:
@@ -253,7 +256,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         if ef_cutoffs:
             high_words = cutoff_highs.numel()
             write_zero_samples[(1,)](cutoff_highs, cutoff_samples, high_words, cutoff_samples.numel(),
-                                    triton.next_power_of_2(high_words), num_warps=8)
+                                    triton.next_power_of_2(high_words), cutoff_interval, num_warps=8)
         if directory_stride:
             _quotient_directory[(experts,)](
                 checkpoints, ends, directory, windows, groups, directory_stride,
@@ -264,7 +267,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              forecast_row_bits=row_bits if forecast_stride else 0,
                              slot_certificate=slot_certificate, relative_forecast=relative_forecast,
                              cutoff_bits=cutoff_bits, cutoff_highs=cutoff_highs, cutoff_samples=cutoff_samples,
-                             cutoff_bins=cutoff_bins)
+                             cutoff_bins=cutoff_bins, cutoff_interval=cutoff_interval or 32)
     return PackedInverseRoute(None, ends, packed, bits)
 
 
@@ -309,6 +312,7 @@ def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_ch
         if ef_cutoffs and ids.numel() > (1 << rank_bits) and tile_routes * (expert_bits + rank_bits) % 32 == 0:
             def prepare_ef(rank_bits=rank_bits):
                 return prepare_windowed_inverse(ids, experts, tiles_per_window=8,
-                                                rank_bits=rank_bits, ef_cutoffs=True)
+                                                rank_bits=rank_bits, ef_cutoffs=ef_cutoffs)
 
-            yield f"quotient_{rank_bits}_ef", prepare_ef
+            suffix = "" if ef_cutoffs in (True, 32) else f"_{ef_cutoffs}"
+            yield f"quotient_{rank_bits}_ef{suffix}", prepare_ef

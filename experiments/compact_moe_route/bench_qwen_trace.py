@@ -38,7 +38,7 @@ def main():
     parser.add_argument("--quotient-relative", type=int, choices=(2, 4, 8, 16), nargs="+", default=())
     parser.add_argument("--vllm-scatter", action="store_true")
     parser.add_argument("--rounded-cutoffs", action="store_true")
-    parser.add_argument("--ef-cutoffs", action="store_true")
+    parser.add_argument("--ef-cutoffs", nargs="?", type=int, choices=(8, 16, 32), const=32, default=False)
     args = parser.parse_args()
     if any(i < 0 or i >= 40 for i in args.layers):
         parser.error("Expected Qwen layers in [0, 39]")
