@@ -36,7 +36,8 @@ def eager_times(calls):
     return {name: statistics.median(values) for name, values in samples.items()}
 
 
-def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False):
+def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False,
+            compact_local_directory=False):
     gpu_ids = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     def build(**options):
         return prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits, **options)
@@ -50,6 +51,8 @@ def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False
         builders["bounded4"] = lambda: build(sparse_bitmap_cutoffs=True, sparse_capacity_words=capacity_words)
     if local_cutoffs:
         builders["local4"] = lambda: build(local_bitmap_cutoffs=True)
+    if compact_local_directory:
+        builders["local4_compact"] = lambda: build(local_bitmap_cutoffs=True, compact_local_directory=True)
     routes = {name: call() for name, call in builders.items()}
     order = torch.argsort(gpu_ids.flatten(), stable=True)
     tokens = (order // ids.shape[1]).int()
@@ -83,6 +86,7 @@ def main():
     parser.add_argument("--qwen-rank-bits", type=int, nargs="+", default=(4, 5))
     parser.add_argument("--capacity-words", type=int)
     parser.add_argument("--local-cutoffs", action="store_true")
+    parser.add_argument("--compact-local-directory", action="store_true")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("model", "sample", "offset", "layer", "tokens", "rank_bits", "method",
@@ -93,7 +97,8 @@ def main():
         cases.extend(granite_cases(*args.granite, device="cuda"))
     for model, sample, offset, layer, ids, experts in cases:
         for bits in (args.qwen_rank_bits if model == "qwen" else (2,)):
-            for result in compare(ids, experts, bits, args.timing, args.capacity_words, args.local_cutoffs):
+            for result in compare(ids, experts, bits, args.timing, args.capacity_words, args.local_cutoffs,
+                                  args.compact_local_directory):
                 writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 

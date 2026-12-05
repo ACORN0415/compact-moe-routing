@@ -1958,3 +1958,47 @@ with the existing `bench_sparse_cutoffs --local-cutoffs` entry point.
 
 [A/B measurements](cutoff-local-inline-ab.csv) ·
 [Experiment patch](cutoff-local-inline-experiment.patch)
+
+### 32-bit local cutoff directory
+
+At most 8,191 cutoffs imply that the exclusive cutoff and byte
+prefixes both fit in 13 bits. Pack those together with a five-bit
+payload length in a 32-bit directory entry. Bitmap groups move
+their three within-group word prefixes into the payload beside
+the 16 bitmap bytes. Use bitmap encoding only for groups with at
+least 19 cutoffs, so the payload is still bounded by one byte per
+cutoff. Smaller groups continue to use sorted byte keys. The
+64-bit directory remains in use above the 8,191-cutoff boundary.
+
+CUDA checks exercised both sides of the boundary at 8,191 and
+8,195 cutoffs, and the wide-directory limit of 65,535 cutoffs.
+A graph that rebuilt the compact route with changing Qwen IDs
+matched both stable maps and fused combine with synthetic expert
+outputs and equal routing weights.
+
+The benchmark flag `--compact-local-directory` adds the compact
+variant. Pass `--local-cutoffs` as well to include the original
+64-bit directory in the same benchmark. The 64-bit version
+remains the default for local groups and is the fallback when the
+compact variant is requested above its cutoff-count limit.
+
+The shared-lock A/B used six low-utilization samples (3–4%)
+before timing. Both directory widths recovered both stable maps
+on six Qwen traces and six Granite CUDA captures. The table
+reports medians from graph replay.
+
+| Input | Directory | Resident (B) | Prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---|---:|---:|---:|---:|
+| Qwen, 12,288 tokens, residue 5 | 64-bit local | 169,984 | 22.21 | 6.51 | 4.70 |
+| | 32-bit local | 166,912 | 23.74 | 6.72 | 4.99 |
+| | Four-word dense | 174,592 | 17.98 | 5.02 | 2.82 |
+| Granite, 2,048 tokens, residue 2 | 64-bit local | 19,584 | 12.88 | 3.12 | 2.94 |
+| | 32-bit local | 19,072 | 13.58 | 3.21 | 3.12 |
+| | Four-word dense | 16,768 | 9.44 | 2.08 | 1.95 |
+
+The Qwen compact directory saves 3,072 bytes relative to the
+64-bit local form and 7,680 bytes relative to the sampled dense
+bitmap. It takes longer to prepare and expand the combine map.
+On the Granite cases the dense bitmap remains smaller and faster.
+
+[Per-case compact directory A/B](cutoff-local-compact-ab.csv)

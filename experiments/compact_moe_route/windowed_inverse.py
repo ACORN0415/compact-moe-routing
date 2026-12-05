@@ -174,7 +174,9 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
 
 def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0,
                              forecast_stride=0, slot_certificate=False, relative_forecast=False,
-                             rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0, sparse_bitmap_cutoffs=False, sparse_capacity_words=None, local_bitmap_cutoffs=False):
+                             rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0,
+                             sparse_bitmap_cutoffs=False, sparse_capacity_words=None,
+                             local_bitmap_cutoffs=False, compact_local_directory=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
@@ -183,6 +185,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     Local bitmaps and key lists share a fixed capacity of one byte per cutoff.
     """
     tokens, top_k = ids.shape
+    if compact_local_directory and not local_bitmap_cutoffs:
+        raise ValueError("A compact local directory requires local cutoff groups")
     if local_bitmap_cutoffs:
         if sparse_bitmap_cutoffs or sparse_capacity_words is not None:
             raise ValueError("Local cutoffs use their own fixed capacity")
@@ -230,6 +234,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     ends = torch.empty_like(totals)
     packed = torch.empty(words, dtype=torch.uint32, device=ids.device)
     cutoff_count = (size - 1) >> rank_bits
+    compact_local = compact_local_directory and cutoff_count <= 8191
+    local_bitmap_bytes = (19 if compact_local else 16) if local_bitmap_cutoffs else 0
     cutoff_bits = max(1, ((tokens - 1) >> rank_bits).bit_length()) if rounded_cutoffs else 0
     cutoff_highs, cutoff_samples, cutoff_bins = None, None, 0
     cutoff_interval = 32 if isinstance(ef_cutoffs, bool) else ef_cutoffs
@@ -298,17 +304,18 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                 if bitmap_groups <= 2048:
                     prefix = torch.empty(bitmap_groups, dtype=torch.uint32, device=ids.device)
                     sparse_group_counts[(1,)](cutoff_highs, prefix, high_words, bitmap_groups,
-                                              triton.next_power_of_2(bitmap_groups), True, local_bitmap_cutoffs)
+                                              triton.next_power_of_2(bitmap_groups), True, local_bitmap_bytes)
                 else:
                     counts = torch.empty(bitmap_groups, dtype=torch.int64, device=ids.device)
                     sparse_group_counts[grid](cutoff_highs, counts, high_words, bitmap_groups, 128,
-                                              False, local_bitmap_cutoffs)
+                                              False, local_bitmap_bytes)
                     prefix = counts.cumsum(0)
-                cutoff_samples = torch.empty(bitmap_groups, dtype=torch.uint64, device=ids.device)
+                directory_dtype = torch.uint32 if compact_local else torch.uint64
+                cutoff_samples = torch.empty(bitmap_groups, dtype=directory_dtype, device=ids.device)
                 if local_bitmap_cutoffs:
                     payload = torch.empty(4 * triton.cdiv(cutoff_count, 4), dtype=torch.uint8, device=ids.device)
                     pack_local_cutoffs[grid](cutoff_highs, prefix, payload, cutoff_samples,
-                                             high_words, bitmap_groups, 128)
+                                             high_words, bitmap_groups, 128, compact_local)
                 elif sparse_capacity_words is None:
                     payload_words = prefix[-1].item() >> 16
                     payload = torch.empty(payload_words, dtype=torch.uint32, device=ids.device)
@@ -357,7 +364,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                 rank_bits, triton.next_power_of_2(groups + 1), num_warps=1,
             )
     if local_bitmap_cutoffs:
-        cutoff_interval = -2
+        cutoff_interval = -3 if compact_local else -2
     elif sparse_bitmap_cutoffs:
         cutoff_interval = 0 if sparse_capacity_words is None else -1
     if rank_bits:

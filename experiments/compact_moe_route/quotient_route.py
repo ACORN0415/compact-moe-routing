@@ -134,8 +134,8 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
         token = index // top_k
         key = expert * cutoff_bins + ((token - residue) >> rank_bits)
         if cutoffs is None:
-            if cutoff_interval == -2:
-                quotient = local_cutoff_predecessor(highs, samples, key, valid)
+            if cutoff_interval == -2 or cutoff_interval == -3:
+                quotient = local_cutoff_predecessor(highs, samples, key, valid, cutoff_interval == -3)
             elif cutoff_interval == -1:
                 fallback = (tl.load(samples) >> 63) != 0
                 if fallback:
