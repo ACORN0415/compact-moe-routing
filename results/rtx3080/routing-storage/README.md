@@ -2057,3 +2057,57 @@ each case, width, and format so the choice can also be evaluated
 with preparation and FC1 costs.
 
 [Complete RTX 3080 residue-width sweep](cutoff-width-sweep-rtx3080.csv)
+
+### 256-key local cutoff groups
+
+The `--local-256` option doubles the group size of the compact
+local directory. A group stores sorted byte keys below 39 cutoffs
+and uses a 32-byte bitmap plus seven byte-sized word prefixes
+otherwise. The fixed allocation bound remains one byte per cutoff.
+The six-bit length field now uses the final bit of the 32-bit
+directory entry. Both 13-bit prefix fields keep the same limit
+of 8,191 cutoffs. Above the limit this option uses the existing
+64-bit, 128-key format.
+
+Full-byte key comparison first evaluates the low seven bits in
+each byte using the packed subtraction, then resolves the high bit
+separately. This prevents borrowing between byte lanes even when
+a group contains key positions 128 and above. A CPU check covered
+all 65,536 combinations of byte key and query value. On RTX 3080,
+a replay that rebuilt the directory for changed Qwen IDs recovered
+both maps and the exact fused combine result with synthetic expert
+outputs and equal weights. Checks covered zero cutoffs, a partial
+group, and the 64-bit directory fallback.
+
+The shared-lock benchmark started after six consecutive 3% GPU
+utilization samples. Both maps matched on six Qwen traces at
+each of widths 4 and 5 and six Granite CUDA captures at each of
+widths 2 and 3. The table shows medians from those same-run cases.
+
+| Input | Residue bits | Format | Resident (B) | Graph prepare (µs) | Combine map (µs) |
+|---|---:|---|---:|---:|---:|
+| Qwen, 12,288 tokens | 4 | 128-key local | 160,768 | 26.30 | 5.63 |
+| | 4 | 256-key local | 157,696 | 30.14 | 8.26 |
+| | 4 | Elias–Fano, interval 16 | 154,624 | 22.88 | 7.41 |
+| | 5 | 128-key local | 166,912 | 25.94 | 5.41 |
+| | 5 | 256-key local | 165,376 | 31.33 | 7.92 |
+| Granite, 2,048 tokens | 2 | Four-word dense | 16,768 | 12.96 | 2.62 |
+| | 2 | 128-key local | 19,072 | 19.26 | 4.22 |
+| | 2 | 256-key local | 18,816 | 22.38 | 5.79 |
+| | 3 | 128-key local | 18,816 | 18.37 | 3.98 |
+| | 3 | 256-key local | 18,688 | 21.30 | 5.34 |
+
+The larger group trades roughly 47% more combine-map time for
+3,072 fewer resident bytes in the width-4 local Qwen route.
+In this run the same-width Elias–Fano uses fewer bytes and
+produces both maps faster than the 256-key configuration.
+The 128-key configuration remains the default.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_sparse_cutoffs \
+  QWEN_JSONL --granite GRANITE_MODEL WIKITEXT_PARQUET \
+  --qwen-rank-bits 4 5 --granite-rank-bits 2 3 \
+  --compact-local-directory --local-256 --comparison-formats --timing
+```
+
+[Per-case 256-key results](cutoff-local-256-rtx3080.csv)
