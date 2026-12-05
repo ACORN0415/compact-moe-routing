@@ -3,13 +3,69 @@
 import torch
 
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
+from experiments.compact_moe_route.bench_kv_arena_workspace import KVArena
 from experiments.compact_moe_route.bench_prefill_decode_tile_capacity import expert_arms
+from experiments.compact_moe_route.bench_serving_hybrid_tiles import budgeted_experts
 from experiments.compact_moe_route.hybrid_expert_tiles import hybrid_experts, joint_sorted_inputs
 
 
 def check(actual, expected):
     for observed, reference in zip(actual, expected, strict=True):
         assert_bitwise_equal(observed, reference)
+
+
+def check_windowed(primary, decode, weights, skips, separate, stream):
+    activation, ids, _ = primary
+    layers, capacity, guard = 3, 160, 16
+    shape = (layers, 2, 1, 1, capacity, activation.shape[1])
+    raw = activation.new_full((layers * 2 * capacity * activation.shape[1] + 2 * guard,), -17)
+    storage = raw[guard:-guard].view(shape)
+    keys = activation[None, None, :, :]
+    scale = 0.21875
+
+    def run(placement):
+        arena = KVArena(layers, capacity)
+        arena.storage = storage
+        results, geometry = [], []
+        for index in range(layers):
+            for target in arena.layer_storage(index, keys, keys):
+                target.fill_(index + 1)
+            current = activation.clone(), *primary[1:]
+            output, plan = budgeted_experts(current, decode, skips, weights, 32, (48, 96, 128), arena, index,
+                                            64 * 1024, placement, mapped=False, virtual=True, scale=scale,
+                                            epilogue=True)
+            results.append(output)
+            geometry.append(plan)
+        return results, geometry
+
+    captures = {}
+    for placement in ("borrow", "external", "external_plan"):
+        with torch.cuda.stream(stream):
+            run(placement)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            outputs, geometry = run(placement)
+        captures[placement] = graph, outputs
+        expected_geometry = ([(32, 48)] * layers if placement == "external_plan" else
+                             [(65, 96), (32, 128), (32, 48)])
+        assert geometry == expected_geometry, (placement, geometry)
+
+    for delta in (0, 3, -3):
+        with torch.cuda.stream(stream):
+            ids.copy_((ids + delta) % weights[0].shape[0])
+            expected = tuple(skip + expert * scale
+                             for skip, expert in zip(skips, separate(), strict=True))
+            for graph, outputs in captures.values():
+                raw.fill_(-17)
+                graph.replay()
+                for result in outputs:
+                    check(result, expected)
+                assert torch.all(raw[:guard] == -17) and torch.all(raw[-guard:] == -17)
+                for index, layer in enumerate(storage):
+                    assert torch.all(layer == index + 1)
+    stream.synchronize()
+    print("Adaptive expert windows preserve all rows, live KV and arena guards across replays", flush=True)
 
 
 @torch.inference_mode()
@@ -75,6 +131,7 @@ def main():
                 check(out, expected)
     stream.synchronize()
     print("Separate-pointer joint routes match changed-input graph replays", flush=True)
+    check_windowed(primary, decode, weights, skips, arms["separate_direct"], stream)
 
 
 if __name__ == "__main__":

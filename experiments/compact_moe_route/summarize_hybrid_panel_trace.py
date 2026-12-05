@@ -28,7 +28,7 @@ def summarize(database):
                 SELECT k.start, k.end, s.value FROM CUPTI_ACTIVITY_KIND_KERNEL k
                 JOIN StringIds s ON k.shortName = s.id WHERE k.start >= ? AND k.start < ? ORDER BY k.start
             """, (start, end)).fetchall()
-            first, second, merge = [], [], []
+            route, first, second, merge = [], [], [], []
             first_pending = False
             for begin, finish, name in events:
                 if finish > end:
@@ -36,6 +36,7 @@ def summarize(database):
                 if name.startswith("_route_"):
                     if first_pending:
                         raise ValueError(f"Route was not followed by FC1 in {label}")
+                    route.append(finish - begin)
                     first_pending = True
                 elif name in PROJECTIONS:
                     (first if first_pending else second).append(finish - begin)
@@ -49,11 +50,19 @@ def summarize(database):
             windows = reference["window_by_layer"]
             sizes = list(map(int, windows.split("|"))) if windows else [tokens] * int(reference["decoder_layers"])
             panel = int(reference["fc2_panel"]) if reference["fc2_panel"] else hidden
-            fc1_expected = sum((tokens + window - 1) // window for window in sizes)
-            fc2_expected = fc1_expected * ((hidden + panel - 1) // panel)
+            layer_panels = reference.get("panel_by_layer")
+            widths = list(map(int, layer_panels.split("|"))) if layer_panels else [panel] * len(sizes)
+            rows = [tokens] * int(reference["decoder_layers"])
+            if reference.get("final_token_experts_only") == "True":
+                rows[-1] = 1
+            layer_windows = [(count + window - 1) // window for count, window in zip(rows, sizes, strict=True)]
+            fc1_expected = sum(layer_windows)
+            fc2_expected = sum(count * ((hidden + width - 1) // width)
+                               for count, width in zip(layer_windows, widths, strict=True))
             if (len(first), len(second)) != (fc1_expected, fc2_expected):
                 raise ValueError(f"Observed FC1/FC2 counts differ from the verified graph geometry in {label}")
             yield {"capture": database.stem, "model": model, "mode": mode, "offset": int(offset),
+                   "route_metadata_launches": len(route), "route_metadata_kernel_ns": sum(route),
                    "fc1_launches": len(first), "fc1_kernel_ns": sum(first),
                    "fc2_launches": len(second), "fc2_kernel_ns": sum(second),
                    "combine_launches": len(merge), "combine_kernel_ns": sum(merge),

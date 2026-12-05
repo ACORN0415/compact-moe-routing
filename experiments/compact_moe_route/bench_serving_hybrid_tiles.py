@@ -56,6 +56,22 @@ def select_hybrid_window(limit, avail, rows, incumbent_rows, top, intermediate, 
     raise ValueError("The scratch budget cannot fit the smallest joint expert window")
 
 
+def select_hybrid_geometry(limit, avail, rows, incumbent_rows, top, intermediate, hidden, panels):
+    choices = []
+    for panel in sorted({min(width, hidden) for width in panels}):
+        try:
+            window = select_hybrid_window(limit, avail, rows, incumbent_rows, top, intermediate, panel)
+        except ValueError:
+            continue
+        windows = (rows + window - 1) // window
+        panels_per_window = (hidden + panel - 1) // panel
+        choices.append((windows, panels_per_window, -window, -panel))
+    if not choices:
+        raise ValueError("The scratch budget cannot fit any joint expert geometry")
+    _, _, window, panel = min(choices)
+    return -window, -panel
+
+
 def borrow_panel_workspace(arena, layer, routed, weights, width):
     a, d = (item[0] for item in routed)
     top = routed[0][1].shape[1]
@@ -74,11 +90,17 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
                      *, mapped, virtual, scale, epilogue):
     a, ids, _ = primary
     intermediate, hidden = weights[1].shape[1:]
-    panel = min(panel_width, hidden)
-    possible = sum(workspace_sizes(a.shape[0] + decode[0].shape[0], ids.shape[1], intermediate, panel))
+    rows, incumbent_rows, top = a.shape[0], decode[0].shape[0], ids.shape[1]
+    adaptive = isinstance(panel_width, tuple)
+    panel = min(max(panel_width) if adaptive else panel_width, hidden)
+    possible = sum(workspace_sizes(rows + incumbent_rows, top, intermediate, panel))
     tail = arena.scratch_after(layer, possible)
     available = 0 if placement == "external_plan" else tail.numel()
-    window = select_hybrid_window(limit, available, a.shape[0], decode[0].shape[0], ids.shape[1], intermediate, panel)
+    if adaptive:
+        window, panel = select_hybrid_geometry(limit, available, rows, incumbent_rows, top, intermediate, hidden,
+                                               panel_width)
+    else:
+        window = select_hybrid_window(limit, available, rows, incumbent_rows, top, intermediate, panel)
 
     first = tuple(value[:window] for value in primary)
     parts = (borrow_panel_workspace(arena, layer, (first, decode), weights, panel)
@@ -89,7 +111,7 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
     cropped, decoded = project(first, decode, weights, block, mapped=mapped, residuals=skips,
                                residual_scale=scale, panel_width=panel, workspace=parts, **options)
     if window == a.shape[0]:
-        return (cropped, decoded), window
+        return (cropped, decoded), (window, panel)
     a[:window].copy_(cropped)
     decoded = decoded.clone()
     del cropped
@@ -104,25 +126,29 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
             if scale != 1.0:
                 chunk[0].mul_(scale)
             torch.add(residuals[0][start:stop], chunk[0], out=chunk[0])
-    return (a, decoded), window
+    return (a, decoded), (window, panel)
 
 
 def joint_step(decoder, cohorts, mode, ready, incumbent_first, panel_width=None, placement=None, limit=None,
-               windows=None):
+               windows=None, *, final_token_experts_only=False):
     states = [decoder.inputs(cohort) for cohort in cohorts]
     epilogue = mode in EPILOGUE
     pointer_path = mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only"))
     for index, (layer, block, weights) in enumerate(decoder.layers):
         residuals, routed = zip(*(decoder.route(layer, block, state) for state in states), strict=True)
+        if final_token_experts_only and index == len(decoder.layers) - 1:
+            # Every key and value has been written by attention. Only the last arrival row feeds returned logits.
+            residuals = residuals[0][:, -1:], residuals[1]
+            routed = tuple(tensor[-1:] for tensor in routed[0]), routed[1]
         if limit is not None:
             scale = layer.residual_multiplier if decoder.granite else 1.0
             skips = tuple(r.flatten(0, 1) for r in residuals) if epilogue else None
-            outputs, window = budgeted_experts(*routed, skips, weights, decoder.block_m, panel_width,
-                                               cohorts[0].cache.layers[0].arena, index, limit, placement,
-                                               mapped="_mapped" in mode, virtual=mode.startswith("virtual"),
-                                               scale=scale, epilogue=epilogue)
+            outputs, geometry = budgeted_experts(*routed, skips, weights, decoder.block_m, panel_width,
+                                                 cohorts[0].cache.layers[0].arena, index, limit, placement,
+                                                 mapped="_mapped" in mode, virtual=mode.startswith("virtual"),
+                                                 scale=scale, epilogue=epilogue)
             if windows is not None:
-                windows.append(window)
+                windows.append(geometry)
             del skips
         elif epilogue or (pointer_path and panel_width is not None):
             scale = layer.residual_multiplier if decoder.granite else 1.0
@@ -165,7 +191,9 @@ def main():
     parser.add_argument("--high-mib", type=float, required=True)
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--prefill-tokens", type=int, default=2048)
-    parser.add_argument("--fc2-panel", type=int)
+    panel_options = parser.add_mutually_exclusive_group()
+    panel_options.add_argument("--fc2-panel", type=int)
+    panel_options.add_argument("--fc2-panels", type=int, nargs="+", help="Panel widths considered for each layer")
     parser.add_argument("--kv-arena", choices=("external", "external_plan", "borrow"),
                         help="Place scratch in future KV, or use external scratch with the same or an external-only plan")
     parser.add_argument("--external-mib", type=float, help="Planning limit for external FC1 and FC2 slabs")
@@ -180,12 +208,15 @@ def main():
         parser.error("Use positive workload lengths and ordered expert budgets")
     if args.fc2_panel is not None and args.fc2_panel < 1:
         parser.error("FC2 panel width must be positive")
-    if args.kv_arena == "borrow" and (args.fc2_panel is None or any(
+    if args.fc2_panels and (min(args.fc2_panels) < 1 or args.external_mib is None):
+        parser.error("Adaptive panels require positive panel widths and an external workspace budget")
+    panel = tuple(args.fc2_panels) if args.fc2_panels else args.fc2_panel
+    if args.kv_arena == "borrow" and (panel is None or any(
         not mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only")) for mode in args.modes
     )):
         parser.error("Future KV workspace needs a panelled separate-pointer expert policy")
     if args.external_mib is not None and (
-        args.external_mib <= 0 or args.kv_arena is None or args.fc2_panel is None
+        args.external_mib <= 0 or args.kv_arena is None or panel is None
         or any(not mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only")) for mode in args.modes)
     ):
         parser.error("Window planning needs positive external memory, a KV arena, and separate-pointer expert panels")
@@ -249,7 +280,7 @@ def main():
                                 incumbent_ready.record()
                             return first, dec
                         return joint_step(decoder, (arriving, incumbent), mode, (arrival_ready, incumbent_ready),
-                                          args.incumbent_head_first, args.fc2_panel, args.kv_arena, limit, windows)
+                                          args.incumbent_head_first, panel, args.kv_arena, limit, windows)
 
                     (first, decoded), stats = measure(
                         run, f"hybrid-moe/{mode}/{offset}/{repeat}", args.nsight, memory,
@@ -261,7 +292,9 @@ def main():
                                  "incumbents": INCUMBENTS, "incumbent_context": BACKGROUND,
                                  "kv_arena": args.kv_arena,
                                  "external_workspace_mib": args.external_mib,
-                                 "window_by_layer": "|".join(map(str, windows)),
+                                 "window_by_layer": "|".join(str(window) for window, _ in windows),
+                                 "panel_by_layer": "|".join(str(cols) for _, cols in windows),
+                                 "panel_candidates": "|".join(map(str, args.fc2_panels or ())),
                                  "fc2_panel": args.fc2_panel if mode.startswith(("virtual_joint_tiles",
                                                                                  "joint_sorted_ids_only")) else None,
                                  "incumbent_head_first": args.incumbent_head_first,

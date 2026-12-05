@@ -528,6 +528,21 @@ Nsight에서 Graph 노드를 조건별로 한 번 계측했고, 각 구간의 FC
 
 작업 공간을 층별로 공유하는 이 실험에서는 각 레이어의 작업 공간이 그 요청의 차후 KV 첫 기록 전에 끝나며, 디코드에 필요한 KV를 모두 보존한다. PrefillOnly는 프리필 전용 요청에 같은 모양의 입력과 출력 사이의 저장 공간 재사용을 적용한다. Elastic KV Cache는 디코드 중심 구간에 프리필용으로 예약한 공간을 KV에 빌려준다. 두 선행 연구는 각각 입력과 출력의 수명, 워크로드 단계에 따른 메모리 공유를 다룬다. [PrefillOnly](https://arxiv.org/html/2505.07203v1#S4) · [Elastic KV Cache](https://arxiv.org/abs/2608.23658)
 
+#### 층별로 묶음과 FC2 패널 선택
+
+각 층에서 후보 패널마다 외부 FC1·FC2 한도에 들어가는 가장 큰 토큰 묶음을 찾는다. 묶음 수가 가장 적은 계획을 고르고, 같은 수에서는 묶음당 패널 수가 더 적은 쪽을 고른다. Granite에서는 2,830 MiB 상한과 12 MiB 작업 공간 한도에서 가장 빠른 고정 폭 256열과 128·256·512·1,024열 후보를 비교했다. 네 고유 검증 입력의 중앙값은 고정 폭 27.03 ms, 층별 선택 26.10 ms, 가장 빠른 외부 비교 28.80 ms였다. 고정 폭 대비 쌍별 중앙값은 3.73% 감소했으며 두 경로의 Graph 풀은 44 MiB였다. Nsight의 FC2·병합 호출은 124→83회였고, 병합 커널 합은 395.88→390.26 µs였다. 패널 수가 줄어도 각 호출이 담당하는 열 폭과 묶음은 달라진다. [Granite 원본](granite-hybrid-adaptive-panel.csv) · [단계별 Nsight](granite-hybrid-adaptive-panel-nsight.csv)
+
+#### 마지막 레이어에서 첫 토큰에 필요한 전문가 계산만 실행
+
+프리필의 마지막 레이어에서 어텐션이 전체 KV를 기록한 뒤, 새 요청에서 반환할 마지막 위치의 전문가 계산만 수행했다. 기존 요청의 디코드 행과 라우터 계산은 모두 유지했다. 마지막 어텐션 뒤에 요청한 출력 위치만 골라 FFN을 실행하는 구현은 두 아키텍처 모두에서 이미 공개돼 있다. [llama.cpp Granite](https://github.com/ggml-org/llama.cpp/blob/master/src/models/granite.cpp) · [llama.cpp OLMoE](https://github.com/ggml-org/llama.cpp/blob/master/src/models/olmoe.cpp)
+
+| 모델 | 외부 계획, 전체 → 마지막 행 | KV 활용, 전체 → 마지막 행 | KV 활용 병합 커널 합 |
+| --- | ---: | ---: | ---: |
+| Granite | 28.85 → 28.50 ms | 26.50 → 25.69 ms | 385.54 → 370.66 µs |
+| OLMoE | 104.26 → 99.10 ms | 62.65 → 59.13 ms | 599.70 → 581.73 µs |
+
+두 모델에서 검증 입력 네 개를 각각 비교했고, KV 활용의 쌍별 전체 지연 중앙값이 Granite 2.63%, OLMoE 6.21% 감소했다. 새 요청의 마지막 로짓·토큰, 기존 요청 출력과 모든 유효 KV가 비트 단위로 일치했다. 병합 커널 시간은 조건별 Nsight 재생 한 번에서 얻었다. [시간·정확성](hybrid-final-token-experts.csv) · [Nsight](hybrid-final-token-experts-nsight.csv)
+
 ### 연속 레이어 묶음으로 디코드 간격 제어
 
 프롬프트 전체를 처리하는 프리필을 연속 레이어 묶음의 Graph로 캡처했다. 같은 프리필 스트림에서 캡처 순서대로 재생하는 묶음은 전용 풀 하나를 공유한다. 별도 스트림의 디코드 Graph는 512토큰 KV가 있는 기존 요청 네 개의 8스텝을 처리한다. 한 라운드의 두 작업이 모두 끝난 뒤 다음 라운드를 시작하는 조건에서, 프리필은 한 레이어 묶음씩 실행하고 기존 디코드 스텝을 묶음에 분배했다. 토큰 구간을 나누는 방법과 연속 레이어로 나누는 방법의 선행 사례가 있다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [MoE Layered Prefill](https://arxiv.org/abs/2510.08055) · [Bullet](https://arxiv.org/abs/2504.19516)

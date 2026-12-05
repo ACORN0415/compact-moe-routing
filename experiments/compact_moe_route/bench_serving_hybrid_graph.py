@@ -41,6 +41,8 @@ def rejected(args, status, **metrics):
         "incumbents": args.incumbents, "incumbent_context": args.incumbent_context, "seed": args.seed,
         "offset_pair": "|".join(map(str, args.offsets)), "native_cap_mib": args.cap_mib,
         "kv_arena": args.kv_arena, "fc2_panel": args.fc2_panel, "external_workspace_mib": args.external_mib,
+        "panel_candidates": "|".join(map(str, args.fc2_panels or ())),
+        "final_token_experts_only": args.final_token_experts_only,
         "status": status, **metrics,
     }])
 
@@ -57,7 +59,9 @@ def main():
     parser.add_argument("--prefill-tokens", type=int, required=True)
     parser.add_argument("--incumbents", type=int, default=INCUMBENTS)
     parser.add_argument("--incumbent-context", type=int, default=BACKGROUND)
-    parser.add_argument("--fc2-panel", type=int)
+    panel_options = parser.add_mutually_exclusive_group()
+    panel_options.add_argument("--fc2-panel", type=int)
+    panel_options.add_argument("--fc2-panels", type=int, nargs="+", help="Panel widths considered for each layer")
     parser.add_argument("--kv-arena", choices=("external", "external_plan", "borrow"),
                         help="Place scratch in future KV, or use external scratch with the same or an external-only plan")
     parser.add_argument("--external-mib", type=float, help="Planning limit for external FC1 and FC2 slabs")
@@ -66,6 +70,8 @@ def main():
     parser.add_argument("--modes", nargs="+", choices=MODES + MAPPED + EPILOGUE, default=MODES)
     parser.add_argument("--seed", type=int, default=863)
     parser.add_argument("--nsight", action="store_true")
+    parser.add_argument("--final-token-experts-only", action="store_true",
+                        help="Run final-layer experts only for the arrival row whose logits are returned")
     args = parser.parse_args()
     stage = {"name": "load"}
     try:
@@ -86,12 +92,15 @@ def run(args, parser, stage):
         parser.error("Use ordered expert workspace budgets")
     if args.fc2_panel is not None and args.fc2_panel < 1:
         parser.error("FC2 panel width must be positive")
+    if args.fc2_panels and (min(args.fc2_panels) < 1 or args.external_mib is None):
+        parser.error("Adaptive panels require positive panel widths and an external workspace budget")
+    panel = tuple(args.fc2_panels) if args.fc2_panels else args.fc2_panel
     borrow = args.kv_arena == "borrow"
-    if borrow and (args.fc2_panel is None or any(not mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only"))
+    if borrow and (panel is None or any(not mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only"))
                                                 for mode in args.modes)):
         parser.error("Future KV workspace needs a panelled separate-pointer expert policy")
     if args.external_mib is not None and (
-        args.external_mib <= 0 or args.kv_arena is None or args.fc2_panel is None
+        args.external_mib <= 0 or args.kv_arena is None or panel is None
         or any(not mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only")) for mode in args.modes)
     ):
         parser.error("Window planning needs positive external memory, a KV arena, and separate-pointer expert panels")
@@ -162,7 +171,7 @@ def run(args, parser, stage):
             restore(0)
             for _ in range(3):
                 joint_step(decoder, bind_inputs(inputs, backing, path, args.kv_arena), mode, None, False,
-                           args.fc2_panel, args.kv_arena, limit)
+                           panel, args.kv_arena, limit, final_token_experts_only=args.final_token_experts_only)
         stream.synchronize()
         torch.cuda.empty_cache()
         resident = torch.cuda.memory_allocated()
@@ -172,7 +181,8 @@ def run(args, parser, stage):
         windows = []
         with torch.cuda.graph(graph, stream=stream):
             cohorts = bind_inputs(inputs, backing, path, args.kv_arena)
-            logits = joint_step(decoder, cohorts, mode, None, False, args.fc2_panel, args.kv_arena, limit, windows)
+            logits = joint_step(decoder, cohorts, mode, None, False, panel, args.kv_arena, limit, windows,
+                                final_token_experts_only=args.final_token_experts_only)
         captured[mode] = graph, (cohorts, logits)
         peaks[mode] = (torch.cuda.max_memory_allocated() - resident, pool_reserved(graph),
                        torch.cuda.max_memory_reserved(), windows)
@@ -204,7 +214,11 @@ def run(args, parser, stage):
                              "fc2_panel": args.fc2_panel if mode.startswith(("virtual_joint_tiles",
                                                                              "joint_sorted_ids_only")) else None,
                              "kv_arena": args.kv_arena, "native_cap_mib": args.cap_mib,
-                             "external_workspace_mib": args.external_mib, "window_by_layer": "|".join(map(str, windows)),
+                             "external_workspace_mib": args.external_mib,
+                             "window_by_layer": "|".join(str(window) for window, _ in windows),
+                             "panel_by_layer": "|".join(str(cols) for _, cols in windows),
+                             "panel_candidates": "|".join(map(str, args.fc2_panels or ())),
+                             "final_token_experts_only": args.final_token_experts_only,
                              "ingress_us": timing[mode], "capture_additional_peak_bytes": alloc,
                              "capture_process_reserved_bytes": process_reserved,
                              "graph_pool_reserved_bytes": reserved, "fixed_kv_bytes": sum(t.nbytes for t in backing),
