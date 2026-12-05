@@ -646,3 +646,32 @@ python -m experiments.compact_moe_route.bench_routing_storage \
   --bitmap-scan-block 256 --ticket-scan-blocks 256 --ticket-compact-scans 256 \
   --batched-timing --materialized-bitmap
 ```
+
+### Keep 16-bit displacements above 65,536 assignments
+
+Within a token tile, displacements are nondecreasing in occupied expert
+run order. The jump between two global expert runs is at least the
+length of the earlier local run. For each high-16-bit band, the builder
+can store its first run and keep only the low 16 bits per displacement.
+The query restores the high band by comparing the current run with
+the per-tile cutoffs. This variant uses integer atomic minima in the
+parallel scan and reserves one 32-bit cutoff per band and tile.
+
+On 8,192 synthetic tokens, 256 experts and top-16, the narrow format
+uses 418,816 resident bytes versus 678,912 for the full-width
+displacements, a 38.3% reduction. Preparation peak drops from 703,488
+to 443,392 B. Prepare time changes from 24.08 to 25.41 µs and rank
+from 3.02 to 3.10 µs. The strongest sampled bitmap in that sweep uses
+427,008 resident bytes and a 296,960 B preparation peak. Its builder
+is faster and its gather-map and rank passes take 11.89 and 7.73 µs.
+The all-width boundary and a three-band case at 262,144 assignments
+also passed changing-input graph replay with both uniform and
+maximally concentrated routing.
+
+```sh
+python -m experiments.compact_moe_route.bench_routing_storage \
+  results/rtx3080/routing-storage/ticket-narrow-synthetic.csv --tokens 8192 \
+  --experts 128 256 --top-k 8 16 --seeds 47 53 --sample-words 8 --ticket-tiles 16 32 \
+  --bitmap-scan-block 256 --ticket-compact-scans 256 --ticket-narrow-scans 256 \
+  --batched-timing --materialized-bitmap
+```
