@@ -66,6 +66,7 @@ def summarize(database):
                    "fc1_launches": len(first), "fc1_kernel_ns": sum(first),
                    "fc2_launches": len(second), "fc2_kernel_ns": sum(second),
                    "combine_launches": len(merge), "combine_kernel_ns": sum(merge),
+                   "combine_max_kernel_ns": max(merge),
                    "gpu_kernel_span_ns": max(event[1] for event in events) - events[0][0]}
 
 

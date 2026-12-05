@@ -1,0 +1,5 @@
+capture,model,mode,offset,route_metadata_launches,route_metadata_kernel_ns,fc1_launches,fc1_kernel_ns,fc2_launches,fc2_kernel_ns,combine_launches,combine_kernel_ns,combine_max_kernel_ns,gpu_kernel_span_ns
+olmoe-nsight-919-borrow-128x256x512x1024x2048-24.0-virtual_joint_tiles_epilogue,olmoe,virtual_joint_tiles_epilogue,167936,19,95106,19,24775550,49,10977270,49,3304378,2253694,62059256
+olmoe-nsight-919-borrow-256-24.0-virtual_joint_tiles_epilogue,olmoe,virtual_joint_tiles_epilogue,167936,19,94627,19,24517206,152,11719679,152,510426,4127,57701848
+olmoe-nsight-919-external_plan-128-13.5703125-virtual_joint_tiles_epilogue,olmoe,virtual_joint_tiles_epilogue,167936,48,211394,48,57477240,768,17244628,768,1284992,2912,101287720
+olmoe-nsight-919-placement-external-128x256x512x1024x2048-24.0-virtual_joint_tiles_epilogue,olmoe,virtual_joint_tiles_epilogue,167936,19,93859,19,25259836,49,12997539,49,1066051,82975,62963255
