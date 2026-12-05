@@ -604,3 +604,45 @@ python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
   results/rtx3080/routing-storage/ticket-qwen36-compact-scan.csv \
   --ticket-scan-blocks 256 --ticket-compact-scans 128 256 512
 ```
+
+### Stronger bitmap builder and longer traces
+
+The bitmap now has its own chunked population-count scan. Both bitmap
+representations and the materializing mixed-array preparation use the
+new builder when requested. This tests whether the earlier construction
+advantage came from the format or from comparing scan implementations.
+
+| Qwen trace, 4,096 rows | Resident bytes | Prep peak (B) | Prepare (µs) | Gather map (µs) | Rank (µs) |
+|---|---:|---:|---:|---:|---:|
+| Mixed arrays from parallel bitmap | 132,096 | 329,216 | 11.23 | 3.10 | 1.44 |
+| Parallel bidirectional bitmap | 230,400 | 198,144 | 7.36 | 19.74 | 2.43 |
+| Parallel 8-word sampled bitmap | 173,056 | 140,800 | 7.68 | 18.37 | 3.49 |
+| 32-token displacement tiles, compact scan | 104,960 | 111,104 | 13.60 | 2.91 | 1.98 |
+
+At 4,096 rows, the route format reduces resident bytes by 39.3% against
+the parallel sampled bitmap. The paired lookup medians improve by 84.6%
+for the full gather-map pass and 39.2% for rank. The compact scan takes
+79.3% longer to prepare. At 2,048 rows it also prepares more slowly than
+the parallel sampled bitmap. The earlier preparation lead over the
+original single-CTA sampled bitmap therefore depends on the builder.
+Against bitmap-built mixed arrays, the 4,096-row format gains 20.5% in
+resident bytes and 66.3% in preparation peak, while rank takes 35.7%
+longer. All 27 Qwen window/layer comparisons matched both mappings.
+
+A synthetic long sweep covers up to 8,192 tokens and 512 experts.
+That recorded sweep promotes ticket displacements to 32 bits at the
+65,536-assignment boundary. The follow-on variant tightens this to
+65,537 because every valid displacement is at most the last row,
+whereas the bitmap's prefix directory also stores empty words.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/ticket-qwen36-long.csv --tokens 512 2048 4096 \
+  --layers 0 19 39 --offsets 64 --bitmap-scan-block 256 \
+  --ticket-scan-blocks 256 --ticket-compact-scans 256
+python -m experiments.compact_moe_route.bench_routing_storage \
+  results/rtx3080/routing-storage/ticket-long-synthetic.csv --tokens 4096 8192 \
+  --experts 128 256 512 --top-k 8 --seeds 47 53 --sample-words 8 --ticket-tiles 32 \
+  --bitmap-scan-block 256 --ticket-scan-blocks 256 --ticket-compact-scans 256 \
+  --batched-timing --materialized-bitmap
+```

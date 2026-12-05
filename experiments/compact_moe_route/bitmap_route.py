@@ -48,12 +48,24 @@ def _pack(ids, words, tokens, word_count: tl.constexpr, experts: tl.constexpr,
 
 
 @triton.jit
+def _word_totals(words, totals, size: tl.constexpr, block: tl.constexpr):
+    chunk = tl.program_id(0)
+    index = chunk * block + tl.arange(0, block)
+    word = tl.load(words + index, index < size, 0).to(tl.int32)
+    tl.store(totals + chunk, tl.sum(libdevice.popc(word)))
+
+
+@triton.jit
 def _prefix(words, bases, ends, word_count: tl.constexpr, experts: tl.constexpr,
-            block: tl.constexpr, sample_words: tl.constexpr):
-    i = tl.arange(0, block)
+            block: tl.constexpr, sample_words: tl.constexpr, totals=None, chunks: tl.constexpr = 0):
+    chunk = tl.program_id(0)
+    i = chunk * block + tl.arange(0, block)
     word = tl.load(words + i, i < experts * word_count, 0)
     count = libdevice.popc(word.to(tl.int32))
     end = tl.cumsum(count)
+    if totals is not None:
+        preceding = tl.arange(0, triton.next_power_of_2(chunks))
+        end += tl.sum(tl.load(totals + preceding, preceding < chunk, 0))
     word = i % word_count
     sample = (i // word_count) * tl.cdiv(word_count, sample_words) + word // sample_words
     tl.store(bases + sample, end - count, (i < experts * word_count) & (word % sample_words == 0))
@@ -92,14 +104,14 @@ def _emit(ids, words, bases, token_ids, inverse, assignments,
 
 
 def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
-                   keep_assignments=False, index_layout="mixed", sample_words=1):
+                   keep_assignments=False, index_layout="mixed", sample_words=1, scan_block=0):
     """Requires contiguous, valid, distinct top-k experts per token."""
     tokens, top_k = ids.shape
     word_count = triton.cdiv(tokens, 32)
     count = ids.numel()
     if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not (1 <= top_k <= experts <= 1024) or not 1 <= word_count <= 256
-            or word_count * experts > 16384):
+            or word_count * experts > 131072 or scan_block not in (0, 128, 256, 512)):
         raise ValueError("Unsupported bitmap routing shape")
     if sample_words not in (1, 2, 4, 8) or (sample_words != 1 and not implicit_gather):
         raise ValueError("Sampled prefixes require implicit gather")
@@ -123,8 +135,16 @@ def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
         _pack[(word_count, triton.cdiv(experts, 32))](
             ids, words, tokens, word_count, experts, top_k, triton.next_power_of_2(top_k),
         )
-        _prefix[(1,)](words, bases, offsets, word_count, experts,
-                      max(16, triton.next_power_of_2(word_count * experts)), sample_words, num_warps=8)
+        entries = word_count * experts
+        parallel = scan_block or (512 if entries > 16384 else 0)
+        if parallel:
+            chunks = triton.cdiv(entries, parallel)
+            totals = torch.empty(chunks, dtype=torch.int32, device=ids.device)
+            _word_totals[(chunks,)](words, totals, entries, parallel)
+            _prefix[(chunks,)](words, bases, offsets, word_count, experts, parallel, sample_words, totals, chunks)
+        else:
+            _prefix[(1,)](words, bases, offsets, word_count, experts,
+                          max(16, triton.next_power_of_2(entries)), sample_words, num_warps=8)
         if token_ids is not None:
             _emit[(triton.cdiv(count, 256),)](
                 ids, words, bases, token_ids, inverse, assignments, count, word_count, top_k, 256,
@@ -231,7 +251,7 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       code_mode: tl.constexpr = "", expert_bits: tl.constexpr = 0,
                       ticket_boundaries=None, ticket_active=None, ticket_words: tl.constexpr = 0,
                       ticket_expert_words: tl.constexpr = 0, ticket_experts: tl.constexpr = 0,
-                      ticket_direct: tl.constexpr = False):
+                      ticket_direct: tl.constexpr = False, ticket_high_cut=None, ticket_bands: tl.constexpr = 0):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
@@ -241,7 +261,8 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
         if ticket_boundaries is not None:
             rows = _ticket_rows(ticket_boundaries, ticket_active, bases, expert,
                                 token + tl.zeros(slot.shape, tl.int32), slot < top_k,
-                                word_count, payload_tokens, ticket_words, ticket_expert_words, ticket_experts, ticket_direct)
+                                word_count, payload_tokens, ticket_words, ticket_expert_words, ticket_experts, ticket_direct,
+                                ticket_high_cut, ticket_bands)
         elif code_mode != "":
             rows = _coded_rank(words, bases, ends, expert, token + tl.zeros(slot.shape, tl.int32),
                                slot < top_k, word_count, payload_tokens, expert_bits, code_mode)
@@ -291,7 +312,8 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
                 schedule == "parallel_rows", payload_tokens=route.tile_tokens,
                 ticket_boundaries=route.boundaries, ticket_active=active, ticket_words=route.boundaries.shape[1],
                 ticket_expert_words=0 if active is None else active.shape[1],
-                ticket_experts=route.bases.shape[0], ticket_direct=route.direct, num_warps=num_warps,
+                ticket_experts=route.bases.shape[0], ticket_direct=route.direct, ticket_high_cut=route.high_cut,
+                ticket_bands=0 if route.high_cut is None else route.high_cut.shape[1], num_warps=num_warps,
             )
         elif isinstance(route, (RankPayloadRoute, BucketListRoute)):
             list_route = isinstance(route, BucketListRoute)

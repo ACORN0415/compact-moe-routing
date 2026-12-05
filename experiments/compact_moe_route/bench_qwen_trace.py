@@ -23,11 +23,12 @@ def main():
     parser.add_argument("--seed", type=int, default=47)
     parser.add_argument("--ticket-scan-blocks", type=int, choices=(128, 256, 512), nargs="+", default=())
     parser.add_argument("--ticket-compact-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
+    parser.add_argument("--bitmap-scan-block", type=int, choices=(128, 256, 512), default=0)
     args = parser.parse_args()
     if any(i < 0 or i >= 40 for i in args.layers):
         parser.error("Expected Qwen layers in [0, 39]")
-    if any(size < 1 or size > 2048 for size in args.tokens) or any(offset < 0 for offset in args.offsets):
-        parser.error("Use positive lengths through 2048 and nonnegative offsets")
+    if any(size < 1 or size > 4096 for size in args.tokens) or any(offset < 0 for offset in args.offsets):
+        parser.error("Use positive lengths through 4096 and nonnegative offsets")
 
     digest = hashlib.sha256()
     samples = defaultdict(list)
@@ -55,7 +56,8 @@ def main():
                         for row in measure(ids, 256, (8,), args.seed, (), batched_timing=True,
                                            materialized_bitmap=True, ticket_tiles=(32,),
                                            ticket_scan_blocks=args.ticket_scan_blocks,
-                                           ticket_compact_scans=args.ticket_compact_scans):
+                                           ticket_compact_scans=args.ticket_compact_scans,
+                                           bitmap_scan_block=args.bitmap_scan_block):
                             result = dict(trace_sha256=sha, topic=topic, offset=offset, tokens=tokens, layer=layer,
                                           experts=256, top_k=8, seed=args.seed, **row)
                             if writer is None:

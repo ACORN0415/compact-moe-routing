@@ -18,6 +18,7 @@ class TicketRoute(NamedTuple):
     active_experts: torch.Tensor | None
     tile_tokens: int
     direct: bool
+    high_cut: torch.Tensor | None
 
 
 @triton.jit
@@ -25,8 +26,12 @@ def _ticket_directory(ids, bases, starts, boundaries, active, codes, tokens: tl.
                       experts: tl.constexpr, top_k: tl.constexpr, tile_tokens: tl.constexpr,
                       buckets: tl.constexpr, expert_block: tl.constexpr, route_block: tl.constexpr,
                       ticket_words: tl.constexpr, expert_words: tl.constexpr, packed: tl.constexpr, direct: tl.constexpr,
-                      scan_active=None, base_stride: tl.constexpr = 0, scan_active_words: tl.constexpr = 0):
+                      scan_active=None, base_stride: tl.constexpr = 0, scan_active_words: tl.constexpr = 0,
+                      high_cut=None, bands: tl.constexpr = 0):
     bucket = tl.program_id(0)
+    if high_cut is not None:
+        band = tl.arange(0, triton.next_power_of_2(bands))
+        tl.store(high_cut + bucket * bands + band, base_stride, band < bands)
     local = tl.arange(0, route_block)
     index = bucket * tile_tokens * top_k + local
     valid = (local < tile_tokens * top_k) & (index < tokens * top_k)
@@ -151,7 +156,7 @@ def _ticket_scan_totals(intervals, totals, scan_active, size: tl.constexpr, buck
 def _ticket_scan_chunks(intervals, totals, bases, boundaries, ends, scan_active,
                         experts: tl.constexpr, buckets: tl.constexpr, base_stride: tl.constexpr,
                         words: tl.constexpr, scan_active_words: tl.constexpr, block: tl.constexpr,
-                        chunks: tl.constexpr):
+                        chunks: tl.constexpr, high_cut=None, bands: tl.constexpr = 0):
     chunk = tl.program_id(0)
     i = tl.arange(0, triton.next_power_of_2(chunks))
     prior = tl.sum(tl.load(totals + i, i < chunk, 0))
@@ -173,14 +178,20 @@ def _ticket_scan_chunks(intervals, totals, bases, boundaries, ends, scan_active,
         earlier = (tl.full((), 1, tl.uint32) << (start % 24 + 1)) - 1
         run = (header >> 24).to(tl.int32) + libdevice.popc((header & earlier).to(tl.int32)) - 1
         destination = bucket * base_stride + run
-    tl.store(bases + destination, end - count - start, active)
+    delta = end - count - start
+    if high_cut is not None:
+        run = destination - bucket * base_stride
+        for band in tl.static_range(bands):
+            tl.atomic_min(high_cut + bucket * bands + band, run,
+                          active & (delta >= (band + 1) * 65536), sem="relaxed")
+    tl.store(bases + destination, delta, active)
     tl.store(ends + index // buckets, end, valid & (bucket == buckets - 1))
 
 
 @triton.jit
 def _ticket_rows(boundaries, active, bases, ticket, token, valid, buckets: tl.constexpr,
                  tile_tokens: tl.constexpr, ticket_words: tl.constexpr, expert_words: tl.constexpr,
-                 experts: tl.constexpr, direct: tl.constexpr):
+                 experts: tl.constexpr, direct: tl.constexpr, high_cut=None, bands: tl.constexpr = 0):
     bucket = token // tile_tokens
     if direct:
         word = ticket // 24
@@ -188,6 +199,10 @@ def _ticket_rows(boundaries, active, bases, ticket, token, valid, buckets: tl.co
         earlier = (tl.full((), 1, tl.uint32) << (ticket % 24 + 1)) - 1
         run = (header >> 24).to(tl.int32) + libdevice.popc((header & earlier).to(tl.int32)) - 1
         delta = tl.load(bases + bucket * experts + run, valid, 0).to(tl.int32)
+        if high_cut is not None:
+            for band in tl.static_range(bands):
+                threshold = tl.load(high_cut + bucket * bands + band, valid, 0)
+                delta += (run >= threshold).to(tl.int32) * 65536
         return ticket + delta
     else:
         word = tl.arange(0, triton.next_power_of_2(ticket_words))
@@ -226,13 +241,13 @@ def _ticket_rows(boundaries, active, bases, ticket, token, valid, buckets: tl.co
 def _expand_tickets(codes, boundaries, active, bases, dest, size: tl.constexpr, top_k: tl.constexpr,
                     buckets: tl.constexpr, tile_tokens: tl.constexpr, ticket_words: tl.constexpr,
                     expert_words: tl.constexpr, experts: tl.constexpr, block: tl.constexpr,
-                    expert_order: tl.constexpr, direct: tl.constexpr):
+                    expert_order: tl.constexpr, direct: tl.constexpr, high_cut=None, bands: tl.constexpr = 0):
     index = tl.program_id(0) * block + tl.arange(0, block)
     valid = index < size
     token = index // top_k
     code = tl.load(codes + index, valid, 0).to(tl.int32)
     row = _ticket_rows(boundaries, active, bases, code, token, valid, buckets, tile_tokens,
-                       ticket_words, expert_words, experts, direct)
+                       ticket_words, expert_words, experts, direct, high_cut, bands)
     if expert_order:
         tl.store(dest + row, token, valid)
     else:
@@ -240,10 +255,10 @@ def _expand_tickets(codes, boundaries, active, bases, dest, size: tl.constexpr, 
 
 
 def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False, scan_block=0,
-                    compact_scan=False):
+                    compact_scan=False, narrow_deltas=False):
     tokens, top_k = ids.shape
     max_experts = 1024 if direct else 128
-    if (tile_tokens not in (32, 64, 128, 256) or not ids.is_cuda or not ids.is_contiguous()
+    if (tile_tokens not in (8, 16, 32, 64, 128, 256) or not ids.is_cuda or not ids.is_contiguous()
             or ids.dtype not in (torch.int32, torch.int64) or not 1 <= top_k <= experts <= max_experts
             or tile_tokens * top_k > 256 or not 1 <= tokens <= 8192):
         raise ValueError("Ticket format requires no more than 256 assignments per token tile")
@@ -252,13 +267,18 @@ def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False, sc
     if compact_scan and not scan_block:
         raise ValueError("Compact scan requires a parallel scan block")
     buckets = triton.cdiv(tokens, tile_tokens)
-    if experts * buckets > 16384:
-        raise ValueError("Too many expert/tile intervals for the single-CTA scan")
+    if experts * buckets > (131072 if scan_block else 16384):
+        raise ValueError("Too many expert/tile intervals for the selected scan")
     packed = packed or direct
     ticket_words = triton.cdiv(tile_tokens * top_k, 24 if direct else 32)
     expert_words = triton.cdiv(experts, 32)
     size = ids.numel()
-    dtype = torch.uint16 if size < 65536 else torch.int32
+    bands = (size - 1) // 65536 if narrow_deltas else 0
+    if narrow_deltas and (not scan_block or not 1 <= bands <= 3):
+        raise ValueError("Narrow displacements require a parallel scan and 65,537 to 262,144 routes")
+    narrow = narrow_deltas or size < 65536 or (direct and size == 65536)
+    dtype = torch.uint16 if narrow else torch.int32
+    high_cut = torch.empty((buckets, bands), dtype=torch.int32, device=ids.device) if bands else None
     base_stride = min(experts, tile_tokens * top_k) if direct else experts
     bases = torch.empty((base_stride, buckets), dtype=dtype, device=ids.device)
     intervals = (bases if compact_scan or (base_stride == experts and not scan_block) else
@@ -277,6 +297,7 @@ def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False, sc
             ids, intervals, starts, boundaries, active, codes, tokens, experts, top_k, tile_tokens, buckets,
             triton.next_power_of_2(experts), triton.next_power_of_2(tile_tokens * top_k),
             ticket_words, expert_words, packed, direct, scan_active, base_stride, scan_active_words,
+            high_cut, bands,
         )
         block = max(16, triton.next_power_of_2(experts * buckets))
         if scan_block:
@@ -287,7 +308,7 @@ def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False, sc
             )
             _ticket_scan_chunks[(chunks,)](
                 intervals, totals, bases, boundaries, offsets, scan_active, experts, buckets,
-                base_stride, ticket_words, scan_active_words, scan_block, chunks,
+                base_stride, ticket_words, scan_active_words, scan_block, chunks, high_cut, bands,
             )
         elif packed:
             _pack_ticket_bases[(1,)](
@@ -301,7 +322,7 @@ def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False, sc
                 ids, None, None, None, codes, tokens, experts, top_k, tile_tokens, buckets,
                 0, plane_width, triton.next_power_of_2(top_k), 0, "ticket", starts,
             )
-    return TicketRoute(offsets, codes, bases, boundaries, active, tile_tokens, direct)
+    return TicketRoute(offsets, codes, bases, boundaries, active, tile_tokens, direct, high_cut)
 
 
 def expand_tickets(route, out, *, expert_order):
@@ -312,6 +333,7 @@ def expand_tickets(route, out, *, expert_order):
             route.codes, route.boundaries, route.active_experts, route.bases, out, size, route.codes.shape[1],
             route.bases.shape[1], route.tile_tokens, route.boundaries.shape[1],
             0 if route.active_experts is None else route.active_experts.shape[1],
-            route.bases.shape[0], block, expert_order, route.direct,
+            route.bases.shape[0], block, expert_order, route.direct, route.high_cut,
+            0 if route.high_cut is None else route.high_cut.shape[1],
         )
     return out
