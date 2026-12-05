@@ -39,9 +39,9 @@ class Window:
         return self.fc1_pages + self.fc2_pages
 
 
-def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, external_elements):
+def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, external_elements, *, future_tokens=0):
     row_alignment = lcm(intermediate, panel)
-    page_elements = suffix * width // row_alignment * row_alignment
+    page_elements = (future_tokens or suffix) * width // row_alignment * row_alignment
     candidates = tuple(sorted({min(suffix, window) for window in WINDOWS}, reverse=True))
     partitions = [(window, *workspace_sizes(window, top_k, intermediate, panel))
                   for window in candidates]
@@ -52,7 +52,8 @@ def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, extern
         return [fallback] * layers, fallback, page_elements
     plan = []
     for layer in range(layers):
-        available = (layers - layer - 1) * 2 * heads
+        loan_layers = layers if future_tokens else layers - layer - 1
+        available = loan_layers * 2 * heads
         choices = (Window(window, triton.cdiv(a, page_elements), triton.cdiv(b, page_elements))
                    for window, a, b in partitions)
         plan.append(next((choice for choice in choices
@@ -61,19 +62,23 @@ def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, extern
 
 
 class SuffixBank:
-    def __init__(self, backing, prefix, suffix, page_elements):
+    def __init__(self, backing, prefix, suffix, page_elements, *, future_tokens=0):
+        loan_start = prefix + suffix if future_tokens else prefix
+        loan_tokens = future_tokens or suffix
         if (backing.ndim != 6 or backing.shape[1:3] != (2, 1) or not backing.is_contiguous()
-                or min(prefix, suffix) < 1 or prefix + suffix > backing.shape[-2]
-                or not 0 <= page_elements <= suffix * backing.shape[-1]):
+                or min(prefix, suffix) < 1 or future_tokens < 0
+                or loan_start + loan_tokens > backing.shape[-2]
+                or not 0 <= page_elements <= loan_tokens * backing.shape[-1]):
             raise ValueError("Expected one fixed contiguous K/V bank with a reserved prefix and suffix")
         self.backing = backing
         self.prefix = prefix
         self.suffix = suffix
+        self.future_tokens = future_tokens
         self.head_pages = 2 * backing.shape[-3]
         self.cap = backing.shape[-2]
         self.head_dim = backing.shape[-1]
         stride = self.cap * self.head_dim
-        start = prefix * self.head_dim
+        start = loan_start * self.head_dim
         self.pages = backing.view(-1, stride)[:, start:start + page_elements]
         count = self.pages.shape[0] if page_elements else 0
         self.ids = torch.arange(count, device=backing.device, dtype=torch.int32)
@@ -93,7 +98,7 @@ class SuffixBank:
     def future(self, index, count):
         if self.visible != index + 1 or torch.cuda.current_stream(self.backing.device) != self.stream:
             raise ValueError("Borrow only future head suffixes on the owning stream")
-        begin = self.visible * self.head_pages
+        begin = 0 if self.future_tokens else self.visible * self.head_pages
         end = begin + count
         if end > self.ids.numel():
             raise ValueError("The workspace would extend beyond the planned suffixes")

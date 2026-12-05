@@ -1411,6 +1411,25 @@ Granite는 예약·할당 피크가 두 경로에서 같았고, 쌍별 지연은
 
 같은 외부 scratch 한도에서 병합 커널 시간 합은 Granite 65.8%, OLMoE 59.1% 감소했다. 같은 묶음과 호출 수의 외부 경로에서는 두 모델 모두 병합 시간이 더 짧았다. 각 행은 한 번의 Nsight 재생이며, Graph 재생 전체의 반복 시간은 별도 원본에 기록했다.
 
+### 프리필 묶음 사이에 디코드를 실행하고 다음 묶음의 KV를 재사용
+
+2,048토큰 접두부가 있는 요청에 1,024토큰을 추가하고, 별도 1,536토큰 접두부를 가진 요청의 디코드 한 번을 두 512토큰 묶음 사이에 실행했다. 첫 묶음은 둘째 묶음이 나중에 쓸 KV 열을 모든 레이어에서 빌린다. 첫 묶음의 마지막 레이어에서도 큰 전문가 묶음을 실행할 공간이 생긴다. 둘째 묶음은 현재 토큰 구간 중 아직 처리할 레이어의 KV를 사용한다. 세 단계의 CUDA Graph는 같은 스트림에서 순서대로 재생했다. Sarathi-Serve와 DeepSpeed-FastGen은 프리필을 나눠 진행 중인 디코드에 연산 기회를 준다. 이 실험은 같은 묶음으로 나누고 같은 시점에 디코드를 끼운 상태에서 새 KV 작업 공간의 효과를 측정한다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [DeepSpeed-FastGen](https://arxiv.org/abs/2401.08671) · [실행 14개 원본](kv-suffix-reuse/chunks-incumbent.csv)
+
+| 모델 · 임시 공간 | 첫 묶음의 FC1 호출 | GPU 디코드 토큰 준비 ms | 추가 프리필 완료 ms |
+| --- | ---: | ---: | ---: |
+| Granite · 고정 외부 | 96 | 33.28 | 63.65 |
+| Granite · 현재 묶음 | 36 | 18.18 | 37.61 |
+| Granite · 다음 묶음 | 24 | 15.95 | 35.59 |
+| OLMoE · 고정 외부 | 48 | 87.10 | 170.25 |
+| OLMoE · 현재 묶음 | 21 | 48.43 | 89.94 |
+| OLMoE · 다음 묶음 | 16 | 39.79 | 82.21 |
+
+세 경로의 추가 eager 할당 피크와 Graph의 할당·예약 피크는 모델별로 같았다. 현재 묶음을 빌리는 경로 대비 GPU 디코드 토큰은 Granite 12.2%, OLMoE 17.8% 일찍 준비됐다. 두 묶음이 모두 128토큰인 대조에서는 FC1 호출 수가 같았고 프리필 완료시간 차이는 0.61 ms 이하였다.
+
+준비된 디코드를 먼저 실행한 뒤 1,024토큰을 한 번에 추가하는 대조의 GPU 디코드 토큰 준비시간은 Granite 3.03 ms, OLMoE 5.33 ms였다. 전체 완료시간도 각각 26.24 ms와 64.91 ms로 더 짧았다. 따라서 위 지연 감소의 적용 범위는 동일한 두 묶음·디코드 순서다. 준비시간은 GPU 이벤트 시각이며 호스트 토큰 전달은 별도 단계다.
+
+두 입력의 eager 전 위치 로짓과 A→B→A의 두 요청 토큰·로짓·KV 및 후속 네 스텝을 같은 분할의 독립 기준과 비트 비교했다. 둘째 묶음이 쓰기 전에 아직 빌리지 않은 KV 셀의 canary도 확인했다. 한 묶음과 두 묶음은 서로 다른 shape의 실행이며, 동일 입력의 로짓·후속 디코드·KV 다이제스트는 분할 간에 달랐다.
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1616,3 +1635,5 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 비트맵 재사용은 별도 작업 트리의 `c0753ec`에 [패치](joint-queue-bitmap/reuse-first-slot.patch)를 `git apply --unidiff-zero`로 적용했다. `check_decode_bitmap_reuse --gpu`로 마스크와 Graph 입력 변경을 확인하고, 같은 FIFO 설정의 세 경로 `direct_slots|first_slot|reuse_first_slot`을 실행했다. Nsight는 204800의 `--profile-decode-width 8`을 사용했다.
 
 기존 접두부에 덧붙이는 대조는 `bench_kv_suffix_reuse`에 원본 행의 두 오프셋, 접두부·추가 길이, M 타일과 외부 scratch 한도를 넘겼다. `--policy`는 `borrow|external_same_scratch|external_same_chunks|external_same_paged_chunks` 중 하나다. 모델별 외부 한도는 Granite 2 MiB, OLMoE 4 MiB였고, 정확성 재생에 사용한 디코드 예비 구간은 8토큰이다. Nsight는 `--nsight`를 추가하고 CUDA profiler API 범위에서 Graph 노드 추적과 SQLite 내보내기를 켰다. `summarize_kv_suffix_reuse`에 각각 같은 이름의 실행 CSV와 SQLite를 넘기면 커널 합계를 재현할 수 있다. 실제 append 한도 대조는 원본의 바이트 상한을 MiB로 환산해 `--native-cap-mib`에 지정했다. `--panel-cols` 기본값은 256이다.
+
+묶음 사이 디코드 실험은 `bench_kv_turn_chunk_reuse`에 CSV의 `--prefix`, `--chunks`, `--incumbent-prefix`, `--incumbent-order`, 오프셋과 M 타일을 넘겼다. 외부 scratch는 Granite 2 MiB, OLMoE 4 MiB이며 패널은 256열이다. 비교 정책은 `--policy external|chunk_local|future_tokens`로 선택했다.
