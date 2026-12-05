@@ -13,7 +13,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
     grouped_gemm_direct_kernel,
     num_row_slots,
 )
-from moe_forward import Route, _route_index_dtype
+from moe_forward import Route, _combine_token_kernel, _route_index_dtype
 
 
 class BitmapRoute(NamedTuple):
@@ -136,6 +136,38 @@ def bitmap_up(a, up, route, assignments):
     return out
 
 
+def bitmap_down_slot_order(activated, down, route, ids, *, slot_major=False):
+    """Write each FP16 expert row directly into its original top-k slot."""
+    experts, intermediate, hidden = down.shape
+    assignments = activated.shape[0]
+    out = activated.new_empty((assignments, hidden))
+    cfg = DEFAULT_CONFIG
+    slots = num_row_slots(assignments, experts, cfg["BLOCK_M"])
+    with torch.cuda.device(activated.device):
+        grouped_gemm_direct_kernel[(slots * triton.cdiv(hidden, cfg["BLOCK_N"]),)](
+            activated, down, out, route.offsets, assignments, hidden, intermediate, experts, slots,
+            *_strides(activated, down, out), BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"],
+            BLOCK_K=cfg["BLOCK_K"], BLOCK_E=max(16, triton.next_power_of_2(experts)),
+            GROUP_M=cfg["GROUP_M"], bitmap_words=route.words, bitmap_bases=route.bases,
+            BITMAP_WORDS=route.words.shape[1], output_route_ids=ids, TOP_K=ids.shape[1],
+            OUTPUT_SLOT_MAJOR=slot_major, output_tokens=ids.shape[0],
+            num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+        )
+    return out
+
+
+def combine_slot_order(source, probs, *, slot_major=False, block=256):
+    tokens, top_k = probs.shape
+    hidden = source.shape[1]
+    out = source.new_empty((tokens, hidden))
+    with torch.cuda.device(source.device):
+        _combine_token_kernel[(tokens, triton.cdiv(hidden, block))](
+            source, None, probs, out, source.stride(0), out.stride(0), hidden, top_k, block,
+            tokens if slot_major else 0,
+        )
+    return out
+
+
 @triton.jit
 def _combine(source, ids, probs, words, bases, out, source_stride,
              word_count: tl.constexpr, hidden: tl.constexpr, top_k: tl.constexpr,
@@ -153,13 +185,50 @@ def _combine(source, ids, probs, words, bases, out, source_stride,
     tl.store(out + token.to(tl.int64) * hidden + cols, acc, cols < hidden)
 
 
-def combine_bitmap(source, ids, probs, route, *, block=256):
+@triton.jit
+def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_stride,
+                      word_count: tl.constexpr, hidden: tl.constexpr, top_k: tl.constexpr,
+                      block: tl.constexpr, slot_block: tl.constexpr, preload_rows: tl.constexpr):
+    token = tl.program_id(0)
+    cols = tl.program_id(1) * block + tl.arange(0, block)
+    slot = tl.arange(0, slot_block)
+    assignments = token * top_k + slot
+    if inverse is None:
+        expert = tl.load(ids + assignments, slot < top_k, 0).to(tl.int32)
+        rows = _rank(words, bases, expert, token, word_count, slot < top_k)
+    else:
+        rows = tl.load(inverse + assignments, slot < top_k, 0).to(tl.int32)
+    weights = tl.load(probs + assignments, slot < top_k, 0).to(tl.float32)
+    if preload_rows:
+        values = tl.load(source + rows[:, None].to(tl.int64) * source_stride + cols[None, :],
+                         (slot[:, None] < top_k) & (cols[None, :] < hidden), 0)
+    acc = tl.full((block,), 0, tl.float32)
+    for i in tl.static_range(top_k):
+        weight = tl.gather(weights, tl.full((1,), i, tl.int32), 0).reshape(())
+        if preload_rows:
+            value = tl.gather(values, tl.full((1, block), i, tl.int32), 0).reshape((block,))
+        else:
+            row = tl.gather(rows, tl.full((1,), i, tl.int32), 0).reshape(())
+            value = tl.load(source + row.to(tl.int64) * source_stride + cols, cols < hidden, 0)
+        acc = tl.fma(value.to(tl.float32), weight, acc)
+    tl.store(out + token.to(tl.int64) * hidden + cols, acc, cols < hidden)
+
+
+def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedule="serial"):
     tokens, top_k = ids.shape
     hidden = source.shape[1]
     out = source.new_empty((tokens, hidden))
     with torch.cuda.device(ids.device):
-        _combine[(tokens, triton.cdiv(hidden, block))](
-            source, ids, probs, route.words, route.bases, out, source.stride(0),
-            route.words.shape[1], hidden, top_k, block,
-        )
+        grid = (tokens, triton.cdiv(hidden, block))
+        if schedule == "serial":
+            _combine[grid](source, ids, probs, route.words, route.bases, out, source.stride(0),
+                           route.words.shape[1], hidden, top_k, block, num_warps=num_warps)
+        elif schedule in ("parallel_ranks", "parallel_rows"):
+            _combine_parallel[grid](
+                source, ids, None, probs, route.words, route.bases, out, source.stride(0),
+                route.words.shape[1], hidden, top_k, block, triton.next_power_of_2(top_k),
+                schedule == "parallel_rows", num_warps=num_warps,
+            )
+        else:
+            raise ValueError(f"Unknown combine schedule {schedule}")
     return out

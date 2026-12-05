@@ -79,7 +79,8 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                activation_scales=None, INT4_SCALE_AFTER_DOT: tl.constexpr = False,
                SWIGLU_IEEE: tl.constexpr = False, output_weights=None,
                ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
-               bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0):
+               bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
+               output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
@@ -87,7 +88,8 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     mask_n = cols < N
     # Clamp masked rows/cols to a valid address so loads never form wild pointers.
     safe_rows = tl.where(mask_m, rows, row_start).to(tl.int64)
-    if token_ids is not None or bitmap_words is not None:
+    bitmap_gather: tl.constexpr = bitmap_words is not None and output_route_ids is None
+    if token_ids is not None or bitmap_gather:
         if bitmap_words is not None:
             tokens = _bitmap_token_select(bitmap_words, bitmap_bases, expert, rows, mask_m, BITMAP_WORDS)
         else:
@@ -108,7 +110,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_left = K - k * BLOCK_K
         input_mask = rk[None, :] < k_left
-        if token_ids is not None or bitmap_words is not None:
+        if token_ids is not None or bitmap_gather:
             input_mask = input_mask & mask_m[:, None]
         a = tl.load(a_ptrs, mask=input_mask, other=0.0)
         if INT4_GROUP:
@@ -174,6 +176,18 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                                    mask=write_mask, other=0)
             tl.store(dst, tl.fma(rounded, probability[:, None].to(tl.float32), previous),
                      mask=write_mask)
+    elif output_route_ids is not None:
+        token = _bitmap_token_select(bitmap_words, bitmap_bases, expert, rows, mask_m, BITMAP_WORDS)
+        slots = tl.arange(0, triton.next_power_of_2(TOP_K))
+        ids = tl.load(output_route_ids + token[:, None].to(tl.int64) * TOP_K + slots[None, :],
+                      mask_m[:, None] & (slots[None, :] < TOP_K), -1).to(tl.int32)
+        slot = tl.max(tl.where(ids == expert, slots[None, :], -1), 1)
+        if OUTPUT_SLOT_MAJOR:
+            assignment = slot.to(tl.int64) * output_tokens + token
+        else:
+            assignment = token.to(tl.int64) * TOP_K + slot
+        dest = c_ptr + assignment[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
+        tl.store(dest, acc, mask_m[:, None] & (slot[:, None] >= 0) & mask_n[None, :])
     else:
         rounded = acc.to(c_ptr.dtype.element_ty)
         if output_weights is not None:
@@ -211,7 +225,8 @@ def grouped_gemm_direct_kernel(
         weight_scales=None, INT4_GROUP: tl.constexpr = 0, scale_expert_stride=0, scale_group_stride=0,
         activation_scales=None, INT4_SCALE_AFTER_DOT: tl.constexpr = False,
         ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
-        bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0):
+        bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
+        output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     e_idx = tl.arange(0, BLOCK_E)
     live = e_idx < E
@@ -231,7 +246,9 @@ def grouped_gemm_direct_kernel(
                    combine_assignments, combine_weights, TOP_K, weight_scales, INT4_GROUP,
                    scale_expert_stride, scale_group_stride, activation_scales, INT4_SCALE_AFTER_DOT,
                    ordered_carry=ordered_carry, FIRST_SLOT=FIRST_SLOT,
-                   bitmap_words=bitmap_words, bitmap_bases=bitmap_bases, BITMAP_WORDS=BITMAP_WORDS)
+                   bitmap_words=bitmap_words, bitmap_bases=bitmap_bases, BITMAP_WORDS=BITMAP_WORDS,
+                   output_route_ids=output_route_ids, OUTPUT_SLOT_MAJOR=OUTPUT_SLOT_MAJOR,
+                   output_tokens=output_tokens)
 
 
 @triton.jit

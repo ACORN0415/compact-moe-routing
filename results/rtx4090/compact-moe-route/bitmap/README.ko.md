@@ -1,5 +1,7 @@
 # FC1과 병합이 직접 읽는 양방향 비트맵 라우팅
 
+[후속 병합 지연 실험](COMBINE.ko.md)
+
 이 실험은 실제 top-k 배정을 유지한 채, 전문가 순서의 token ID 배열과 토큰 순서의 inverse 배열을 모두 없애는 경로를 검증한다. 32토큰마다 전문가별 membership 비트맵을 만들고, 각 워드보다 앞선 전문가 행 수를 절대 prefix로 저장한다. token-choice top-k의 한 토큰 내 전문가 ID가 서로 다르다는 성질을 사용한다.
 
 - **FC1은 select를 사용한다.** 전문가와 expert-major 행 번호를 받아 prefix 배열에서 그 행이 속한 마지막 워드를 찾고, 워드에서 해당 번째 set bit의 위치를 구한다. NVIDIA SM89에서 `fns.b32`를 사용한다. 기존 gather GEMM과 같은 expert-major 행 순서와 GEMM 타일을 유지한다. [PTX fns](https://docs.nvidia.com/cuda/parallel-thread-execution/#integer-arithmetic-instructions-fns)

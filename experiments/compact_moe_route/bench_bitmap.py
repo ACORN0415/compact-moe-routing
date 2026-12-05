@@ -10,12 +10,14 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench import bytes_used, capture, check_equal
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, peak_bytes
 from experiments.compact_moe_route.bench_workspace import time_calls
-from experiments.compact_moe_route.bitmap_route import BitmapRoute, bitmap_up, combine_bitmap, prepare_bitmap
+from experiments.compact_moe_route.bitmap_route import (
+    BitmapRoute, bitmap_down_slot_order, bitmap_up, combine_bitmap, combine_slot_order, prepare_bitmap,
+)
 from experiments.compact_moe_route.bitmap_upstream import upstream_input, upstream_route
 from moe_forward import combine, prepare_route
 
 
-def compare(inputs, weights, seed, upstream, blocks):
+def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False):
     a, ids, probs = inputs[:3]
     up, down = weights
     experts = up.shape[0]
@@ -32,19 +34,29 @@ def compare(inputs, weights, seed, upstream, blocks):
     default_gather = preparations["bitmap_bidir"]
     for block in blocks:
         preparations[f"bitmap_bidir_n{block}"] = default_gather
+    if slot_output:
+        preparations["bitmap_slot_output"] = default_gather
+    if slot_sweep:
+        for name in ("bitmap_slot_output_n1024", "bitmap_slot_major", "bitmap_slot_major_n1024"):
+            preparations[name] = default_gather
     routes = {name: fn() for name, fn in preparations.items()}
     check_equal(routes["stable_sort"], routes["bitmap_materialized"])
     if upstream:
         check_equal(routes["stable_sort"], routes["triton_upstream"])
 
-    def expert_rows(route):
+    def expert_rows(route, *, slot_order=False, slot_major=False):
         if route.tokens is None:
             first = bitmap_up(a, up, route, ids.numel())
         else:
             first = grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True)
+        if slot_order:
+            return bitmap_down_slot_order(first, down, route, ids, slot_major=slot_major)
         return grouped_gemm_direct(first, down, route.offsets)
 
     def reduce(name, source, route):
+        if name.startswith("bitmap_slot_"):
+            return combine_slot_order(source, probs, slot_major="major" in name,
+                                      block=1024 if name.endswith("n1024") else 256)
         if isinstance(route, BitmapRoute):
             block = int(name.rsplit("_n", 1)[-1]) if name.startswith("bitmap_bidir_n") else 256
             return combine_bitmap(source, ids, probs, route, block=block)
@@ -52,15 +64,33 @@ def compare(inputs, weights, seed, upstream, blocks):
 
     source = expert_rows(routes["stable_sort"])
     expected = combine(source, routes["stable_sort"].inverse, probs)
+    slot_source = None
+    slot_major_source = None
+    if slot_output or slot_sweep:
+        order = routes["stable_sort"].inverse.long().view_as(ids)
+        slot_source = source.index_select(0, order.flatten())
+        if slot_sweep:
+            slot_major_source = source.index_select(0, order.T.flatten())
+
+    def source_for(name):
+        if name.startswith("bitmap_slot_major"):
+            return slot_major_source
+        if name.startswith("bitmap_slot_output"):
+            return slot_source
+        return source
+
+    def run_expert(name, route):
+        return expert_rows(route, slot_order=name.startswith("bitmap_slot_"),
+                           slot_major=name.startswith("bitmap_slot_major"))
 
     def total(name, prep):
         route = prep()
-        return reduce(name, expert_rows(route), route)
+        return reduce(name, run_expert(name, route), route)
 
     functions = {
         "prepare": preparations,
-        "expert": {name: lambda route=route: expert_rows(route) for name, route in routes.items()},
-        "combine": {name: lambda name=name, route=route: reduce(name, source, route)
+        "expert": {name: lambda name=name, route=route: run_expert(name, route) for name, route in routes.items()},
+        "combine": {name: lambda name=name, route=route: reduce(name, source_for(name), route)
                     for name, route in routes.items()},
         "total": {name: lambda name=name, prep=prep: total(name, prep) for name, prep in preparations.items()},
     }
@@ -71,7 +101,10 @@ def compare(inputs, weights, seed, upstream, blocks):
             graph, output = capture(call)
             graph.replay()
             if stage != "prepare":
-                assert_bitwise_equal(output, source if stage == "expert" else expected)
+                expected_output = expected
+                if stage == "expert":
+                    expected_output = source_for(name)
+                assert_bitwise_equal(output, expected_output)
             graphs[name] = graph
             results[name][f"{stage}_peak_bytes"] = peak_bytes(call)
         for name, elapsed in time_calls(graphs, seed).items():
@@ -89,6 +122,8 @@ def main():
     parser.add_argument("--seed", type=int, default=31)
     parser.add_argument("--upstream", action="store_true", help="Include pinned triton_kernels SortTokens")
     parser.add_argument("--combine-blocks", type=int, nargs="+", choices=(128, 512, 1024), default=())
+    parser.add_argument("--slot-output", action="store_true", help="Compare FC2 writing directly in token/slot order")
+    parser.add_argument("--slot-sweep", action="store_true", help="Also compare slot-major and wider output tiles")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -99,7 +134,8 @@ def main():
             if size not in args.sizes:
                 continue
             for layer, tensors in layers.items():
-                for measured in compare(tensors, weights[layer], args.seed, args.upstream, args.combine_blocks):
+                for measured in compare(tensors, weights[layer], args.seed, args.upstream,
+                                        args.combine_blocks, args.slot_output, args.slot_sweep):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys())

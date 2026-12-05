@@ -158,13 +158,19 @@ def _combine_kernel(source, inverse, probabilities, output, total,
 
 @triton.jit
 def _combine_token_kernel(source, inverse, probabilities, output, source_stride, output_stride,
-                          hidden: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr):
+                          hidden: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr,
+                          slot_major_tokens=0):
     token = tl.program_id(0)
     columns = tl.program_id(1) * block + tl.arange(0, block)
     acc = tl.full((block,), 0, tl.float32)
     for i in tl.static_range(top_k):
         assignment = token * top_k + i
-        row = assignment if inverse is None else tl.load(inverse + assignment)
+        if inverse is not None:
+            row = tl.load(inverse + assignment)
+        elif slot_major_tokens > 0:
+            row = i * slot_major_tokens + token
+        else:
+            row = assignment
         value = tl.load(source + row.to(tl.int64) * source_stride + columns, columns < hidden, 0)
         prob = tl.load(probabilities + assignment)
         acc += value.to(tl.float32) * prob.to(tl.float32)
