@@ -248,3 +248,40 @@ python -m experiments.compact_moe_route.bench_bitmap MODEL WIKITEXT_PARQUET \
   results/rtx3080/routing-storage/rank-payload-granite.csv \
   --sizes 128 2048 --rank-payload 64 256 --bucket-list 128/8 256/8
 ```
+
+### Batched GPU lookup timing
+
+For the focused synthetic sweep, both timing events and 32 invocations
+are captured in the same CUDA graph. This reduces the impact of CPU replay
+submission gaps. The mixed arrays appear with the stable-sort and
+bitmap-materializing builders. These measurements use a different timing
+protocol from the earlier synthetic table.
+
+At 2,048 tokens, 128 experts and top-2, the medians below cover all four
+routes (two input patterns with two seeds apiece).
+
+| Format | Metadata (B) | Prep peak (B) | Prep (µs) | Select (µs) | Rank (µs) |
+|---|---:|---:|---:|---:|---:|
+| Mixed-width arrays, stable sort | 16,896 | 98,304 | 51.68 | 1.73 | 1.38 |
+| Mixed-width arrays, bitmap builder | 16,896 | 66,048 | 8.34 | 1.66 | 1.41 |
+| Bidirectional bitmap | 49,664 | 49,664 | 6.19 | 3.60 | 1.71 |
+| Prefix every 8 words | 35,328 | 35,328 | 6.50 | 3.38 | 2.02 |
+| Rank-addressed payload, 256-token tiles | 6,656 | 39,424 | 9.60 | 10.51 | 3.44 |
+| Direct 256-token lists, samples every 8 rows | 7,680 | 7,680 | 7.28 | 2.69 | 3.44 |
+
+The direct 256-token list takes 84.5% less persistent storage and preparation
+peak than the original bitmap in this shape. It improves batched select by
+25.3% and doubles rank time. Compared with the rank-addressed payload, it
+adds 1,024 B of resident metadata, reduces preparation peak by 80.5%, and
+reduces select time by 74.4%. Across all 48 synthetic routes in this focused
+sweep, the direct 256-token list used fewer bytes and ran select faster
+than the original bitmap. Mixed arrays were faster at select in 46 cases
+and at rank in all 48. All mapping outputs matched exactly.
+
+```sh
+python -m experiments.compact_moe_route.bench_routing_storage \
+  results/rtx3080/routing-storage/bucket-list-synthetic.csv \
+  --tokens 513 2048 --experts 64 128 --top-k 2 4 8 --seeds 47 53 \
+  --sample-words 8 --rank-payload 64 256 --bucket-list 128/0 128/8 256/8 \
+  --batched-timing --materialized-bitmap
+```
