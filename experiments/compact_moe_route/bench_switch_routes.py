@@ -79,6 +79,7 @@ def main():
     parser.add_argument("--seeds", type=int, nargs="+", default=(47, 53))
     parser.add_argument("--bucket-list", type=bucket_list_config, nargs="+", default=())
     parser.add_argument("--full-layer", action="store_true", help="Also replay FP16 FC1, ReLU, FC2 and combine")
+    parser.add_argument("--staged-select", action="store_true", help="Time temporary FC1 token indices for bucket lists")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     encoder, capture, experts = load_prefix(args.model, max(args.tokens))
@@ -103,7 +104,7 @@ def main():
                     if args.full_layer:
                         inputs = (capture.hidden.half(), route_ids, capture.probabilities)
                         rows = compare(inputs, weights, seed, upstream=False, blocks=(), sample_words=(8,),
-                                       payload_tiles=(64, 256), bucket_lists=args.bucket_list, activation="relu")
+                                       payload_tiles=(64, 256), bucket_lists=args.bucket_list, activation="relu", staged_select=args.staged_select)
                     else:
                         rows = measure(route_ids, experts, (8,), seed, (32, 64, 128, 256), args.bucket_list)
                     for row in rows:

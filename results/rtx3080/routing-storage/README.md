@@ -285,3 +285,40 @@ python -m experiments.compact_moe_route.bench_routing_storage \
   --sample-words 8 --rank-payload 64 256 --bucket-list 128/0 128/8 256/8 \
   --batched-timing --materialized-bitmap
 ```
+
+### Isolating the FC1 cost while keeping the compressed route
+
+The staged variant expands the expert-to-token lookup once, to a temporary
+UInt16 vector consumed by FC1. Ordered combine still reads the compact
+list directly. The vector for Switch's 2,048 routes adds 4,096 B during
+FC1. The full expert-layer peak for each list was 15,732,224 B in both its
+direct and staged runs, with the peak reached later in the layer.
+
+For 128-token lists, staging reduced FC1 latency by a 31.9% median of the
+four paired changes and total latency by 16.3%, with all four pairs faster.
+The full staged layer then ran 5.9% faster than stable-sort mixed arrays,
+2.5% slower than bitmap-built mixed arrays, and 3.0% slower than the
+bidirectional bitmap on the paired medians. For the 256-token list with
+samples, staging reduced full-layer latency by 14.6% versus its direct
+path in the same run. Both staged methods reproduced the full-layer mixed
+reference bitwise in all eight comparisons. Each timing comparison is
+within the staged-select CSV, across two windows and two seeds.
+
+This isolates a cost in the fused FC1 path even though the batched
+select query itself wins over the bitmap in the sparse synthetic sweep.
+For a memory-focused comparison, staged 128-token lists retain 3,200 B of
+persistent metadata and a 3,584 B preparation peak. Direct list consumers
+preserve the compressed format across the complete layer and have their
+own measured timing and numerical error in the table above.
+
+Separately, nine CUDA Graph replays at 8,192 tokens, 64 experts and top-8
+changed the input IDs between uniform routing and all tokens selecting the
+same eight experts. The lists reproduced both explicit mappings and all
+expert ends, including the transition to 32-bit prefixes at 65,536 total
+assignments.
+
+```sh
+python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/staged-select-switch.csv --full-layer \
+  --tokens 2048 --seeds 47 53 --bucket-list 128/0 256/8 --staged-select
+```

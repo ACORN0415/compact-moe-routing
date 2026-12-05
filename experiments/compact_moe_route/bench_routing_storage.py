@@ -64,11 +64,11 @@ def _rank_map(ids, words, bases, destination, size: tl.constexpr, top_k: tl.cons
     tl.store(destination + index, row, index < size)
 
 
-def maps(ids, route):
+def maps(ids, route, *, output_dtype=torch.int32):
     size = ids.numel()
     block = 128
     grid = (triton.cdiv(size, block),)
-    output = torch.empty(size, dtype=torch.int32, device=ids.device)
+    output = torch.empty(size, dtype=output_dtype, device=ids.device)
     if isinstance(route, (BitmapRoute, RankPayloadRoute, BucketListRoute)):
         list_route = isinstance(route, BucketListRoute)
         if list_route:

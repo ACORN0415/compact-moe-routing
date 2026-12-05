@@ -21,7 +21,7 @@ from experiments.compact_moe_route.rank_payload import RankPayloadRoute
 from moe_forward import combine, prepare_route
 
 
-def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu"):
+def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -43,9 +43,12 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             lambda tile=tile: prepare_rank_payload(ids, experts, tile_tokens=tile)
         )
     for tile, rows in bucket_lists:
-        preparations[f"bucket_list_{tile}_{rows}"] = (
+        name = f"bucket_list_{tile}_{rows}"
+        preparations[name] = (
             lambda tile=tile, rows=rows: prepare_bucket_list(ids, experts, tile_tokens=tile, sample_rows=rows)
         )
+        if staged_select:
+            preparations[name + "_staged_select"] = preparations[name]
     if payload_tiles or bucket_lists:
         preparations["bitmap_parallel_ranks"] = preparations["bitmap_bidir"]
     if upstream:
@@ -72,13 +75,16 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             torch.testing.assert_close(select(), reference.tokens.to(torch.int32), rtol=0, atol=0)
             torch.testing.assert_close(rank(), reference.inverse.flatten().to(torch.int32), rtol=0, atol=0)
 
-    def fc1(route):
+    def fc1(name, route):
+        if name.endswith("_staged_select"):
+            tokens = maps(ids, route, output_dtype=routes["stable_sort"].tokens.dtype)[0]()
+            return grouped_gemm_direct(a, up, route.offsets, token_ids=tokens, swiglu=swiglu)
         if route.tokens is None:
             return bitmap_up(a, up, route, ids.numel(), swiglu=swiglu)
         return grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=swiglu)
 
-    def expert_rows(route, *, slot_order=False, slot_major=False):
-        first = fc1(route)
+    def expert_rows(name, route, *, slot_order=False, slot_major=False):
+        first = fc1(name, route)
         if activation == "relu":
             first.relu_()
         if slot_order:
@@ -96,8 +102,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             return combine_bitmap(source, ids, probs, route, block=block)
         return combine(source, route.inverse, probs, token_tiles=True)
 
-    first_reference = fc1(routes["stable_sort"])
-    source = expert_rows(routes["stable_sort"])
+    first_reference = fc1("stable_sort", routes["stable_sort"])
+    source = expert_rows("stable_sort", routes["stable_sort"])
     expected = combine(source, routes["stable_sort"].inverse, probs)
     slot_source = None
     slot_major_source = None
@@ -115,7 +121,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         return source
 
     def run_expert(name, route):
-        return expert_rows(route, slot_order=name.startswith("bitmap_slot_"),
+        return expert_rows(name, route, slot_order=name.startswith("bitmap_slot_"),
                            slot_major=name.startswith("bitmap_slot_major"))
 
     def total(name, prep):
@@ -124,7 +130,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
 
     functions = {
         "prepare": preparations,
-        "fc1": {name: lambda route=route: fc1(route) for name, route in routes.items()},
+        "fc1": {name: lambda name=name, route=route: fc1(name, route) for name, route in routes.items()},
         "expert": {name: lambda name=name, route=route: run_expert(name, route) for name, route in routes.items()},
         "combine": {name: lambda name=name, route=route: reduce(name, source_for(name), route)
                     for name, route in routes.items()},
@@ -179,6 +185,7 @@ def main():
     parser.add_argument("--sample-words", type=int, nargs="+", choices=(2, 4, 8), default=())
     parser.add_argument("--rank-payload", type=int, nargs="+", choices=(32, 64, 128, 256), default=())
     parser.add_argument("--bucket-list", type=bucket_list_config, nargs="+", default=())
+    parser.add_argument("--staged-select", action="store_true", help="Time temporary FC1 token indices for bucket lists")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -191,7 +198,7 @@ def main():
             for layer, tensors in layers.items():
                 for measured in compare(tensors, weights[layer], args.seed, args.upstream,
                                         args.combine_blocks, args.slot_output, args.slot_sweep, args.sample_words,
-                                        args.rank_payload, args.bucket_list):
+                                        args.rank_payload, args.bucket_list, staged_select=args.staged_select):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
