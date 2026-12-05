@@ -436,3 +436,38 @@ uniform routing and routes where every token selects the same experts,
 with a partially filled tile, 61 experts (including a partial expert
 word), and exactly 65,536 assignments. All 27 graph replays reproduced
 both mappings and the expert end offsets exactly.
+
+### Two-launch builder and direct displacement lookup
+
+In a new matched sweep at 2,048 tokens, 128 experts and top-2, the
+128-token displacement variant retained 9,408 B and peaked at 9,728 B
+during construction. The original mixed-array builder from a bitmap
+retained 16,896 B and peaked at 66,048 B. Preparation took 6.03 versus
+6.65 µs, the gather-map pass 1.58 versus 1.47 µs, and rank 1.50 versus
+1.18 µs. The bidirectional bitmap with UInt8 IDs took 53,760 B resident
+and 49,664 B preparation peak, with times of 4.88, 3.18 and 1.47 µs,
+respectively. Against the earlier three-launch packed variant at the
+same tile size, the two-launch path improved preparation in 16 of 16
+cases and cut its paired median preparation latency by 16.2%.
+Every mapping comparison in the new sweep was exact.
+
+On the real Switch layer, 256-token displacement tiles retained
+**3,040 B** and peaked at **3,584 B** in preparation. This is 63.5%
+and 82.9% below the corresponding bitmap-built mixed-array numbers.
+The four paired total-layer measurements gave a **0.76% higher**
+median latency than bitmap-built mixed arrays and a **0.55% higher**
+median than the bidirectional bitmap. Timing varied substantially
+within this run. These near ties support the storage result and do
+not establish a layer speedup. All eight full outputs for the two
+displacement tile sizes matched bitwise. The largest activation
+buffers dominate the layer peak, even with compact routing.
+
+```sh
+python -m experiments.compact_moe_route.bench_routing_storage \
+  results/rtx3080/routing-storage/ticket-direct-synthetic.csv --tokens 513 2048 \
+  --experts 64 128 --top-k 2 4 --seeds 47 53 --sample-words 8 --bucket-list 128/0 \
+  --rank-codes modulo exact --ticket-tiles 64 128 --batched-timing --materialized-bitmap
+python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/ticket-direct-switch.csv --full-layer --tokens 2048 \
+  --seeds 47 53 --bucket-list 128/0 --rank-codes modulo --ticket-tiles 128 256 --staged-select
+```
