@@ -2348,3 +2348,48 @@ identical in all four workload and width combinations. This
 comparison covers routing maps rather than whole-layer timing.
 
 [Interleaved directory timing](cutoff-local-interleaved-timing.csv)
+
+### Fixed blocks of rounded cutoff residuals
+
+Group stored cutoffs in global row order into blocks of 8, 16,
+32, or 64. When a block belongs to one expert, its rounded
+token bins increase by at least one at each stored boundary.
+Subtract the first bin and the local ordinal, then bit-pack
+the nonnegative residuals. For a block that crosses experts,
+or when the residuals do not reduce the aligned payload, pack
+the raw local bins. The word-aligned payload has one header per
+block giving its offset, base and mode or bit width. The CPU
+prototype charges four bytes per header, or eight when the
+payload word offset exceeds the compact header range.
+
+Blockwise bit packing and a local base are established integer
+compression techniques. The extra subtraction here comes from
+the monotonicity of this routing's rounded cutoffs.
+[Frame-of-reference and block bit packing](https://arxiv.org/abs/1209.2137)
+
+The CPU test recovered both maps for 24 Qwen trace cases and
+six Granite CPU captures at residue widths 1–5. The table
+charges the complete route, includes aligned headers, and
+uses the most compact block configuration by median within
+each workload. The base-only column holds the block length
+and residue width fixed to isolate the extra subtraction.
+
+| Input | Residue bits / block cutoffs | Global rounded (B) | Frame, base only (B) | Frame, base and ordinal (B) | Best global Elias–Fano (B) |
+|---|---|---:|---:|---:|---:|
+| Qwen, 2,048 tokens | 3 / 64 | 25,599 | 25,728 | 25,728 | 25,344 |
+| Qwen, 4,096 tokens | 3 / 64 | 50,688 | 50,920 | 50,912 | 49,664 |
+| Qwen, 12,288 tokens | 3 / 32 | 153,088 | 152,958 | 152,762 | 146,944 |
+| Granite, 2,048 tokens | 2 / 32 | 19,072 | 18,812 | 18,480 | 16,768 |
+
+For aggregated Qwen, the ordinal subtraction saves a further
+196 bytes at the median. The complete frame is smaller than
+global rounded cutoffs on four of six cases and larger on two.
+Granite's best frame configuration by bytes saves 592 bytes
+against rounded cutoffs at the same width. The strongest
+previously measured rounded setting (residue width 3) uses
+18,559 bytes. Elias–Fano remains smaller in both models.
+These results measure CPU encoding, reconstruction, and storage.
+Lookup timing and online CUDA allocation remain unmeasured.
+
+Use `--frame-stats` in the CPU verification command.
+[Per-case cutoff frame results](cutoff-frame-residual-cpu.csv)

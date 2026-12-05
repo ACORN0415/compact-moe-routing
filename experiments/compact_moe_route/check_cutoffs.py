@@ -355,6 +355,70 @@ def partitioned_stats(ids, experts, rank_bits):
     return (payload + tag_bytes * experts, *modes.values())
 
 
+def frame_cutoff_stats(ids, experts, rank_bits, *, minimum_step=1):
+    """Encode fixed blocks of rounded cutoffs with frame-of-reference residuals."""
+    keys, query, universe, residue, row, permutation = cutoff_inputs(ids, experts, rank_bits)
+    bins = universe // experts
+    expert, local = np.divmod(keys, bins)
+    width = max(1, (bins - 1).bit_length())
+    stats = []
+    for block in (8, 16, 32, 64):
+        offsets, modes, bases = [], [], []
+        payload = bytearray()
+        compressed = 0
+        for start in range(0, len(keys), block):
+            stop = min(start + block, len(keys))
+            values = local[start:stop]
+            length = len(values)
+            raw_words = (length * width + 31) // 32
+            base, mode, nwords = 0, 15, raw_words
+            if expert[start] == expert[stop - 1]:
+                residual = values - values[0] - minimum_step * np.arange(length)
+                assert residual[0] == 0 and np.all(residual[:-1] <= residual[1:])
+                residual_bits = int(residual[-1]).bit_length()
+                residual_words = (length * residual_bits + 31) // 32
+                if residual_words < raw_words:
+                    base, mode, nwords = int(values[0]), residual_bits, residual_words
+                    values = residual
+                    compressed += 1
+            offsets.append(len(payload) // 4)
+            modes.append(mode)
+            bases.append(base)
+            bits = width if mode == 15 else mode
+            packed = 0
+            for i, value in enumerate(values):
+                packed |= int(value) << (i * bits)
+            payload.extend(packed.to_bytes(nwords * 4, "little"))
+
+        # A compact header holds a 13-bit base, a 4-bit mode/width,
+        # and a 15-bit aligned word offset. Mode 15 means raw keys.
+        header_dtype = np.uint32 if len(payload) // 4 < (1 << 15) else np.uint64
+        header = ((np.array(offsets, dtype=np.uint64) << 17)
+                  | (np.array(modes, dtype=np.uint64) << 13)
+                  | np.array(bases, dtype=np.uint64)).astype(header_dtype)
+
+        decoded = np.empty_like(local)
+        for j, entry in enumerate(header):
+            entry = int(entry)
+            start = j * block
+            stop = min(start + block, len(keys))
+            base, mode, offset = entry & 8191, (entry >> 13) & 15, (entry >> 17) * 4
+            bits = width if mode == 15 else mode
+            nwords = ((stop - start) * bits + 31) // 32
+            packed = int.from_bytes(payload[offset:offset + 4 * nwords], "little")
+            mask = (1 << bits) - 1
+            for i in range(stop - start):
+                value = (packed >> (i * bits)) & mask
+                decoded[start + i] = value if mode == 15 else value + base + minimum_step * i
+        assert np.array_equal(decoded, local)
+        quotient = np.searchsorted(expert * bins + decoded, query, side="right")
+        reconstructed = (quotient << rank_bits) + residue
+        assert np.array_equal(reconstructed, row)
+        assert np.array_equal(np.argsort(reconstructed), permutation)
+        stats.extend((len(payload) + header.nbytes, compressed))
+    return tuple(stats)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
@@ -365,6 +429,7 @@ def main():
     parser.add_argument("--bitmap-stats", action="store_true", help="Verify and model a sampled cutoff bitmap")
     parser.add_argument("--partitioned-stats", action="store_true", help="Model expert-local cutoff formats")
     parser.add_argument("--sparse-bitmap-stats", action="store_true", help="Verify bitmap rank with empty words omitted")
+    parser.add_argument("--frame-stats", action="store_true", help="Verify block residual cutoff packing")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
@@ -383,6 +448,10 @@ def main():
         fields += tuple(f"{metric}_{interval}" for interval in (8, 16, 32)
                         for metric in ("sparse_bitmap_metadata_bytes", "sparse_bitmap_mean_word_reads"))
         fields += ("sparse_packed_metadata_bytes", "sparse_packed_mean_word_reads")
+    if args.frame_stats:
+        fields += tuple(f"{metric}_{block}" for block in (8, 16, 32, 64)
+                        for metric in ("frame_metadata_bytes", "compressed_blocks"))
+        fields += tuple(f"frame_without_step_bytes_{block}" for block in (8, 16, 32, 64))
     writer.writerow(fields)
 
     def write(model, sample, offset, layer, ids, experts):
@@ -400,6 +469,9 @@ def main():
                 result += partitioned_stats(ids, experts, bits)
             if args.sparse_bitmap_stats:
                 result += sparse_bitmap_stats(ids, experts, bits)
+            if args.frame_stats:
+                result += frame_cutoff_stats(ids, experts, bits)
+                result += frame_cutoff_stats(ids, experts, bits, minimum_step=0)[::2]
             writer.writerow(result)
         sys.stdout.flush()
 
