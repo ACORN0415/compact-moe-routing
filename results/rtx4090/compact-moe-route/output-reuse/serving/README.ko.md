@@ -578,6 +578,8 @@ FC1을 끝낸 토큰 묶음의 정규화 입력은 FC2에서 다시 읽지 않�
 
 표는 모델별 넓은 native 상한에서 묶음, 패널 폭과 잔차 배치를 고정하고 새 저장 위치만 바꾼 비교다. 별도 실험에서는 기존 2,830/13,974 MiB 상한 안에서 두 계획이 각자 묶음과 패널을 골랐다. 전체 Graph 지연은 Granite 26.12→26.15 ms, OLMoE 63.63→61.58 ms였다. 마지막 레이어의 전문가 행을 하나로 제한한 별도 입력에서는 각각 26.28→26.47, 57.94→59.50 ms였다. 두 모델에서 48개 재생의 마지막 로짓·토큰과 유효 KV가 일치했다.
 
+Granite의 같은 묶음·패널 비교에서 2,858~2,864 MiB 네 상한 모두 정규화 공간을 쓰는 쪽만 캡처에 성공했다. 별도 외부 패널은 모두 캡처 중 OOM이었으며, 2,866 MiB에서는 두 경로가 완료했다. [Granite 상한별 기록](granite-hybrid-reuse-normalized-panel-native-cap.csv)
+
 OLMoE의 고정 일정에 14,008~14,026 MiB의 native 할당 상한을 2 MiB 간격으로 실제 적용했다. 14,008~14,024 MiB 아홉 조건에서 정규화 버퍼를 쓰는 쪽만 캡처를 마쳤고, 외부 패널은 모두 캡처 중 OOM이었다. 14,026 MiB에서는 두 경로가 모두 완료했다. 성공한 모든 조건에서 별도 두 입력과 A→B→A를 검증했다. [OLMoE 상한별 기록](olmoe-hybrid-reuse-normalized-panel-native-cap.csv)
 
 | 모델 · 층별 선택 | FC2·병합 호출, 각각 | 병합 커널 합 |
@@ -703,5 +705,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 슬롯별 작업 공간 재검증의 입력과 종료 슬롯은 `--offset 237568 --victim 0`, `--offset 262144 --victim 4`였다. 교체만 프로파일링할 때에는 `--nsight`를 추가하고, 같은 파일명의 정확성 CSV와 SQLite를 `summarize_indexed_scratch_trace`로 집계했다.
 
 정규화 버퍼의 FC2 재사용은 `--donate-residual --virtual-tail`을 공통으로 주고 `--reuse-input-panel` 유무를 비교했다. 같은 일정은 `--kv-arena external_plan --external-mib 96 --fc2-panel 512 --seed 957 --offsets 172032 229376`이다. 적응형 대조는 `--kv-arena borrow --fc2-panels 128 256 512 1024`에 OLMoE는 2048을 더했다. 외부 한도는 Granite 16 MiB, OLMoE 24 MiB다. 시드 947에서 시간, 시드 953에서 Nsight를 수집했다.
+
+분할 패널의 실제 상한 사다리는 같은 2,048토큰·512열 일정에 `--offsets 135168 200704 --seed 971`을 썼다. `--cap-mib`는 Granite 2858~2866, OLMoE 14008~14026에서 각각 2 MiB씩 변화시켰다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
