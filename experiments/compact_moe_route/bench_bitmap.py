@@ -30,7 +30,8 @@ from moe_forward import Route, combine, prepare_route
 def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=(), ticket_tiles=(),
             batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False, ticket_byte_ends=False,
             plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(),
-            local_cutoffs=(), staged_local_rank=False, local_combine_blocks=(), local_combine_reuse=()):
+            local_cutoffs=(), staged_local_rank=False, local_combine_blocks=(), local_combine_reuse=(),
+            ef_bidirectional=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -54,6 +55,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
     preparations.update(quotient_preparations(
         ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast,
         quotient_slot, quotient_relative, rounded_cutoffs, ef_cutoffs, bitmap_cutoffs, local_cutoffs,
+        ef_bidirectional=ef_bidirectional,
     ))
     local = {name: fn for name, fn in preparations.items()
              if name.startswith("quotient_") and "_local_" in name}
@@ -299,12 +301,15 @@ def main():
     parser.add_argument("--quotient-relative", type=int, choices=(2, 4, 8, 16), nargs="+", default=())
     parser.add_argument("--rounded-cutoffs", action="store_true")
     parser.add_argument("--ef-cutoffs", nargs="?", type=int, choices=(8, 16, 32), const=32, default=False)
+    parser.add_argument("--ef-bidirectional", action="store_true", help="Time both Elias–Fano scan directions")
     parser.add_argument("--bitmap-cutoffs", type=int, choices=(1, 2, 4, 7, 8, 9), nargs="+", default=())
     parser.add_argument("--local-cutoffs", type=int, choices=(128, 256), nargs="+", default=())
     parser.add_argument("--staged-local-rank", action="store_true")
     parser.add_argument("--local-combine-blocks", type=int, choices=(128, 512, 1024), nargs="+", default=())
     parser.add_argument("--local-combine-reuse", type=int, choices=(2, 4), nargs="+", default=())
     args = parser.parse_args()
+    if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
+        parser.error("--ef-bidirectional requires --ef-cutoffs and --quotient-bits")
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
     torch.cuda.empty_cache()
@@ -326,7 +331,8 @@ def main():
                                         quotient_relative=args.quotient_relative, rounded_cutoffs=args.rounded_cutoffs, ef_cutoffs=args.ef_cutoffs, bitmap_cutoffs=args.bitmap_cutoffs,
                                         local_cutoffs=args.local_cutoffs, staged_local_rank=args.staged_local_rank,
                                         local_combine_blocks=args.local_combine_blocks,
-                                        local_combine_reuse=args.local_combine_reuse):
+                                        local_combine_reuse=args.local_combine_reuse,
+                                        ef_bidirectional=args.ef_bidirectional):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

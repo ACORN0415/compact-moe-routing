@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from experiments.compact_moe_route.bench import bytes_used
 from experiments.compact_moe_route.bench_routing_storage import time_batched
 from experiments.compact_moe_route.bitmap_route import combine_bitmap
 from experiments.compact_moe_route.check_cutoffs import qwen_cases
@@ -20,11 +21,31 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--hidden", type=int, default=2048)
+    parser.add_argument("--ef-bidirectional", action="store_true",
+                        help="Compare forward and bidirectional EF16 against a dense cutoff bitmap")
     args = parser.parse_args()
     if args.hidden <= 0:
         parser.error("--hidden must be positive")
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(("sample", "offset", "layer", "tokens", "hidden", "group_keys",
+    if args.ef_bidirectional:
+        layouts = {
+            "dense4": {"bitmap_cutoffs": 4},
+            "ef16": {"ef_cutoffs": 16},
+            "ef16_bidirectional": {"ef_cutoffs": 16, "ef_bidirectional": True},
+        }
+        rank_bits = 3
+        tiles = ((256, 1), (256, 4))
+        layout_columns = ("method", "rank_bits", "resident_bytes")
+    else:
+        layouts = {
+            group_keys: {"local_bitmap_cutoffs": True, "compact_local_directory": True,
+                         "wide_local_groups": group_keys == 256}
+            for group_keys in (128, 256)
+        }
+        rank_bits = 4
+        tiles = ((256, 1), (512, 1), (1024, 1), (256, 2), (256, 4))
+        layout_columns = ("group_keys",)
+    writer.writerow(("sample", "offset", "layer", "tokens", "hidden", *layout_columns,
                      "block", "column_tiles", "combine_us", "output_equal"))
     for _, sample, offset, layer, ids, experts in qwen_cases(args.qwen_trace):
         if len(ids) != 12288:
@@ -36,18 +57,16 @@ def main():
         inverse = torch.argsort(torch.argsort(x.flatten(), stable=True)).int()
         expected = combine(source, inverse, probs, token_tiles=True)
         calls = {}
-        for group_keys in (128, 256):
-            route = prepare_windowed_inverse(x, experts, tiles_per_window=8, rank_bits=4,
-                                             local_bitmap_cutoffs=True, compact_local_directory=True,
-                                             wide_local_groups=group_keys == 256)
-            for block, tiles in ((256, 1), (512, 1), (1024, 1), (256, 2), (256, 4)):
+        for name, options in layouts.items():
+            route = prepare_windowed_inverse(x, experts, tiles_per_window=8, rank_bits=rank_bits, **options)
+            labels = (name, rank_bits, bytes_used(route)) if args.ef_bidirectional else (name,)
+            for block, column_tiles in tiles:
                 call = partial(combine_bitmap, source, None, probs, route,
-                               block=block, column_tiles=tiles, schedule="parallel_ranks")
+                               block=block, column_tiles=column_tiles, schedule="parallel_ranks")
                 torch.testing.assert_close(call(), expected, rtol=0, atol=0)
-                calls[group_keys, block, tiles] = call
-        for (group_keys, block, tiles), elapsed in time_batched(calls, 47).items():
-            writer.writerow((sample, offset, layer, len(x), args.hidden, group_keys,
-                             block, tiles, elapsed, True))
+                calls[(*labels, block, column_tiles)] = call
+        for layout, elapsed in time_batched(calls, 47, repeats=8 if args.ef_bidirectional else 32).items():
+            writer.writerow((sample, offset, layer, len(x), args.hidden, *layout, elapsed, True))
         sys.stdout.flush()
 
 

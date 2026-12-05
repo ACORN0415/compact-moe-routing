@@ -2627,3 +2627,53 @@ Qwen trace as their positional input.
 
 [CPU word-read counts](cutoff-ef-bidirectional-cpu.csv) ·
 [RTX 3080 paired timings](cutoff-ef-bidirectional-cuda.csv)
+
+#### FC1 and fused combine on RTX 3080
+
+The Granite run used the checkpoint's weights, hidden states, router
+probabilities and top-k experts for two 2,048-token windows and three
+layers. FC1 includes temporary token map materialization and the
+grouped projection. Combine reads identical FC2 rows across formats.
+Total includes route preparation, both expert projections and combine.
+All 48 rows passed bitwise comparisons at FC1, the expert output,
+combine and total. The GPU lock was held throughout each run, with
+six preflight samples at 2–5% utilization across runs.
+
+| Granite layout, residue 2 | Resident index (B) | Peak preparation allocation (B) | FC1 (µs) | Fused combine (µs) | Total (µs) |
+|---|---:|---:|---:|---:|---:|
+| Forward EF16 | 17,024 | 18,432 | 635.65 | 59.97 | 1,030.46 |
+| Bidirectional EF16 | 17,024 | 18,432 | 636.98 | 59.84 | 1,047.93 |
+| Dense sampled cutoff bitmap (dense4) | 16,768 | 18,432 | 630.78 | 57.98 | 1,037.57 |
+
+Values are medians over the six Granite cases. The EF16 total changed
+by −3.00% to +3.65% across paired cases, with no consistent speedup.
+
+The Qwen benchmark used six captured 12,288-token routes, residue 3,
+synthetic FP16 expert outputs of width 2,048 and uniform probabilities.
+It times fused combine. The four-tile configuration shares one lookup
+across four column tiles. All 72 rows matched stable-sort combine at
+zero tolerance. Both EF16 variants used 148,480 bytes, 22.5% below the
+dense bitmap's 191,488 bytes.
+
+| Qwen fused combine layout | Column tiles per lookup | Run 1 median (µs) | Run 2 median (µs) |
+|---|---:|---:|---:|
+| Forward EF16 | 1 | 664.38 | 662.59 |
+| Bidirectional EF16 | 1 | 662.14 | 663.74 |
+| Dense sampled cutoff bitmap (dense4) | 1 | 661.37 | 659.84 |
+| Forward EF16 | 4 | 648.00 | 648.19 |
+| Bidirectional EF16 | 4 | 647.87 | 647.87 |
+| Dense sampled cutoff bitmap (dense4) | 4 | 645.25 | 645.31 |
+
+The change in Qwen median fused combine time from scanning in both
+directions stayed below 0.4% in both runs. The smaller Qwen route
+remains competitive in fused combine, even though the standalone map
+latencies differ more.
+
+Reproduce Granite with `bench_bitmap MODEL CORPUS OUTPUT --sizes 2048
+--quotient-bits 2 --bitmap-cutoffs 4 --ef-cutoffs 16 --ef-bidirectional
+--batched-timing`. Reproduce either Qwen run with
+`bench_qwen_cutoff_combine QWEN_TRACE --hidden 2048 --ef-bidirectional`.
+Run each under the shared RTX 3080 lock.
+
+[Granite layer timings](cutoff-ef-bidirectional-granite-layer.csv) ·
+[Qwen fused combine timings](cutoff-ef-bidirectional-qwen-combine.csv)

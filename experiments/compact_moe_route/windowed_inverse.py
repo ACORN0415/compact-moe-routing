@@ -405,7 +405,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
 
 def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_choices,
                           forecast_choices=(), slot_choices=(), relative_choices=(),
-                          rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(), local_cutoffs=()):
+                          rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(), local_cutoffs=(),
+                          *, ef_bidirectional=False):
     """Name configurations consistently across routing and layer benchmarks."""
     if not rank_choices:
         return
@@ -442,12 +443,14 @@ def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_ch
 
                     yield name + ("_rounded" if rounded else ""), prepare
         if ef_cutoffs and ids.numel() > (1 << rank_bits) and tile_routes * (expert_bits + rank_bits) % 32 == 0:
-            def prepare_ef(rank_bits=rank_bits):
-                return prepare_windowed_inverse(ids, experts, tiles_per_window=8,
-                                                rank_bits=rank_bits, ef_cutoffs=ef_cutoffs)
-
             suffix = "" if ef_cutoffs in (True, 32) else f"_{ef_cutoffs}"
-            yield f"quotient_{rank_bits}_ef{suffix}", prepare_ef
+            for bidirectional in (False, True) if ef_bidirectional else (False,):
+                def prepare_ef(rank_bits=rank_bits, bidirectional=bidirectional):
+                    return prepare_windowed_inverse(ids, experts, tiles_per_window=8, rank_bits=rank_bits,
+                                                    ef_cutoffs=ef_cutoffs, ef_bidirectional=bidirectional)
+
+                suffix_mode = "_bidirectional" if bidirectional else ""
+                yield f"quotient_{rank_bits}_ef{suffix}{suffix_mode}", prepare_ef
 
         for interval in bitmap_cutoffs:
             if tile_routes * (expert_bits + rank_bits) % 32:
