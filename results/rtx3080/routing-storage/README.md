@@ -3164,3 +3164,60 @@ break the equal-size comparison.
 [Density repeat](cutoff-ef-low-split-density.csv) ·
 [Qwen preparation and combine](cutoff-ef-low-split-qwen-combine.csv) ·
 [Granite layer results](cutoff-ef-low-split-granite-layer.csv)
+
+### Local alphabets for packed assignment codes
+
+The expert ID is the largest field in the slot-ordered quotient
+route. A fixed assignment window can store ordinary expert IDs,
+one packed dictionary of active experts, or separate packed
+streams for frequent and infrequent experts. The encoder tries
+power-of-two frequent alphabet sizes and picks the least costly
+window mode. Each packed symbol carries the original row residue.
+The cutoff keys and lookup still use the original expert ID.
+
+The two-class mode stores a class bitmap and a 16-bit prefix per
+64 assignments. A decoder reads the bit and uses the prefix and
+popcount to index the selected stream. The dictionary maps that
+stream's symbol back to an expert ID. Byte counts include the
+directory, word alignment, dictionaries and both class streams.
+When the complete windowed representation would be at least as
+large, the encoder retains the ordinary assignment codes for the
+route. Alphabet partitioning by frequency is established prior
+work. Here the alphabets are window-local and each access returns
+the expert and residue for the same original routing slot.
+[Barbay et al., Efficient Fully-Compressed Sequence Representations](https://arxiv.org/abs/0911.4981)
+
+All 396 CPU rows and 120 RTX 3080 lookup rows matched both maps.
+A mixed-window CUDA check also exercised all three modes in one
+route, a partial tail, and fused combine. The locked preflights
+were at 2–3% utilization. The uniform synthetic sweep chose the
+ordinary codes in all six densities at a 2,048-assignment window.
+At the same window size, clustered synthetic routing saved
+7,380 bytes at 128 experts, 12,476 at 224, and 10,772 at 256.
+Qwen layer 0 and all six Granite routes chose ordinary codes in
+both measured GPU window sizes.
+
+| Qwen residue 2, 12,288 tokens | Window | Resident bytes, plain → local | FC1 map (µs) | Combine map (µs) | Fused combine (µs) |
+|---|---:|---:|---:|---:|---:|
+| Layer 19 | 2,048 | 148,480 → 140,290 | 7.584 → 8.352 | 7.312 → 8.064 | 647.544 → 650.034 |
+| Layer 19 | 16,384 | 148,480 → 140,650 | 7.584 → 8.144 | 7.312 → 7.904 | 647.544 → 649.280 |
+| Layer 39 | 16,384 | 148,480 → 146,448 | 6.848 → 7.456 | 6.320 → 6.976 | 647.606 → 649.600 |
+
+Each row is the median of two route captures in the Qwen fused
+run. The fused run used actual routes, synthetic FP16 expert
+outputs of width 2,048 and four column tiles per lookup. All
+48 outputs were exact. Separate map runs also slowed on
+these recoded layers, with different absolute GPU latencies.
+The experiment builds the dictionaries and payloads on CPU
+before upload. Online GPU preparation and peak allocation
+remain unmeasured.
+
+Run `bench_cutoff_alphabet QWEN_TRACE --granite MODEL CORPUS
+--density-sweep` for CPU validation. Add `--cuda` for lookup
+timing. For the Qwen fused comparison, run
+`bench_cutoff_alphabet QWEN_TRACE --cuda --combine-hidden 2048`.
+Hold the shared RTX 3080 lock for the CUDA runs.
+
+[CPU encoding sizes](cutoff-local-alphabet-cpu.csv) ·
+[RTX 3080 map timings](cutoff-local-alphabet-cuda.csv) ·
+[Qwen fused timings](cutoff-local-alphabet-combine.csv)

@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from experiments.compact_moe_route.alphabet_cutoffs import alphabet_assignment
 from experiments.compact_moe_route.cutoff_bitmap import (
     bitmap_predecessor, local_cutoff_predecessor, packed_bitmap_predecessor, sparse_bitmap_predecessor,
 )
@@ -130,9 +131,13 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
                                    group_tokens, directory_stride, leaf_width, max_candidates, forecast_row_bits,
                                    slot_certificate, relative_forecast, cutoff_bits)
     else:
-        code = _unpack_row(words, index, valid, bits)
-        residue = code & ((1 << rank_bits) - 1)
-        expert = code >> rank_bits
+        interval: tl.constexpr = -cutoff_interval if cutoff_interval < 0 else cutoff_interval
+        if (interval & 1024) != 0:
+            expert, residue = alphabet_assignment(words, directory, index, valid, rank_bits, 1 << (interval >> 11))
+        else:
+            code = _unpack_row(words, index, valid, bits)
+            residue = code & ((1 << rank_bits) - 1)
+            expert = code >> rank_bits
         token = index // top_k
         key = expert * cutoff_bins + ((token - residue) >> rank_bits)
         if cutoffs is None:
@@ -165,7 +170,6 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
             quotient = group_predecessor(cutoffs, highs, key, valid,
                                          128 if cutoff_interval == -10 else 256, cutoff_bits)
         else:
-            interval: tl.constexpr = -cutoff_interval if cutoff_interval < 0 else cutoff_interval
             quotient = cutoff_predecessor(cutoffs, highs, samples, key, valid, cutoff_bits,
                                           cutoff_high_words, interval & 63,
                                           group_tokens if cutoff_interval < 0 else 0,
