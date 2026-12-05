@@ -522,6 +522,17 @@ Sarathi-Serve는 긴 프리필을 청크로 쪼개 기존 디코드와 한 배�
 
 성공한 16회에서 토큰·로짓·KV가 일치했다. 이 중 넉넉한 상한의 두 입력에서 KV 배치가 빠른 라운드는 Granite 3/6, OLMoE 2/6이었다. 전체 할당 피크는 Granite에서 8.47 MiB 줄었고 OLMoE에서는 같았다. Nsight의 네 실행에서 모델별 라우팅 준비·FC1·FC2·병합과 디코드 커널의 실행 횟수가 같았다. 이 대조에서 재현된 이점은 두 모델의 예약 메모리와 낮은 상한에서의 실행 가능 범위였다. [상한별 원본](kv-graph-indexed-arrival-placement.csv) · [동일 전문가 일정의 Nsight](kv-graph-indexed-arrival-placement-nsight.csv)
 
+두 Graph가 고정 외부 작업 공간 하나를 번갈아 쓰는 대조도 실행했다. 세 경로 모두 초기 프리필을 직렬화해 공유 버퍼의 중복 사용을 막았고, 교체 시 한 Graph와 기존 요청 디코드는 중첩했다. 전문가 묶음과 FC2 패널은 동일했다.
+
+| 모델 · 슬롯 × 프롬프트 | 전용 외부 → 공유 외부 → 미기록 KV의 전체 예약 피크 | 고정 외부 버퍼 |
+| --- | ---: | ---: |
+| Granite · 5×2048 | 3,214 → 3,190 → 3,166 MiB | 24 MiB |
+| Granite · 8×1024 | 3,064 → 3,052 → 3,040 MiB | 12 MiB |
+| OLMoE · 5×2048 | 14,920 → 14,880 → 14,840 MiB | 40 MiB |
+| OLMoE · 8×1024 | 14,534 → 14,554 → 14,534 MiB | 20 MiB |
+
+24회가 토큰·로짓·KV 검증을 통과했고 14회는 Graph 캡처에서 OOM이었다. 5×2048에서는 가장 작은 성공 피크에서 각 모델의 두 입력 모두 KV 배치만 완료했다. Granite 8×1024에서도 같은 결과를 확인했다. OLMoE 8×1024에서는 전용 Graph 풀에 배치한 외부 작업 공간도 가장 낮은 상한에 맞았다. 이 조건에서 공유 버퍼를 따로 예약하면 Graph 풀 크기는 그대로였고 전체 예약 피크가 20 MiB 커졌다. [공유 외부 버퍼 대조의 원본](kv-graph-indexed-arrival-shared-external.csv)
+
 #### 기존 요청 하나를 먼저 시작하는 순서
 
 기존 요청 한 개 또는 절반의 디코드를 먼저 제출하고, 마지막 선행 요청의 토큰 완료 이벤트 뒤에 같은 프리필 Graph를 실행했다. 선행 요청 하나의 대조에서는 호스트 제출 순서와 CUDA 이벤트 대기 호출 수를 유지하면서 대상 스트림이 공통 시작 이벤트만 기다리게 했다. 디코드가 입력 토큰을 바꾼 뒤에도 기존 토큰의 GPU 메모리는 두 스트림이 합류할 때까지 유지했다.
@@ -852,6 +863,8 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 재생 순서 대조에는 `--survivor-decode decode_first`를 더했다. 5×2048의 오프셋은 180224와 217088이다. 8×1024는 `--slots 8 --tokens 1024 --retire-sequence 1 6 1`과 오프셋 114688, 143360으로, 기준 해시 생성에는 `--slots 11 --tokens 1024`를 지정했다. 상한은 Granite 3,200 MiB, OLMoE 14,840 MiB였고, 8×1024 Nsight는 두 번째 오프셋에서 수집했다.
 
 작업 공간 위치 대조는 5×2048의 동일 입력에서 `--survivor-decode overlap`에 `--prefill-policy arena_big_borrow` 또는 `arena_big_same_schedule`을 지정했다. Granite는 3,166/3,250 MiB, OLMoE는 14,840/15,000 MiB 한도에서 실행했다. 두 번째 오프셋은 넉넉한 한도에서 Nsight를 별도로 수집했다.
+
+외부 작업 공간 공유에서는 초기 프리필의 `--overlap-prefills`, `--first-prefill-alone`을 세 경로에서 모두 제거했다. 외부 공유 조건에는 `--prefill-policy arena_big_same_schedule --shared-external-expert-scratch`를 지정했다. 8×1024에서도 위 길이와 오프셋을 사용했다.
 
 선행 제출에는 `--survivor-decode lead --decode-lead-count 1`을 사용했고, GPU 실행 완료 대기의 대조에는 `soft_lead`를 지정했다. 기존 요청 절반을 선행시키는 조건의 개수는 5개 슬롯에서 2, 8개 슬롯에서 3이다.
 

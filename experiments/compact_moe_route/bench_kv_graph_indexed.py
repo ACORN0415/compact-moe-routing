@@ -199,6 +199,8 @@ def main():
     parser.add_argument("--overlap-prefills", action="store_true")
     parser.add_argument("--first-prefill-alone", action="store_true",
                         help="Finish slot zero before overlapping the remaining prefills")
+    parser.add_argument("--shared-external-expert-scratch", action="store_true",
+                        help="Use one external MoE workspace across non-overlapping prefill graphs")
     parser.add_argument("--survivor-decode",
                         choices=("none", "serial", "decode_first", "overlap", "lead", "soft_lead"), default="none",
                         help="Run one decode step for each survivor during a replacement wave")
@@ -230,6 +232,10 @@ def main():
         parser.error("Overlap needs two occupied prefill lanes")
     if args.first_prefill_alone and not args.overlap_prefills:
         parser.error("The first-prefill policy extends overlapped replay")
+    if args.shared_external_expert_scratch and (
+        args.overlap_prefills or args.prefill_policy != "arena_big_same_schedule"
+    ):
+        parser.error("Shared external scratch needs serialized prefills and the matched external policy")
     if extra_decode and (args.lanes != 2 or not args.decode_on_prefill_stream):
         parser.error("Survivor decode during admission needs two warmed, independently owned streams")
     if args.per_slot_graphs and not args.match_static_output_copies:
@@ -250,6 +256,7 @@ def main():
            "prefill_policy": args.prefill_policy, "packed_slots": True,
            "prefill_fc1_block_n": args.prefill_fc1_block_n,
            "lanes": args.lanes, "overlap_prefills": args.overlap_prefills,
+           "shared_external_expert_scratch": args.shared_external_expert_scratch,
            "first_prefill_alone": args.first_prefill_alone,
            "decode_on_prefill_stream": args.decode_on_prefill_stream, "survivor_decode": args.survivor_decode,
            "decode_lead_count": args.decode_lead_count,
@@ -289,6 +296,14 @@ def main():
         arena_shape = (config.num_hidden_layers, 2, 1, config.num_key_value_heads, cap_tokens, head_dim)
         stage = "slot_storage"
         storage = torch.empty((args.slots, *arena_shape), device="cuda", dtype=model.dtype)
+        if args.shared_external_expert_scratch:
+            future_elements = storage[0, 1:].numel()
+            usable = (elements for _, elements in path.window_elements if elements <= future_elements)
+            needed = max(path.low.external_elements, max(usable, default=0))
+            path.shared_workspace = storage.new_empty(needed)
+        row["shared_external_expert_scratch_bytes"] = (
+            path.shared_workspace.nbytes if path.shared_workspace is not None else 0
+        )
         streams = [torch.cuda.Stream() for _ in range(args.lanes)]
         shared_pools = [torch.cuda.graph_pool_handle() if args.per_slot_graphs else None for _ in streams]
         staging = [torch.empty(arena_shape[1:], device="cuda", dtype=model.dtype)
