@@ -2745,3 +2745,67 @@ repeat the GPU lookup benchmark.
 
 [CPU sizes and mode counts](cutoff-local-missing-runs-cpu.csv) ·
 [RTX 3080 lookup results](cutoff-local-missing-runs-cuda.csv)
+
+### Equal-key-range Elias–Fano partitions
+
+Composite cutoff keys are partitioned into equal ranges. The key
+directly determines the directory entry. Each range chooses the
+lower-bit width that minimizes its aligned low words, unary high
+words and zero directory at interval 32. The trimmed variant
+shifts the local universe to its first cutoff and ends it at its
+last cutoff. Queries outside those edges can take zero or the
+full local population without searching the payload.
+
+The directory uses four 32-bit words per range for the payload
+offset, preceding key count, packed edges and low width. The
+next entry supplies the following key count. A sentinel provides
+that count for the final range. Each non-empty range concatenates
+word-aligned lows, highs and samples. The sample positions use 16
+bits if the high stream fits and 32 bits otherwise. All of these
+buffers contribute to the resident byte count.
+
+Partitioned Elias–Fano previously used fixed or variable numbers
+of sequence elements per partition, with an index of endpoints
+for search. This prototype uses fixed ranges of composite routing
+keys so lookup can index the directory by arithmetic.
+[Ottaviano and Venturini, Partitioned Elias–Fano Indexes](https://pages.di.unipi.it/rossano/assets/pdf/papers/SIGIR14.pdf)
+
+Both maps matched in all 1,350 CPU rows. With 16,384-key ranges
+at Qwen residue 1, the median route size moved from 160,768 bytes
+for global EF32 to 158,464 bytes for fixed ranges and 158,072 bytes
+for trimmed ranges. The trimmed saving ranged from 1,364 to
+3,328 bytes across six cases. After sweeping residue widths,
+the smallest median on aggregated Qwen stayed with global EF32
+at residue 2 (146,944 bytes). The best partitioned median was
+147,100 bytes with trimmed 65,536-key ranges. On Granite, the
+best partitioned median was 16,800 bytes against 16,768 for
+global EF32.
+
+All 234 RTX 3080 rows matched both maps. Another 32 exhaustive
+predecessor checks covered small and empty ranges, negative
+queries, and both sample widths. The timing run used the shared
+GPU lock following six 3% preflight samples. It used CPU-built
+partitions and times map materialization. Online GPU preparation
+and peak allocation were outside this measurement.
+
+| Input | Residue bits | Global EF32 (B / combine map µs) | Trimmed 16,384-key ranges (B / combine map µs) | Bidirectional EF16 (B / combine map µs) |
+|---|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | 1 | 160,768 / 9.81 | 158,072 / 9.10 | 166,912 / 7.07 |
+| Qwen, 12,288 tokens | 2 | 146,944 / 9.10 | 147,558 / 8.66 | 148,480 / 7.06 |
+| Qwen, 12,288 tokens | 3 | 147,712 / 7.55 | 148,124 / 7.84 | 148,480 / 6.34 |
+| Granite, 2,048 tokens | 2 | 16,768 / 10.03 | 16,800 / 11.18 | 17,024 / 8.88 |
+
+The table uses six cases per model. On Qwen residue 1, the paired
+combine changes range from −13.1% to +8.1%. At residue 3,
+global EF32 produces the smaller representation and faster
+combine map in all six comparisons. The GPU decoder remains
+in the experiment patch.
+
+Run `python -m experiments.compact_moe_route.bench_key_partition_cutoffs
+QWEN_TRACE --granite MODEL CORPUS` for CPU validation. Apply the
+experiment patch from the repository root, then add `--cuda`
+and run the same command under the RTX 3080 lock for GPU timing.
+
+[CPU resident sizes](cutoff-ef-key-partition-cpu.csv) ·
+[RTX 3080 timings](cutoff-ef-key-partition-cuda.csv) ·
+[Experiment patch](cutoff-ef-key-partition-experiment.patch)
