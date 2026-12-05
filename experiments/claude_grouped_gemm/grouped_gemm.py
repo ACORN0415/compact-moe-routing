@@ -55,7 +55,9 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                combine_assignments=None, combine_weights=None, TOP_K: tl.constexpr = 1,
                weight_scales=None, INT4_GROUP: tl.constexpr = 0, scale_expert_stride=0, scale_group_stride=0,
                activation_scales=None, INT4_SCALE_AFTER_DOT: tl.constexpr = False,
-               SWIGLU_IEEE: tl.constexpr = False, output_weights=None):
+               SWIGLU_IEEE: tl.constexpr = False, output_weights=None,
+               TOKEN_TOP_K: tl.constexpr = 1, output_assignments=None,
+               OUTPUT_TILE: tl.constexpr = 0, DIRECT_TOP_K: tl.constexpr = 0, routed_rows=None):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
@@ -63,10 +65,17 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     mask_n = cols < N
     # Clamp masked rows/cols to a valid address so loads never form wild pointers.
     safe_rows = tl.where(mask_m, rows, row_start).to(tl.int64)
+    if routed_rows is not None:
+        safe_rows = tl.where(mask_m, routed_rows, 0).to(tl.int64)
+        if DIRECT_TOP_K:
+            safe_rows = safe_rows // DIRECT_TOP_K
+    elif DIRECT_TOP_K:
+        safe_rows = tl.full((BLOCK_M,), 0, tl.int64) + row_start // DIRECT_TOP_K
     if token_ids is not None:
         tokens = tl.load(token_ids + rows, mask=mask_m, other=0)
         if tokens.dtype == tl.uint8 or tokens.dtype == tl.uint16:
             tokens = tokens.to(tl.int32)
+        tokens = tokens // TOKEN_TOP_K
         mask_m = mask_m & (tokens >= 0) & (tokens < input_rows)
         safe_rows = tl.where(mask_m, tokens, 0).to(tl.int64)
     safe_cols = tl.where(mask_n, cols, 0).to(tl.int64)
@@ -81,7 +90,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_left = K - k * BLOCK_K
         input_mask = rk[None, :] < k_left
-        if token_ids is not None:
+        if token_ids is not None or DIRECT_TOP_K or routed_rows is not None:
             input_mask = input_mask & mask_m[:, None]
         a = tl.load(a_ptrs, mask=input_mask, other=0.0)
         if INT4_GROUP:
@@ -139,6 +148,18 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
         tl.atomic_add(dst, rounded * probability[:, None].to(tl.float32),
                       mask=valid[:, None] & mask_n[None, :], sem="relaxed")
     else:
+        if routed_rows is not None:
+            c_ptrs = c_ptr + routed_rows.to(tl.int64)[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
+        elif output_assignments is not None:
+            destination = tl.load(output_assignments + rows, mask=mask_m, other=0).to(tl.int64)
+            if OUTPUT_TILE:
+                token = destination // TOP_K
+                slot = destination % TOP_K
+                index = ((token[:, None] * tl.cdiv(N, OUTPUT_TILE) + cols[None, :] // OUTPUT_TILE)
+                         * TOP_K + slot[:, None]) * OUTPUT_TILE + cols[None, :] % OUTPUT_TILE
+                c_ptrs = c_ptr + index
+            else:
+                c_ptrs = c_ptr + destination[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
         rounded = acc.to(c_ptr.dtype.element_ty)
         if output_weights is not None:
             probability = tl.load(output_weights + rows, rows < row_end, 0)
@@ -173,7 +194,8 @@ def grouped_gemm_direct_kernel(
         BLOCK_E: tl.constexpr, GROUP_M: tl.constexpr, token_ids=None, input_rows=0,
         SWIGLU: tl.constexpr = False, combine_assignments=None, combine_weights=None, TOP_K: tl.constexpr = 1,
         weight_scales=None, INT4_GROUP: tl.constexpr = 0, scale_expert_stride=0, scale_group_stride=0,
-        activation_scales=None, INT4_SCALE_AFTER_DOT: tl.constexpr = False):
+        activation_scales=None, INT4_SCALE_AFTER_DOT: tl.constexpr = False,
+        TOKEN_TOP_K: tl.constexpr = 1, output_assignments=None, OUTPUT_TILE: tl.constexpr = 0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     e_idx = tl.arange(0, BLOCK_E)
     live = e_idx < E
@@ -191,7 +213,8 @@ def grouped_gemm_direct_kernel(
                    stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
                    BLOCK_M, BLOCK_N, BLOCK_K, token_ids, input_rows, SWIGLU,
                    combine_assignments, combine_weights, TOP_K, weight_scales, INT4_GROUP,
-                   scale_expert_stride, scale_group_stride, activation_scales, INT4_SCALE_AFTER_DOT)
+                   scale_expert_stride, scale_group_stride, activation_scales, INT4_SCALE_AFTER_DOT,
+                   TOKEN_TOP_K=TOKEN_TOP_K, output_assignments=output_assignments, OUTPUT_TILE=OUTPUT_TILE)
 
 
 @triton.jit
@@ -295,7 +318,8 @@ def _strides(a, b, out):
 
 def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, swiglu=False,
                         combine_assignments=None, combine_weights=None, weight_scales=None, int4_group=0,
-                        activation_scales=None, activation_dtype=None, int4_scale_after_dot=False):
+                        activation_scales=None, activation_dtype=None, int4_scale_after_dot=False,
+                        token_top_k=1, output_assignments=None, output_tile=0, output_top_k=1):
     """Return grouped outputs, optionally gathering token rows inside GEMM.
 
     With token_ids, offs splits the assignments rather than the input rows.
@@ -303,6 +327,10 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
     and ordered GPU offsets; forward only.
     With swiglu, the first half of the weight columns is the gate projection
     and the second half is the up projection. Outputs have half as many columns.
+    When token_top_k exceeds one, token_ids stores flattened top-k assignments.
+    With output_assignments, write each grouped result to its unique assignment
+    slot. The caller supplies a permutation of the grouped row indices.
+    An output_tile stores physical rows as [token, feature tile, slot, column].
     With combine_assignments, add weighted rows into a zeroed FP32 output
     supplied by the caller. The assignments must be a permutation of input rows.
     With weight_scales, INT8 weights represent codes with one FP32 scale per output.
@@ -323,9 +351,24 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
                 or not token_ids.is_contiguous()
                 or token_ids.dtype not in (torch.uint8, torch.uint16, torch.int32, torch.int64)):
             raise ValueError("Expected contiguous 1-D CUDA uint8, uint16, int32 or int64 token IDs")
+    if not isinstance(token_top_k, int) or token_top_k < 1:
+        raise ValueError("Expected positive token_top_k")
+    if output_assignments is not None:
+        if (token_ids is not None or combine_assignments is not None or not a.is_cuda
+                or output_assignments.shape != (a.shape[0],) or output_assignments.device != a.device
+                or not output_assignments.is_contiguous()
+                or output_assignments.dtype not in (torch.uint16, torch.int32, torch.int64)):
+            raise ValueError("Expected one CUDA destination per grouped output row")
+    if (not isinstance(output_tile, int) or output_tile < 0
+            or not isinstance(output_top_k, int) or output_top_k < 1):
+        raise ValueError("Expected a nonnegative output_tile and positive output_top_k")
+    if output_tile and (output_assignments is None or swiglu
+                        or a.shape[0] % output_top_k or b.shape[2] % output_tile
+                        or out is None or not out.is_contiguous()):
+        raise ValueError("Tiled output needs contiguous storage and complete column tiles")
     output_rows = None if token_ids is None else token_ids.numel()
     output_dtype = activation_dtype if activation_scales is not None else None
-    top_k = 1
+    top_k = output_top_k
     if combine_assignments is not None:
         if (a.ndim != 2 or swiglu or token_ids is not None or out is None or combine_weights is None
                 or activation_scales is not None
@@ -367,6 +410,7 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
             scale_expert_stride=weight_scales.stride(0) if weight_scales is not None else 0,
             scale_group_stride=weight_scales.stride(1) if int4_group else 0,
             activation_scales=activation_scales, INT4_SCALE_AFTER_DOT=int4_scale_after_dot,
+            TOKEN_TOP_K=token_top_k, output_assignments=output_assignments, OUTPUT_TILE=output_tile,
             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
     return out
 

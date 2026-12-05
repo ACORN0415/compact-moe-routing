@@ -1,0 +1,46 @@
+{
+  "model_file_sha256": {
+    "added_tokens.json": "081bdeaf76fc5463cc2e20fbadf17ad9eb569bb5343b120cc64b98840754f96c",
+    "config.json": "ca4bb3a5c1bdef988ab413e0d731640446da65316e4ed16de3666cd96ecc3a0b",
+    "generation_config.json": "cb482de67fcafdef681b085a24ce8004d906f8990c849be2c75b3c4a5a4f7804",
+    "merges.txt": "303127a244b0078878156c17229f36d11b7a3a3f8e47b7cfdbb304ff46be5030",
+    "model.safetensors": "f7ae1cee56a9ea6c5360437b1c0407f8d84816b2cc75470f4e7e5236fa2a07dc",
+    "special_tokens_map.json": "596d752bf46f5cace1f6826b52ed7d913347a4eea0ecce8ab2f869471ca40369",
+    "tokenizer.json": "ed944c0b3d71e2d651a5ba0f8e7b350faff30031c8e3353de70b12b9c1bf5654",
+    "tokenizer_config.json": "9aab47148a9468bacde5b86b69af3cc2e0d7e1fe55c23c0d07d3179f37e2b69b",
+    "vocab.json": "80ab859339a2525fdfbda14bc39df02dffb824aefdaf86426217bbb146d17e01"
+  },
+  "corpus_file_sha256": "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91",
+  "source_commit": "a88013189e5105c499d4f6488a4eaafc4c967b8e",
+  "source_dirty": true,
+  "cuda_device_index": 0,
+  "gpu_uuid": "GPU-d3bb1c9e-aa04-d21e-59bc-b78821e73e9f",
+  "driver": "610.88",
+  "triton": "3.8.0",
+  "transformers": "5.22.2",
+  "gpu": "NVIDIA GeForce RTX 3080",
+  "torch": "2.14.0+cu132",
+  "model_type": "granitemoe",
+  "windows": {
+    "development": 57344,
+    "validation": 61440
+  },
+  "tokens": [
+    512,
+    2048
+  ],
+  "seed": 15,
+  "methods": [
+    "full",
+    "borrow-16",
+    "external-16",
+    "phase-16",
+    "phaseext-16",
+    "hybrid-16-256",
+    "fixed-16",
+    "fixed-17",
+    "fixed-32"
+  ],
+  "event_batches": 5,
+  "replays_per_batch": 4
+}

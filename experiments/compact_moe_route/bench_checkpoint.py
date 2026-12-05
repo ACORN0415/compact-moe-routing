@@ -21,7 +21,7 @@ WINDOWS = {"development": 0, "validation": 3072}
 LENGTHS = (32, 128, 512, 2048)
 
 
-def capture_checkpoint(model_path, corpus):
+def capture_checkpoint(model_path, corpus, windows=WINDOWS, lengths=LENGTHS, *, decode_batches=False):
     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(
         model_path, dtype=torch.float16, local_files_only=True,
@@ -47,10 +47,23 @@ def capture_checkpoint(model_path, corpus):
         hooks.append(experts.register_forward_hook(recorder(layer)))
 
     text = "\n\n".join(pq.read_table(corpus, columns=["text"])["text"].to_pylist())
-    input_ids = tokenizer(text, return_tensors="pt", truncation=True, max_length=6144).input_ids.cuda()
+    prompt_length = 128
+    required_length = max(lengths) * prompt_length if decode_batches else max(lengths)
+    input_ids = tokenizer(text, return_tensors="pt", truncation=True,
+                          max_length=max(windows.values()) + required_length).input_ids.cuda()
     batches = {}
-    for split, offset in WINDOWS.items():
-        for length in LENGTHS:
+    for split, offset in windows.items():
+        for length in lengths:
+            if decode_batches:
+                sequence = input_ids[:, offset:offset + length * prompt_length].reshape(length, prompt_length)
+                prompt = model(sequence, use_cache=True, logits_to_keep=1)
+                token = prompt.logits[:, -1].argmax(-1, keepdim=True)
+                pending.clear()
+                model(token, past_key_values=prompt.past_key_values, use_cache=True, logits_to_keep=1)
+                batches[split, length] = pending.copy()
+                pending.clear()
+                del prompt
+                continue
             sequence = input_ids[:, offset:offset + length]
             if sequence.shape[-1] != length:
                 raise ValueError("Corpus must provide enough tokens for both windows")

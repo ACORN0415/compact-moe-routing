@@ -12,9 +12,9 @@ from moe_quantization import quantize_activation_rows
 
 
 class Route(NamedTuple):
-    tokens: torch.Tensor
+    tokens: torch.Tensor | None
     offsets: torch.Tensor
-    inverse: torch.Tensor
+    inverse: torch.Tensor | None
     assignments: torch.Tensor | None = None
 
 
@@ -29,8 +29,10 @@ def _route_small(ids, tokens, offsets, inverse, assignments, count,
     # The assignment index breaks ties, preserving the stable expert order.
     key = tl.sort(expert * block + row, descending=False)
     permutation = key % block
-    tl.store(tokens + row, permutation // top_k, row < count)
-    tl.store(inverse + permutation, row, row < count)
+    if tokens is not None:
+        tl.store(tokens + row, permutation // top_k, row < count)
+    if inverse is not None:
+        tl.store(inverse + permutation, row, row < count)
     if assignments is not None:
         tl.store(assignments + row, permutation, row < count)
     counts = tl.histogram(expert, expert_block, mask=(row < count) & valid_expert)
@@ -46,8 +48,10 @@ def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, assignmen
     pid = tl.program_id(0)
     i = pid * block + tl.arange(0, block)
     assignment = tl.load(permutation + i, i < count, 0)
-    tl.store(tokens + i, assignment // top_k, i < count)
-    tl.store(inverse + assignment, i, i < count)
+    if tokens is not None:
+        tl.store(tokens + i, assignment // top_k, i < count)
+    if inverse is not None:
+        tl.store(inverse + assignment, i, i < count)
     if assignments is not None:
         tl.store(assignments + i, assignment, i < count)
     if pid == 0:
@@ -73,13 +77,15 @@ def _route_index_dtype(size, index_layout):
 
 
 def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, kernel_sort=False,
-                  index_layout="int32"):
+                  index_layout="int32", assignment_only=False):
     """Sort assignments by expert and retain the inverse for token-order output.
 
     Compact layouts choose index widths from tensor shape without reading GPU data.
     Expert offsets remain int32. The ordinary int32 layout is the default.
     "uint16" narrows both maps to 16 bits where possible, "compact" also allows
     8-bit indices, and "mixed" keeps token gathers at 16 bits or wider.
+    assignment_only returns offsets and the sorted assignment IDs for
+    consumers that gather by assignment and write back in assignment order.
     """
     if index_layout not in ("int32", "uint16", "compact", "mixed"):
         raise ValueError("Expected int32, uint16, compact or mixed routing indices")
@@ -92,6 +98,24 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     token_layout = "uint16" if index_layout == "mixed" else index_layout
     token_dtype = _route_index_dtype(expert_ids.shape[0], token_layout)
     position_dtype = _route_index_dtype(count, index_layout)
+    if assignment_only:
+        if not fused:
+            raise ValueError("Assignment-only routing requires fused preparation")
+        offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
+        # Use at least 16 bits for the gather input, as in the mixed-width path.
+        assignment_dtype = _route_index_dtype(count, "int32" if index_layout == "int32" else "uint16")
+        assignments = torch.empty(count, device=expert_ids.device, dtype=assignment_dtype)
+        with torch.cuda.device(expert_ids.device):
+            if kernel_sort and count <= 512:
+                _route_small[(1,)](expert_ids.flatten(), None, offsets, None, assignments, count,
+                                   experts, top_k, max(16, triton.next_power_of_2(count)),
+                                   max(2, triton.next_power_of_2(experts)))
+            else:
+                sorted_experts, permutation = torch.sort(expert_ids.flatten(), stable=True)
+                _route_metadata[(max(1, triton.cdiv(count, 256)),)](
+                    sorted_experts, permutation, None, offsets, None, assignments, count,
+                    experts, top_k, 256, triton.next_power_of_2(experts))
+        return Route(None, offsets, None, assignments)
     if kernel_sort and count <= 512:
         tokens = torch.empty(count, device=expert_ids.device, dtype=token_dtype)
         offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
@@ -304,6 +328,8 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
         if route is None:
             route = prepare_route(expert_ids, gate_up.shape[0], keep_assignments=fused_combine,
                                   kernel_sort=route_kernel_sort)
+        if route.tokens is None or route.inverse is None:
+            raise ValueError("Assignment-only routes require the assignment-order forward path")
         if fused_combine and route.assignments is None:
             raise ValueError("Prepare the route with keep_assignments=True for fused combine")
         first_input, first_scales = quantize_activation_rows(a) if activation_int8 else (a, None)

@@ -1,0 +1,9 @@
+tokens, method, cases, median_gpu_us, max_peak_bytes, waves, under_cap
+2048, fixed-21, 6, 33870.98, 4711424, 98, True
+2048, fixed-31-512, 6, 25510.02, 4703232, 67, True
+2048, fixed-42-256, 6, 16894.21, 4711936, 49, True
+2048, fixed-50-128, 6, 19929.98, 4707840, 41, True
+2048, full, 6, 1625.34, 50364928, 0, False
+2048, hybrid-16-256, 6, 9586.69, 4392448, 23, True
+2048, hybridpack-16-256, 6, 9779.58, 4426752, 23, True
+2048, vllm-19, 6, 28822.53, 4703744, 108, True

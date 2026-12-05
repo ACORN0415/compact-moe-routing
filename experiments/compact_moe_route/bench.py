@@ -60,20 +60,20 @@ def capture(call):
     return graph, result
 
 
-def time_graphs(graphs, seed):
+def time_graphs(graphs, seed, *, batches=11, replays=40):
     results = {layout: [] for layout in graphs}
     rng = random.Random(seed)
     start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    for _ in range(11):
+    for _ in range(batches):
         methods = list(graphs)
         rng.shuffle(methods)
         for layout in methods:
             start.record()
-            for _ in range(40):
+            for _ in range(replays):
                 graphs[layout].replay()
             end.record()
             end.synchronize()
-            results[layout].append(start.elapsed_time(end) * 1000 / 40)
+            results[layout].append(start.elapsed_time(end) * 1000 / replays)
     return {layout: statistics.median(samples) for layout, samples in results.items()}
 
 

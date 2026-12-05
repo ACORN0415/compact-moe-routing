@@ -8,6 +8,8 @@ RTX 3080에서 실제 Granite 라우팅으로 비교한 결과, 혼합 폭은 32
 - [RTX 3080 원본 기록과 환경](results/rtx3080/compact-moe-route/)
 - [vLLM 0.34.0 비교](results/rtx3080/compact-moe-route/vllm/README.ko.md)
 - [RTX 4090 실제 체크포인트의 인덱스 폭·피크 할당량 비교](results/rtx4090/compact-moe-route/README.ko.md)
+- [미기록 출력을 사용하는 작업 공간과 동일 메모리 상한 실험](results/rtx3080/output-arena/README.ko.md)
+- [순서 고정 FC2 커서 스케줄 실험](results/rtx3080/assignment-order/README.ko.md)
 
 ## 실행 환경
 
