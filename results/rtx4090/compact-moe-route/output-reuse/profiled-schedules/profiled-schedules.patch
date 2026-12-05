@@ -1,0 +1,235 @@
+diff --git a/experiments/compact_moe_route/workspace_output.py b/experiments/compact_moe_route/workspace_output.py
+index 794fb67..b7d45a9 100644
+--- a/experiments/compact_moe_route/workspace_output.py
++++ b/experiments/compact_moe_route/workspace_output.py
+@@ -3,0 +4 @@ from dataclasses import dataclass, replace
++from math import isfinite
+@@ -61 +62,2 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
+-                   fixed_schedule=None, widen=False, chunk_penalty=None, donate_input=False):
++                   fixed_schedule=None, widen=False, chunk_penalty=None, donate_input=False,
++                   chunk_cost=None, cost_quantum=16):
+@@ -69,0 +72,2 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
++    A chunk_cost(count, width) assigns a cost to each legal chunk. The search
++    includes each width's maximum length and smaller cost_quantum multiples.
+@@ -76,0 +81,3 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
++    if chunk_cost is not None and (not callable(chunk_cost) or cost_quantum < 1
++                                   or chunk_penalty is not None or widen or fixed_schedule is not None):
++        raise ValueError("A measured chunk-cost search needs a positive quantum and a standalone cost")
+@@ -115 +122 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
+-    while widths[-1] < hidden and (widen or chunk_penalty is not None):
++    while widths[-1] < hidden and (widen or chunk_penalty is not None or chunk_cost is not None):
+@@ -118 +125,24 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
+-    if chunk_penalty is not None:
++    if chunk_cost is not None:
++        cost_table = {(count, width): float(chunk_cost(count, width))
++                      for width in widths for count in range(1, max_chunk + 1)}
++        if any(not isfinite(cost) or cost <= 0 for cost in cost_table.values()):
++            raise ValueError("All candidate chunk costs must be finite and positive")
++        best_costs = [0.0] * (tokens + 1)
++        best_sizes = [0] * (tokens + 1)
++        steps = [(0, 0)] * tokens
++        for start in range(tokens - 1, -1, -1):
++            best = (float("inf"), 0, 0, 0)
++            for width in widths:
++                feasible = max_chunk_at(start, width)
++                if feasible == 0:
++                    continue
++                counts = (*range(cost_quantum, feasible, cost_quantum), feasible)
++                for count in counts:
++                    stop = start + count
++                    proposal = (best_costs[stop] + cost_table[count, width], best_sizes[stop] + 1, -count, width)
++                    if proposal < best:
++                        best = proposal
++            cost, count_chunks, negative_count, width = best
++            best_costs[start], best_sizes[start] = cost, count_chunks
++            steps[start] = -negative_count, width
++    elif chunk_penalty is not None:
+@@ -139 +169 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
+-        if chunk_penalty is not None:
++        if chunk_penalty is not None or chunk_cost is not None:
+diff --git a/experiments/compact_moe_route/bench_profiled_workspace.py b/experiments/compact_moe_route/bench_profiled_workspace.py
+new file mode 100644
+index 0000000..d2242dc
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_profiled_workspace.py
+@@ -0,0 +1,180 @@
++"""Fit a chunk latency table on development layers and test frozen workspace schedules."""
++
++import argparse
++from bisect import bisect_left
++import csv
++from pathlib import Path
++
++import torch
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, peak_bytes
++from experiments.compact_moe_route.bench_output_workspace import make_plan, time_graphs
++from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace
++from moe_forward import moe_forward
++
++
++COUNTS = (1, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512)
++
++
++def widths(low, hidden):
++    result = [min(low, hidden)]
++    while result[-1] < hidden:
++        result.append(min(2 * result[-1], hidden))
++    return result
++
++
++def fit_cost(path, model, block_m, hidden, intermediate, experts, top_k):
++    by_width = {}
++    with path.open(newline="") as file:
++        for row in csv.DictReader(file):
++            identity = (row["model"], int(row["block_m"]), int(row["hidden"]), int(row["intermediate"]),
++                        int(row["experts"]), int(row["top_k"]))
++            if identity != (model, block_m, hidden, intermediate, experts, top_k):
++                raise ValueError("Use a timing table calibrated on the same model and GEMM tile")
++            by_width.setdefault(int(row["panel_cols"]), {})[int(row["count"])] = float(row["gpu_us"])
++
++    def cost(count, width):
++        timings = by_width[width]
++        if count in timings:
++            return timings[count]
++        index = bisect_left(COUNTS, count)
++        before, after = COUNTS[index - 1:index + 1]
++        return timings[before] + (timings[after] - timings[before]) * ((count - before) / (after - before))
++
++    return cost
++
++
++def calibrate(model, weights, layers, block_m, panel_min, seed, samples, replays):
++    up, down = next(iter(weights.values()))
++    experts, intermediate, hidden = down.shape
++    top_k = next(iter(layers.values()))[1].shape[1]
++    assert 4096 // top_k == COUNTS[-1]
++    for width in widths(panel_min, hidden):
++        graphs = {}
++        for count in COUNTS:
++            plan = plan_workspace(count, hidden, intermediate, experts, top_k, width, 1 << 30, reuse=False)
++            spans = tuple((layers[layer][0][32 * (slot + 1):32 * (slot + 1) + count],
++                           layers[layer][1][32 * (slot + 1):32 * (slot + 1) + count],
++                           layers[layer][2][32 * (slot + 1):32 * (slot + 1) + count],
++                           weights[layer])
++                          for slot, layer in enumerate(layers))
++
++            def call():
++                return tuple(run_output_workspace(a, ids, probs, weight, plan, block_m)
++                             for a, ids, probs, weight in spans)
++
++            graph, output = capture(call)
++            graph.replay()
++            for (a, ids, probs, (up, down)), result in zip(spans, output, strict=True):
++                reference = moe_forward(a, up, down, ids, probs, route_kernel_sort=True, fused_swiglu=True,
++                                        config={"BLOCK_M": block_m})
++                assert_bitwise_equal(result, reference)
++            graphs[count] = graph, output
++        times = time_graphs(graphs, seed + width, samples, replays)
++        for count, total in times.items():
++            yield {"model": model, "block_m": block_m, "experts": experts, "hidden": hidden,
++                   "intermediate": intermediate, "top_k": top_k, "panel_cols": width, "count": count,
++                   "gpu_us": total / len(layers), "layers": len(layers), "seed": seed}
++        del graph, output, graphs, reference, result
++        torch.cuda.empty_cache()
++
++
++def validate(model, weights, cases, costs, budget, panel_min, block_m, seed, samples, replays,
++             *, sizes, memory_isolated, planning_margin):
++    experts, intermediate, hidden = next(iter(weights.values()))[1].shape
++    top_k = next(iter(cases["development", 2048].values()))[1].shape[1]
++    cost = fit_cost(costs, model, block_m, hidden, intermediate, experts, top_k)
++    for (split, tokens), layers in sorted(cases.items()):
++        if tokens not in sizes or budget <= tokens * hidden * 2:
++            continue
++        planning_budget = budget - planning_margin
++        shape = (tokens, hidden, intermediate, experts, top_k)
++        original_width = 128 if model == "granitemoe" else 256
++        original_penalty = 16 if model == "granitemoe" else 32
++        plans = {
++            "reuse": make_plan(shape, ("reuse", original_width, block_m), planning_budget),
++            "published_adaptive": make_plan(shape, (f"adaptive{original_penalty}", panel_min, block_m), planning_budget),
++            "measured_max": plan_workspace(*shape, panel_min, planning_budget, reuse=True, chunk_cost=cost, cost_quantum=513),
++            "measured_grid16": plan_workspace(*shape, panel_min, planning_budget, reuse=True, chunk_cost=cost, cost_quantum=16),
++        }
++        for layer, (a, ids, probs, *_) in layers.items():
++            up, down = weights[layer]
++            reference = moe_forward(a, up, down, ids, probs, route_kernel_sort=True, fused_swiglu=True,
++                                    config={"BLOCK_M": block_m})
++            graphs, peaks, calls = {}, {}, {}
++            for key, plan in plans.items():
++                def call(plan=plan):
++                    return run_output_workspace(a, ids, probs, (up, down), plan, block_m)
++                calls[key] = call
++            if memory_isolated:
++                for key, call in calls.items():
++                    call()
++                    torch.cuda.empty_cache()
++                    peaks[key] = peak_bytes(call)
++            for key, call in calls.items():
++                graph, output = capture(call)
++                graph.replay()
++                assert_bitwise_equal(output, reference)
++                graphs[key] = graph, output
++                if not memory_isolated:
++                    torch.cuda.empty_cache()
++                    peaks[key] = peak_bytes(call)
++            times = time_graphs(graphs, seed + int(layer), samples, replays)
++            for key, plan in plans.items():
++                predicted = sum(cost(chunk.stop - chunk.start, chunk.panel_cols) for chunk in plan.chunks)
++                yield {"model": model, "split": split, "tokens": tokens, "layer": layer, "seed": seed,
++                       "policy": key, "block_m": block_m, "budget_bytes": budget,
++                       "planning_budget_bytes": planning_budget, "memory_isolated": memory_isolated,
++                       "predicted_gpu_us": predicted, "gpu_us": times[key], "allocated_bytes": peaks[key],
++                       "within_budget": peaks[key] <= budget,
++                       "predicted_allocated_bytes": plan.allocated_bytes,
++                       "chunks": "|".join(str(chunk.stop - chunk.start) for chunk in plan.chunks),
++                       "panel_cols": "|".join(str(chunk.panel_cols) for chunk in plan.chunks),
++                       "bitwise_equal": True}
++            del graphs, graph, output, reference
++        torch.cuda.empty_cache()
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--costs", type=Path, help="Validate against this frozen calibration CSV")
++    parser.add_argument("--budget-mib", type=float)
++    parser.add_argument("--planning-margin-mib", type=float, default=0)
++    parser.add_argument("--isolate-memory", action="store_true")
++    parser.add_argument("--sizes", type=int, nargs="+", choices=(128, 512, 2048), default=(128, 512, 2048))
++    parser.add_argument("--panel-min", type=int, default=128)
++    parser.add_argument("--block-m", type=int, choices=(16, 32), default=16)
++    parser.add_argument("--seed", type=int, default=941)
++    parser.add_argument("--samples", type=int, default=7)
++    parser.add_argument("--replays", type=int, default=4)
++    args = parser.parse_args()
++    if args.costs is not None and (
++        args.budget_mib is None or not 0 <= args.planning_margin_mib < args.budget_mib
++    ):
++        parser.error("Validation needs a positive layer budget and a smaller planning margin")
++    model, weights, cases = capture_checkpoint(args.model, args.corpus)
++    torch.cuda.empty_cache()
++    if args.costs is None:
++        rows = calibrate(model, weights, cases["development", 2048], args.block_m,
++                         args.panel_min, args.seed, args.samples, args.replays)
++    else:
++        rows = validate(model, weights, cases, args.costs, int(args.budget_mib * 2**20), args.panel_min,
++                        args.block_m, args.seed, args.samples, args.replays, sizes=args.sizes,
++                        memory_isolated=args.isolate_memory, planning_margin=int(args.planning_margin_mib * 2**20))
++    with args.output.open("w", newline="") as file:
++        writer = None
++        for row in rows:
++            if writer is None:
++                writer = csv.DictWriter(file, list(row), lineterminator="\n")
++                writer.writeheader()
++            writer.writerow(row)
++            file.flush()
++
++
++if __name__ == "__main__":
++    main()
