@@ -15,7 +15,7 @@ from experiments.compact_moe_route.bench import bytes_used, capture
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
 from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bitmap_route import BitmapRoute, _rank, prepare_bitmap, prepare_rank_payload
-from experiments.compact_moe_route.bucket_list import BucketListRoute, _list_rank, _list_select, prepare_bucket_list
+from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank, _list_select, prepare_bucket_list
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, _payload_select
 from moe_forward import prepare_route
 
@@ -52,10 +52,14 @@ def _select_map(source, words, bases, ends, destination, size: tl.constexpr,
 @triton.jit
 def _rank_map(ids, words, bases, destination, size: tl.constexpr, top_k: tl.constexpr,
               word_count: tl.constexpr, sample_words: tl.constexpr, block: tl.constexpr,
-              ends=None, payload_tokens: tl.constexpr = 0, list_route: tl.constexpr = False):
+              ends=None, payload_tokens: tl.constexpr = 0, list_route: tl.constexpr = False,
+              code_mode: tl.constexpr = "", expert_bits: tl.constexpr = 0):
     index = tl.program_id(0) * block + tl.arange(0, block)
     expert = tl.load(ids + index, index < size, 0).to(tl.int32)
-    if list_route:
+    if code_mode != "":
+        row = _coded_rank(words, bases, ends, expert, index // top_k, index < size,
+                          word_count, payload_tokens, expert_bits, code_mode)
+    elif list_route:
         row = _list_rank(words, bases, ends, expert, index // top_k, index < size, word_count, payload_tokens)
     elif payload_tokens:
         row = _payload_rank(words, bases, ends, expert, index // top_k, index < size, word_count, payload_tokens)
@@ -92,8 +96,10 @@ def maps(ids, route, *, output_dtype=torch.int32):
 
         def rank():
             _rank_map[grid](
-                ids, words, route.bases, output, size, ids.shape[1], word_count,
+                route.codes if list_route and route.codes is not None else ids,
+                words, route.bases, output, size, ids.shape[1], word_count,
                 sample_words, block, ends=route.offsets, payload_tokens=payload_tokens, list_route=list_route,
+                code_mode=route.code_mode if list_route else "", expert_bits=(route.offsets.numel() - 1).bit_length(),
             )
             return output
     else:
@@ -146,8 +152,34 @@ def time_batched(calls, seed, repeats=32):
     return {name: statistics.median(values) for name, values in samples.items()}
 
 
+def external_expert_id_bytes(ids, route):
+    if isinstance(route, BucketListRoute) and route.codes is not None:
+        return 0
+    if isinstance(route, (BitmapRoute, BucketListRoute, RankPayloadRoute)):
+        return ids.numel()
+    return 0
+
+
+def coded_route_metrics(ids, route):
+    metadata = bytes_used(route)
+    id_bytes = external_expert_id_bytes(ids, route)
+    markers = None
+    if isinstance(route, BucketListRoute) and route.code_mode in ("escape", "modulo"):
+        expert_bits = (route.offsets.numel() - 1).bit_length()
+        code = route.codes.to(torch.int32)
+        if route.code_mode == "escape":
+            misses = (code >> expert_bits) == (1 << (8 - expert_bits)) - 1
+        else:
+            tokens = torch.arange(ids.shape[0], device=ids.device)[:, None]
+            base = route.bases.to(torch.int32)[ids.long(), tokens // route.tile_tokens]
+            guessed = route.positions[(base + (code >> expert_bits)).long()]
+            misses = guessed != tokens % route.tile_tokens
+        markers = float(misses.float().mean())
+    return dict(resident_index_bytes=metadata + id_bytes, compact_expert_id_bytes=id_bytes, overflow_fraction=markers)
+
+
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
-            materialized_bitmap=False):
+            materialized_bitmap=False, rank_codes=()):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
     if materialized_bitmap:
         calls["mixed_from_bitmap"] = lambda: prepare_bitmap(ids, experts, materialize=True)
@@ -157,9 +189,13 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
     for tile in payload_tiles:
         calls[f"rank_payload_{tile}"] = lambda tile=tile: prepare_rank_payload(ids, experts, tile_tokens=tile)
     for tile, rows in bucket_lists:
-        calls[f"bucket_list_{tile}_{rows}"] = (
-            lambda tile=tile, rows=rows: prepare_bucket_list(ids, experts, tile_tokens=tile, sample_rows=rows)
-        )
+        for code in ("", *rank_codes):
+            name = f"bucket_list_{tile}_{rows}" + (f"_{code}" if code else "")
+            calls[name] = (
+                lambda tile=tile, rows=rows, code=code: prepare_bucket_list(
+                    ids, experts, tile_tokens=tile, sample_rows=rows, code_mode=code,
+                )
+            )
     captured = {name: capture(call) for name, call in calls.items()}
     if batched_timing:
         for graph, _ in captured.values():
@@ -170,9 +206,10 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
     reference = captured["mixed_arrays"][1]
     select_graphs, rank_graphs, select_calls, rank_calls = {}, {}, {}, {}
     rows = {}
+    lookup_ids = ids.to(torch.uint8) if rank_codes else ids
     for name, (_, route) in captured.items():
         torch.testing.assert_close(route.offsets, reference.offsets, rtol=0, atol=0)
-        select, rank = maps(ids, route)
+        select, rank = maps(lookup_ids, route)
         select_calls[name], rank_calls[name] = select, rank
         select_graphs[name], selected = capture(select)
         select_graphs[name].replay()
@@ -182,6 +219,8 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
         torch.testing.assert_close(ranked, reference.inverse.flatten().to(torch.int32), rtol=0, atol=0)
         rows[name] = dict(method=name, metadata_bytes=bytes_used(route), prepare_us=prepare_us[name],
                           prepare_peak_bytes=peak_bytes(calls[name]), maps_equal=True)
+        if rank_codes:
+            rows[name].update(coded_route_metrics(lookup_ids, route))
     select_us = (time_batched(select_calls, seed + 1) if batched_timing
                  else time_calls(select_graphs, seed + 1))
     rank_us = (time_batched(rank_calls, seed + 2) if batched_timing else time_calls(rank_graphs, seed + 2))
@@ -214,6 +253,7 @@ def main():
     parser.add_argument("--bucket-list", type=bucket_list_config, nargs="+", default=())
     parser.add_argument("--batched-timing", action="store_true")
     parser.add_argument("--materialized-bitmap", action="store_true")
+    parser.add_argument("--rank-codes", choices=("escape", "modulo", "exact"), nargs="+", default=())
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -227,7 +267,7 @@ def main():
                             ids = synthetic_ids(tokens, experts, top_k, pattern, seed)
                             for row in measure(ids, experts, args.sample_words, seed, args.rank_payload,
                                                args.bucket_list, batched_timing=args.batched_timing,
-                                               materialized_bitmap=args.materialized_bitmap):
+                                               materialized_bitmap=args.materialized_bitmap, rank_codes=args.rank_codes):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:

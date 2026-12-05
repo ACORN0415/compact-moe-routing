@@ -17,6 +17,8 @@ class BucketListRoute(NamedTuple):
     select_buckets: torch.Tensor
     tile_tokens: int
     sample_rows: int
+    codes: torch.Tensor | None = None
+    code_mode: str = ""
 
 
 @triton.jit
@@ -44,9 +46,10 @@ def _scan_counts(bases, ends, experts: tl.constexpr, buckets: tl.constexpr, bloc
 
 
 @triton.jit
-def _encode_positions(ids, bases, positions, anchors, tokens: tl.constexpr, experts: tl.constexpr,
+def _encode_positions(ids, bases, positions, anchors, codes, tokens: tl.constexpr, experts: tl.constexpr,
                       top_k: tl.constexpr, tile_tokens: tl.constexpr, buckets: tl.constexpr,
-                      sample_rows: tl.constexpr, plane_width: tl.constexpr, k_block: tl.constexpr):
+                      sample_rows: tl.constexpr, plane_width: tl.constexpr, k_block: tl.constexpr,
+                      expert_bits: tl.constexpr, code_mode: tl.constexpr):
     bucket = tl.program_id(0)
     plane = tl.program_id(1) * plane_width
     lane = tl.arange(0, tile_tokens)
@@ -61,12 +64,22 @@ def _encode_positions(ids, bases, positions, anchors, tokens: tl.constexpr, expe
     membership = ((packed[None, :] >> expert_lane[:, None]) & 1).to(tl.int32)
     expert = plane + expert_lane
     directory_entry = expert * buckets + bucket
+    rank = tl.cumsum(membership, 1) - 1
     bases_for_expert = tl.load(bases + directory_entry, expert < experts, 0).to(tl.int32)
-    row = bases_for_expert[:, None] + tl.cumsum(membership, 1) - 1
+    row = bases_for_expert[:, None] + rank
     valid = (expert < experts)[:, None] & (membership != 0)
     tl.store(positions + row, lane[None, :], valid)
     if sample_rows:
         tl.store(anchors + row // sample_rows, directory_entry[:, None], valid & (row % sample_rows == 0))
+    if codes is not None:
+        matches = selected[None, :, :] == expert[:, None, None]
+        route_slot = tl.sum(tl.where(matches, slot[None, None, :], 0), 2)
+        if code_mode == "escape":
+            rank = tl.minimum(rank, (1 << (8 - expert_bits)) - 1)
+        elif code_mode == "modulo":
+            rank = rank & ((1 << (8 - expert_bits)) - 1)
+        code = (rank << expert_bits) | expert[:, None]
+        tl.store(codes + token[None, :] * top_k + route_slot, code, valid)
 
 
 @triton.jit
@@ -108,7 +121,44 @@ def _list_rank(positions, bases, ends, expert, token, valid, buckets: tl.constex
     return base + tl.where(short, small_rank, lo)
 
 
-def prepare_bucket_list(ids, experts, *, tile_tokens=128, sample_rows=16):
+@triton.jit
+def _coded_rank(positions, bases, ends, code, token, valid, buckets: tl.constexpr,
+                tile_tokens: tl.constexpr, expert_bits: tl.constexpr, mode: tl.constexpr):
+    expert = code & ((1 << expert_bits) - 1)
+    low = code >> expert_bits
+    bucket = token // tile_tokens
+    base = tl.load(bases + expert * buckets + bucket, valid, 0).to(tl.int32)
+    if mode == "exact":
+        return base + low
+    stride: tl.constexpr = 1 << (8 - expert_bits)
+    if mode == "escape":
+        overflow = valid & (low == stride - 1)
+        result = base + low
+        if tl.sum(overflow.to(tl.int32)) > 0:
+            row = _list_rank(positions, bases, ends, expert, token, overflow, buckets, tile_tokens)
+            result = tl.where(overflow, row, result)
+    else:
+        # The route is known to be a member. Its residual can name only
+        # one ordered subsequence and the first entry is always in bounds.
+        local_token = token % tile_tokens
+        candidate = tl.load(positions + base + low, valid, 0).to(tl.int32)
+        overflow = valid & (candidate != local_token)
+        result = base + low
+        if tl.sum(overflow.to(tl.int32)) > 0:
+            _, count = _bounds(bases, ends, expert, bucket, overflow, buckets)
+            lo = tl.where(overflow, 1, 0)
+            hi = tl.where(overflow, tl.cdiv(count - low, stride), 0)
+            while tl.sum((lo < hi).to(tl.int32)) > 0:
+                active = lo < hi
+                mid = lo + (hi - lo) // 2
+                entry = tl.load(positions + base + low + mid * stride, active, 0).to(tl.int32)
+                lo = tl.where(active & (entry < local_token), mid + 1, lo)
+                hi = tl.where(active & (entry >= local_token), mid, hi)
+            result += lo * stride
+    return result
+
+
+def prepare_bucket_list(ids, experts, *, tile_tokens=128, sample_rows=16, code_mode=""):
     """Encode contiguous top-k IDs with distinct, in-range experts per token."""
     if tile_tokens not in (32, 64, 128, 256):
         raise ValueError("Expected 32, 64, 128 or 256 tokens per bucket")
@@ -117,7 +167,7 @@ def prepare_bucket_list(ids, experts, *, tile_tokens=128, sample_rows=16):
     if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not 1 <= top_k <= experts <= 128 or not 1 <= tokens <= 8192
             or buckets * experts > 16384
-            or sample_rows not in (0, 8, 16, 32)):
+            or sample_rows not in (0, 8, 16, 32) or code_mode not in ("", "escape", "modulo", "exact")):
         raise ValueError("Unsupported bucket-list routing shape")
     assignments = ids.numel()
     dtype = torch.uint16 if assignments < 65536 else torch.int32
@@ -126,6 +176,9 @@ def prepare_bucket_list(ids, experts, *, tile_tokens=128, sample_rows=16):
     positions = torch.empty(assignments, dtype=torch.uint8, device=ids.device)
     anchors = torch.empty(triton.cdiv(assignments, sample_rows) if sample_rows else 0,
                           dtype=torch.uint16, device=ids.device)
+    codes = (torch.empty_like(ids, dtype=torch.uint16 if code_mode == "exact" else torch.uint8)
+             if code_mode else None)
+    expert_bits = (experts - 1).bit_length()
     plane_width = 8
     with torch.cuda.device(ids.device):
         _bucket_counts[(buckets,)](
@@ -136,7 +189,7 @@ def prepare_bucket_list(ids, experts, *, tile_tokens=128, sample_rows=16):
             bases, offsets, experts, buckets, max(16, triton.next_power_of_2(buckets * experts)), num_warps=8,
         )
         _encode_positions[(buckets, triton.cdiv(experts, plane_width))](
-            ids, bases, positions, anchors, tokens, experts, top_k, tile_tokens, buckets,
-            sample_rows, plane_width, triton.next_power_of_2(top_k),
+            ids, bases, positions, anchors, codes, tokens, experts, top_k, tile_tokens, buckets,
+            sample_rows, plane_width, triton.next_power_of_2(top_k), expert_bits, code_mode,
         )
-    return BucketListRoute(None, offsets, positions, bases, anchors, tile_tokens, sample_rows)
+    return BucketListRoute(None, offsets, positions, bases, anchors, tile_tokens, sample_rows, codes, code_mode)

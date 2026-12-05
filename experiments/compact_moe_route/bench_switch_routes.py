@@ -80,6 +80,7 @@ def main():
     parser.add_argument("--bucket-list", type=bucket_list_config, nargs="+", default=())
     parser.add_argument("--full-layer", action="store_true", help="Also replay FP16 FC1, ReLU, FC2 and combine")
     parser.add_argument("--staged-select", action="store_true", help="Time temporary FC1 token indices for bucket lists")
+    parser.add_argument("--rank-codes", choices=("escape", "modulo", "exact"), nargs="+", default=())
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     encoder, capture, experts = load_prefix(args.model, max(args.tokens))
@@ -104,9 +105,12 @@ def main():
                     if args.full_layer:
                         inputs = (capture.hidden.half(), route_ids, capture.probabilities)
                         rows = compare(inputs, weights, seed, upstream=False, blocks=(), sample_words=(8,),
-                                       payload_tiles=(64, 256), bucket_lists=args.bucket_list, activation="relu", staged_select=args.staged_select)
+                                       payload_tiles=(64, 256), bucket_lists=args.bucket_list, activation="relu", staged_select=args.staged_select,
+                                       rank_codes=args.rank_codes)
                     else:
-                        rows = measure(route_ids, experts, (8,), seed, (32, 64, 128, 256), args.bucket_list)
+                        rows = measure(route_ids, experts, (8,), seed, (32, 64, 128, 256), args.bucket_list,
+                                       batched_timing=bool(args.rank_codes), materialized_bitmap=bool(args.rank_codes),
+                                       rank_codes=args.rank_codes)
                     for row in rows:
                         row = dict(split=split, tokens=tokens, experts=experts, top_k=1, seed=seed,
                                    active_experts=active_experts, max_expert_tokens=max_expert_tokens, **row)

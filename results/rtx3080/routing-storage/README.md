@@ -322,3 +322,61 @@ python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEX
   results/rtx3080/routing-storage/staged-select-switch.csv --full-layer \
   --tokens 2048 --seeds 47 53 --bucket-list 128/0 256/8 --staged-select
 ```
+
+## 4. Store expert ID and local row information together
+
+The bucket-list builder optionally replaces the top-k ID matrix at its two
+consumers with one code per token slot. The low bits identify the expert.
+The high bits store the rank within its token bucket in one of three ways.
+
+- **Escape (UInt8).** Store the exact rank below a sentinel value. The
+  sentinel falls back to list search.
+- **Modulo (UInt8).** Store the rank modulo the available range. Check
+  whether the first position is the routed token. If necessary, search
+  only entries with the same residue. The lookup is exact because the
+  token is known to be assigned to this expert.
+- **Exact (UInt16).** Store the full bucket-local rank and add the expert
+  bucket's global start. Every position in a 256-token bucket fits.
+
+FlashInfer [MonoMoE](https://github.com/flashinfer-ai/flashinfer/blob/main/csrc/fused_moe/monomoe/src/moe_internal.h)
+already records intra-expert rank for fast lookup in its fused decode
+kernel. The ablation here asks whether keeping a rank residue in the
+expert-ID byte benefits a sparse prefill representation. The benchmarks
+account for effective resident index bytes at the consumers, with a
+genuine UInt8 external ID input for ordinary implicit formats, and no
+external ID input for explicit mixed arrays or coded routes. Preparation
+takes the same original router IDs for each variant. The raw model
+framework's liveness of the input ID tensor is outside this replay.
+
+For 2,048 tokens, 64 experts and top-2, medians across two seeds and two
+patterns are shown below. Select and rank measure metadata lookups.
+
+| Format | Resident index bytes | Prepare (µs) | Rank (µs) |
+|---|---:|---:|---:|
+| Mixed arrays from bitmap | 16,640 | 5.90 | 1.21 |
+| Bidirectional bitmap and UInt8 IDs | 28,928 | 4.03 | 1.49 |
+| 128-token list and UInt8 IDs | 10,496 | 5.09 | 3.28 |
+| List with escape code | 10,496 | 5.66 | 3.26 |
+| List with modulo code | 10,496 | 5.66 | 2.56 |
+| List with exact code | 14,592 | 5.70 | 1.47 |
+
+The modulo code beat the escape code at rank in 46 of 48 routes
+(21.4% lower paired median latency). Mixed arrays from a bitmap and
+the bidirectional bitmap had faster rank in all 48 cases. Both mapping
+directions matched exactly for every tested shape. On the actual Switch
+expert layer, staged FC1 plus the escape code uses 5,248 B resident and
+5,632 B in preparation peak. It tied the same-schedule bitmap to within
+0.5% on the paired median across four measurements, with two wins.
+Its full output agreed bitwise in all four measurements. A stronger
+claim needs a layout that removes one of the remaining per-assignment
+streams or reduces the directory traffic.
+
+```sh
+python -m experiments.compact_moe_route.bench_routing_storage \
+  results/rtx3080/routing-storage/rank-codes-synthetic.csv --tokens 513 2048 \
+  --experts 32 64 128 --top-k 2 8 --seeds 47 53 --sample-words 8 --bucket-list 128/0 \
+  --rank-codes escape modulo exact --batched-timing --materialized-bitmap
+python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/rank-codes-switch.csv --full-layer --tokens 2048 \
+  --seeds 47 53 --bucket-list 128/0 --rank-codes escape modulo exact --staged-select
+```

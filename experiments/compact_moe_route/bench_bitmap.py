@@ -10,7 +10,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench import bytes_used, capture, check_equal
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, error, peak_bytes
 from experiments.compact_moe_route.bench_workspace import time_calls
-from experiments.compact_moe_route.bench_routing_storage import bucket_list_config, maps
+from experiments.compact_moe_route.bench_routing_storage import bucket_list_config, coded_route_metrics, maps
 from experiments.compact_moe_route.bucket_list import BucketListRoute, prepare_bucket_list
 from experiments.compact_moe_route.bitmap_route import (
     BitmapRoute, bitmap_down_slot_order, bitmap_up, combine_bitmap, combine_slot_order, prepare_bitmap,
@@ -21,7 +21,7 @@ from experiments.compact_moe_route.rank_payload import RankPayloadRoute
 from moe_forward import combine, prepare_route
 
 
-def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False):
+def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=()):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -43,12 +43,15 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             lambda tile=tile: prepare_rank_payload(ids, experts, tile_tokens=tile)
         )
     for tile, rows in bucket_lists:
-        name = f"bucket_list_{tile}_{rows}"
-        preparations[name] = (
-            lambda tile=tile, rows=rows: prepare_bucket_list(ids, experts, tile_tokens=tile, sample_rows=rows)
-        )
-        if staged_select:
-            preparations[name + "_staged_select"] = preparations[name]
+        for code in ("", *rank_codes):
+            name = f"bucket_list_{tile}_{rows}" + (f"_{code}" if code else "")
+            preparations[name] = (
+                lambda tile=tile, rows=rows, code=code: prepare_bucket_list(
+                    ids, experts, tile_tokens=tile, sample_rows=rows, code_mode=code,
+                )
+            )
+            if staged_select:
+                preparations[name + "_staged_select"] = preparations[name]
     if payload_tiles or bucket_lists:
         preparations["bitmap_parallel_ranks"] = preparations["bitmap_bidir"]
     if upstream:
@@ -63,6 +66,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
     if slot_sweep:
         for name in ("bitmap_slot_output_n1024", "bitmap_slot_major", "bitmap_slot_major_n1024"):
             preparations[name] = default_gather
+    lookup_ids = ids.to(torch.uint8) if rank_codes else ids
     routes = {name: fn() for name, fn in preparations.items()}
     check_equal(routes["stable_sort"], routes["bitmap_materialized"])
     if upstream:
@@ -96,10 +100,10 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             return combine_slot_order(source, probs, slot_major="major" in name,
                                       block=1024 if name.endswith("n1024") else 256)
         if isinstance(route, (RankPayloadRoute, BucketListRoute)) or name == "bitmap_parallel_ranks":
-            return combine_bitmap(source, ids, probs, route, schedule="parallel_ranks")
+            return combine_bitmap(source, lookup_ids, probs, route, schedule="parallel_ranks")
         if isinstance(route, BitmapRoute):
             block = int(name.rsplit("_n", 1)[-1]) if name.startswith("bitmap_bidir_n") else 256
-            return combine_bitmap(source, ids, probs, route, block=block)
+            return combine_bitmap(source, lookup_ids, probs, route, block=block)
         return combine(source, route.inverse, probs, token_tiles=True)
 
     first_reference = fc1("stable_sort", routes["stable_sort"])
@@ -137,6 +141,9 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         "total": {name: lambda name=name, prep=prep: total(name, prep) for name, prep in preparations.items()},
     }
     results = {name: {"method": name, "metadata_bytes": bytes_used(route)} for name, route in routes.items()}
+    if rank_codes:
+        for name, route in routes.items():
+            results[name].update(coded_route_metrics(lookup_ids, route))
     for stage, calls in functions.items():
         graphs = {}
         for name, call in calls.items():
@@ -186,6 +193,7 @@ def main():
     parser.add_argument("--rank-payload", type=int, nargs="+", choices=(32, 64, 128, 256), default=())
     parser.add_argument("--bucket-list", type=bucket_list_config, nargs="+", default=())
     parser.add_argument("--staged-select", action="store_true", help="Time temporary FC1 token indices for bucket lists")
+    parser.add_argument("--rank-codes", choices=("escape", "modulo", "exact"), nargs="+", default=())
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -198,7 +206,8 @@ def main():
             for layer, tensors in layers.items():
                 for measured in compare(tensors, weights[layer], args.seed, args.upstream,
                                         args.combine_blocks, args.slot_output, args.slot_sweep, args.sample_words,
-                                        args.rank_payload, args.bucket_list, staged_select=args.staged_select):
+                                        args.rank_payload, args.bucket_list, staged_select=args.staged_select,
+                                        rank_codes=args.rank_codes):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

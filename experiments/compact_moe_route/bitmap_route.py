@@ -13,7 +13,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
     grouped_gemm_direct_kernel,
     num_row_slots,
 )
-from experiments.compact_moe_route.bucket_list import BucketListRoute, _list_rank
+from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, encode_rank_payload
 from moe_forward import Route, _combine_token_kernel, _route_index_dtype
 
@@ -226,14 +226,18 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       word_count: tl.constexpr, hidden: tl.constexpr, top_k: tl.constexpr,
                       block: tl.constexpr, slot_block: tl.constexpr, preload_rows: tl.constexpr,
                       sample_words: tl.constexpr = 1, ends=None,
-                      payload_tokens: tl.constexpr = 0, list_route: tl.constexpr = False):
+                      payload_tokens: tl.constexpr = 0, list_route: tl.constexpr = False,
+                      code_mode: tl.constexpr = "", expert_bits: tl.constexpr = 0):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
     assignments = token * top_k + slot
     if inverse is None:
         expert = tl.load(ids + assignments, slot < top_k, 0).to(tl.int32)
-        if list_route:
+        if code_mode != "":
+            rows = _coded_rank(words, bases, ends, expert, token + tl.zeros(slot.shape, tl.int32),
+                               slot < top_k, word_count, payload_tokens, expert_bits, code_mode)
+        elif list_route:
             rows = _list_rank(words, bases, ends, expert, token + tl.zeros(slot.shape, tl.int32),
                               slot < top_k, word_count, payload_tokens)
         elif payload_tokens:
@@ -270,10 +274,12 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
             payload = route.positions if list_route else route.payload
             if schedule not in ("parallel_ranks", "parallel_rows"):
                 raise ValueError("Rank-addressed payloads require parallel rank decoding")
+            codes = route.codes if list_route else None
             _combine_parallel[grid](
-                source, ids, None, probs, payload, route.bases, out, source.stride(0),
+                source, ids if codes is None else codes, None, probs, payload, route.bases, out, source.stride(0),
                 route.bases.shape[1], hidden, top_k, block, triton.next_power_of_2(top_k),
-                schedule == "parallel_rows", 1, route.offsets, route.tile_tokens, list_route, num_warps=num_warps,
+                schedule == "parallel_rows", 1, route.offsets, route.tile_tokens, list_route,
+                route.code_mode if list_route else "", (route.offsets.numel() - 1).bit_length(), num_warps=num_warps,
             )
         elif schedule == "serial":
             _combine[grid](source, ids, probs, route.words, route.bases, out, source.stride(0),
