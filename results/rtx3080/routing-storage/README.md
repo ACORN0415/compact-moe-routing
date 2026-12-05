@@ -3155,8 +3155,8 @@ pairs, with a combine-map median of 6.752 → 5.776 µs. Across the
 two runs, all 12 paired improvements were between 3.1% and 16.5%.
 The narrower split also improved seven of ten equal-byte
 synthetic residue-2 pairs. At 224 experts, the sample count
-stayed fixed while the two streams grew by 576 bytes at
-residue 2 and by 288 bytes at residue 3. At this density the
+stayed fixed while the two streams grew by 2,304 bytes at
+residue 2 and by 1,152 bytes at residue 3. At this density the
 default bucket count exceeds the cutoff count enough to
 break the equal-size comparison.
 
