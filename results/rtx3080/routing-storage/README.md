@@ -129,3 +129,32 @@ python -m experiments.compact_moe_route.bench_routing_storage \
   --tokens 33 513 2048 8192 --experts 32 64 128 --top-k 2 4 8 \
   --sample-words 8 --rank-payload 32 64 128 256
 ```
+
+### Real sparse routes from Switch Transformers
+
+The replay uses the frozen
+[google/switch-base-32 checkpoint](https://huggingface.co/google/switch-base-32/tree/2018338b8dad760fa7a35a754d532486ef3942f9),
+encoder layer 1, on two WikiText-2 windows. The router's capacity cutoff is
+set to the longest replay so every selected token retains its top-1 choice.
+The benchmark executes only the model prefix through the first sparse router.
+It times the route builder and both mappings, without timing the Switch experts.
+Both mappings and all expert ends matched for the two windows at 33, 128, 513
+and 2,048 tokens.
+
+| Format at 2,048 tokens | Metadata (B) | Preparation peak (B) | Prepare (µs) | Select (µs) | Rank (µs) |
+|---|---:|---:|---:|---:|---:|
+| Mixed-width arrays | 8,320 | 49,152 | 234.59 | 20.67 | 16.03 |
+| Bidirectional bitmap | 12,416 | 12,800 | 25.31 | 36.16 | 17.98 |
+| Prefix every 8 words | 8,832 | 9,216 | 22.34 | 34.78 | 17.70 |
+| Rank-addressed payload, 64-token tiles | 4,224 | 12,800 | 32.38 | 53.73 | 20.93 |
+| Rank-addressed payload, 256-token tiles | 2,688 | 11,264 | 32.38 | 97.38 | 24.99 |
+
+The 256-token layout reduces persistent bytes by 67.7% versus mixed arrays
+and 78.4% versus the dense bitmap. Its register-intensive select pass is the
+largest penalty. Wall-clock conditions varied between benchmark sweeps, so
+the table makes comparisons within the matched run only.
+
+```sh
+python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/rank-payload-switch.csv
+```

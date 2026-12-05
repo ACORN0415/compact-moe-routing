@@ -1,0 +1,95 @@
+"""Replay top-1 routes at the first sparse encoder layer of google/switch-base-32."""
+
+import argparse
+import csv
+from pathlib import Path
+
+import pyarrow.parquet as pq
+import torch
+from safetensors import safe_open
+from transformers import AutoTokenizer, SwitchTransformersConfig
+from transformers.models.switch_transformers.modeling_switch_transformers import SwitchTransformersStack
+
+from experiments.compact_moe_route.bench_checkpoint import WINDOWS
+from experiments.compact_moe_route.bench_routing_storage import measure
+
+
+class CaptureRouter(torch.nn.Module):
+    def __init__(self, router):
+        super().__init__()
+        self.router = router
+        self.ids = None
+
+    def forward(self, hidden):
+        # Use the model's top-1 selection before capacity would drop a route.
+        chosen, _, _ = self.router(hidden)
+        self.ids = chosen.argmax(-1).reshape(-1, 1).contiguous()
+        return torch.zeros_like(hidden)
+
+
+def load_prefix(model_path, capacity):
+    config = SwitchTransformersConfig.from_pretrained(model_path, local_files_only=True)
+    if config.encoder_sparse_step <= 1:
+        raise ValueError("Expected the first sparse encoder layer at index 1")
+    config.num_layers = 2
+    config.expert_capacity = capacity
+    config.use_cache = False
+    with torch.device("meta"):
+        encoder = SwitchTransformersStack(config)
+    mlp = encoder.block[1].layer[1].mlp
+    capture = CaptureRouter(mlp.router)
+    encoder.block[1].layer[1].mlp = capture
+    with safe_open(model_path / "model.safetensors", framework="pt") as checkpoint:
+        keys = {}
+        for key in encoder.state_dict():
+            if key == "embed_tokens.weight":
+                source = "shared.weight"
+            elif key == "final_layer_norm.weight":
+                # This normalization is applied after the captured router.
+                keys[key] = torch.ones(config.d_model)
+                continue
+            else:
+                source = "encoder." + key
+            keys[key] = checkpoint.get_tensor(source)
+    encoder.load_state_dict(keys, assign=True)
+    return encoder.eval().cuda(), capture, config.num_experts
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("corpus", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--tokens", type=int, nargs="+", default=(33, 128, 513, 2048))
+    parser.add_argument("--seeds", type=int, nargs="+", default=(47, 53))
+    args = parser.parse_args()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    encoder, capture, experts = load_prefix(args.model, max(args.tokens))
+    tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+    corpus = "\n\n".join(pq.read_table(args.corpus, columns=["text"])["text"].to_pylist())
+    ids = tokenizer(corpus, return_tensors="pt", truncation=True,
+                    max_length=max(WINDOWS.values()) + max(args.tokens)).input_ids.cuda()
+    with args.output.open("w", newline="") as output:
+        writer = None
+        for split, offset in WINDOWS.items():
+            for tokens in args.tokens:
+                encoder(ids[:, offset:offset + tokens])
+                route_ids = capture.ids
+                if route_ids.shape != (tokens, 1):
+                    raise ValueError("Corpus too short for Switch replay window")
+                quantiles = torch.bincount(route_ids.flatten(), minlength=experts)
+                for seed in args.seeds:
+                    for row in measure(route_ids, experts, (8,), seed, (32, 64, 128, 256)):
+                        row = dict(split=split, tokens=tokens, experts=experts, top_k=1, seed=seed,
+                                   active_experts=int((quantiles > 0).sum()),
+                                   max_expert_tokens=int(quantiles.max()), **row)
+                        if writer is None:
+                            writer = csv.DictWriter(output, fieldnames=row, lineterminator="\n")
+                            writer.writeheader()
+                        writer.writerow(row)
+                output.flush()
+
+
+if __name__ == "__main__":
+    main()
