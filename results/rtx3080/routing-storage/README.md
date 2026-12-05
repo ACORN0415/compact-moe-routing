@@ -1925,3 +1925,36 @@ In Granite the sampled dense bitmap remains both smaller and
 faster at the measured width.
 
 [Per-case word lookup A/B](cutoff-local-word-ab.csv)
+
+### Inline small cutoff lists in directory entries
+
+An experiment placed up to four seven-bit local keys in the
+unused high bits of a list group's 64-bit directory entry.
+The entry uses a flag, a three-bit count, and four seven-bit
+key fields. The decoder compares inline keys with packed-byte
+arithmetic. The builder skips the payload bytes for those
+groups, while the fixed-capacity allocation still charges one
+byte per cutoff because larger groups can require the full
+budget. On aggregated Qwen, 20.6–38.7% of assignments query
+groups with at most four keys.
+
+The A/B compared `68f5566` with the inline patch in the same
+process on RTX 3080. The shared lock was held after six
+preflight samples at 3–5% utilization. Six cases each from
+Qwen and Granite reproduced both stable maps with each
+representation.
+
+| Input | Inline keys | Resident (B) | Graph prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---|---:|---:|---:|---:|
+| Qwen, residue width 5 | Off | 169,984 | 22.06 | 6.13 | 4.72 |
+| | On | 169,984 | 24.46 | 6.06 | 4.94 |
+| Granite, residue width 2 | Off | 19,584 | 12.85 | 3.09 | 2.99 |
+| | On | 19,584 | 14.85 | 3.07 | 2.94 |
+
+Graph preparation was slower in all cases. The lookup comparison
+did not show a consistent benefit, so the experiment is retained
+as a patch. Apply it at `68f5566` to reproduce the inline variant
+with the existing `bench_sparse_cutoffs --local-cutoffs` entry point.
+
+[A/B measurements](cutoff-local-inline-ab.csv) ·
+[Experiment patch](cutoff-local-inline-experiment.patch)
