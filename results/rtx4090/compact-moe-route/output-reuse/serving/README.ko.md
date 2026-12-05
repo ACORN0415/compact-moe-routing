@@ -99,6 +99,19 @@ OLMoE의 두 입력에서 완료 시간이 8.0–11.5% 줄었고 Granite에서�
 
 Nsight에서는 타일 경로와 체크포인트의 스레드당 레지스터 수가 달랐다. 물리 배치와 컴파일된 주소 계산의 효과를 여기서 분리하지 않았다. 체크포인트 로딩 중 gate·up 가중치를 함께 재배치하는 방법은 NVIDIA의 MoE GLU와 SM100 FP4 디코드에 공개된 선례가 있다. 본 대조는 Ada FP16에서 같은 가중치 사본과 KV 작업 공간을 공유한 경우의 효과를 측정했다. [Nsight 단계](packed-decode/nsight-stages.csv) · [프로파일 실행과 정확성 해시](packed-decode/profile-runs.csv) · [NVIDIA MoE GLU](https://developer.nvidia.com/blog/boosting-moe-training-throughput-with-advanced-fusion-kernels) · [cuDNN FP4 디코드 배치](https://docs.nvidia.com/cudnn/latest/operations/Matmul/gemm_fusions/swiglu_fp4_decode)
 
+#### 컴파일 상수와 gate·up 인접성 대조
+
+고정 디코드 Graph의 FC1에서 네 가지를 비교했다. 체크포인트와 같은 배치를 유지하면서 shape·stride를 컴파일 상수로 준 대조를 먼저 만들었다. 같은 상수 조건에서 gate와 up을 각각 128×32 타일로 저장하되 두 투영의 타일을 멀리 둔 배치와, 같은 입력 축 조각의 gate·up을 인접 저장한 배치를 비교했다. 나머지 모델 경로는 동일했다. 별도 프로세스에서 네 정책의 실행 순서를 뒤집었고, 각 길이의 네 비교쌍은 프롬프트 오프셋 두 개와 실행 순서 두 개다.
+
+| 모델 · 프롬프트 토큰 | 원래 배치 → 상수만 적용 | 상수 원래 배치 → 분리 타일 | 분리 타일 → 인접 타일 |
+|---|---:|---:|---:|
+| Granite · 512 | +3.65% · 2/4 | +6.34% · 2/4 | +0.01% · 2/4 |
+| Granite · 2,048 | +2.54% · 3/4 | +1.96% · 3/4 | −0.95% · 2/4 |
+| OLMoE · 512 | +1.30% · 3/4 | +21.29% · 4/4 | +5.37% · 3/4 |
+| OLMoE · 2,048 | +2.99% · 4/4 | +14.09% · 4/4 | −4.11% · 1/4 |
+
+양수는 스텝당 CUDA 시간 감소를 뜻한다. OLMoE에서 같은 컴파일 상수로 비교해도 타일 배치가 빨랐다. gate·up 인접성의 추가 효과는 입력 길이에 따라 방향이 달랐다. 두 모델에서 체크포인트와의 48쌍이 16스텝 전체 로짓·토큰·KV 해시 및 예약 피크에서 일치했다. 2,048토큰의 별도 OLMoE Nsight에서 FC1 합계는 상수 체크포인트 42.97 ms, 분리 타일 18.80 ms, 인접 타일 18.20 ms였다. 두 타일 경로는 같은 CTA 격자와 72레지스터를 사용했다. 커널 메모리 접근의 원인을 직접 구분할 메모리 카운터는 이 프로파일에서 수집하지 않았다. [AB/BA 실행 원본](packed-decode/static-geometry.csv) · [FC1 단계 Nsight](packed-decode/static-geometry-nsight.csv)
+
 ## 두 CUDA 스트림의 첫 토큰 실행
 
 앞 실험에서 고정한 레이어 일정으로 4개 기존 요청을 유지한 채 새 프리필과 기존 배치의 첫 디코드를 두 스트림에 제출했다. 기존 디코드를 먼저 제출하되 GPU 완료를 기다린 뒤 프리필을 시작하는 경로와, 그 이벤트 대기를 생략하는 경로를 비교했다. 단일 스트림에서 프리필을 먼저 하는 실행도 기록했다. 두 분기의 결과를 기다린 후 나머지 스텝은 모두 같은 순서로 실행했다. 장치 첫 토큰 지연은 공통 CUDA 이벤트부터 계산했으며, 요청 관측창 전체의 동기화 wall time도 수집했다. 새 입력 구간 두 개와 두 독립 실행에서 각 정책을 네 번 비교했다. 모든 logits와 토큰은 같은 캐시 및 단일 스트림 기준과 비트 단위로 일치했다.
@@ -1322,6 +1335,8 @@ FC1 가중치 배치는 별도 작업 트리의 `bb494e1`에서 [실험 코드 �
 전체 모델 디코드에서는 같은 작업 트리에 [추가 실험 코드](packed-decode/bench-packed-decode.patch)를 `git apply --unidiff-zero`로 적용했다. `python -m experiments.compact_moe_route.bench_packed_decode_model "$model" "$corpus" "$out/decode.json" --layout checkpoint|packed`를 새 프로세스에서 순서를 바꿔 실행했다.
 
 혼합 가중치 대조는 별도 작업 트리의 `3b04158`에서 [프리필·디코드 공유 실험 패치](packed-decode/packed-mixed-burst.patch)를 `git apply --unidiff-zero`로 적용했다. 8스텝 버스트에 `--policy paged --decode-priority --incumbent-steps 8 --isolate-prefill --weight-layout checkpoint|packed`를 지정했다. 별도 디코드 추적은 `bench_packed_decode_model --layout checkpoint|checkpoint-copy|packed --prefixes 512|2048 --offsets 53248|151552 --nsight`로 한 입력씩 수집했고, `summarize_packed_decode_model`로 같은 이름의 JSON·SQLite를 집계했다.
+
+컴파일 상수와 타일 배치 대조는 위 혼합 실험 패치 위에 [추가 대조 패치](packed-decode/static-geometry.patch)를 `git apply --unidiff-zero`로 적용했다. `bench_packed_decode_model --layout checkpoint|checkpoint-static|split-static|packed-static`를 각각 새 프로세스에서 실행하고 전체 순서를 뒤집어 반복했다. Nsight는 2,048토큰·오프셋 151552에서 수집했다.
 
 FIFO 완주 대조는 오프셋 65536, 196608에서 `--steps 15 --complete-queue --long-slot-count 2`로 실행했다. 기준 해시에는 같은 `--prompt-lengths`로 요청 24개를 넘겼다. 대조의 상한과 슬롯 수는 표와 같고, 시간 측정에서만 `--timed-queue`를 추가했다.
 

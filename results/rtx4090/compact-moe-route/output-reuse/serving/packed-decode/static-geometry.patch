@@ -1,0 +1,115 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -96 +96 @@
+-               PACKED_GATE_UP: tl.constexpr = False):
++               PACKED_GATE_UP: tl.constexpr = 0):
+@@ -135 +134,0 @@
+-        packed_tile = 2 * BLOCK_K * BLOCK_N
+@@ -137 +136,12 @@
+-        base = b_ptr + (expert.to(tl.int64) * (N // BLOCK_N) + pid_n) * reductions * packed_tile
++        tile_elements: tl.constexpr = BLOCK_K * BLOCK_N
++        if PACKED_GATE_UP == 2:
++            tiles = N // BLOCK_N * reductions
++            tile = expert.to(tl.int64) * 2 * tiles + pid_n * reductions
++            base = b_ptr + tile * tile_elements
++            up_offset = tiles * tile_elements
++            weight_step = tile_elements
++        else:
++            packed_tile: tl.constexpr = 2 * tile_elements
++            base = b_ptr + (expert.to(tl.int64) * (N // BLOCK_N) + pid_n) * reductions * packed_tile
++            up_offset = tile_elements
++            weight_step = packed_tile
+@@ -139,2 +148,0 @@
+-        up_offset = BLOCK_K * BLOCK_N
+-        weight_step = packed_tile
+diff --git a/experiments/compact_moe_route/decode_slots.py b/experiments/compact_moe_route/decode_slots.py
+--- a/experiments/compact_moe_route/decode_slots.py
++++ b/experiments/compact_moe_route/decode_slots.py
+@@ -35 +35,8 @@
+-                  PACKED_GATE_UP: tl.constexpr = False):
++                  PACKED_GATE_UP: tl.constexpr = 0, HAS_STATIC_GEOMETRY: tl.constexpr = False,
++                  STATIC_GEOMETRY: tl.constexpr = ()):
++    if HAS_STATIC_GEOMETRY:
++        hidden = STATIC_GEOMETRY[0]
++        reduction = STATIC_GEOMETRY[1]
++        stride_be = STATIC_GEOMETRY[2]
++        stride_bk = STATIC_GEOMETRY[3]
++        stride_bn = STATIC_GEOMETRY[4]
+@@ -89 +96 @@
+-            _packed_gate_up=None):
++            _packed_gate_up=None, _static_gate_up=False, _separate_gate_up=False):
+@@ -93,7 +100,9 @@
+-    if _packed_gate_up is not None and (
+-        not swiglu or method != "direct_slots" or columns % 128 or reduction % 32
+-        or _packed_gate_up.shape != (weights.shape[0], columns // 128, reduction // 32, 2, 128, 32)
+-        or _packed_gate_up.device != a.device or _packed_gate_up.dtype != a.dtype
+-        or not _packed_gate_up.is_contiguous()
+-    ):
+-        raise ValueError("Expected contiguous gate and up tiles for direct-slot FC1")
++    packed_format = 0
++    if _packed_gate_up is not None:
++        experts, ns, ks = weights.shape[0], columns // 128, reduction // 32
++        packed_shape = (experts, 2, ns, ks, 128, 32) if _separate_gate_up else (experts, ns, ks, 2, 128, 32)
++        if (not swiglu or method != "direct_slots" or columns % 128 or reduction % 32
++                or _packed_gate_up.shape != packed_shape or _packed_gate_up.device != a.device
++                or _packed_gate_up.dtype != a.dtype or not _packed_gate_up.is_contiguous()):
++            raise ValueError("Expected contiguous gate and up tiles for direct-slot FC1")
++        packed_format = 2 if _separate_gate_up else 1
+@@ -112,0 +122 @@
++        geometry = (columns, reduction, *weights.stride()) if _static_gate_up else ()
+@@ -115 +125,2 @@
+-            num_warps=4, num_stages=3, PACKED_GATE_UP=_packed_gate_up is not None,
++            num_warps=4, num_stages=3, PACKED_GATE_UP=packed_format,
++            HAS_STATIC_GEOMETRY=_static_gate_up, STATIC_GEOMETRY=geometry,
+@@ -172 +183,2 @@
+-                 residual=None, residual_scale=1.0, _packed_gate_up=None):
++                 residual=None, residual_scale=1.0, _packed_gate_up=None, _static_gate_up=False,
++                 _separate_gate_up=False):
+@@ -194 +206,2 @@
+-                             _packed_gate_up=_packed_gate_up)
++                             _packed_gate_up=_packed_gate_up, _static_gate_up=_static_gate_up,
++                             _separate_gate_up=_separate_gate_up)
+diff --git a/experiments/compact_moe_route/bench_fc1_weight_layout.py b/experiments/compact_moe_route/bench_fc1_weight_layout.py
+--- a/experiments/compact_moe_route/bench_fc1_weight_layout.py
++++ b/experiments/compact_moe_route/bench_fc1_weight_layout.py
+@@ -15 +15 @@
+-def packed_copy(weights, bn=128, bk=32):
++def packed_copy(weights, bn=128, bk=32, separate=False):
+@@ -20 +20,2 @@
+-    packed = packed.permute(0, 2, 4, 1, 3, 5).contiguous()
++    order = (0, 1, 2, 4, 3, 5) if separate else (0, 2, 4, 1, 3, 5)
++    packed = packed.permute(order).contiguous()
+diff --git a/experiments/compact_moe_route/bench_packed_decode_model.py b/experiments/compact_moe_route/bench_packed_decode_model.py
+--- a/experiments/compact_moe_route/bench_packed_decode_model.py
++++ b/experiments/compact_moe_route/bench_packed_decode_model.py
+@@ -21 +21 @@
+-    def __init__(self, model, block_m, packed):
++    def __init__(self, model, block_m, packed, layout):
+@@ -23,0 +24 @@
++        self.weight_layout = layout
+@@ -33 +34,2 @@
+-                                _packed_gate_up=packed)
++                                _packed_gate_up=packed, _static_gate_up=self.weight_layout.endswith("-static"),
++                                _separate_gate_up=self.weight_layout == "split-static")
+@@ -38 +40 @@
+-def pack_model(model, *, copy_checkpoint=False):
++def pack_model(model, *, copy_checkpoint=False, separate=False):
+@@ -47 +49 @@
+-            new = packed_copy(weight.transpose(1, 2))
++            new = packed_copy(weight.transpose(1, 2), separate=separate)
+@@ -62 +64,2 @@
+-    parser.add_argument("--layout", choices=("checkpoint", "checkpoint-copy", "packed"), required=True)
++    parser.add_argument("--layout", choices=("checkpoint", "checkpoint-copy", "checkpoint-static",
++                                            "packed", "packed-static", "split-static"), required=True)
+@@ -89 +92,3 @@
+-    packed = pack_model(model, copy_checkpoint=args.layout == "checkpoint-copy") if args.layout != "checkpoint" else {}
++    rewrites = ("checkpoint-copy", "packed", "packed-static", "split-static")
++    packed = (pack_model(model, copy_checkpoint=args.layout == "checkpoint-copy", separate=args.layout == "split-static")
++              if args.layout in rewrites else {})
+@@ -94 +99 @@
+-    path = DecodeLayout(model, block_m, packed)
++    path = DecodeLayout(model, block_m, packed, args.layout)
+@@ -130,0 +136,2 @@
++                         "static_gate_up": path.weight_layout.endswith("-static"),
++                         "separate_gate_up": path.weight_layout == "split-static",
