@@ -351,6 +351,8 @@ OLMoE의 계측 제외 세 반복에서, 네 요청의 GPU 프리필 중앙값�
 
 표는 두 고유 입력에서 따로 계산한 중앙값이다. 모든 조합에서 A→B→A로 같은 주소에 재생했고 프리필 로짓·토큰과 모든 KV, 후속 8토큰이 일치했다. 16 MiB 분리 배치는 Graph 예약량을 늘리지 않았고, Granite의 Graph 캡처 및 eager 할당 피크는 492,032 B 늘었다. 나머지 세 조합은 각 모델 내 할당 피크도 같았다. Eager에서 분리하지 않는 모드 대비 병합 호출 수는 네 조건 모두 16회 줄었다. 같은 묶음의 외부 배치는 이 단계의 실행 시간을 따로 비교하기 위한 대조다. [Granite 4.5 MiB Graph](granite-kv-graph-split-4.5-777.csv) · [16 MiB Graph](granite-kv-graph-split-16-777.csv) · [Eager 4.5 MiB](granite-kv-split-4.5-773.csv) · [16 MiB](granite-kv-split-16-773.csv) · [OLMoE 8.5 MiB Graph](olmoe-kv-graph-split-8.5-777.csv) · [16 MiB Graph](olmoe-kv-graph-split-16-777.csv) · [Eager 8.5 MiB](olmoe-kv-split-8.5-773.csv) · [16 MiB](olmoe-kv-split-16-773.csv)
 
+새 입력 266240과 282624에서도 동일한 조건으로 확인했다. 분리하지 않는 같은 예산의 경로 대비 Granite의 4.5 MiB·16 MiB 조건은 쌍별 중앙값 3.02%·3.58%, OLMoE의 8.5 MiB·16 MiB 조건은 2.36%·2.61% 빨랐다. 각 조합에서 두 고유 입력 모두 개선됐고 Graph 풀 예약량은 기존과 같았다. [Granite 4.5 MiB](granite-kv-graph-split-4.5-843.csv) · [16 MiB](granite-kv-graph-split-16-843.csv) · [OLMoE 8.5 MiB](olmoe-kv-graph-split-8.5-843.csv) · [16 MiB](olmoe-kv-graph-split-16-843.csv)
+
 ### 별도 스트림 캡처의 반복과 cuBLAS 작업 공간 대조
 
 Granite 3,904 MiB와 OLMoE 15,872 MiB에서 요청마다 스트림을 분리해 4개 프롬프트를 동시에 유지했다. 각 모델의 16개 실행에서 프리필과 후속 디코드가 모두 일치했다. Granite에서 높은 스트림 우선순위는 전체 네 요청의 프리필 벽시계 시간 109.29 ms를 85.26 ms로 줄였고, 가장 이른 요청 준비는 25.42 ms에서 51.82 ms로 늘었다. OLMoE에서는 각각 355.50→335.13 ms와 88.76→142.22 ms였다. 각 모델의 직렬 대조에서는 Nsight의 Graph 교차가 0이었으며, 높은 우선순위에서는 각각 55.56 ms, 136.27 ms가 겹쳤다. [원본 실행](kv-graph-validated-streams.csv) · [Nsight](kv-graph-validated-nsight.csv)
