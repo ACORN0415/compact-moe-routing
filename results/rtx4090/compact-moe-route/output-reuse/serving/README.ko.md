@@ -439,6 +439,15 @@ KV 목적지와 FC1·FC2 작업 공간이 같은 GPU 슬롯 인덱스를 읽는�
 
 다섯 요청 중 슬롯 2를 교체한 개발 입력 하나의 시간이다. GPU 슬롯 경로에서 같은 묶음을 외부에 배치하면 풀은 Granite 44→68 MiB, OLMoE 90→130 MiB였다. 여덟 실행 모두 초기 프리필과 교체 후 후속 디코드가 일치했다. 교체 직전과 직후에 살아 있는 네 요청의 KV 해시도 같았다. 합성 검사에서는 선택되지 않은 슬롯과 경계, 범위를 벗어난 슬롯에서 쓰기가 없음을 확인했다. 이 측정에서 Graph 한 개는 캡처 준비가 빨랐으며 향후 KV 활용의 교체 지연은 더 길었다. [캡처·교체·정확성 원본](kv-graph-indexed-scratch-pilot.csv)
 
+슬롯 0·4를 각각 교체하는 별도 입력에서 다섯 요청을 유지했고, 네 배치 조합을 모두 반복했다. 16회 실행과 8회 Nsight의 프리필·디코드가 일치했고, 교체한 슬롯을 제외한 요청의 KV 해시가 그대로였다.
+
+| 모델 · 향후 KV 활용 | 슬롯별 5 Graph → GPU 슬롯 1 Graph 캡처 | 교체 지연, 슬롯별 → GPU 슬롯 | 병합 커널 합, 슬롯별 → GPU 슬롯 |
+| --- | ---: | ---: | ---: |
+| Granite | 117.94 → 24.12 ms | 24.06 → 24.05 ms | 406.84 → 418.04 µs |
+| OLMoE | 99.52 → 22.49 ms | 79.21 → 84.19 ms | 535.62 → 546.72 µs |
+
+캡처와 교체 시간은 두 검증 입력의 중앙값이고 병합은 조건별 Nsight 재생 한 번이다. 동일한 예약 피크에서 Graph 캡처 시간이 Granite 79.55%, OLMoE 77.41% 줄었다. 교체 구간은 Granite에서 비슷했고, OLMoE에서는 GPU 슬롯 경로가 4.98 ms 더 걸렸다. 동일 일정의 GPU 슬롯 경로에서 작업 공간을 외부에 두면 예약 피크가 Granite 3,122→3,146 MiB, OLMoE 14,748→14,788 MiB였다. [별도 입력 원본](kv-graph-indexed-scratch-held.csv) · [Nsight 단계](kv-graph-indexed-scratch-held-nsight.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -670,5 +679,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 슬롯에 따라 작업 공간도 이동하는 대조는 `python -m experiments.compact_moe_route.check_indexed_expert_scratch`로 먼저 검사했다. 이어서 같은 `--slots 5 --offset 188416 --victim 2`의 기준 해시를 만들고 `bench_kv_graph_indexed --mode direct --match-static-output-copies`와 `bench_kv_graph_recycle --mode pool --packed-slots`에 `--prefill-policy arena_big_borrow` 또는 `arena_big_same_schedule`을 지정했다. 모델별 M은 Granite 32, OLMoE 16이다.
 
 동일한 패널·묶음 설정에서 `bench_serving_hybrid_graph`에 `--donate-residual`을 주어 잔차에 직접 기록했다. 잔차 배치 비교는 `--offsets 167936 217088 --seed 937`이다. 모든 행의 전문가 출력과 메모리 경계는 `python -m experiments.compact_moe_route.check_hybrid_expert_tiles`로 확인했다.
+
+슬롯별 작업 공간 재검증의 입력과 종료 슬롯은 `--offset 237568 --victim 0`, `--offset 262144 --victim 4`였다. 교체만 프로파일링할 때에는 `--nsight`를 추가하고, 같은 파일명의 정확성 CSV와 SQLite를 `summarize_indexed_scratch_trace`로 집계했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.

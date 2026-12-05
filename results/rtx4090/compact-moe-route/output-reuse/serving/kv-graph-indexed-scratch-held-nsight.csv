@@ -1,0 +1,9 @@
+capture,model,mode,prefill_policy,offset,gpu_span_ns,indexed_kv_write_launches,indexed_kv_write_kernel_ns,route_metadata_launches,route_metadata_kernel_ns,fc1_launches,fc1_kernel_ns,fc2_launches,fc2_kernel_ns,combine_launches,combine_kernel_ns
+granite-237568-direct-arena_big_borrow-nsys,granitemoe,direct,arena_big_borrow,237568,24461062,24,108162,40,552161,40,8164144,160,4503033,160,418041
+granite-237568-direct-arena_big_same_schedule-nsys,granitemoe,direct,arena_big_same_schedule,237568,24349171,24,106015,40,553822,40,8088743,160,4478881,160,404515
+granite-237568-pool-arena_big_borrow-nsys,granitemoe,pool,arena_big_borrow,237568,24337813,0,0,40,552354,40,8114699,160,4475002,160,406844
+granite-237568-pool-arena_big_same_schedule-nsys,granitemoe,pool,arena_big_same_schedule,237568,24334646,0,0,40,550914,40,8084260,160,4487295,160,406691
+olmoe-237568-direct-arena_big_borrow-nsys,olmoe,direct,arena_big_borrow,237568,82785780,16,241538,23,296703,23,39256466,184,21961413,184,546720
+olmoe-237568-direct-arena_big_same_schedule-nsys,olmoe,direct,arena_big_same_schedule,237568,82166270,16,241215,23,297313,23,40562686,184,22704067,184,521176
+olmoe-237568-pool-arena_big_borrow-nsys,olmoe,pool,arena_big_borrow,237568,87579768,0,0,23,298624,23,44349183,184,22259171,184,535616
+olmoe-237568-pool-arena_big_same_schedule-nsys,olmoe,pool,arena_big_same_schedule,237568,81256741,0,0,23,296644,23,40914269,184,21410991,184,529215

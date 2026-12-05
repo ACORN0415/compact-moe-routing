@@ -15,6 +15,7 @@ from experiments.compact_moe_route.bench_kv_arena_workspace import KVArenaExpert
 from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, capture_slot, decode_step, prefill_digest
 from experiments.compact_moe_route.bench_kv_graph_mixed_service import pool_reserved
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
+from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_hard_cap import cuda_memory, digest
 from experiments.compact_moe_route.bench_serving_workspace import Cohort
 from experiments.compact_moe_route.graph_kv_mapping import GraphKVMapping
@@ -41,6 +42,7 @@ def main():
     parser.add_argument("--cut", type=int, default=4)
     parser.add_argument("--slots", type=int, default=5)
     parser.add_argument("--victim", type=int, default=0)
+    parser.add_argument("--nsight", action="store_true", help="Profile only the replacement prefill")
     args = parser.parse_args()
     if not (0 < args.cut < args.steps and 0 <= args.victim < args.slots and args.slots >= 2
             and args.tokens > 0 and args.cap_mib > 0 and args.offset >= 0 and 0 < args.low_mib < args.high_mib):
@@ -174,18 +176,20 @@ def main():
                 mapping.reset_timing()
             stage = "replace"
             moves = 0
-            tick = perf_counter()
-            if args.mode == "copy_last" and args.victim != staging_owner:
-                first, survivor, old = retained[staging_owner]
-                extent = length + args.cut
-                with torch.cuda.stream(stream):
-                    target[..., :extent, :].copy_(old[..., :extent, :])
-                retained[staging_owner] = first, Cohort(survivor.token, bind_cache(target, extent)), target
-                moves = target[..., :extent, :].nbytes
-                target = staging
-            retained[new] = admit(args.victim, prompts[new], target)
-            stream.synchronize()
-            row["replacement_wall_ms"] = (perf_counter() - tick) * 1000
+            label = f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}"
+            with capture_range(args.nsight), torch.cuda.nvtx.range(label) if args.nsight else nullcontext():
+                tick = perf_counter()
+                if args.mode == "copy_last" and args.victim != staging_owner:
+                    first, survivor, old = retained[staging_owner]
+                    extent = length + args.cut
+                    with torch.cuda.stream(stream):
+                        target[..., :extent, :].copy_(old[..., :extent, :])
+                    retained[staging_owner] = first, Cohort(survivor.token, bind_cache(target, extent)), target
+                    moves = target[..., :extent, :].nbytes
+                    target = staging
+                retained[new] = admit(args.victim, prompts[new], target)
+                stream.synchronize()
+                row["replacement_wall_ms"] = (perf_counter() - tick) * 1000
             row["live_kv_unchanged"] = all(prefill_digest(retained[i][1], retained[i][0]) == expected_digest
                                           for i, expected_digest in survivors.items())
             if mapping is not None:

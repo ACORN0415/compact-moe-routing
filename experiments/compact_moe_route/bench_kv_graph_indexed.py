@@ -1,6 +1,7 @@
 """Replay a prefill graph into a device-selected request KV slot."""
 
 import argparse
+from contextlib import nullcontext
 import json
 from pathlib import Path
 from time import perf_counter
@@ -15,6 +16,7 @@ from experiments.compact_moe_route.bench_kv_arena_workspace import KVArenaExpert
 from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, decode_step, prefill_digest
 from experiments.compact_moe_route.bench_kv_graph_mixed_service import pool_reserved
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
+from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_hard_cap import cuda_memory, digest
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
 
@@ -107,6 +109,7 @@ def main():
     parser.add_argument("--cut", type=int, default=4)
     parser.add_argument("--victim", type=int, default=0)
     parser.add_argument("--offset", type=int, default=237568)
+    parser.add_argument("--nsight", action="store_true", help="Profile only the replacement prefill")
     args = parser.parse_args()
     if (min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0
             or not 0 < args.cut < args.steps or not 0 <= args.victim < args.slots):
@@ -232,10 +235,12 @@ def main():
         with torch.cuda.stream(stream):
             storage[args.victim].fill_(float("nan"))
         stream.synchronize()
-        t0 = perf_counter()
-        retained[args.victim] = replay(args.victim, prompts[-1])
-        stream.synchronize()
-        row["replacement_wall_ms"] = 1000 * (perf_counter() - t0)
+        label = f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}"
+        with capture_range(args.nsight), torch.cuda.nvtx.range(label) if args.nsight else nullcontext():
+            t0 = perf_counter()
+            retained[args.victim] = replay(args.victim, prompts[-1])
+            stream.synchronize()
+            row["replacement_wall_ms"] = 1000 * (perf_counter() - t0)
         row["live_kv_unchanged"] = survivor_digests == tuple(prefill_digest(s, logit) for logit, s in survivors)
         out, state = retained[args.victim]
         row["replacement_prefix_exact"] = prefill_digest(state, out) == expected[-1][0]
