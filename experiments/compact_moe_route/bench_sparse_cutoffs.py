@@ -38,7 +38,7 @@ def eager_times(calls):
 
 def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False,
             compact_local_directory=False, comparison_formats=False, wide_local_groups=False, paired_local_directory=False,
-            interleaved_local_directory=False, ef_bidirectional=False):
+            interleaved_local_directory=False, ef_bidirectional=False, ef_packed_head=False):
     gpu_ids = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     def build(**options):
         return prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits, **options)
@@ -69,10 +69,16 @@ def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False
             "ef16": lambda: build(ef_cutoffs=16),
             "packed_inverse": lambda: prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8),
         })
-    if ef_bidirectional:
+    if ef_bidirectional or ef_packed_head:
         builders["ef16_bidirectional"] = lambda: build(ef_cutoffs=16, ef_bidirectional=True)
         if "ef16" not in builders:
             builders["ef16"] = lambda: build(ef_cutoffs=16)
+    if ef_packed_head:
+        for probes, suffix in ((4, "packed_head"), (8, "packed_heads8")):
+            builders[f"ef16_{suffix}"] = lambda probes=probes: build(ef_cutoffs=16, ef_low_probes=probes)
+            builders[f"ef16_bidirectional_{suffix}"] = lambda probes=probes: build(
+                ef_cutoffs=16, ef_bidirectional=True, ef_low_probes=probes,
+            )
     routes = {name: call() for name, call in builders.items()}
     order = torch.argsort(gpu_ids.flatten(), stable=True)
     tokens = (order // ids.shape[1]).int()
@@ -113,6 +119,7 @@ def main():
     parser.add_argument("--paired-local-directory", action="store_true")
     parser.add_argument("--interleaved-local-directory", action="store_true")
     parser.add_argument("--ef-bidirectional", action="store_true")
+    parser.add_argument("--ef-packed-head", action="store_true", help="Compare packed four- and eight-key EF16 probes")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("model", "sample", "offset", "layer", "tokens", "rank_bits", "method",
@@ -125,7 +132,8 @@ def main():
         for bits in (args.qwen_rank_bits if model == "qwen" else args.granite_rank_bits):
             for result in compare(ids, experts, bits, args.timing, args.capacity_words, args.local_cutoffs,
                                   args.compact_local_directory, args.comparison_formats, args.local_256,
-                                  args.paired_local_directory, args.interleaved_local_directory, args.ef_bidirectional):
+                                  args.paired_local_directory, args.interleaved_local_directory,
+                                  args.ef_bidirectional, args.ef_packed_head):
                 writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 

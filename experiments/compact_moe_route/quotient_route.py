@@ -165,9 +165,10 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
             quotient = group_predecessor(cutoffs, highs, key, valid,
                                          128 if cutoff_interval == -10 else 256, cutoff_bits)
         else:
+            interval: tl.constexpr = -cutoff_interval if cutoff_interval < 0 else cutoff_interval
             quotient = cutoff_predecessor(cutoffs, highs, samples, key, valid, cutoff_bits,
-                                          cutoff_high_words, -cutoff_interval if cutoff_interval < 0 else cutoff_interval,
-                                          group_tokens if cutoff_interval < 0 else 0)
+                                          cutoff_high_words, interval & 63,
+                                          group_tokens if cutoff_interval < 0 else 0, interval // 64)
         row = (quotient << rank_bits) | residue
     return row
 

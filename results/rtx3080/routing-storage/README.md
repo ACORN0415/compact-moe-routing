@@ -2809,3 +2809,61 @@ and run the same command under the RTX 3080 lock for GPU timing.
 [CPU resident sizes](cutoff-ef-key-partition-cpu.csv) ·
 [RTX 3080 timings](cutoff-ef-key-partition-cuda.csv) ·
 [Experiment patch](cutoff-ef-key-partition-experiment.patch)
+
+### Packed low-value probes in Elias–Fano lookup
+
+For low widths of three through eight bits, a 32-bit window
+can hold four complete low fields. The decoder reads one or two
+words to align that window, compares its fields in parallel
+using guard bits, and counts the matching fields with popcount.
+The eight-probe variant applies the same comparison to the next
+four fields. If every probe matches, binary search continues in
+the remaining sorted suffix. Both variants reuse the EF16
+encoded buffers and zero samples. The two-bit Granite low
+fields continue to use their existing packed comparison.
+
+This applies the broadword technique to the low fields of the
+rounded routing cutoff stream. Vigna used broadword operations
+for rank, select and Elias–Fano predecessor structures.
+[Vigna, Broadword Implementation of Rank/Select Queries](https://vigna.di.unimi.it/papers.php)
+
+The three shared-lock RTX 3080 lookup runs each followed six
+preflight samples at 2–4% GPU utilization. All 450 rows matched
+stable expert ends and both maps. Direct CUDA tests compared
+786,432 generated queries across widths 3–8 with scalar
+counts, and 48 fused combine checks matched the stable reference
+on one Qwen route and five synthetic densities.
+
+The following medians use six cases per input in each of the two
+runs with eight-probe variants. All EF16 variants used identical
+resident and peak preparation byte counts within each input.
+
+| Input | Residue bits | EF16 resident / preparation peak (B) | Combine map run 2, bidirectional → eight probes (µs) | Combine map run 3, bidirectional → eight probes (µs) |
+|---|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | 2 | 148,480 / 174,080 | 7.055 → 6.975 | 6.941 → 6.640 |
+| Qwen, 12,288 tokens | 3 | 148,480 / 174,080 | 6.080 → 5.789 | 5.968 → 5.808 |
+| Granite, 2,048 tokens | 2 | 17,024 / 18,432 | 7.120 → 7.120 | 3.120 → 3.120 |
+
+With a two-bit Qwen residue and bidirectional search, eight probes
+improved combine-map time in all 12 case/run pairs, by 0.5–13.0%.
+With a three-bit residue, eight of 12 pairs improved. The change
+to the four-probe and forward-only configurations was mixed.
+Absolute times varied between runs. Use paired comparisons.
+
+A separate Qwen fused combine benchmark used width-2,048 synthetic
+expert rows and the same routes and equal weights across formats.
+All 48 rows matched the stable reference. At four column tiles per
+lookup, the bidirectional median shifted from 647.744 to 647.094 µs
+with eight probes. At one tile it shifted from 669.760 to 665.976 µs.
+The per-case differences varied in direction.
+
+The preparation API takes the optional `ef_low_probes=4` or
+`ef_low_probes=8` with `ef_cutoffs`. Reproduce lookup comparisons
+with `bench_sparse_cutoffs QWEN_TRACE --qwen-rank-bits 2 3 --granite
+MODEL CORPUS --granite-rank-bits 2 --ef-packed-head --timing`.
+Use `bench_qwen_cutoff_combine QWEN_TRACE --ef-bidirectional
+--ef-low-probes 8` for the fused comparison. Hold the shared RTX
+3080 lock for both.
+
+[RTX 3080 lookup runs](cutoff-ef-packed-low-cuda.csv) ·
+[Qwen fused combine timings](cutoff-ef-packed-low-qwen-combine.csv)

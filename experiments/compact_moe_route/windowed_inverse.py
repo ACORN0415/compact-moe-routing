@@ -177,7 +177,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0,
                              sparse_bitmap_cutoffs=False, sparse_capacity_words=None,
                              local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False, paired_local_directory=False,
-                             interleaved_local_directory=False, ef_bidirectional=False):
+                             interleaved_local_directory=False, ef_bidirectional=False, ef_low_probes=0):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
@@ -186,8 +186,10 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     Local bitmaps and key lists share a fixed capacity of one byte per cutoff.
     """
     tokens, top_k = ids.shape
-    if ef_bidirectional and not ef_cutoffs:
-        raise ValueError("Bidirectional scanning requires Elias–Fano cutoffs")
+    if ef_low_probes not in (0, 4, 8):
+        raise ValueError("Elias–Fano packed probe count must be 0, 4, or 8")
+    if (ef_bidirectional or ef_low_probes) and not ef_cutoffs:
+        raise ValueError("Bidirectional scans and packed low probes require Elias–Fano cutoffs")
     if interleaved_local_directory and not paired_local_directory:
         raise ValueError("Interleaving requires paired local directories")
     if paired_local_directory and (not compact_local_directory or wide_local_groups):
@@ -382,6 +384,9 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                 checkpoints, ends, directory, windows, groups, directory_stride,
                 rank_bits, triton.next_power_of_2(groups + 1), num_warps=1,
             )
+    if ef_low_probes:
+        # Preserve the zero-sample interval in the low six bits.
+        cutoff_interval += 64 * (ef_low_probes // 4)
     if ef_bidirectional:
         # The negative interval selects the bidirectional EF decoder.
         # EF has no quotient directory, so its group field holds the sample count.

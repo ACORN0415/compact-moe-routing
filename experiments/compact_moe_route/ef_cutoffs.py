@@ -129,8 +129,32 @@ def _bidirectional_bounds(highs, samples, bucket, active, high_words: tl.constex
 
 
 @triton.jit
+def _packed_head_rank(lows, start, count, target, low_bits: tl.constexpr):
+    head_count = tl.minimum(count, 4)
+    position = start * low_bits
+    word = position // 32
+    shift = position % 32
+    lo = tl.load(lows + word, head_count > 0, 0)
+    hi = tl.load(lows + word + 1, shift + head_count * low_bits > 32, 0)
+    packed = tl.inline_asm_elementwise(
+        "shf.r.wrap.b32 $0, $1, $2, $3;", "=r,r,r,r", (lo, hi, shift),
+        dtype=tl.uint32, is_pure=True, pack=1,
+    )
+    repeats: tl.constexpr = 1 + (1 << low_bits) + (1 << (2 * low_bits)) + (1 << (3 * low_bits))
+    high: tl.constexpr = repeats << (low_bits - 1)
+    lower: tl.constexpr = repeats * ((1 << (low_bits - 1)) - 1)
+    candidates = target.to(tl.uint32) * repeats
+    # The high bit prevents subtraction in one field from borrowing into another.
+    low_ge = ((candidates | high) - (packed & lower)) & high
+    different = (candidates ^ packed) & high
+    matches = (candidates & different) | (low_ge & ~different)
+    mask = tl.full(count.shape, 0xffffffff, tl.uint32) >> (32 - tl.maximum(head_count, 1) * low_bits)
+    return tl.where(head_count > 0, _popcount(matches & mask), 0)
+
+
+@triton.jit
 def cutoff_predecessor(lows, highs, samples, key, valid, low_bits: tl.constexpr, high_words: tl.constexpr, interval: tl.constexpr,
-                       sample_count: tl.constexpr = 0):
+                       sample_count: tl.constexpr = 0, packed_heads: tl.constexpr = 0):
     active = valid & (key >= 0)
     safe_key = tl.maximum(key, 0)
     bucket = safe_key >> low_bits
@@ -157,6 +181,13 @@ def cutoff_predecessor(lows, highs, samples, key, valid, low_bits: tl.constexpr,
         result = start + tl.sum((lane[None, :] < count[:, None]) & (values <= target[:, None]), 1)
     elif low_bits:
         target = safe_key & ((1 << low_bits) - 1)
+        if packed_heads and low_bits <= 8:
+            count = end - start
+            rank = _packed_head_rank(lows, start, count, target, low_bits)
+            if packed_heads == 2:
+                rank += _packed_head_rank(lows, start + 4, tl.maximum(count - 4, 0), target, low_bits)
+            start += rank
+            end = tl.where(rank == 4 * packed_heads, end, start)
         open_range = start < end
         while tl.max(open_range.to(tl.int32), 0) > 0:
             mid = (start + end) // 2

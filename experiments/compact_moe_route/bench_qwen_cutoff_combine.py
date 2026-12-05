@@ -23,9 +23,12 @@ def main():
     parser.add_argument("--hidden", type=int, default=2048)
     parser.add_argument("--ef-bidirectional", action="store_true",
                         help="Compare forward and bidirectional EF16 against a dense cutoff bitmap")
+    parser.add_argument("--ef-low-probes", type=int, choices=(4, 8), help="Add packed low probes to EF16")
     args = parser.parse_args()
     if args.hidden <= 0:
         parser.error("--hidden must be positive")
+    if args.ef_low_probes and not args.ef_bidirectional:
+        parser.error("--ef-low-probes requires --ef-bidirectional")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     if args.ef_bidirectional:
         layouts = {
@@ -33,6 +36,10 @@ def main():
             "ef16": {"ef_cutoffs": 16},
             "ef16_bidirectional": {"ef_cutoffs": 16, "ef_bidirectional": True},
         }
+        if args.ef_low_probes:
+            layouts[f"ef16_bidirectional_packed{args.ef_low_probes}"] = {
+                "ef_cutoffs": 16, "ef_bidirectional": True, "ef_low_probes": args.ef_low_probes,
+            }
         rank_bits = 3
         tiles = ((256, 1), (256, 4))
         layout_columns = ("method", "rank_bits", "resident_bytes")
