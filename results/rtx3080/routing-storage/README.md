@@ -575,3 +575,32 @@ index mappings exactly.
 python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
   results/rtx3080/routing-storage/ticket-qwen36-scan.csv --ticket-scan-blocks 128 256 512
 ```
+
+### Parallel scan with packed, in-place interval storage
+
+The compact scanner materializes only one temporary presence header per 24
+experts per token tile. The header locates the unique interval written by
+each occupied expert/tile pair. Both passes read that location, and the
+second pass overwrites the interval with its displacement. The active
+header is released after construction. Different scan chunks own disjoint
+interval slots, including under replay with changed routed experts.
+
+On the same Qwen trace windows with 2,048 rows, the 256-interval compact
+scan retains **52,992 B** and reaches **56,832 B** at its preparation peak.
+Compared with the plain parallel scanner it saves 34.3% of that peak with
+18.4% longer construction on paired medians. Its matched comparison with
+the **8-word sampled bitmap** is **39.1% less resident storage, 19.6% less
+preparation peak, 7.9% faster preparation, 81.7% faster gather-map
+reconstruction and 29.9% faster rank**. It wins preparation in 17 of 18
+pairs, and both lookup passes in all 18. The ordinary bitmap still builds
+faster in 17 of 18 pairs and the explicit mixed arrays still answer rank
+faster in all 18. The compact scan also trails the bitmap formats in
+preparation on the 128- and 512-row Qwen cases.
+Every mapping comparison was exact. These are replayed metadata
+operations, with no expert GEMMs in the Qwen trace experiment.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/ticket-qwen36-compact-scan.csv \
+  --ticket-scan-blocks 256 --ticket-compact-scans 128 256 512
+```
