@@ -69,6 +69,7 @@ def summarize(database):
         raise ValueError(f"Capture and manifest differ in {database.name}")
     row = {"capture": database.stem, "model": model, "policy": policy, "order": order, "offset": offset,
            "prefill_graphs": len(graph_streams), "decode_kernels": len(decode),
+           "incumbent_steps": int(reference.get("incumbent_steps", 1)),
            "prefill_overlap_ns": intersection(first, second),
            "prefill0_decode_overlap_ns": intersection(first, peer),
            "prefill1_decode_overlap_ns": intersection(second, peer),
@@ -76,7 +77,9 @@ def summarize(database):
            "kernel_span_ns": max(event[1] for event in events) - min(event[0] for event in events)}
     if len(graph_streams) == 1 and row["prefill_overlap_ns"]:
         raise ValueError(f"Serial prefills overlap in {database.name}")
-    if order == "lead" and (row["prefill0_decode_overlap_ns"] or row["prefill1_decode_overlap_ns"]):
+    if order == "lead" and row["incumbent_steps"] == 1 and (
+        row["prefill0_decode_overlap_ns"] or row["prefill1_decode_overlap_ns"]
+    ):
         raise ValueError(f"Lead decode overlaps a prefill in {database.name}")
     for i, graph in enumerate(graphs):
         row[f"prefill{i}_kernels"] = len(graph)

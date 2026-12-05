@@ -27,40 +27,56 @@ POLICIES = ("paged", "contiguous_lease", "external_separate", "external_shared",
 @dataclass
 class Burst:
     states: list
-    older_logits: torch.Tensor
-    older_first_ms: float
+    older_outputs: list | None
+    older_ms: tuple
     arrival_ms: tuple
     wall_ms: float
 
 
-def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order):
+def submit_decode(model, incumbent, events, outputs):
+    for event in events:
+        logits = advance(model, incumbent)
+        event.record()
+        if outputs is not None:
+            outputs.append((incumbent.token, logits))
+
+
+def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order, *, steps, verify=False):
     main = torch.cuda.current_stream()
     start = torch.cuda.Event(enable_timing=True)
-    decoded = torch.cuda.Event(enable_timing=True)
+    decoded = tuple(torch.cuda.Event(enable_timing=True) for _ in range(steps))
     first_events = [torch.cuda.Event(enable_timing=True) for _ in lanes]
+    outputs = [] if verify else None
     old_token = incumbent.token
     begin = perf_counter()
     start.record()
     peer.wait_event(start)
     if order == "lead":
         with torch.cuda.stream(peer):
-            older_logits = advance(model, incumbent)
-            decoded.record()
+            submit_decode(model, incumbent, decoded[:1], outputs)
     states = []
     for lane, slot, prompt, ready in zip(lanes, memberships, prompts, first_events, strict=True):
-        lane.stream.wait_event(decoded if order == "lead" else start)
+        lane.stream.wait_event(decoded[0] if order == "lead" else start)
         states.append(lane.replay(slot, prompt, prompt.shape[-1]))
         ready.record(lane.stream)
-    if order == "overlap":
-        with torch.cuda.stream(peer):
-            older_logits = advance(model, incumbent)
-            decoded.record()
-    for ready in (*first_events, decoded):
+    with torch.cuda.stream(peer):
+        submit_decode(model, incumbent, decoded[1:] if order == "lead" else decoded, outputs)
+    for ready in (*first_events, decoded[-1]):
         main.wait_event(ready)
     main.synchronize()
+    wall_ms = 1000 * (perf_counter() - begin)
     del old_token
-    return Burst(states, older_logits, start.elapsed_time(decoded),
-                 tuple(start.elapsed_time(ready) for ready in first_events), 1000 * (perf_counter() - begin))
+    return Burst(states, outputs, tuple(start.elapsed_time(event) for event in decoded),
+                 tuple(start.elapsed_time(ready) for ready in first_events), wall_ms)
+
+def intervals(times):
+    return [next_time - previous for previous, next_time in zip(times, times[1:])]
+
+
+def replay_incumbent(lane, prompt, model, peer, tokens, steps):
+    _, incumbent = lane.replay(0, prompt, tokens)
+    lane.stream.synchronize()
+    return replay_arrivals((), (), (), incumbent, model, peer, "overlap", steps=steps).older_ms
 
 
 @torch.inference_mode()
@@ -81,13 +97,17 @@ def main():
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--window-limit", choices=WINDOWS, default=2048, type=int)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--steps", type=int, default=8, help="Number of reference decode steps per request")
+    parser.add_argument("--incumbent-steps", type=int, default=1, help="Existing request steps in the timed burst")
     parser.add_argument("--nsight", action="store_true")
     args = parser.parse_args()
     if min(args.cap_mib, args.repeats) < 1 or args.offset < 0:
         parser.error("Use a positive cap and number of repetitions with a valid offset")
     if args.nsight and args.repeats < 2:
         parser.error("Keep a separate unprofiled replay when collecting Nsight")
-    tokens, steps, requests = 2048, 8, 3
+    if not 1 <= args.incumbent_steps <= args.steps:
+        parser.error("The timed decode must fit within the reference steps")
+    tokens, steps, requests = 2048, args.steps, 3
     free, total = torch.cuda.mem_get_info()
     cap = args.cap_mib * 2**20
     if torch.cuda.get_allocator_backend() != "native" or cap + 512 * 2**20 > free:
@@ -95,7 +115,8 @@ def main():
     torch.cuda.set_per_process_memory_fraction(cap / total)
     torch.cuda.reset_peak_memory_stats()
     row = {"policy": args.policy, "order": args.order, "offset": args.offset, "tokens": tokens,
-           "steps": steps, "cap_mib": args.cap_mib, "window_limit": args.window_limit,
+           "steps": steps, "incumbent_steps": args.incumbent_steps,
+           "cap_mib": args.cap_mib, "window_limit": args.window_limit,
            "block_m": args.block_m, "low_mib": args.low_mib, "panel_cols": 256,
            "decode_priority": args.decode_priority, "status": "starting"}
     stage = "model"
@@ -159,12 +180,13 @@ def main():
             lanes[0].stream.synchronize()
             if prefix_digest(incumbent, older_first) != expected[0][0]:
                 raise AssertionError("The incumbent prefill differs from its eager oracle")
-            burst = replay_arrivals(arrival_lanes, permutation[1:], prompts[1:], incumbent, model, peer, args.order)
+            burst = replay_arrivals(arrival_lanes, permutation[1:], prompts[1:], incumbent, model, peer, args.order,
+                                    steps=args.incumbent_steps, verify=True)
             if any(prefix_digest(state, output) != expected[i][0]
                    for i, (output, state) in enumerate(burst.states, 1)):
                 raise AssertionError("An admitted request differs from its eager oracle")
             with torch.cuda.stream(peer):
-                history = [digest((incumbent.token, burst.older_logits))]
+                history = [digest(output) for output in burst.older_outputs]
                 exact = finish(model, older_first, incumbent, history, expected[0], steps)
                 for i, (output, state) in enumerate(burst.states, 1):
                     exact &= finish(model, output, state, [], expected[i], steps)
@@ -178,21 +200,40 @@ def main():
         torch.cuda.reset_peak_memory_stats()
         stage = "replay"
         measured = []
+        decode_timelines = []
+        alone_timelines = []
         for index in range(args.repeats):
+            profile = args.nsight and index == 0
+            measure_alone = not profile and args.incumbent_steps > 1
+            alone_first = len(measured) % 2 == 0
+            if measure_alone and alone_first:
+                alone = replay_incumbent(lanes[0], prompts[0], model, peer, tokens, args.incumbent_steps)
             _, incumbent = lanes[0].replay(0, prompts[0], tokens)
             lanes[0].stream.synchronize()
-            profile = args.nsight and index == 0
             label = f"kv-layer-page-burst/{row['model']}/{args.policy}/{args.order}/{args.offset}"
             with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
-                burst = replay_arrivals(arrival_lanes, (1, 2), prompts[1:], incumbent, model, peer, args.order)
+                burst = replay_arrivals(arrival_lanes, (1, 2), prompts[1:], incumbent, model, peer, args.order,
+                                        steps=args.incumbent_steps)
             if profile:
                 row["profiled_group_ms"] = burst.wall_ms
             else:
-                measured.append((burst.wall_ms, burst.older_first_ms, *burst.arrival_ms))
+                measured.append((burst.wall_ms, burst.older_ms[0], *burst.arrival_ms))
+                decode_timelines.append(burst.older_ms)
             del burst, incumbent
+            if measure_alone:
+                if not alone_first:
+                    alone = replay_incumbent(lanes[0], prompts[0], model, peer, tokens, args.incumbent_steps)
+                alone_timelines.append(alone)
         for label, samples in zip(("group_ms", "incumbent_decode_ms", "arrival_0_ms", "arrival_1_ms"), zip(*measured)):
             row[label] = median(samples)
             row[f"{label}_each"] = "|".join(map(str, samples))
+        if alone_timelines:
+            for label, timelines in (("incumbent", decode_timelines), ("alone", alone_timelines)):
+                row[f"{label}_timeline_ms"] = "|".join(" ".join(map(str, timeline)) for timeline in timelines)
+                row[f"{label}_last_ms"] = median(timeline[-1] for timeline in timelines)
+                row[f"{label}_median_itl_ms"] = median(median(intervals(timeline)) for timeline in timelines)
+                row[f"{label}_max_itl_ms"] = median(max(intervals(timeline)) for timeline in timelines)
+                row[f"{label}_worst_wait_ms"] = median(max(timeline[0], *intervals(timeline)) for timeline in timelines)
         row["status"] = "ok"
     except torch.OutOfMemoryError:
         row["status"] = f"oom_{stage}"
