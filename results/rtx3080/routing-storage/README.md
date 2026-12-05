@@ -1767,3 +1767,37 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
 
 [Qwen and Granite](cutoff-sparse-bitmap-cuda.csv) ·
 [Qwen repeat](cutoff-sparse-bitmap-cuda-repeat.csv)
+
+### Fuse the sparse bitmap size scan
+
+For at most 2,048 four-word groups, the builder now computes
+group counts and their inclusive prefix in one Triton kernel.
+The cutoff count and occupied-word count fit in separate 16-bit
+fields of a 32-bit sum. Neither field can overflow on a supported
+route, so the scan cannot carry from one field into the other.
+Larger directories retain the parallel group counts and CUDA
+cumulative sum. The host length read and exact allocation follow
+the scan in either path.
+
+A shared-lock A/B run started after six consecutive 3% utilization
+samples. Both builders ran in the same process, with randomized
+ordering and 12 synchronized wall-time measurements per case and
+format. The baseline was `60915db`. Directory and payload bytes
+matched exactly, and both maps agreed with stable sort on all 27
+cases. Synthetic cases covered zero payload words and 65,535
+cutoffs on both sides of the scan threshold.
+
+| Input | Residue bits | Groups | Prepare before (µs) | Prepare after (µs) | Peak before (B) | Peak after (B) |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | 3 | 3,072 | 335.21 | 345.81 | 307,712 | 307,712 |
+| Qwen, 12,288 tokens | 4 | 1,536 | 336.44 | 311.78 | 247,808 | 229,376 |
+| Qwen, 12,288 tokens | 5 | 768 | 340.98 | 303.25 | 223,744 | 214,528 |
+| Granite CPU captures, 2,048 tokens | 2 | 128 | 355.58 | 314.17 | 23,040 | 21,504 |
+
+The width-3 Qwen case uses the unfused fallback in both versions.
+The width-5 Qwen cases each improved, with paired prepare reductions
+of 6.8–11.5%. The benchmark measures construction, including
+the synchronization that still sizes the payload. It does not time
+lookup.
+
+[Per-case sparse scan A/B](cutoff-sparse-scan-ab.csv)

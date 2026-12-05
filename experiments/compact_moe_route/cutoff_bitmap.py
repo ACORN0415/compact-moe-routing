@@ -99,7 +99,8 @@ def packed_bitmap_predecessor(bitmap, prefixes, key, valid, interval: tl.constex
 
 
 @triton.jit
-def sparse_group_counts(bitmap, counts, words: tl.constexpr, groups: tl.constexpr, block: tl.constexpr):
+def sparse_group_counts(bitmap, counts, words: tl.constexpr, groups: tl.constexpr,
+                        block: tl.constexpr, scan: tl.constexpr):
     group = tl.program_id(0) * block + tl.arange(0, block)
     word = group[:, None] * 4 + tl.arange(0, 4)[None, :]
     values = tl.load(bitmap + word, word < words, 0)
@@ -107,7 +108,9 @@ def sparse_group_counts(bitmap, counts, words: tl.constexpr, groups: tl.constexp
     occupied = tl.sum((values != 0).to(tl.int32), 1)
     # Neither cumulative field can overflow its 16 bits when the route
     # has at most 65,535 cutoffs.
-    count = population.to(tl.int64) | (occupied.to(tl.int64) << 16)
+    count = population.to(tl.uint32) | (occupied.to(tl.uint32) << 16)
+    if scan:
+        count = tl.cumsum(count, 0)
     tl.store(counts + group, count, group < groups)
 
 

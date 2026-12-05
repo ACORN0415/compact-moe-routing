@@ -280,10 +280,15 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             bitmap_groups = triton.cdiv(high_words, cutoff_interval)
             prefix_dtype = torch.uint16 if cutoff_count <= 65535 else torch.int32
             if sparse_bitmap_cutoffs:
-                counts = torch.empty(bitmap_groups, dtype=torch.int64, device=ids.device)
                 grid = (triton.cdiv(bitmap_groups, 128),)
-                sparse_group_counts[grid](cutoff_highs, counts, high_words, bitmap_groups, 128)
-                prefix = counts.cumsum(0)
+                if bitmap_groups <= 2048:
+                    prefix = torch.empty(bitmap_groups, dtype=torch.uint32, device=ids.device)
+                    sparse_group_counts[(1,)](cutoff_highs, prefix, high_words, bitmap_groups,
+                                              triton.next_power_of_2(bitmap_groups), True)
+                else:
+                    counts = torch.empty(bitmap_groups, dtype=torch.int64, device=ids.device)
+                    sparse_group_counts[grid](cutoff_highs, counts, high_words, bitmap_groups, 128, False)
+                    prefix = counts.cumsum(0)
                 # The exact payload length is data-dependent, so this path is eager.
                 payload_words = prefix[-1].item() >> 16
                 payload = torch.empty(payload_words, dtype=torch.uint32, device=ids.device)
