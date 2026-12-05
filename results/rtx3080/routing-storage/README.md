@@ -802,3 +802,46 @@ python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEX
 
 The `inverse-*.csv` repeat uses the same flags with `--packed-inverse`
 omitted, plus a 512-row case in the per-topic Qwen sweep.
+
+### Byte run ends for few-expert models
+
+When a tile has at most 16 experts, the code can store one inclusive
+ticket end per possible run. The decoder counts ends smaller than the
+ticket with four unsigned byte comparisons per 32-bit word. An unused
+byte decodes as 255 and cannot be counted by the strict comparison.
+With eight experts and 256 tile assignments, this uses 8 bytes of
+run markers versus 44 bytes for the 24-ticket bitmap headers.
+
+The first routed MLP in [JetMoE-8B](https://arxiv.org/abs/2404.07413)
+has eight experts and native top-2 routing. We fetch its pinned
+embedding and first-layer weights, capture the first expert router
+on two text windows, and replay the routed BF16 expert computation
+with the actual first-layer expert weights. The final model bias
+is outside the routed calculation. Every ticket and inverse replay
+matches the explicit baseline bitwise.
+
+| JetMoE, 2,048 tokens | Resident bytes | Prep peak (B) | Prepare (µs) | Combine (µs) | Layer (µs) |
+|---|---:|---:|---:|---:|---:|
+| Bidirectional bitmap | 7,200 | 3,584 | 2.94 | 39.35 | 5,572 |
+| Sampled bitmap | 6,304 | 3,072 | 3.07 | 39.30 | 5,575 |
+| Inverse only, constructed from bitmap | 8,224 | 11,776 | 4.48 | 39.04 | 5,572 |
+| Bit-packed inverse | 6,176 | 9,728 | 4.54 | 39.10 | 5,560 |
+| 128-token permutations, bitmap headers | 5,088 | 6,144 | 4.02 | 39.74 | 5,556 |
+| **128-token permutations, byte run ends** | **4,512** | **5,632** | **3.90** | **39.49** | **5,561** |
+
+The byte-end variant improves on the bit-packed inverse by 26.9% in
+resident bytes, 42.1% in preparation peak and 15.0% in paired median
+preparation time, with four wins for each metric. The paired median
+layer change is −0.11% with two wins and two losses. At 512 tokens it
+still retains 12.2% fewer bytes than bit-packed inverse, while the
+layer is 2.2% slower. Both bitmap builders have a lower construction
+peak and faster preparation. These results establish a few-expert
+storage regime even after matching the lifetime of the explicit
+baseline. The high-expert Qwen regime still favors the packed inverse
+for persistent size.
+
+```sh
+python -m experiments.compact_moe_route.bench_jetmoe JETMOE_PREFIX WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/ticket-jetmoe.csv --download-prefix \
+  --sizes 512 2048 --seeds 47 53
+```

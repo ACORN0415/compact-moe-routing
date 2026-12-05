@@ -288,7 +288,7 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       ticket_expert_words: tl.constexpr = 0, ticket_experts: tl.constexpr = 0,
                       ticket_direct: tl.constexpr = False, ticket_high_cut=None, ticket_bands: tl.constexpr = 0,
                       ticket_cutoff_kind: tl.constexpr = "", tile_output: tl.constexpr = False,
-                      packed_bits: tl.constexpr = 0):
+                      packed_bits: tl.constexpr = 0, ticket_byte_ends: tl.constexpr = False):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
@@ -301,7 +301,7 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
             rows = _ticket_rows(ticket_boundaries, ticket_active, bases, expert,
                                 token + tl.zeros(slot.shape, tl.int32), slot < top_k,
                                 word_count, payload_tokens, ticket_words, ticket_expert_words, ticket_experts, ticket_direct,
-                                ticket_high_cut, ticket_bands, ticket_cutoff_kind)
+                                ticket_high_cut, ticket_bands, ticket_cutoff_kind, ticket_byte_ends)
         elif code_mode != "":
             rows = _coded_rank(words, bases, ends, expert, token + tl.zeros(slot.shape, tl.int32),
                                slot < top_k, word_count, payload_tokens, expert_bits, code_mode)
@@ -361,7 +361,7 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
                 ticket_expert_words=0 if active is None else active.shape[1],
                 ticket_experts=route.bases.shape[0], ticket_direct=route.direct, ticket_high_cut=route.high_cut,
                 ticket_bands=0 if route.high_cut is None else route.high_cut.shape[1], ticket_cutoff_kind=route.cutoff_kind,
-                num_warps=num_warps,
+                ticket_byte_ends=route.byte_ends, num_warps=num_warps,
             )
         elif isinstance(route, (RankPayloadRoute, BucketListRoute)):
             list_route = isinstance(route, BucketListRoute)

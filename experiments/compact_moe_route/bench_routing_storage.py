@@ -204,7 +204,7 @@ def coded_route_metrics(ids, route):
 
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
-            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False):
+            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False, ticket_byte_ends=False):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
     if inverse_only:
         calls["inverse_sort"] = lambda: prepare_route(
@@ -254,6 +254,10 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                 name = f"ticket_{tile}" + (f"_{mode}" if mode != "bitmap" else "")
                 calls[name] = lambda tile=tile, mode=mode: prepare_tickets(
                     ids, experts, tile_tokens=tile, packed=mode == "packed", direct=mode == "direct",
+                )
+            if ticket_byte_ends and experts <= 16 and interval_count <= 16384:
+                calls[f"ticket_{tile}_ends"] = lambda tile=tile: prepare_tickets(
+                    ids, experts, tile_tokens=tile, direct=True, byte_ends=True,
                 )
             for scan_block in ticket_scan_blocks:
                 calls[f"ticket_{tile}_scan_{scan_block}"] = (
@@ -350,6 +354,7 @@ def main():
     parser.add_argument("--ticket-cutoff-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
     parser.add_argument("--inverse-only", action="store_true")
     parser.add_argument("--packed-inverse", action="store_true")
+    parser.add_argument("--ticket-byte-ends", action="store_true")
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -375,7 +380,8 @@ def main():
                                                ticket_compact_scans=args.ticket_compact_scans,
                                                bitmap_scan_block=args.bitmap_scan_block,
                                                ticket_narrow_scans=args.ticket_narrow_scans,
-                                               ticket_cutoff_scans=args.ticket_cutoff_scans, inverse_only=args.inverse_only, packed_inverse=args.packed_inverse):
+                                               ticket_cutoff_scans=args.ticket_cutoff_scans, inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
+                                               ticket_byte_ends=args.ticket_byte_ends):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:

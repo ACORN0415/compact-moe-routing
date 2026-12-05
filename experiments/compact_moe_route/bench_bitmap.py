@@ -25,7 +25,7 @@ from moe_forward import Route, combine, prepare_route
 
 
 def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=(), ticket_tiles=(),
-            batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False):
+            batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False, ticket_byte_ends=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -72,6 +72,10 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
                 )
                 if mode == "direct" and ticket_output:
                     preparations[name + "_tile_output"] = preparations[name]
+            if ticket_byte_ends and experts <= 16:
+                preparations[f"ticket_{tile}_ends"] = lambda tile=tile: prepare_tickets(
+                    ids, experts, tile_tokens=tile, direct=True, byte_ends=True,
+                )
     if payload_tiles or bucket_lists or ticket_tiles:
         preparations["bitmap_parallel_ranks"] = preparations["bitmap_bidir"]
     if upstream:
@@ -250,6 +254,7 @@ def main():
     parser.add_argument("--ticket-output", action="store_true")
     parser.add_argument("--inverse-only", action="store_true")
     parser.add_argument("--packed-inverse", action="store_true")
+    parser.add_argument("--ticket-byte-ends", action="store_true")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -265,7 +270,8 @@ def main():
                                         args.rank_payload, args.bucket_list, staged_select=args.staged_select,
                                         rank_codes=args.rank_codes, ticket_tiles=args.ticket_tiles,
                                         batched_timing=args.batched_timing, ticket_output=args.ticket_output,
-                                        inverse_only=args.inverse_only, packed_inverse=args.packed_inverse):
+                                        inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
+                                               ticket_byte_ends=args.ticket_byte_ends):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
