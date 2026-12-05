@@ -14,8 +14,9 @@ from experiments.claude_grouped_gemm.grouped_gemm import _bitmap_token_select
 from experiments.compact_moe_route.bench import bytes_used, capture
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
 from experiments.compact_moe_route.bench_workspace import time_calls
-from experiments.compact_moe_route.bitmap_route import BitmapRoute, _rank, prepare_bitmap, prepare_rank_payload
+from experiments.compact_moe_route.bitmap_route import BitmapRoute, _rank, prepare_bitmap, prepare_packed_inverse, prepare_rank_payload
 from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank, _list_select, prepare_bucket_list
+from experiments.compact_moe_route.packed_inverse import PackedInverseRoute, expand_packed_inverse
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, _payload_select
 from experiments.compact_moe_route.tile_ticket import TicketRoute, expand_tickets, prepare_tickets
 from moe_forward import prepare_route
@@ -26,6 +27,14 @@ def _copy_map(source, destination, size: tl.constexpr, block: tl.constexpr):
     index = tl.program_id(0) * block + tl.arange(0, block)
     value = tl.load(source + index, index < size, 0)
     tl.store(destination + index, value, index < size)
+
+
+@triton.jit
+def _invert_map(inverse, destination, size: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr):
+    index = tl.program_id(0) * block + tl.arange(0, block)
+    valid = index < size
+    row = tl.load(inverse + index, valid, 0).to(tl.int32)
+    tl.store(destination + row, index // top_k, valid)
 
 
 @triton.jit
@@ -74,7 +83,13 @@ def maps(ids, route, *, output_dtype=torch.int32):
     block = 128
     grid = (triton.cdiv(size, block),)
     output = torch.empty(size, dtype=output_dtype, device=ids.device)
-    if isinstance(route, TicketRoute):
+    if isinstance(route, PackedInverseRoute):
+        def select():
+            return expand_packed_inverse(route, output, ids.shape[1], expert_order=True)
+
+        def rank():
+            return expand_packed_inverse(route, output, ids.shape[1], expert_order=False)
+    elif isinstance(route, TicketRoute):
         def select():
             return expand_tickets(route, output, expert_order=True)
 
@@ -111,9 +126,12 @@ def maps(ids, route, *, output_dtype=torch.int32):
             return output
     else:
         def select():
-            _select_map[(route.offsets.numel(),)](
-                route.tokens, None, None, route.offsets, output, size, 0, 1, block,
-            )
+            if route.tokens is None:
+                _invert_map[grid](route.inverse, output, size, ids.shape[1], block)
+            else:
+                _select_map[(route.offsets.numel(),)](
+                    route.tokens, None, None, route.offsets, output, size, 0, 1, block,
+                )
             return output
 
         def rank():
@@ -186,17 +204,27 @@ def coded_route_metrics(ids, route):
 
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
-            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=()):
+            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
+    if inverse_only:
+        calls["inverse_sort"] = lambda: prepare_route(
+            ids, experts, index_layout="mixed", kernel_sort=True, inverse_only=True,
+        )
     word_count = triton.cdiv(ids.shape[0], 32)
     entries = word_count * experts
     bitmap_supported = word_count <= 512 and entries <= (131072 if bitmap_scan_block else 16384)
     if bitmap_supported:
+        if packed_inverse:
+            calls["packed_inverse"] = lambda: prepare_packed_inverse(ids, experts, scan_block=bitmap_scan_block)
         for scan in (0, bitmap_scan_block) if bitmap_scan_block and (entries <= 16384 or bitmap_scan_block != 512) else (0,):
             suffix = f"_scan_{scan}" if scan else ""
             if materialized_bitmap:
                 calls["mixed_from_bitmap" + suffix] = (
                     lambda scan=scan: prepare_bitmap(ids, experts, materialize=True, scan_block=scan)
+                )
+            if inverse_only:
+                calls["inverse_bitmap" + suffix] = (
+                    lambda scan=scan: prepare_bitmap(ids, experts, materialize=True, scan_block=scan, inverse_only=True)
                 )
             for sample in (1, *samples):
                 name = ("bitmap" if sample == 1 else f"bitmap_sample_{sample}") + suffix
@@ -254,7 +282,7 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                             compact_scan=True, narrow_deltas=True, ticket_cutoff=True,
                         )
                     )
-    coded_bench = bool(rank_codes or ticket_tiles)
+    coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse)
     captured = {name: capture(call) for name, call in calls.items()}
     if batched_timing:
         for graph, _ in captured.values():
@@ -320,6 +348,8 @@ def main():
     parser.add_argument("--bitmap-scan-block", type=int, choices=(128, 256, 512), default=0)
     parser.add_argument("--ticket-narrow-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
     parser.add_argument("--ticket-cutoff-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
+    parser.add_argument("--inverse-only", action="store_true")
+    parser.add_argument("--packed-inverse", action="store_true")
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -345,7 +375,7 @@ def main():
                                                ticket_compact_scans=args.ticket_compact_scans,
                                                bitmap_scan_block=args.bitmap_scan_block,
                                                ticket_narrow_scans=args.ticket_narrow_scans,
-                                               ticket_cutoff_scans=args.ticket_cutoff_scans):
+                                               ticket_cutoff_scans=args.ticket_cutoff_scans, inverse_only=args.inverse_only, packed_inverse=args.packed_inverse):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:

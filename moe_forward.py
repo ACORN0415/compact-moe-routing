@@ -12,7 +12,7 @@ from moe_quantization import quantize_activation_rows
 
 
 class Route(NamedTuple):
-    tokens: torch.Tensor
+    tokens: torch.Tensor | None
     offsets: torch.Tensor
     inverse: torch.Tensor
     assignments: torch.Tensor | None = None
@@ -29,7 +29,8 @@ def _route_small(ids, tokens, offsets, inverse, assignments, count,
     # The assignment index breaks ties, preserving the stable expert order.
     key = tl.sort(expert * block + row, descending=False)
     permutation = key % block
-    tl.store(tokens + row, permutation // top_k, row < count)
+    if tokens is not None:
+        tl.store(tokens + row, permutation // top_k, row < count)
     tl.store(inverse + permutation, row, row < count)
     if assignments is not None:
         tl.store(assignments + row, permutation, row < count)
@@ -46,7 +47,8 @@ def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, assignmen
     pid = tl.program_id(0)
     i = pid * block + tl.arange(0, block)
     assignment = tl.load(permutation + i, i < count, 0)
-    tl.store(tokens + i, assignment // top_k, i < count)
+    if tokens is not None:
+        tl.store(tokens + i, assignment // top_k, i < count)
     tl.store(inverse + assignment, i, i < count)
     if assignments is not None:
         tl.store(assignments + i, assignment, i < count)
@@ -73,13 +75,14 @@ def _route_index_dtype(size, index_layout):
 
 
 def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, kernel_sort=False,
-                  index_layout="int32"):
+                  index_layout="int32", inverse_only=False):
     """Sort assignments by expert and retain the inverse for token-order output.
 
     Compact layouts choose index widths from tensor shape without reading GPU data.
     Expert offsets remain int32. The ordinary int32 layout is the default.
     "uint16" narrows both maps to 16 bits where possible, "compact" also allows
     8-bit indices, and "mixed" keeps token gathers at 16 bits or wider.
+    Set inverse_only to omit the expert-major token map.
     """
     if index_layout not in ("int32", "uint16", "compact", "mixed"):
         raise ValueError("Expected int32, uint16, compact or mixed routing indices")
@@ -93,9 +96,9 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     token_dtype = _route_index_dtype(expert_ids.shape[0], token_layout)
     position_dtype = _route_index_dtype(count, index_layout)
     if kernel_sort and count <= 512:
-        tokens = torch.empty(count, device=expert_ids.device, dtype=token_dtype)
+        tokens = None if inverse_only else torch.empty(count, device=expert_ids.device, dtype=token_dtype)
         offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
-        inverse = torch.empty_like(tokens, dtype=position_dtype)
+        inverse = torch.empty(count, device=expert_ids.device, dtype=position_dtype)
         assignments = torch.empty_like(inverse) if keep_assignments else None
         with torch.cuda.device(expert_ids.device):
             _route_small[(1,)](
@@ -107,9 +110,9 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     sorted_experts, permutation = torch.sort(expert_ids.flatten(), stable=True)
     assignments = permutation if keep_assignments else None
     if fused:
-        tokens = torch.empty_like(permutation, dtype=token_dtype)
+        tokens = None if inverse_only else torch.empty_like(permutation, dtype=token_dtype)
         offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
-        inverse = torch.empty_like(tokens, dtype=position_dtype)
+        inverse = torch.empty_like(permutation, dtype=position_dtype)
         compact_assignments = None
         if keep_assignments and index_layout != "int32":
             compact_assignments = torch.empty_like(inverse)
@@ -126,7 +129,8 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     inverse = torch.empty_like(positions).scatter_(0, permutation, positions)
     if keep_assignments and index_layout != "int32":
         assignments = assignments.to(position_dtype)
-    return Route((permutation // top_k).to(token_dtype), offsets, inverse.to(position_dtype), assignments)
+    tokens = None if inverse_only else (permutation // top_k).to(token_dtype)
+    return Route(tokens, offsets, inverse.to(position_dtype), assignments)
 
 
 @triton.jit

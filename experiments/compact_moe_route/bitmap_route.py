@@ -14,6 +14,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
     num_row_slots,
 )
 from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank
+from experiments.compact_moe_route.packed_inverse import PackedInverseRoute, _unpack_row
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, encode_rank_payload
 from experiments.compact_moe_route.tile_ticket import TicketRoute, _ticket_rows
 from moe_forward import Route, _combine_token_kernel, _route_index_dtype
@@ -96,7 +97,8 @@ def _emit(ids, words, bases, token_ids, inverse, assignments,
     expert = tl.load(ids + i, valid, 0).to(tl.int32)
     token = i // top_k
     row = _rank(words, bases, expert, token, word_count, valid)
-    tl.store(token_ids + row, token, valid)
+    if token_ids is not None:
+        tl.store(token_ids + row, token, valid)
     if inverse is not None:
         tl.store(inverse + i, row, valid)
     if assignments is not None:
@@ -104,7 +106,7 @@ def _emit(ids, words, bases, token_ids, inverse, assignments,
 
 
 def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
-                   keep_assignments=False, index_layout="mixed", sample_words=1, scan_block=0):
+                   keep_assignments=False, index_layout="mixed", sample_words=1, scan_block=0, inverse_only=False):
     """Requires contiguous, valid, distinct top-k experts per token."""
     tokens, top_k = ids.shape
     word_count = triton.cdiv(tokens, 32)
@@ -115,6 +117,8 @@ def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
         raise ValueError("Unsupported bitmap routing shape")
     if sample_words not in (1, 2, 4, 8) or (sample_words != 1 and not implicit_gather):
         raise ValueError("Sampled prefixes require implicit gather")
+    if inverse_only and not materialize:
+        raise ValueError("Inverse-only output requires materialization")
     if keep_assignments and not materialize:
         raise ValueError("Assignments require materialized routing")
     if materialize and implicit_gather:
@@ -126,9 +130,9 @@ def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
                         dtype=base_dtype, device=ids.device)
     offsets = torch.empty(experts, dtype=torch.int32, device=ids.device)
     token_layout = "uint16" if index_layout == "mixed" else index_layout
-    token_ids = (None if implicit_gather else
+    token_ids = (None if implicit_gather or inverse_only else
                  torch.empty(count, dtype=_route_index_dtype(tokens, token_layout), device=ids.device))
-    inverse = (torch.empty_like(token_ids, dtype=_route_index_dtype(count, index_layout))
+    inverse = (torch.empty(count, dtype=_route_index_dtype(count, index_layout), device=ids.device)
                if materialize else None)
     assignments = torch.empty_like(inverse) if keep_assignments else None
     with torch.cuda.device(ids.device):
@@ -145,13 +149,44 @@ def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
         else:
             _prefix[(1,)](words, bases, offsets, word_count, experts,
                           max(16, triton.next_power_of_2(entries)), sample_words, num_warps=8)
-        if token_ids is not None:
+        if not implicit_gather:
             _emit[(triton.cdiv(count, 256),)](
                 ids, words, bases, token_ids, inverse, assignments, count, word_count, top_k, 256,
             )
     if materialize:
         return Route(token_ids, offsets, inverse, assignments)
     return BitmapRoute(token_ids, offsets, words, bases, sample_words)
+
+
+@triton.jit
+def _emit_packed_inverse(ids, words, bases, output, size: tl.constexpr, top_k: tl.constexpr,
+                         word_count: tl.constexpr, bits: tl.constexpr, output_words: tl.constexpr,
+                         block: tl.constexpr, candidates: tl.constexpr):
+    word = tl.program_id(0) * block + tl.arange(0, block)
+    assignment = word[:, None] * 32 // bits + tl.arange(0, candidates)[None, :]
+    shift = assignment * bits - word[:, None] * 32
+    valid = (word[:, None] < output_words) & (assignment < size) & (shift < 32)
+    expert = tl.load(ids + assignment, valid, 0).to(tl.int32)
+    row = _rank(words, bases, expert, assignment // top_k, word_count, valid).to(tl.uint32)
+    contribution = tl.where(shift < 0, row >> ((-shift) & 31), row << (shift & 31))
+    encoded = tl.reduce_or(tl.where(valid, contribution, 0), 1)
+    tl.store(output + word, encoded, word < output_words)
+
+
+def prepare_packed_inverse(ids, experts, *, scan_block=0):
+    size = ids.numel()
+    bits = max(1, (size - 1).bit_length())
+    bitmap = prepare_bitmap(ids, experts, implicit_gather=True, scan_block=scan_block)
+    output_words = triton.cdiv(size * bits, 32)
+    packed = torch.empty(output_words, dtype=torch.uint32, device=ids.device)
+    block = 64
+    candidates = triton.next_power_of_2(triton.cdiv(32, bits) + 1)
+    with torch.cuda.device(ids.device):
+        _emit_packed_inverse[(triton.cdiv(output_words, block),)](
+            ids, bitmap.words, bitmap.bases, packed, size, ids.shape[1], bitmap.words.shape[1], bits,
+            output_words, block, candidates,
+        )
+    return PackedInverseRoute(None, bitmap.offsets, packed, bits)
 
 
 def prepare_rank_payload(ids, experts, *, tile_tokens=64):
@@ -252,7 +287,8 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       ticket_boundaries=None, ticket_active=None, ticket_words: tl.constexpr = 0,
                       ticket_expert_words: tl.constexpr = 0, ticket_experts: tl.constexpr = 0,
                       ticket_direct: tl.constexpr = False, ticket_high_cut=None, ticket_bands: tl.constexpr = 0,
-                      ticket_cutoff_kind: tl.constexpr = "", tile_output: tl.constexpr = False):
+                      ticket_cutoff_kind: tl.constexpr = "", tile_output: tl.constexpr = False,
+                      packed_bits: tl.constexpr = 0):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
@@ -277,6 +313,8 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                                  slot < top_k, word_count, payload_tokens)
         else:
             rows = _rank(words, bases, expert, token, word_count, slot < top_k, sample_words)
+    elif packed_bits:
+        rows = _unpack_row(inverse, assignments, slot < top_k, packed_bits)
     else:
         rows = tl.load(inverse + assignments, slot < top_k, 0).to(tl.int32)
     weights = tl.load(probs + assignments, slot < top_k, 0).to(tl.float32)
@@ -297,7 +335,7 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
 
 def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedule="serial"):
     codes = route.codes if isinstance(route, (BucketListRoute, TicketRoute)) else None
-    lookup = codes if codes is not None else ids
+    lookup = probs if isinstance(route, PackedInverseRoute) else codes if codes is not None else ids
     if lookup is None:
         raise ValueError("Uncoded routing requires expert IDs")
     tokens, top_k = lookup.shape
@@ -305,7 +343,13 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
     out = source.new_empty((tokens, hidden))
     with torch.cuda.device(lookup.device):
         grid = (tokens, triton.cdiv(hidden, block))
-        if isinstance(route, TicketRoute):
+        if isinstance(route, PackedInverseRoute):
+            _combine_parallel[grid](
+                source, None, route.words, probs, None, None, out, source.stride(0), 0, hidden, top_k,
+                block, triton.next_power_of_2(top_k), schedule == "parallel_rows", packed_bits=route.bits,
+                num_warps=num_warps,
+            )
+        elif isinstance(route, TicketRoute):
             if schedule not in ("parallel_ranks", "parallel_rows"):
                 raise ValueError("Tile tickets require parallel rank decoding")
             active = route.active_experts

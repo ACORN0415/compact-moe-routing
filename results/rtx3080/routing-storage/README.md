@@ -755,3 +755,50 @@ python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQ
   results/rtx3080/routing-storage/ticket-output-granite.csv --sizes 512 2048 \
   --sample-words 8 --ticket-tiles 32 --ticket-output --batched-timing
 ```
+
+## 6. Match the lifetime of the strongest explicit baselines
+
+An explicit route can retain only its inverse permutation and scatter
+the FC1 token map once before the projection. We test this control
+with both stable sorting and bitmap construction. The stronger
+bit-packed inverse retains exactly `ceil(log2(T*k))` bits per entry,
+plus the usual expert ends. It is written word-wise from the parallel
+bitmap without a full inverse temporary. FC1 scatters the token map
+and combine reads each row directly from the packed integer stream.
+Fixed-width [binary integer packing](https://arxiv.org/abs/1209.2137)
+is established prior work.
+
+| Workload | Tile permutation resident bytes | Direct inverse resident bytes | Bit-packed inverse resident bytes |
+|---|---:|---:|---:|
+| Switch, 2,048 tokens, top-1 | 3,040 | 4,224 | 2,944 |
+| Qwen, 2,048 recorded rows, top-8 | 52,992 | 33,792 | 29,696 |
+| Qwen, 4,096 recorded rows, top-8 | 104,960 | 66,560 | 62,464 |
+| Qwen, 12,288 aggregated rows, top-8 | 314,368 | 394,240 | 209,920 |
+
+At 12,288 Qwen rows, the packed inverse uses 209,920 resident bytes
+and a 996,352 B preparation peak. The narrow tile permutation uses
+314,368 and 332,800 B. In the matched replay it prepares in 20.51 µs
+versus 12.67 µs for the packed inverse, and the two lookup passes
+are also slower. The tile permutation's measured advantage at
+these high expert counts is its lower **preparation peak**, not
+resident bytes. Switch's layer outputs matched bitwise in all six
+paired comparisons for the two inverse-only methods and the bit-packed
+variant. Its tile format retains a much lower preparation peak
+(3,584 B compared with 15,872 B for the bit-packed inverse).
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/bitpacked-qwen36.csv --tokens 2048 4096 \
+  --layers 0 19 39 --offsets 64 --bitmap-scan-block 256 \
+  --ticket-compact-scans 256 --inverse-only --packed-inverse
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/bitpacked-qwen36-aggregated.csv --tokens 4096 \
+  --layers 0 19 39 --offsets 64 256 --combine-topics --bitmap-scan-block 256 \
+  --ticket-compact-scans 256 --ticket-narrow-scans 256 --inverse-only --packed-inverse
+python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/bitpacked-switch.csv --full-layer --tokens 2048 \
+  --seeds 47 53 71 --ticket-tiles 256 --batched-timing --inverse-only --packed-inverse
+```
+
+The `inverse-*.csv` repeat uses the same flags with `--packed-inverse`
+omitted, plus a 512-row case in the per-topic Qwen sweep.

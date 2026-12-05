@@ -14,17 +14,18 @@ from experiments.compact_moe_route.bench_routing_storage import bucket_list_conf
 from experiments.compact_moe_route.bucket_list import BucketListRoute, prepare_bucket_list
 from experiments.compact_moe_route.bitmap_route import (
     BitmapRoute, bitmap_down_slot_order, bitmap_up, combine_bitmap, combine_slot_order, combine_ticket_output,
-    prepare_bitmap,
+    prepare_bitmap, prepare_packed_inverse,
     prepare_rank_payload,
 )
 from experiments.compact_moe_route.bitmap_upstream import upstream_input, upstream_route
+from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute
 from experiments.compact_moe_route.tile_ticket import TicketRoute, prepare_tickets, ticket_output_maps
-from moe_forward import combine, prepare_route
+from moe_forward import Route, combine, prepare_route
 
 
 def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=(), ticket_tiles=(),
-            batched_timing=False, ticket_output=False):
+            batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -37,6 +38,13 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         "bitmap_inverse": lambda: prepare_bitmap(ids, experts),
         "bitmap_bidir": lambda: prepare_bitmap(ids, experts, implicit_gather=True),
     }
+    if packed_inverse:
+        preparations["packed_inverse"] = lambda: prepare_packed_inverse(ids, experts)
+    if inverse_only:
+        preparations["inverse_sort"] = lambda: prepare_route(
+            ids, experts, index_layout="mixed", kernel_sort=True, inverse_only=True,
+        )
+        preparations["inverse_bitmap"] = lambda: prepare_bitmap(ids, experts, materialize=True, inverse_only=True)
     for sample in sample_words:
         preparations[f"bitmap_sample_{sample}"] = (
             lambda sample=sample: prepare_bitmap(ids, experts, implicit_gather=True, sample_words=sample)
@@ -78,14 +86,15 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
     if slot_sweep:
         for name in ("bitmap_slot_output_n1024", "bitmap_slot_major", "bitmap_slot_major_n1024"):
             preparations[name] = default_gather
-    coded_bench = bool(rank_codes or ticket_tiles)
+    coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse)
     lookup_ids = ids.to(torch.uint8) if coded_bench else ids
     routes = {name: fn() for name, fn in preparations.items()}
     check_equal(routes["stable_sort"], routes["bitmap_materialized"])
     if upstream:
         check_equal(routes["stable_sort"], routes["triton_upstream"])
     for route in routes.values():
-        if isinstance(route, (RankPayloadRoute, BucketListRoute, TicketRoute)):
+        if (isinstance(route, (RankPayloadRoute, BucketListRoute, TicketRoute, PackedInverseRoute))
+                or isinstance(route, Route) and route.tokens is None):
             select, rank = maps(ids, route)
             reference = routes["stable_sort"]
             torch.testing.assert_close(route.offsets, reference.offsets, rtol=0, atol=0)
@@ -93,7 +102,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             torch.testing.assert_close(rank(), reference.inverse.flatten().to(torch.int32), rtol=0, atol=0)
 
     def fc1(name, route):
-        if name.endswith("_staged_select") or isinstance(route, TicketRoute):
+        if (name.endswith("_staged_select") or isinstance(route, (TicketRoute, PackedInverseRoute))
+                or isinstance(route, Route) and route.tokens is None):
             tokens = maps(ids, route, output_dtype=routes["stable_sort"].tokens.dtype)[0]()
             return grouped_gemm_direct(a, up, route.offsets, token_ids=tokens, swiglu=swiglu)
         if route.tokens is None:
@@ -122,8 +132,9 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         if name.startswith("bitmap_slot_"):
             return combine_slot_order(source, probs, slot_major="major" in name,
                                       block=1024 if name.endswith("n1024") else 256)
-        if isinstance(route, (RankPayloadRoute, BucketListRoute, TicketRoute)) or name == "bitmap_parallel_ranks":
-            has_code = isinstance(route, (BucketListRoute, TicketRoute)) and route.codes is not None
+        if isinstance(route, (RankPayloadRoute, BucketListRoute, TicketRoute, PackedInverseRoute)) or name == "bitmap_parallel_ranks":
+            has_code = (isinstance(route, PackedInverseRoute)
+                        or isinstance(route, (BucketListRoute, TicketRoute)) and route.codes is not None)
             return combine_bitmap(source, None if has_code else lookup_ids, probs, route, schedule="parallel_ranks")
         if isinstance(route, BitmapRoute):
             block = int(name.rsplit("_n", 1)[-1]) if name.startswith("bitmap_bidir_n") else 256
@@ -237,6 +248,8 @@ def main():
     parser.add_argument("--ticket-tiles", choices=(32, 64, 128, 256), type=int, nargs="+", default=())
     parser.add_argument("--batched-timing", action="store_true")
     parser.add_argument("--ticket-output", action="store_true")
+    parser.add_argument("--inverse-only", action="store_true")
+    parser.add_argument("--packed-inverse", action="store_true")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -251,7 +264,8 @@ def main():
                                         args.combine_blocks, args.slot_output, args.slot_sweep, args.sample_words,
                                         args.rank_payload, args.bucket_list, staged_select=args.staged_select,
                                         rank_codes=args.rank_codes, ticket_tiles=args.ticket_tiles,
-                                        batched_timing=args.batched_timing, ticket_output=args.ticket_output):
+                                        batched_timing=args.batched_timing, ticket_output=args.ticket_output,
+                                        inverse_only=args.inverse_only, packed_inverse=args.packed_inverse):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
