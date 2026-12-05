@@ -1,0 +1,64 @@
+"""Extract ordered-combine GPU durations from annotated Nsight Systems captures."""
+
+import argparse
+from bisect import bisect_left
+import csv
+from pathlib import Path
+import sqlite3
+from statistics import median
+
+
+def trace_rows(database):
+    with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+        requests = connection.execute("""
+            SELECT n.start, n.end, COALESCE(n.text, s.value)
+            FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId = s.id
+            WHERE n.end IS NOT NULL AND COALESCE(n.text, s.value) LIKE 'output-workspace/%'
+            ORDER BY n.start
+        """).fetchall()
+        kernels = connection.execute("""
+            SELECT k.start, k.end
+            FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.shortName = s.id
+            WHERE s.value = '_combine_kernel'
+            ORDER BY k.start
+        """).fetchall()
+    if not requests:
+        raise ValueError(f"No output workspace prefill ranges in {database}")
+
+    starts = [start for start, _ in kernels]
+    accounted = 0
+    for start, end, label in requests:
+        _, model, split, tokens, seed, repeat, policy, chunks, panels, layers = label.split("/")
+        first = bisect_left(starts, start)
+        last = bisect_left(starts, end)
+        expected = int(chunks) * int(panels) * int(layers)
+        events = kernels[first:last]
+        if len(events) != expected or any(finish > end for _, finish in events):
+            raise ValueError(f"Expected {expected} enclosed combine launches for {label} in {database}")
+        accounted += len(events)
+        durations = [finish - begin for begin, finish in events]
+        yield {
+            "capture": database.stem, "model": model, "split": split, "tokens": int(tokens),
+            "seed": int(seed), "repeat": int(repeat), "policy": policy, "layers": int(layers),
+            "chunks_per_layer": int(chunks), "panels_per_chunk": int(panels),
+            "combine_launches": len(events), "combine_sum_ns": sum(durations),
+            "combine_median_launch_ns": median(durations),
+        }
+    if accounted != len(kernels):
+        raise ValueError(f"{len(kernels) - accounted} unaccounted combine launches in {database}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("sqlite", nargs="+", type=Path)
+    args = parser.parse_args()
+    rows = [row for database in args.sqlite for row in trace_rows(database)]
+    with args.output.open("w", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+if __name__ == "__main__":
+    main()

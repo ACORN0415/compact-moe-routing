@@ -52,6 +52,27 @@
 
 RTX 4090, driver 560.28.03, PyTorch 2.14.1+cu126, Triton 3.8.0, Transformers 5.20.2를 사용했다. 공유 GPU에서 클록을 고정하지 않았다. 범위는 위 두 체크포인트의 단일 GPU 프리필과 프로젝트 고정 분할 대조군이다.
 
+## Nsight Systems 병합 커널 측정
+
+RTX 4090에서 같은 2,048토큰 프리필을 Nsight Systems 2024.4.2로 재실행했다. 모델당 독립 캡처 2회에 WikiText 구간 2개와 구간당 무작위 순서 반복 4회를 넣었다. 각 요청을 동기화된 NVTX 범위로 표시하고, 모든 전문가 레이어에서 실행된 `_combine_kernel`의 GPU 실행 시간을 더했다. 이 합계에는 CPU 런치 시간, 커널 사이의 대기 시간, FC2가 포함되지 않는다. 각 요청의 병합 호출 수가 레이어 수 × 토큰 묶음 수 × FC2 패널 수와 일치하는지 확인했다. 모든 정책에서 마지막 FP16 로짓은 무제한 경로와 비트 단위로 일치했다.
+
+| 모델·예산 | 정책 | 전체 모델 병합 호출 수 | 요청별 병합 GPU 시간 합계 중앙값 | 개별 병합 호출 중앙값 |
+|---|---|---:|---:|---:|
+| Granite 4.5 MiB | 선택된 고정 분할, 256열/M32 | 4,800 | 6.465 ms | 1.312 µs |
+| Granite 4.5 MiB | 동일 타일 고정 분할, 128열/M16 | 8,064 | 10.631 ms | 1.312 µs |
+| Granite 4.5 MiB | 출력 재사용, 128열/M16 | 2,880 | 3.898 ms | 1.312 µs |
+| Granite | 동일 묶음·외부 전용, 128열/M16 | 2,880 | 3.907 ms | 1.312 µs |
+| Granite | 무제한 | 24 | 0.272 ms | 11.288 µs |
+| OLMoE 8.5 MiB | 선택된 고정 분할, 128열/M32 | 19,456 | 23.737 ms | 1.184 µs |
+| OLMoE 8.5 MiB | 동일 타일 고정 분할, 256열/M16 | 11,008 | 13.691 ms | 1.184 µs |
+| OLMoE 8.5 MiB | 출력 재사용, 256열/M16 | 2,432 | 3.221 ms | 1.217 µs |
+| OLMoE | 동일 묶음·외부 전용, 256열/M16 | 2,432 | 3.219 ms | 1.217 µs |
+| OLMoE | 무제한 | 16 | 1.113 ms | 69.824 µs |
+
+선택된 고정 분할 대비 쌍별 병합 시간 합계 감소율의 중앙값은 Granite 39.63%(범위 39.42–39.88%), OLMoE 86.44%(85.43–86.66%)였다. 열 폭과 M 타일을 맞춘 고정 분할 대비 감소율은 Granite 63.28%(63.15–63.44%), OLMoE 76.52%(74.75–76.55%)였다. 두 비교에서 모델당 16쌍 모두 개선됐다. 개별 호출 시간 열은 요청별 호출 중앙값을 다시 중앙값으로 집계한 값이다.
+
+같은 묶음·타일의 외부 전용 경로 대비 쌍별 감소율 중앙값은 Granite +0.23%, OLMoE −0.03%였다. 예산 안에서 더 큰 토큰 묶음을 처리하면서 병합 호출 수가 줄었고, 개별 호출 중앙값은 Granite에서 같고 OLMoE에서 소폭 늘었다. 무제한 경로의 병합 GPU 시간 합계가 가장 낮았다. [요청별 Nsight 집계 CSV](combine-nsight.csv) · [SQLite 집계 코드](../../../../experiments/compact_moe_route/summarize_output_workspace_trace.py)
+
 ## 재현
 
 [체크포인트와 WikiText 준비](../README.ko.md#재현) 후 저장소 루트에서 실행한다. 개발 CSV에는 `--samples 3 --replays 2`, 검증 CSV에는 `--samples 5 --replays 3`을 사용한다. [레이어 벤치마크](../../../../experiments/compact_moe_route/bench_output_workspace.py) · [전체 모델 벤치마크](../../../../experiments/compact_moe_route/bench_output_workspace_model.py)
@@ -105,4 +126,34 @@ for name in granite olmoe; do
     "$model" "$corpus" "$out/$name-model.csv" --budget "${budgets[0]}" \
     --candidates "${tight[0]}" "${tight[2]}" --seed 17 --repeats 4
 done
+```
+
+### Nsight Systems 캡처
+
+위와 같은 체크포인트와 `corpus` 변수를 사용한다. `.nsys-rep`과 SQLite 원본은 `results/local/nsight-output-reuse/`에 저장한다.
+
+```bash
+trace=results/local/nsight-output-reuse
+mkdir -p "$trace"
+for seed in 101 157; do
+  for name in granite olmoe; do
+    if [[ $name == granite ]]; then
+      model=results/local/granite-input/model
+      budget=4.5
+      candidates=(fixed:256:32 reuse:128:16)
+    else
+      model=results/local/olmoe-input
+      budget=8.5
+      candidates=(fixed:128:32 reuse:256:16)
+    fi
+    nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \
+      --capture-range=cudaProfilerApi --capture-range-end=stop --export=sqlite \
+      --output="$trace/$name-$seed" \
+      python -m experiments.compact_moe_route.bench_output_workspace_model \
+      "$model" "$corpus" "$trace/$name-$seed.csv" --budget "$budget" \
+      --candidates "${candidates[@]}" --nsight --repeats 4 --seed "$seed"
+  done
+done
+python -m experiments.compact_moe_route.summarize_output_workspace_trace \
+  "$trace/combine-nsight.csv" "$trace"/{granite,olmoe}-{101,157}.sqlite
 ```

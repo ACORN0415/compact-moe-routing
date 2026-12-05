@@ -1,7 +1,9 @@
 """Apply the budgeted MoE schedules in every expert layer of model prefill."""
 
 import argparse
+from contextlib import contextmanager
 import csv
+from math import ceil
 from pathlib import Path
 import random
 
@@ -33,6 +35,19 @@ class OutputWorkspaceExperts(ExpertPath):
         return forward
 
 
+@contextmanager
+def capture_range(enabled):
+    if enabled:
+        torch.cuda.synchronize()
+        torch.cuda.cudart().cudaProfilerStart()
+    try:
+        yield
+    finally:
+        if enabled:
+            torch.cuda.synchronize()
+            torch.cuda.cudart().cudaProfilerStop()
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -44,6 +59,7 @@ def main():
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--nsight", action="store_true", help="Capture warmed prefill NVTX ranges")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
@@ -67,37 +83,59 @@ def main():
         for policy, width, m in candidates
     }
     schedules["uncapped"] = (None, hidden, schedules["fixed"][2])
+    if args.nsight:
+        reused, width, block_m = schedules["reuse"]
+        schedules["fixed_matched"] = (plan_workspace(*shape, width, budget, reuse=False), width, block_m)
+        schedules["same_chunks_external"] = (
+            plan_workspace(*shape, width, budget, reuse=False, fixed_schedule=reused), width, block_m,
+        )
     raw = "\n\n".join(pq.read_table(args.corpus, columns=["text"])["text"].to_pylist())
     ids = tokenizer(raw, return_tensors="pt", truncation=True,
                     max_length=max(WINDOWS.values()) + args.tokens).input_ids.cuda()
     rng = random.Random(args.seed)
-    with args.output.open("w", newline="") as file:
-        writer = None
-        for split, offset in WINDOWS.items():
-            sequence = ids[:, offset:offset + args.tokens]
-            if sequence.shape[-1] != args.tokens:
-                raise ValueError("Corpus cannot provide the requested input")
-            def prefill():
-                return model(sequence, use_cache=True, logits_to_keep=1)
 
-            path.schedule, _, path.block_m = schedules["uncapped"]
-            expected = prefill().logits.cpu()
-            for schedule, _, path.block_m in schedules.values():
-                path.schedule = schedule
-                assert_bitwise_equal(prefill().logits.cpu(), expected)
-            for repeat in range(args.repeats + 1):
+    def warmup(prefill):
+        path.schedule, _, path.block_m = schedules["uncapped"]
+        expected = prefill().logits.cpu()
+        for path.schedule, _, path.block_m in schedules.values():
+            assert_bitwise_equal(prefill().logits.cpu(), expected)
+        return expected
+
+    cases = {}
+    for split, offset in WINDOWS.items():
+        sequence = ids[:, offset:offset + args.tokens]
+        if sequence.shape[-1] != args.tokens:
+            raise ValueError("Corpus cannot provide the requested input")
+
+        def prefill(sequence=sequence):
+            return model(sequence, use_cache=True, logits_to_keep=1)
+
+        cases[split] = prefill
+
+    traced_references = {split: warmup(prefill) for split, prefill in cases.items()} if args.nsight else {}
+    layer_count = len(model.model.layers)
+    with args.output.open("w", newline="") as file, capture_range(args.nsight):
+        writer = None
+        for split, prefill in cases.items():
+            expected = traced_references[split] if args.nsight else warmup(prefill)
+            for repeat in range(args.repeats + int(not args.nsight)):
                 memory = repeat == args.repeats
                 order = list(schedules)
                 rng.shuffle(order)
                 for policy in order:
                     path.schedule, width, path.block_m = schedules[policy]
-                    output, stats = measure(prefill, policy, False, memory)
+                    chunk_count = len(path.schedule.chunks) if path.schedule else 1
+                    panels = ceil(hidden / width)
+                    label = (f"output-workspace/{config.model_type}/{split}/{args.tokens}/{args.seed}/"
+                             f"{repeat}/{policy}/{chunk_count}/{panels}/{layer_count}")
+                    output, stats = measure(prefill, label, args.nsight, memory)
                     assert_bitwise_equal(output.logits.cpu(), expected)
                     del output
                     row = {"model": config.model_type, "split": split, "tokens": args.tokens,
-                           "seed": args.seed, "repeat": repeat, "trial": "memory" if memory else "timing",
+                           "seed": args.seed, "repeat": repeat,
+                           "trial": "nsight" if args.nsight else ("memory" if memory else "timing"),
                            "policy": policy, "expert_cap_bytes": budget if path.schedule else None,
-                           "chunk_count": len(path.schedule.chunks) if path.schedule else 1,
+                           "chunk_count": chunk_count,
                            "panel_cols": width, "block_m": path.block_m, "bitwise_equal": True, **stats,
                            "tokens_per_s": args.tokens * 1000 / stats["wall_ms"]}
                     if writer is None:
