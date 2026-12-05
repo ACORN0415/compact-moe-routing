@@ -389,6 +389,10 @@ OLMoE의 14,832 MiB 대조에서는 cuBLAS와 cuBLASLt 작업 공간을 모두 0
 
 Granite의 5요청 조건은 전체 지연의 쌍별 중앙값을 14.53% 줄였고 첫 요청은 81.10% 늦어졌다. OLMoE의 14,832 MiB에서는 두 스트림으로 5개 요청을 유지하는 두 정책이 모두 네 번씩 OOM이었다. OLMoE의 4요청 고정 묶음은 첫 요청 우선 정책에서 네 쌍 모두 전체 지연이 감소했다. 위 대조는 동일 모델별 상한에서 수행했고, 두 스트림의 실제 예약 피크는 더 높았다. [검증 원본](kv-graph-lane-held.csv)
 
+두 모델의 4요청 중첩을 별도 입력에서 Nsight Graph 노드로 계측했다. 두 스트림에 걸쳐 Granite는 40.65 ms, OLMoE는 69.48 ms 동안 두 Graph의 커널이 겹쳤다. 두 실행 모두 네 프리필과 8스텝 디코드가 일치했다. Granite는 KV 활용 묶음, OLMoE는 고정 묶음을 썼다. [실행과 정확성](kv-graph-lane2-trace.csv) · [Nsight Graph 교차](kv-graph-lane2-nsight.csv)
+
+OLMoE의 5요청 조건에서 cuBLAS와 cuBLASLt 작업 공간을 각각 0, 1, 4 MiB로 지정했다. 14,832 MiB에서 두 스트림의 KV 활용 묶음은 0과 1 MiB에서 모두 완료했고 예약 피크는 각각 14,824와 14,828 MiB였다. 4 MiB에서는 다섯 번째 슬롯을 확보하지 못했다. 고정 묶음 두 스트림은 세 설정 모두에서 다섯 번째 슬롯 할당 중 OOM이었다. 완료한 9개 실행은 각각 같은 작업 공간 크기로 생성한 기준과 일치했다. 설정별 기준은 같은 프롬프트 다섯 개의 프리필·디코드·최종 상태 해시에서 서로 달랐다. [작업 공간별 원본](kv-graph-lane-blas-olmoe.csv) · [기준 해시](kv-graph-lane-blas-olmoe-reference.json)
+
 ### 진행 중인 다섯 요청 중 하나를 교체
 
 다섯 프리필을 유지한 상태에서 각 요청의 디코드 4스텝을 실행했다. 한 요청을 종료하고 새 프롬프트를 받았다. 나머지 네 요청은 이어서 4스텝, 새 요청은 8스텝을 검증했다. 단일 스테이징 Graph의 복사 대조는 스테이징을 사용 중인 요청이 계속 살아 있으면 그 요청의 유효 KV를 해제된 슬롯에 옮긴다. 재매핑 경로는 해제된 슬롯의 물리 메모리를 스테이징 가상 주소에 다시 연결한다.
@@ -401,6 +405,8 @@ Granite의 5요청 조건은 전체 지연의 쌍별 중앙값을 14.53% 줄였�
 | OLMoE | 스테이징을 쓰던 마지막 요청 | 0 B | 0 B | 85.61 / 91.26 ms | 14,752 MiB |
 
 두 코드 경로 모두 실제 3,200/14,832 MiB 상한에서 다섯 요청을 유지했다. 총 8개 개발 실행에서 초기 프리필, 종료된 요청의 디코드, 새 요청 프리필과 교체 후 살아 있는 모든 요청의 토큰·로짓·KV가 일치했다. 위 시간은 조건별 단일 관측이다. [교체 실험 원본](kv-graph-recycle-pilot.csv)
+
+두 오프셋에서 슬롯 0 또는 4를 종료하고 복사·재매핑·슬롯별 Graph를 다시 비교했다. 슬롯별 Graph는 다섯 개를 한 스트림에서 직렬 재생하며 전용 풀 하나를 공유한다. 각 Graph가 고유 KV에 쓰고, 이후에도 필요한 로짓과 토큰을 다음 재생 전에 별도 저장한다. 세 방식의 전체 예약 피크는 Granite 3,130 MiB, OLMoE 14,752 MiB였고 Graph 풀 역시 각각 44, 90 MiB로 같았다. 24개 실행에서 초기 프리필과 교체 후 상태가 일치했다. 슬롯 0 종료 시 두 모델의 KV 이동량은 위 표와 같았고 슬롯별 Graph와 재매핑은 모두 0 B였다. 이 조건의 두 오프셋에서 교체 시간 중앙값은 복사·슬롯별 Graph·재매핑 순으로 Granite 24.47/24.05/26.94 ms, OLMoE 81.69/81.44/87.89 ms였다. [교체 원본](kv-graph-recycle-held.csv) · [독립 Graph의 풀 공유 조건](https://docs.pytorch.org/docs/2.15/notes/cuda.html#sharing-memory-across-captures)
 
 ### GPU 슬롯 인덱스로 Graph의 KV 목적지 선택
 
@@ -581,6 +587,8 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 전체 타일 공유는 `bench_serving_hybrid_tiles --block-m 32 --prefill-tokens 2048 --offsets 266240 282624 --seed 829 --repeats 5`를 실행했다. 1,024토큰 Nsight는 `--prefill-tokens 1024 --seed 841 --repeats 1 --nsight`로 실행하고 `summarize_hybrid_moe_trace`로 분석했다.
 
 요청 교체는 `bench_kv_graph_recycle --slots 5 --cut 4 --steps 8 --offset 237568`에서 `--victim 0`과 `--victim 4`, `--mode copy_last`와 `--mode remap`을 비교했다. 기준 해시는 같은 오프셋에서 `bench_kv_graph_capacity --oracle-mode --slots 6`으로 생성했다.
+
+교체 반복은 두 오프셋 188416 및 237568에서 실행했고 `--mode pool`을 추가했다. cuBLAS 진단은 OLMoE의 `bench_kv_graph_capacity --mode lane_pool --offset 188416 --slots 5 --cap-mib 14832 --replay overlap_streams`에 `--lanes 1` 또는 `2`, `--fast-slots 0` 또는 `5`, `--blas-workspace-bytes 0`, `1048576` 또는 `4194304`를 지정했다. 기준 생성에도 같은 cuBLAS 설정을 적용했다. 두 스트림으로 네 요청을 프로파일링할 때에는 오프셋 237568과 `--slots 4 --profile-replay`를 사용했다. `--fast-slots`는 Granite 0, OLMoE 4였다.
 
 GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 --cut 4 --steps 8 --victim 0 --offset 237568`의 `--mode direct`와 `--mode one_layer_staging`을 비교했다.
 

@@ -1,0 +1,3 @@
+capture,model,mode,replay,slots,offset,repeat,graph_launches,gpu_streams,kernel_launches,active_union_ns,graph_overlap_ns,max_concurrent_graphs,first_graph_overlap_ns,stream_overlap_ns,max_concurrent_streams
+granite-lane2-trace,granitemoe,lane_pool,overlap_streams,4,,,4,2,6912,91662707,40648204,2,18548619,40648204,2
+olmoe-lane2-trace,olmoe,lane_pool,overlap_streams,4,,,4,2,5592,304739770,69478585,2,34142359,69478585,2

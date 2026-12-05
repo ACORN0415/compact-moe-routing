@@ -31,7 +31,8 @@ def main():
     parser.add_argument("--low-mib", type=float, required=True)
     parser.add_argument("--high-mib", type=float, required=True)
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
-    parser.add_argument("--mode", choices=("copy", "copy_last", "remap"), required=True)
+    parser.add_argument("--mode", choices=("copy", "copy_last", "pool", "remap"), required=True)
+    parser.add_argument("--prefill-policy", choices=("arena_uniform", "arena_big_borrow"), default="arena_big_borrow")
     parser.add_argument("--offset", type=int, default=237568)
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--steps", type=int, default=8)
@@ -46,7 +47,8 @@ def main():
         raise RuntimeError("Use the native allocator for the capacity comparison")
     cap = args.cap_mib * 2**20
     free, total = torch.cuda.mem_get_info()
-    row = {"mode": args.mode, "checkpoint": args.model.name, "offset": args.offset, "prompt_tokens": args.tokens,
+    row = {"mode": args.mode, "prefill_policy": args.prefill_policy, "checkpoint": args.model.name,
+           "offset": args.offset, "prompt_tokens": args.tokens,
            "slots": args.slots, "retired_slot": args.victim, "retired_after_steps": args.cut,
            "steps": args.steps, "cap_bytes": cap, "device_free_at_admission": free, "status": "headroom"}
     if cap + 512 * 2**20 > free:
@@ -78,6 +80,7 @@ def main():
                 owned.enter_context(mapping)
                 row["vmm_physical_bytes"] = mapping.physical_bytes
             torch.cuda.set_per_process_memory_fraction((cap - row["vmm_physical_bytes"]) / total)
+            torch.cuda.reset_peak_memory_stats()
             model, ids = load_inputs(args.model, args.corpus, offsets[-1] + length)
             if capacity > model.config.max_position_embeddings or model.dtype != torch.float16:
                 raise ValueError("Expected an FP16 checkpoint with sufficient context")
@@ -95,7 +98,7 @@ def main():
                                   int(args.high_mib * 2**20), 256, windows)
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
-            policy = "arena_big_borrow"
+            policy = args.prefill_policy
             stage = "capture"
             with torch.cuda.stream(stream):
                 for _ in range(3):
@@ -104,14 +107,23 @@ def main():
                     del state, first
             stream.synchronize()
             torch.cuda.empty_cache()
+            row["setup_peak_reserved_bytes"] = torch.cuda.max_memory_reserved()
+            row["setup_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
             torch.cuda.reset_peak_memory_stats()
-            with (mapping.staging(0, stream) if mapping is not None else nullcontext(staging)) as backing:
-                slot = capture_slot(model, path, prompts[0], policy, capacity, backing, output_shapes, stream, None)
-            row["graphs_captured"] = 1
-            row["graph_pool_bytes"] = pool_reserved(slot.graph)
+            if args.mode == "pool":
+                # All captures are independent and replay serially. Their durable KV, logits and tokens live outside the pool.
+                pool = torch.cuda.graph_pool_handle()
+                slots = tuple(capture_slot(model, path, prompt, policy, capacity, target, output_shapes, stream, pool)
+                              for prompt, target in zip(prompts, arenas))
+            else:
+                with (mapping.staging(0, stream) if mapping is not None else nullcontext(staging)) as backing:
+                    slots = (capture_slot(model, path, prompts[0], policy, capacity, backing, output_shapes, stream, None),)
+            row["graphs_captured"] = len(slots)
+            row["graph_pool_bytes"] = pool_reserved(slots[0].graph)
             retained = {}
 
             def admit(index, prompt, destination):
+                slot = slots[index] if args.mode == "pool" else slots[0]
                 with (mapping.staging(index, stream) if mapping is not None else nullcontext()):
                     with torch.cuda.stream(stream):
                         slot.buffer.copy_(prompt)
@@ -123,9 +135,11 @@ def main():
                 return first, Cohort(token, bind_cache(destination, length)), destination
 
             stage = "initial_prefill"
+            tick = perf_counter()
             for i, (prompt, arena) in enumerate(zip(prompts, arenas)):
                 retained[i] = admit(i, prompt, arena)
             stream.synchronize()
+            row["prefill_wall_ms"] = (perf_counter() - tick) * 1000
             row["initial_prefixes_exact"] = sum(prefill_digest(state, first) == expected[i][0]
                                                 for i, (first, state, _) in retained.items())
             stage = "initial_decode"
