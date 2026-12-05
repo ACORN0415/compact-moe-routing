@@ -92,15 +92,22 @@ class KVArenaExperts(ExpertPath):
         name = {"granitemoe": "block_sparse_moe", "olmoe": "mlp"}[config.model_type]
         count, hidden, intermediate = getattr(model.model.layers[0], name).experts.down_proj.shape
         top_k = config.num_experts_per_tok
-        shape = (tokens, hidden, intermediate, count, top_k)
+        self.expert_shape = hidden, intermediate, count, top_k
+        self.workspace_budgets = low, high
         self.panel = min(hidden, panel)
+        self.split_external_elements = split_workspace // 512 * 256
+        self.set_prefill_shape(tokens, large_windows)
+        super().__init__(model, False)
+
+    def set_prefill_shape(self, tokens, large_windows):
+        _, intermediate, _, top_k = self.expert_shape
         self.window_slabs = tuple((window, workspace_sizes(window, top_k, intermediate, self.panel))
                                   for window in large_windows)
         self.window_elements = tuple((window, sum(parts)) for window, parts in self.window_slabs)
-        self.split_external_elements = split_workspace // 512 * 256
-        self.low = plan_workspace(*shape, panel, low, reuse=False, donate_input=True)
-        self.high = plan_workspace(*shape, panel, high, reuse=False, donate_input=True)
-        super().__init__(model, False)
+        self.low, self.high = (
+            plan_workspace(tokens, *self.expert_shape, self.panel, limit, reuse=False, donate_input=True)
+            for limit in self.workspace_budgets
+        )
 
     def make_forward(self, experts):
         index = self.layer_index

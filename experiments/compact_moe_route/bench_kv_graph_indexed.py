@@ -3,7 +3,7 @@
 import argparse
 from contextlib import nullcontext
 from dataclasses import dataclass
-from itertools import chain
+from itertools import accumulate, chain
 import json
 from pathlib import Path
 from statistics import median
@@ -112,6 +112,10 @@ class IndexedLane:
         return prefill(model, self.prompt, cache=cache)
 
     def replay(self, index, prompt, length):
+        if prompt.shape != self.prompt.shape or prompt.dtype != self.prompt.dtype or length != prompt.shape[-1]:
+            raise ValueError("Prompt must match the captured shape and type")
+        if not 0 <= index < self.storage.shape[0]:
+            raise ValueError("The selected KV slot is outside its backing")
         with torch.cuda.stream(self.stream):
             self.slot.fill_(index)
             self.prompt.copy_(prompt)
@@ -210,7 +214,11 @@ def main():
                         help="Reuse lane zero for drained-group decode and its library workspaces")
     parser.add_argument("--per-slot-graphs", action="store_true",
                         help="Capture one indexed-shaped graph per fixed slot with a shared pool on each lane")
+    parser.add_argument("--share-shape-pools", action="store_true",
+                        help="Share a graph pool across prompt lengths on each prefill stream")
     parser.add_argument("--tokens", type=int, default=2048)
+    parser.add_argument("--prompt-lengths", type=int, nargs="+",
+                        help="List the lengths for initial requests followed by replacement requests")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--cut", type=int, default=4)
     retire = parser.add_mutually_exclusive_group()
@@ -223,11 +231,16 @@ def main():
     trace.add_argument("--profile-prefills", action="store_true", help="Profile the initial prefill group")
     args = parser.parse_args()
     victims = args.retire_sequence if args.retire_sequence else (args.victim,)
+    count = args.slots + len(victims)
+    lengths = args.prompt_lengths or [args.tokens] * count
+    max_length = max(lengths, default=0)
     extra_decode = args.survivor_decode != "none"
     if (min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0
             or not 0 < (args.cut + extra_decode) * len(victims) < args.steps
             or any(not 0 <= slot < args.slots for slot in victims)):
         parser.error("Use positive workload lengths, capacity, and a valid offset")
+    if len(lengths) != count or min(lengths) < 1:
+        parser.error("Map a positive prompt length to every initial and arriving request")
     if args.lanes > args.slots or (args.overlap_prefills and args.lanes == 1):
         parser.error("Overlap needs two occupied prefill lanes")
     if args.first_prefill_alone and not args.overlap_prefills:
@@ -238,8 +251,8 @@ def main():
         parser.error("Shared external scratch needs serialized prefills and the matched external policy")
     if extra_decode and (args.lanes != 2 or not args.decode_on_prefill_stream):
         parser.error("Survivor decode during admission needs two warmed, independently owned streams")
-    if args.per_slot_graphs and not args.match_static_output_copies:
-        parser.error("The per-slot comparison needs persistent output copies outside the shared pool")
+    if (args.per_slot_graphs or args.share_shape_pools) and not args.match_static_output_copies:
+        parser.error("Graphs sharing a pool need persistent output copies outside that pool")
     if args.survivor_decode in ("lead", "soft_lead"):
         if not 0 < args.decode_lead_count < args.slots - 1:
             parser.error("Lead policies require at least one survivor before and one after the prefill launch")
@@ -250,9 +263,10 @@ def main():
     cap = args.cap_mib * 2**20
     free, total = torch.cuda.mem_get_info()
     row = {"checkpoint": args.model.name, "mode": args.mode, "offset": args.offset, "cap_mib": args.cap_mib,
-           "device_free_at_admission": free, "requested_slots": args.slots, "tokens": args.tokens,
+           "device_free_at_admission": free, "requested_slots": args.slots, "tokens": max_length,
            "steps": args.steps, "retired_slot": victims[0], "retired_after_steps": args.cut,
            "replacements": len(victims), "retire_sequence": "|".join(map(str, victims)),
+           "prompt_lengths": "|".join(map(str, lengths)), "arrival_tokens": "|".join(map(str, lengths[args.slots:])),
            "prefill_policy": args.prefill_policy, "packed_slots": True,
            "prefill_fc1_block_n": args.prefill_fc1_block_n,
            "lanes": args.lanes, "overlap_prefills": args.overlap_prefills,
@@ -261,6 +275,7 @@ def main():
            "decode_on_prefill_stream": args.decode_on_prefill_stream, "survivor_decode": args.survivor_decode,
            "decode_lead_count": args.decode_lead_count,
            "per_slot_graphs": args.per_slot_graphs,
+           "share_shape_pools": args.share_shape_pools,
            "slot_lanes": "|".join(str(i % args.lanes) for i in range(args.slots)),
            "match_static_output_copies": args.match_static_output_copies,
            "cublas_workspace_bytes": torch.backends.cuda.cublas_workspace_size(),
@@ -272,22 +287,25 @@ def main():
     torch.cuda.reset_peak_memory_stats()
     stage = "load"
     try:
-        length, cap_tokens = args.tokens, args.tokens + args.steps
-        count = args.slots + len(victims)
-        model, ids = load_inputs(args.model, args.corpus, args.offset + count * length)
+        cap_tokens = max_length + args.steps
+        *offsets, end = accumulate(lengths, initial=args.offset)
+        model, ids = load_inputs(args.model, args.corpus, end)
         row["model"] = model.config.model_type
         config = model.config
         if cap_tokens > config.max_position_embeddings:
             raise ValueError("Workload exceeds the checkpoint context")
-        windows = tuple(w for w in (2048, 1536, 1024, 768, 512) if w <= length)
-        if args.prefill_policy != "arena_uniform" and not windows:
+        windows = {size: tuple(w for w in (2048, 1536, 1024, 768, 512) if w <= size) for size in set(lengths)}
+        if args.prefill_policy != "arena_uniform" and not all(windows.values()):
             raise ValueError("The large expert policy requires at least 512 prefill tokens")
-        path = KVArenaExperts(model, args.block_m, length, int(args.low_mib * 2**20),
-                              int(args.high_mib * 2**20), 256, windows, prefill_fc1_block_n=args.prefill_fc1_block_n)
-        prompts = [prompt_batch(ids, args.offset + i * length, length, 1) for i in range(count)]
+        path = KVArenaExperts(model, args.block_m, max_length, int(args.low_mib * 2**20),
+                              int(args.high_mib * 2**20), 256, windows[max_length],
+                              prefill_fc1_block_n=args.prefill_fc1_block_n)
+        prompts = [prompt_batch(ids, offset, size, 1) for offset, size in zip(offsets, lengths, strict=True)]
         ref = json.loads(args.oracle.read_text())
-        fingerprint = {"model": row["model"], "offset": args.offset, "tokens": length,
+        fingerprint = {"model": row["model"], "offset": args.offset, "tokens": max_length,
                        "steps": args.steps, "block_m": args.block_m}
+        if args.prompt_lengths is not None:
+            fingerprint["prompt_lengths"] = lengths
         if (any(ref[k] != v for k, v in fingerprint.items()) or ref.get("blas_workspace_bytes") is not None
                 or ref["prompts"][:count] != [digest((p,)) for p in prompts] or len(ref["outputs"]) < count):
             raise ValueError("Oracle must match all original and replacement prompts")
@@ -298,35 +316,43 @@ def main():
         storage = torch.empty((args.slots, *arena_shape), device="cuda", dtype=model.dtype)
         if args.shared_external_expert_scratch:
             future_elements = storage[0, 1:].numel()
-            usable = (elements for _, elements in path.window_elements if elements <= future_elements)
-            needed = max(path.low.external_elements, max(usable, default=0))
+            needed = 0
+            for size, shape_windows in windows.items():
+                path.set_prefill_shape(size, shape_windows)
+                usable = (elements for _, elements in path.window_elements if elements <= future_elements)
+                needed = max(needed, path.low.external_elements, max(usable, default=0))
             path.shared_workspace = storage.new_empty(needed)
         row["shared_external_expert_scratch_bytes"] = (
             path.shared_workspace.nbytes if path.shared_workspace is not None else 0
         )
         streams = [torch.cuda.Stream() for _ in range(args.lanes)]
-        shared_pools = [torch.cuda.graph_pool_handle() if args.per_slot_graphs else None for _ in streams]
+        share_pools = args.per_slot_graphs or args.share_shape_pools
+        shared_pools = [torch.cuda.graph_pool_handle() if share_pools else None for _ in streams]
         staging = [torch.empty(arena_shape[1:], device="cuda", dtype=model.dtype)
                    if args.mode == "one_layer_staging" else None for _ in streams]
-        captures = []
-        count_captures = args.slots if args.per_slot_graphs else args.lanes
-        for i in range(count_captures):
-            lane_index = i % args.lanes
-            destinations = storage[i:i + 1] if args.per_slot_graphs else storage[i::args.lanes]
-            owner = IndexedLane(destinations, prompts[i].clone(), torch.zeros((), device="cuda", dtype=torch.int32),
-                                staging[lane_index], streams[lane_index])
-            captures.append((owner, shared_pools[lane_index]))
+        by_shape = {}
+        slots = (*range(args.slots), *victims)
+        for slot, size, prompt in zip(slots, lengths, prompts, strict=True):
+            lane_index = slot % args.lanes
+            owner_index = slot if args.per_slot_graphs else lane_index
+            if (owner_index, size) not in by_shape:
+                destinations = storage[slot:slot + 1] if args.per_slot_graphs else storage[lane_index::args.lanes]
+                owner = IndexedLane(destinations, prompt.clone(), torch.zeros((), device="cuda", dtype=torch.int32),
+                                    staging[lane_index], streams[lane_index])
+                by_shape[owner_index, size] = owner, shared_pools[lane_index]
+        captures = sorted(by_shape.values(), key=lambda entry: -entry[0].prompt.shape[-1])
 
-        def slot_owner(index):
-            if args.per_slot_graphs:
-                return captures[index][0], 0
-            return captures[index % args.lanes][0], index // args.lanes
+        def slot_owner(index, size):
+            owner = index if args.per_slot_graphs else index % args.lanes
+            return by_shape[owner, size][0], 0 if args.per_slot_graphs else index // args.lanes
 
         row["durable_kv_bytes"] = storage.nbytes
         row["attention_staging_bytes"] = sum(tensor.nbytes for tensor in staging if tensor is not None)
 
         stage = "warmup"
         for lane, _ in captures:
+            size = lane.prompt.shape[-1]
+            path.set_prefill_shape(size, windows[size])
             lane.stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(lane.stream):
                 for _ in range(3):
@@ -349,6 +375,8 @@ def main():
         build_seconds = 0.0
         row["graphs_captured"] = 0
         for lane, pool in captures:
+            size = lane.prompt.shape[-1]
+            path.set_prefill_shape(size, windows[size])
             lane.graph = torch.cuda.CUDAGraph()
             t0 = perf_counter()
             with torch.cuda.graph(lane.graph, stream=lane.stream, pool=pool):
@@ -385,7 +413,8 @@ def main():
                 stream.wait_event(start)
             retained = []
             for i, prompt in enumerate(prompts[:args.slots]):
-                target, local_slot = slot_owner(i)
+                size = lengths[i]
+                target, local_slot = slot_owner(i, size)
                 if i > 0 and args.lanes > 1:
                     if args.first_prefill_alone:
                         target.stream.wait_event(ready[0])
@@ -393,7 +422,7 @@ def main():
                         target.stream.wait_event(ready[i - 1])
                 tag = f"kv-indexed-lane/{i % args.lanes}/{i}"
                 with torch.cuda.nvtx.range(tag) if args.profile_prefills else nullcontext():
-                    retained.append(target.replay(local_slot, prompt, length))
+                    retained.append(target.replay(local_slot, prompt, size))
                 ready[i].record(target.stream)
             for event in ready:
                 main_stream.wait_event(event)
@@ -438,7 +467,9 @@ def main():
             survivors = [(requests[i], first, state, state.cache.get_seq_length())
                          for i, (first, state) in enumerate(retained) if i != victim]
             survivor_digests = survivor_signature(survivors, allow_append=extra_decode)
-            target, local_slot = slot_owner(victim)
+            arriving = args.slots + wave
+            size = lengths[arriving]
+            target, local_slot = slot_owner(victim, size)
             target.stream.wait_stream(decode_stream)
             with torch.cuda.stream(target.stream):
                 storage[victim].fill_(float("nan"))
@@ -446,13 +477,12 @@ def main():
             label = (f"kv-indexed-arrival/{row['model']}/{args.survivor_decode}/{wave}" if extra_decode else
                      f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}")
             profile = args.nsight and wave == 0
-            arriving = args.slots + wave
             with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
                 if extra_decode:
                     peer = streams[1 - victim % args.lanes]
                     active = [(index, state) for index, _, state, _ in survivors]
                     arrival, outputs, group, prefill_ms, decode_ms = replay_with_decode(
-                        model, target, local_slot, prompts[arriving], length, peer, active,
+                        model, target, local_slot, prompts[arriving], size, peer, active,
                         order=args.survivor_decode, lead_count=args.decode_lead_count,
                     )
                     retained[victim] = arrival
@@ -461,7 +491,7 @@ def main():
                     survivor_times.append(decode_ms)
                 else:
                     tick = perf_counter()
-                    retained[victim] = target.replay(local_slot, prompts[arriving], length)
+                    retained[victim] = target.replay(local_slot, prompts[arriving], size)
                     target.stream.synchronize()
                     replacement_times.append(1000 * (perf_counter() - tick))
             if extra_decode:

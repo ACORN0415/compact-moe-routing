@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
+from itertools import accumulate
 import json
 from statistics import median
 from pathlib import Path
@@ -89,6 +90,8 @@ def main():
     parser.add_argument("--mode", choices=MEMORY_MODES, required=True)
     parser.add_argument("--offset", type=int, default=188416)
     parser.add_argument("--tokens", type=int, default=2048)
+    parser.add_argument("--prompt-lengths", type=int, nargs="+",
+                        help="Generate reference digests for contiguous prompts of the listed lengths")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--catalog-reference", type=Path)
     parser.add_argument("--catalog-cap-bytes", type=int)
@@ -107,6 +110,10 @@ def main():
     args = parser.parse_args()
     if min(args.slots, args.cap_mib, args.tokens, args.steps) < 1 or args.offset < 0:
         parser.error("Use positive cap and workload lengths with a valid offset")
+    if args.prompt_lengths is not None and (
+        not args.oracle_mode or len(args.prompt_lengths) != args.slots or min(args.prompt_lengths) < 1
+    ):
+        parser.error("Specify one positive prompt length per oracle slot")
     if args.replay in STREAM_MODES and args.mode in (
         "shared_external", "shared_pool", *STAGING,
     ):
@@ -181,7 +188,8 @@ def main():
     owned = ExitStack()
     mapping = None
     try:
-        length = args.tokens
+        lengths = args.prompt_lengths or [args.tokens] * args.slots
+        length = max(lengths)
         capacity = length + args.steps
         if args.mode == "staging_vmm" and not args.oracle_mode:
             config = AutoConfig.from_pretrained(args.model, local_files_only=True)
@@ -198,8 +206,8 @@ def main():
             row["native_cap_bytes"] = cap - mapping.physical_bytes
         torch.cuda.set_per_process_memory_fraction(row.get("native_cap_bytes", cap) / total)
         stage = "load"
-        offsets = tuple(args.offset + i * length for i in range(args.slots))
-        model, ids = load_inputs(args.model, args.corpus, offsets[-1] + length)
+        *offsets, end = accumulate(lengths, initial=args.offset)
+        model, ids = load_inputs(args.model, args.corpus, end)
         row["model"] = model.config.model_type
         if capacity > model.config.max_position_embeddings:
             raise ValueError("The prompt plus decode exceeds this checkpoint context")
@@ -228,7 +236,7 @@ def main():
         if args.fast_slots is not None or args.lanes is not None:
             row["slot_policies"] = "|".join(slot_policies)
         stage = "oracle"
-        prompts = [prompt_batch(ids, offset, length, 1) for offset in offsets]
+        prompts = [prompt_batch(ids, offset, size, 1) for offset, size in zip(offsets, lengths, strict=True)]
         prompt_hashes = [digest((p,)) for p in prompts]
         assert len(set(prompt_hashes)) == args.slots
         if args.fast_slots is not None or args.lanes is not None:
@@ -238,8 +246,14 @@ def main():
         if args.blas_workspace_bytes is not None:
             fingerprint["blas_workspace_bytes"] = args.blas_workspace_bytes
         if args.oracle_mode:
+            if args.prompt_lengths is not None:
+                fingerprint["prompt_lengths"] = lengths
             expected = []
-            for p in prompts:
+            preceding = length
+            for p, size in zip(prompts, lengths, strict=True):
+                if size != preceding:
+                    path.set_prefill_shape(size, tuple(w for w in windows if w <= size))
+                    preceding = size
                 state, first = cached_prefill(model, path, p, "layer_append", capacity)
                 prefix = prefill_digest(state, first)
                 path.use_prefill = False

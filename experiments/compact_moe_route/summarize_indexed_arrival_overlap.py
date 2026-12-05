@@ -57,7 +57,8 @@ def summarize(database):
         raise ValueError(f"Overlapping kernels in serial capture {database.name}")
     row = {"capture": database.stem, "model": model, "replay": replay, "wave": int(wave),
            "prefill_policy": reference["prefill_policy"], "slots": int(reference["requested_slots"]),
-           "tokens": int(reference["tokens"]), "lead_count": int(reference.get("decode_lead_count", 0)),
+           "tokens": int(reference.get("arrival_tokens", reference["tokens"]).split("|")[int(wave)]),
+           "lead_count": int(reference.get("decode_lead_count", 0)),
            "prefill_fc1_block_n": int(reference.get("prefill_fc1_block_n", 128)),
            "offset": int(reference["offset"]), "prefill_kernels": len(graph), "decode_kernels": len(decode),
            "prefill_active_ns": sum(last - first for first, last in prefill_intervals),

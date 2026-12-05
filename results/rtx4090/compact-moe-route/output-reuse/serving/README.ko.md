@@ -559,6 +559,17 @@ Sarathi-Serve는 긴 프리필을 청크로 쪼개 기존 디코드와 한 배�
 
 타일 64가 중첩 라운드에서 빠른 경우는 두 모델 모두 3/6이었다. Nsight의 한 입력에서는 중첩 시 FC1 커널 합이 Granite 9.00→8.71 ms로 줄었고 OLMoE 40.12→40.24 ms로 늘었다. 24회에서 비트 일치와 동일 예약 피크를 확인했다. 전체 라운드에 일관된 이점이 없어 기본 타일 128을 유지했다. [타일과 순서 교차 원본](kv-graph-indexed-arrival-fc1-tiles.csv) · [커널별 Nsight](kv-graph-indexed-arrival-fc1-tiles-nsight.csv)
 
+#### 1,024토큰과 2,048토큰 요청의 동시 서빙
+
+다섯 슬롯 안에 두 길이를 섞었다. 각 스트림은 길이별 Graph를 갖고, 교체마다 패딩 없이 실제 길이에 맞는 Graph를 선택한다. 같은 스트림의 Graph는 순차 재생하고 출력은 재생 전에 풀 밖으로 복사한다. Graph 전용 풀을 재생 길이마다 따로 두거나 스트림마다 하나로 공유하는 조건을, 외부 전문가 작업 공간과 미기록 KV를 빌리는 작업 공간 각각에서 비교했다.
+
+| 모델 | 전체 예약 피크, 외부·개별 풀 / 외부·공유 풀 / KV·개별 풀 / KV·공유 풀 | Graph 풀 합, 같은 순서 |
+| --- | ---: | ---: |
+| Granite | 3,296 / 3,224 / 3,224 / 3,176 MiB | 216 / 144 / 144 / 96 MiB |
+| OLMoE | 15,048 / 14,920 / 14,968 / 14,840 MiB | 388 / 260 / 308 / 180 MiB |
+
+각각 3,200 MiB와 14,864 MiB 한도에서 두 입력 모두 미기록 KV와 공유 풀을 함께 적용한 경로가 완료했다. 나머지 조합은 이 한도에서 Graph 캡처 중 OOM이었으며, 한도를 높이면 모두 완료했다. 20회에서 토큰·로짓·KV가 일치했다. Nsight에서 2,048토큰 교체의 두 공유 풀 조건은 같은 수의 라우팅·FC1·FC2·병합 커널을 실행했다. 이 실험에서는 슬롯마다 최대 길이 분량의 KV 보관 공간을 예약했다. vLLM은 길이와 실행 조건에 맞는 Graph를 선택하고, PyTorch는 서로 겹쳐 재생하지 않는 독립 Graph의 풀 공유 규칙을 제공한다. [길이 혼합 원본](kv-graph-indexed-arrival-mixed-length.csv) · [혼합 길이 Nsight](kv-graph-indexed-arrival-mixed-length-nsight.csv) · [vLLM CUDA Graph](https://docs.vllm.ai/en/stable/design/cuda_graphs/) · [PyTorch 풀 공유](https://docs.pytorch.org/docs/2.15/notes/cuda.html#sharing-memory-across-captures)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -869,5 +880,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 선행 제출에는 `--survivor-decode lead --decode-lead-count 1`을 사용했고, GPU 실행 완료 대기의 대조에는 `soft_lead`를 지정했다. 기존 요청 절반을 선행시키는 조건의 개수는 5개 슬롯에서 2, 8개 슬롯에서 3이다.
 
 FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block-n 64` 또는 `128`과 `--survivor-decode serial` 또는 `overlap`을 교차했다. Nsight는 두 번째 오프셋에서 기록했다.
+
+길이 혼합은 오프셋 131072, 200704에서 `--prompt-lengths 1024 2048 2048 1024 1024 2048 1024 1024 --retire-sequence 3 2 3 --cut 1`을 사용했다. 기준 해시는 같은 길이 목록을 `bench_kv_graph_capacity --oracle-mode --slots 8`에 넘겨 생성했다. `--share-shape-pools --match-static-output-copies`로 스트림마다 Graph 풀을 공유했으며, 개별 대조에서는 첫 플래그를 제거했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
