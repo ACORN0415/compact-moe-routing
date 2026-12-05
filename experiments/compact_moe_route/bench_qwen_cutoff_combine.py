@@ -23,30 +23,37 @@ def main():
     parser.add_argument("--hidden", type=int, default=2048)
     parser.add_argument("--rank-bits", type=int, choices=range(1, 9))
     parser.add_argument("--ef-bidirectional", action="store_true",
-                        help="Compare forward and bidirectional EF16 against a dense cutoff bitmap")
-    parser.add_argument("--ef-low-probes", type=int, choices=(4, 8), help="Add packed low probes to EF16")
-    parser.add_argument("--ef-count-samples", action="store_true", help="Add narrow count samples to bidirectional EF16")
+                        help="Compare forward and bidirectional Elias–Fano against a dense cutoff bitmap")
+    parser.add_argument("--ef-interval", type=int, choices=(8, 16, 32), default=16)
+    parser.add_argument("--ef-low-probes", type=int, choices=(4, 8), help="Add packed Elias–Fano low probes")
+    parser.add_argument("--ef-count-samples", action="store_true", help="Add narrow count samples")
+    parser.add_argument("--ef-grouped-samples", action="store_true", help="Add grouped sample differences")
     args = parser.parse_args()
     if args.hidden <= 0:
         parser.error("--hidden must be positive")
-    if (args.ef_low_probes or args.ef_count_samples) and not args.ef_bidirectional:
-        parser.error("--ef-low-probes and --ef-count-samples require --ef-bidirectional")
+    if (args.ef_low_probes or args.ef_count_samples or args.ef_grouped_samples) and not args.ef_bidirectional:
+        parser.error("Elias–Fano probe and sample variants require --ef-bidirectional")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     if args.ef_bidirectional:
+        prefix = f"ef{args.ef_interval}"
         layouts = {
             "dense4": {"bitmap_cutoffs": 4},
-            "ef16": {"ef_cutoffs": 16},
-            "ef16_bidirectional": {"ef_cutoffs": 16, "ef_bidirectional": True},
+            prefix: {"ef_cutoffs": args.ef_interval},
+            f"{prefix}_bidirectional": {"ef_cutoffs": args.ef_interval, "ef_bidirectional": True},
         }
         if args.ef_low_probes:
-            layouts[f"ef16_bidirectional_packed{args.ef_low_probes}"] = {
-                "ef_cutoffs": 16, "ef_bidirectional": True, "ef_low_probes": args.ef_low_probes,
+            layouts[f"{prefix}_bidirectional_packed{args.ef_low_probes}"] = {
+                "ef_cutoffs": args.ef_interval, "ef_bidirectional": True, "ef_low_probes": args.ef_low_probes,
             }
-        if args.ef_count_samples:
-            layouts["ef16_bidirectional_counts"] = {
-                "ef_cutoffs": 16, "ef_bidirectional": True, "ef_low_probes": args.ef_low_probes or 0,
+        if args.ef_count_samples or args.ef_grouped_samples:
+            layouts[f"{prefix}_bidirectional_counts"] = {
+                "ef_cutoffs": args.ef_interval, "ef_bidirectional": True, "ef_low_probes": args.ef_low_probes or 0,
                 "ef_count_samples": True,
             }
+        if args.ef_grouped_samples:
+            layouts[f"{prefix}_bidirectional_grouped"] = dict(
+                layouts[f"{prefix}_bidirectional_counts"], ef_grouped_samples=True,
+            )
         rank_bits = args.rank_bits or 3
         tiles = ((256, 1), (256, 4))
         layout_columns = ("method", "rank_bits", "resident_bytes")

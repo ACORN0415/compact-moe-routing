@@ -38,7 +38,8 @@ def eager_times(calls):
 
 def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False,
             compact_local_directory=False, comparison_formats=False, wide_local_groups=False, paired_local_directory=False,
-            interleaved_local_directory=False, ef_bidirectional=False, ef_packed_head=False, ef_count_samples=False):
+            interleaved_local_directory=False, ef_bidirectional=False, ef_packed_head=False, ef_count_samples=False,
+            ef_grouped_samples=False):
     gpu_ids = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     def build(**options):
         return prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits, **options)
@@ -85,6 +86,14 @@ def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False
                 suffix = "counts" if counts else "positions"
                 builders[f"ef{interval}_bidir8_{suffix}"] = lambda interval=interval, counts=counts: build(
                     ef_cutoffs=interval, ef_bidirectional=True, ef_low_probes=8, ef_count_samples=counts,
+                )
+    if ef_grouped_samples:
+        for interval in (8, 16):
+            for grouped in (False, True):
+                suffix = "grouped" if grouped else "counts"
+                builders[f"ef{interval}_bidir8_{suffix}"] = lambda interval=interval, grouped=grouped: build(
+                    ef_cutoffs=interval, ef_bidirectional=True, ef_low_probes=8, ef_count_samples=True,
+                    ef_grouped_samples=grouped,
                 )
     routes = {name: call() for name, call in builders.items()}
     order = torch.argsort(gpu_ids.flatten(), stable=True)
@@ -144,9 +153,10 @@ def main():
     parser.add_argument("--ef-packed-head", action="store_true", help="Compare packed four- and eight-key EF16 probes")
     parser.add_argument("--ef-count-samples", action="store_true", help="Compare positions and counts at intervals 8, 16 and 32")
     parser.add_argument("--count-density-sweep", action="store_true", help="Add a density sweep for count samples")
+    parser.add_argument("--ef-grouped-samples", action="store_true", help="Compare grouped sample differences at intervals 8 and 16")
     args = parser.parse_args()
-    if args.count_density_sweep and not args.ef_count_samples:
-        parser.error("--count-density-sweep requires --ef-count-samples")
+    if args.count_density_sweep and not (args.ef_count_samples or args.ef_grouped_samples):
+        parser.error("--count-density-sweep requires --ef-count-samples or --ef-grouped-samples")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("model", "sample", "offset", "layer", "tokens", "rank_bits", "method",
                      "resident_bytes", "prepare_peak_bytes", "prepare_eager_us", "prepare_graph_us", "select_us",
@@ -162,7 +172,8 @@ def main():
             for result in compare(ids, experts, bits, args.timing, args.capacity_words, args.local_cutoffs,
                                   args.compact_local_directory, args.comparison_formats, args.local_256,
                                   args.paired_local_directory, args.interleaved_local_directory,
-                                  args.ef_bidirectional, args.ef_packed_head, args.ef_count_samples):
+                                  args.ef_bidirectional, args.ef_packed_head, args.ef_count_samples,
+                                  args.ef_grouped_samples):
                 writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 

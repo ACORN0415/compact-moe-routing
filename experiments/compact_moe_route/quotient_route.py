@@ -169,7 +169,8 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
             quotient = cutoff_predecessor(cutoffs, highs, samples, key, valid, cutoff_bits,
                                           cutoff_high_words, interval & 63,
                                           group_tokens if cutoff_interval < 0 else 0,
-                                          (interval >> 6) & 3, (interval & 256) != 0)
+                                          (interval >> 6) & 3, (interval & 256) != 0,
+                                          group_tokens if (interval & 512) else 0)
         row = (quotient << rank_bits) | residue
     return row
 

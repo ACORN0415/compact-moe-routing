@@ -54,17 +54,55 @@ def write_zero_samples(highs, samples, words: tl.constexpr, sample_count: tl.con
 
 
 @triton.jit
-def _sample_offset(samples, group, active, interval: tl.constexpr, count_samples: tl.constexpr):
-    offset = tl.load(samples + group, active, 0).to(tl.int32)
+def pack_sample_groups(counts, samples, sample_count: tl.constexpr, block: tl.constexpr):
+    groups: tl.constexpr = tl.cdiv(sample_count, 8)
+    patches_start: tl.constexpr = groups + tl.cdiv(6 * groups, 4)
+    group = tl.arange(0, block)
+    lane = tl.arange(0, 8)
+    index = group[:, None] * 8 + lane[None, :]
+    base = tl.load(counts + 8 * group, group < groups, 0).to(tl.int32)
+    value = tl.load(counts + index, index < sample_count, 0).to(tl.int32)
+    delta = tl.where(index < sample_count, value - base[:, None], 0).to(tl.uint32)
+    wide = tl.max(delta, 1) > 255
+    patch_index = tl.cumsum(wide.to(tl.int32))
+    # The header holds the base, one-based patch index and second sample's low byte.
+    second = tl.sum(tl.where(lane[None, :] == 1, delta & 255, 0), 1)
+    header = base.to(tl.uint32) | (tl.where(wide, patch_index, 0).to(tl.uint32) << 16) | (second << 24)
+    tl.store(samples + group, header, group < groups)
+    bytes_ptr = samples.to(tl.pointer_type(tl.uint8))
+    byte = 4 * groups + 6 * group[:, None] + lane[None, :] - 2
+    tl.store(bytes_ptr + byte, delta, (index < sample_count) & (lane[None, :] >= 2))
+    packed = tl.sum((delta >> 8) << (4 * lane[None, :]), 1)
+    tl.store(samples + patches_start + patch_index - 1, packed, wide)
+
+
+@triton.jit
+def _sample_offset(samples, index, active, interval: tl.constexpr, count_samples: tl.constexpr,
+                   grouped_count: tl.constexpr):
+    if grouped_count:
+        groups: tl.constexpr = tl.cdiv(grouped_count, 8)
+        patches_start: tl.constexpr = groups + tl.cdiv(6 * groups, 4)
+        frame = index // 8
+        lane = index % 8
+        header = tl.load(samples + frame, active, 0)
+        patch = ((header >> 16) & 255).to(tl.int32)
+        bytes_ptr = samples.to(tl.pointer_type(tl.uint8))
+        byte = tl.load(bytes_ptr + 4 * groups + 6 * frame + lane - 2, active & (lane >= 2), 0)
+        low = tl.where(lane == 1, header >> 24, byte.to(tl.uint32))
+        high = tl.load(samples + patches_start + patch - 1, active & (lane != 0) & (patch > 0), 0)
+        delta = low + (((high >> (4 * lane)) & 15) << 8)
+        offset = ((header & 65535) + delta).to(tl.int32)
+    else:
+        offset = tl.load(samples + index, active, 0).to(tl.int32)
     if count_samples:
-        offset += tl.where(active, group * interval, 0)
+        offset += tl.where(active, index * interval, 0)
     return offset
 
 
 @triton.jit
 def _bucket_bounds(highs, samples, bucket, active, high_words: tl.constexpr, interval: tl.constexpr,
-                   count_samples: tl.constexpr):
-    cursor = _sample_offset(samples, bucket // interval, active, interval, count_samples)
+                   count_samples: tl.constexpr, grouped_count: tl.constexpr):
+    cursor = _sample_offset(samples, bucket // interval, active, interval, count_samples, grouped_count)
     previous = cursor - 1
     word = cursor // 32
     leading_mask = tl.full(word.shape, 0xffffffff, tl.uint32) << (cursor % 32)
@@ -101,11 +139,12 @@ def _scan_order(bits, reverse):
 
 @triton.jit
 def _bidirectional_bounds(highs, samples, bucket, active, high_words: tl.constexpr,
-                          interval: tl.constexpr, sample_count: tl.constexpr, count_samples: tl.constexpr):
+                          interval: tl.constexpr, sample_count: tl.constexpr, count_samples: tl.constexpr,
+                          grouped_count: tl.constexpr):
     group = bucket // interval
     within = bucket % interval
     reverse = (group + 1 < sample_count) & (within >= interval // 2)
-    anchor = _sample_offset(samples, group + reverse.to(tl.int32), active, interval, count_samples)
+    anchor = _sample_offset(samples, group + reverse.to(tl.int32), active, interval, count_samples, grouped_count)
     # A forward sample is stored one past its zero. A reverse scan
     # includes that zero and finds the preceding delimiter last.
     cursor = tl.maximum(anchor - reverse.to(tl.int32), 0)
@@ -166,14 +205,16 @@ def _packed_head_rank(lows, start, count, target, low_bits: tl.constexpr):
 
 @triton.jit
 def cutoff_predecessor(lows, highs, samples, key, valid, low_bits: tl.constexpr, high_words: tl.constexpr, interval: tl.constexpr,
-                       sample_count: tl.constexpr = 0, packed_heads: tl.constexpr = 0, count_samples: tl.constexpr = False):
+                       sample_count: tl.constexpr = 0, packed_heads: tl.constexpr = 0, count_samples: tl.constexpr = False,
+                       grouped_count: tl.constexpr = 0):
     active = valid & (key >= 0)
     safe_key = tl.maximum(key, 0)
     bucket = safe_key >> low_bits
     if sample_count:
-        start, end = _bidirectional_bounds(highs, samples, bucket, active, high_words, interval, sample_count, count_samples)
+        start, end = _bidirectional_bounds(highs, samples, bucket, active, high_words, interval, sample_count,
+                                           count_samples, grouped_count)
     else:
-        start, end = _bucket_bounds(highs, samples, bucket, active, high_words, interval, count_samples)
+        start, end = _bucket_bounds(highs, samples, bucket, active, high_words, interval, count_samples, grouped_count)
     if low_bits and low_bits <= 2:
         # Each low value can appear at most once in a bucket. Read its
         # entire packed span (at most eight bits) before comparing the lows.

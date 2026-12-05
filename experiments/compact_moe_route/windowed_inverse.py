@@ -8,7 +8,7 @@ from experiments.compact_moe_route.cutoff_bitmap import (
     bitmap_group_counts, compact_bitmap_words, pack_bitmap_prefixes, pack_local_cutoffs,
     sparse_group_counts, write_bitmap_point,
 )
-from experiments.compact_moe_route.ef_cutoffs import write_point, write_zero_samples
+from experiments.compact_moe_route.ef_cutoffs import pack_sample_groups, write_point, write_zero_samples
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
 from experiments.compact_moe_route.quotient_route import QuotientRoute
 
@@ -178,7 +178,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              sparse_bitmap_cutoffs=False, sparse_capacity_words=None,
                              local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False, paired_local_directory=False,
                              interleaved_local_directory=False, ef_bidirectional=False, ef_low_probes=0,
-                             ef_count_samples=False):
+                             ef_count_samples=False, ef_grouped_samples=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
@@ -189,7 +189,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     tokens, top_k = ids.shape
     if ef_low_probes not in (0, 4, 8):
         raise ValueError("Elias–Fano packed probe count must be 0, 4, or 8")
-    if (ef_bidirectional or ef_low_probes or ef_count_samples) and not ef_cutoffs:
+    if (ef_bidirectional or ef_low_probes or ef_count_samples or ef_grouped_samples) and not ef_cutoffs:
         raise ValueError("Bidirectional scans, packed low probes and count samples require Elias–Fano cutoffs")
     if interleaved_local_directory and not paired_local_directory:
         raise ValueError("Interleaving requires paired local directories")
@@ -255,6 +255,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     cutoff_highs, cutoff_samples, cutoff_bins = None, None, 0
     cutoff_interval = 32 if isinstance(ef_cutoffs, bool) else ef_cutoffs
     count_samples = False
+    grouped_words = 0
     if bitmap_cutoffs:
         cutoff_interval = bitmap_cutoffs
         if cutoff_count > 65535:
@@ -274,14 +275,22 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         cutoffs = torch.zeros(triton.cdiv(cutoff_count * cutoff_bits, 32), dtype=torch.uint32, device=ids.device)
         cutoff_highs = torch.zeros(triton.cdiv(high_bits, 32), dtype=torch.uint32, device=ids.device)
         sample_dtype = torch.uint16 if high_bits <= 65535 else torch.int32
-        if ef_count_samples:
+        if ef_count_samples or ef_grouped_samples:
             if cutoff_count <= 255:
                 sample_dtype = torch.uint8
                 count_samples = True
             elif cutoff_count <= 65535 < high_bits:
                 sample_dtype = torch.uint16
                 count_samples = True
-        cutoff_samples = torch.empty(triton.cdiv(buckets, cutoff_interval), dtype=sample_dtype, device=ids.device)
+        ef_sample_count = triton.cdiv(buckets, cutoff_interval)
+        if ef_grouped_samples and sample_dtype == torch.uint16 and 7 * cutoff_interval * (1 << cutoff_bits) < 4096:
+            groups = triton.cdiv(ef_sample_count, 8)
+            # Every patched group spans at least 256 distinct cutoffs.
+            capacity = groups + triton.cdiv(6 * groups, 4) + min(groups, cutoff_count // 256)
+            if 4 * capacity < 2 * ef_sample_count:
+                grouped_words = capacity
+                count_samples = True
+        cutoff_samples = torch.empty(ef_sample_count, dtype=sample_dtype, device=ids.device)
     elif not rank_bits:
         cutoffs = None
     elif cutoff_bits == 8:
@@ -385,9 +394,16 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                 )
                 cutoff_samples = counts.cumsum(0, dtype=torch.int32).to(prefix_dtype)
         elif ef_cutoffs:
+            # The tile encoder is their last consumer on the Elias–Fano path.
+            del checkpoints, totals
             high_words = cutoff_highs.numel()
             write_zero_samples[(1,)](cutoff_highs, cutoff_samples, high_words, cutoff_samples.numel(),
                                     triton.next_power_of_2(high_words), cutoff_interval, count_samples, num_warps=8)
+            if grouped_words:
+                grouped = torch.empty(grouped_words, dtype=torch.uint32, device=ids.device)
+                pack_sample_groups[(1,)](cutoff_samples, grouped, ef_sample_count,
+                                         triton.next_power_of_2(triton.cdiv(ef_sample_count, 8)), num_warps=8)
+                cutoff_samples = grouped
         if directory_stride:
             _quotient_directory[(experts,)](
                 checkpoints, ends, directory, windows, groups, directory_stride,
@@ -395,11 +411,14 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             )
     # Preserve the zero-sample interval in the low six bits.
     cutoff_interval += (int(count_samples) << 8) + 64 * (ef_low_probes // 4)
+    if grouped_words:
+        cutoff_interval += 512
+        group_tokens = ef_sample_count
     if ef_bidirectional:
         # The negative interval selects the bidirectional EF decoder.
         # EF has no quotient directory, so its group field holds the sample count.
         cutoff_interval = -cutoff_interval
-        group_tokens = cutoff_samples.numel()
+        group_tokens = ef_sample_count
     if local_bitmap_cutoffs:
         if interleaved_local:
             cutoff_interval = -5

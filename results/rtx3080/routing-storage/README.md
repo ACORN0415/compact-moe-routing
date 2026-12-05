@@ -2938,3 +2938,73 @@ QWEN_TRACE --rank-bits 1 --ef-bidirectional --ef-low-probes 8
 [Actual route lookup results](cutoff-ef-count-samples-cuda.csv) ·
 [Density sweep](cutoff-ef-count-samples-density.csv) ·
 [Qwen fused combine](cutoff-ef-count-samples-combine.csv)
+
+### Grouped Elias–Fano sample differences
+
+Groups of eight samples store the first cutoff count as a
+16-bit base. Every later sample stores an eight-bit difference.
+Groups with any difference of 256 or more also use one 32-bit
+word for the high nibbles. A 32-bit header has room for the base,
+one-based patch index and the second sample's low byte. The first
+sample's difference is zero, and samples two through seven
+occupy six further bytes. The byte region is padded to a word.
+
+Each group with a patch accounts for at least 256 cutoffs in a
+disjoint interval of the monotone count sequence. A shape with
+K cutoffs therefore reserves at most floor(K/256) patch words.
+Distinct cutoff keys also bound a group's largest difference by
+seven times the sample interval times the number of possible
+lows in a bucket. The builder uses grouped differences when that
+bound fits 12 bits and the shape-sized directory is smaller
+than ordinary counts. A GPU scan assigns the patch indices
+without a host length read. The layout follows frame-of-reference
+coding with patches, applied to sampled zero positions with a
+shape-derived capacity and random access to each sample.
+[Lemire and Boytsov, SIMD integer compression](https://arxiv.org/abs/1209.2137)
+
+The CUDA tests covered partial groups, a batch with 255 patches,
+counts near the 16-bit limit, forward and bidirectional lookup,
+and reuse of the same CUDA graph with changing sample values.
+All 42 checks matched the scalar counts or stable routing maps.
+
+All 462 lookup rows reproduced both maps and expert ends. The
+first locked run included Qwen residue 1 and held temporary tile
+checkpoint buffers until after packing. The second run includes
+the density sweep and frees these buffers after the tile encoder.
+It retains the same preparation allocation peak on all Qwen and
+Granite pairs in the table. The two runs each passed six GPU
+preflight samples, at 3–5% and 2–3% utilization, respectively.
+
+| Second run, counts → grouped | Interval | Resident bytes | Preparation peak bytes | Graph prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---:|---:|---:|---:|---:|---:|
+| Qwen, residue 2 | 8 | 151,552 → 149,628 | 177,152 → 177,152 | 26.78 → 28.93 | 8.19 → 8.13 | 7.58 → 7.54 |
+| Qwen, residue 2 | 16 | 148,480 → 147,708 | 174,080 → 174,080 | 23.30 → 24.99 | 8.62 → 8.46 | 8.10 → 7.98 |
+| Qwen, residue 3 | 8 | 150,016 → 149,052 | 175,616 → 175,616 | 23.06 → 24.93 | 7.87 → 7.65 | 7.15 → 6.83 |
+| Granite, residue 2 | 8 | 17,536 → 17,212 | 18,944 → 18,944 | 14.13 → 15.97 | 4.18 → 3.95 | 3.94 → 3.74 |
+| Granite, residue 2 | 16 | 17,024 → 16,892 | 18,432 → 18,432 | 13.78 → 15.55 | 4.10 → 4.21 | 3.90 → 4.01 |
+
+Each median covers six cases. With interval 8, the Qwen residue-3
+and Granite residue-2 combine maps improved in all 12 paired
+measurements across the two runs for each input. The extra packing
+stage increased graph preparation time. In the synthetic residue-2
+interval-8 sweep, savings were 1,924 bytes at five densities and
+3,652 bytes at 224 experts. Lookup changes varied by density and
+routing pattern.
+
+The fused benchmark used Qwen routes, width-2,048 synthetic expert
+rows and equal probabilities. All 72 rows reproduced exact output.
+At residue 3 and interval 8, the median with one column tile rose
+from 661.888 to 664.446 µs. With four tiles it moved from 647.670
+to 647.612 µs, with per-case changes in both directions.
+
+Use `ef_grouped_samples=True` in `prepare_windowed_inverse`.
+Repeat the lookup sweep with `bench_sparse_cutoffs QWEN_TRACE
+--qwen-rank-bits 2 3 --granite MODEL CORPUS --granite-rank-bits 2
+--ef-grouped-samples --count-density-sweep --timing`. Repeat fused
+combine with `bench_qwen_cutoff_combine QWEN_TRACE --rank-bits 3
+--ef-interval 8 --ef-bidirectional --ef-low-probes 8
+--ef-grouped-samples`. Hold the shared RTX 3080 lock.
+
+[Initial lookup timings](cutoff-ef-grouped-samples-initial.csv) ·
+[Lookup and density sweep](cutoff-ef-grouped-samples-density.csv) ·
+[Qwen fused combine](cutoff-ef-grouped-samples-combine.csv)
