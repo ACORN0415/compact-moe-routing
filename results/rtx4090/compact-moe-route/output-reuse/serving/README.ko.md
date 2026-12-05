@@ -1220,6 +1220,20 @@ Granite와 OLMoE의 FP16 전체 모델을 RTX 4090에서 실행했다. 각 입�
 
 같은 경로에서 전문가 타일 공유를 추가한 `first_slot`은 `direct_slots` 대비 Granite에서 −0.8%, −6.3%, OLMoE에서 +2.4%, +0.2%였다. 이 차이는 두 관측값이며 증분 효과의 반복 분산은 아직 측정하지 않았다. ORCA는 요청별 attention과 선택적 배치를 제안했다. Bevy는 전문가 가중치를 오프로딩하는 환경에서 준비된 요청을 레이어별로 모은다. 이 실험은 고정 입장 순서와 KV 배치를 공유하는 단일 GPU FP16 구현에서 전문가 배치가 더하는 효과를 측정한다. [ORCA](https://www.usenix.org/conference/osdi22/presentation/yu) · [Bevy](https://arxiv.org/abs/2611.04794)
 
+#### 독립 프로세스 반복과 8요청 디코드 Nsight
+
+검증 입력 204800의 전체 큐를 새 프로세스에서 두 번씩 반복하고 실행 순서를 뒤집었다. 모든 시간 측정과 프로파일 실행의 입장 순서, CPU 토큰과 native 할당·예약 피크를 앞선 비트 검증 실행과 대조했다. `layerwise → direct_slots` 처리량은 Granite에서 152.0→166.1 및 145.8→175.6토큰/s, OLMoE에서 106.9→117.8 및 106.2→117.1토큰/s였다. 개발 입력에서 가장 빨랐던 OLMoE의 `first_slot`도 검증에 고정해 119.0 및 119.3토큰/s를 얻었다. [반복과 캡처 실행 원본](joint-queue-decode/held-repeats.csv)
+
+Nsight는 8개 요청이 활성인 같은 0기준 라운드 8에서 새 입장 없이 디코드한 부분을 기록했다. 요청별 attention 호출은 Granite 192회, OLMoE 128회로 같았다. 표의 합계는 각 MoE 단계의 GPU 커널 실행 시간이다. [Nsight 단계별 원본](joint-queue-decode/decode-nsight.csv)
+
+| 모델 | 경로 | FC1·FC2·병합 각 호출 수 | FC1 ms | FC2 ms | 병합 µs | 전체 GPU 구간 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Granite | layerwise | 192 | 4.258 | 1.565 | 227.1 | 81.19 |
+| Granite | direct slots | 24 | 2.687 | 0.853 | 30.0 | 68.14 |
+| OLMoE | layerwise | 128 | 22.164 | 4.769 | 161.5 | 68.10 |
+| OLMoE | direct slots | 16 | 9.221 | 2.333 | 27.6 | 58.78 |
+| OLMoE | first slot | 16 | 8.760 | 2.363 | 26.8 | 58.83 |
+
 ### Azure 도착 간격에서 vLLM과 CPU 첫 토큰 대조
 
 RTX 4090에서 vLLM 0.8.5 V1과 프로젝트의 요청별 디코드를 비교했다. Azure Code에서 가져온 상대 도착 시각 간격을 ¼로 줄이고 WikiText 토큰 ID, 프롬프트 길이, 요청별 생성 쿼터를 동일하게 넘겼다. 마지막 도착은 두 입력에서 3,376.8 ms, 2,019.8 ms였다. 엔진별로 스케줄을 독립 실행하고 실제 Python CPU에서 출력 ID를 받은 시각을 기록했다. 프로젝트의 가변 레이어 KV 경로는 8슬롯이고 밀집 대조는 5슬롯이다. 한 프로세스의 워밍업 후 프로젝트는 한 번, vLLM은 세 번 재생했다. [입력 매니페스트](azure-queue/manifest.csv)
@@ -1441,3 +1455,5 @@ FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --pre
 레이어 회전은 `3b04158`에 위 혼합 패치, static geometry 패치와 [회전 벤치마크 패치](packed-decode/rotating-fc1.patch)를 적용한 뒤 `bench_rotating_fc1`에 모델·코퍼스·출력 CSV를 넘겼다. 혼합 재실행은 동적 혼합 패치와 오프셋 147456, 245760을 사용했다. 체크포인트→인접, 인접→체크포인트 순서에서 각각 새 프로세스로 같은 8스텝 버스트를 실행했다.
 
 프리필 CTA 분할은 별도 작업 트리의 `73467f0`에 [실험 패치](fc1-cta-slicing/fc1-cta-slicing.patch)를 `git apply --unidiff-zero`로 적용한 뒤, 기존 32스텝 버스트에 `--fc1-cta-limit 512|1024|2048`를 교차했다. 기준에는 이 옵션을 생략했다. 검증 입력의 CUDA Graph 노드 기록을 `summarize_layer_page_burst`에 넘겼다.
+
+8요청 디코드 프로파일은 같은 FIFO 검증 설정에 `--profile-decode-width 8`을 추가하고 Nsight CUDA profiler API 범위에서 캡처했다. `summarize_queue_decode`는 SQLite와 실행 CSV의 모델·경로·오프셋을 대조하고, attention의 split-KV 감소 커널과 전문가 병합을 구분한다.

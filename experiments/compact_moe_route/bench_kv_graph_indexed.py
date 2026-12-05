@@ -296,6 +296,7 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     relocation_times = []
     short_capacity_blocked_rounds = 0
     idle_wait = 0.0
+    decode_profiled = False
     rounds = []
     scheduled_rounds = args.queue_replay
     decode_stream = streams[0]
@@ -425,15 +426,21 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             if not active:
                 raise RuntimeError("The queue cannot admit its next request")
             prior_tokens = [request.state.token for request in active.values()]
-            with torch.cuda.stream(decode_stream):
-                if group_decode is not None and len(active) > 1:
-                    decoded = group_decode([(slot, request.state) for slot, request in active.items()])
-                else:
-                    decoded = []
-                    for slot, request in active.items():
-                        logits = advance(model, request.state)
-                        decoded.append((slot, request.state.token, logits))
-            decode_stream.synchronize()
+            profile = phase == "timed_0" and not decode_profiled and args.profile_decode_width == len(active)
+            label = (f"kv-queue-decode/{model.config.model_type}/{args.queue_decode_plan}/{args.offset}/"
+                     f"{len(rounds) - 1}/{len(active)}") if profile else None
+            with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
+                with torch.cuda.stream(decode_stream):
+                    if group_decode is not None and len(active) > 1:
+                        decoded = group_decode([(slot, request.state) for slot, request in active.items()])
+                    else:
+                        decoded = []
+                        for slot, request in active.items():
+                            logits = advance(model, request.state)
+                            decoded.append((slot, request.state.token, logits))
+                decode_stream.synchronize()
+            if profile:
+                decode_profiled = True
             del prior_tokens
 
         if decoded:
@@ -494,6 +501,8 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                     "queue_two_extent_admissions": kv.two_extent_admissions,
                     "queue_peak_extent_bytes": kv.pool.peak_used * kv.page_bytes})
     if args.timed_queue:
+        if phase == "timed_0" and args.profile_decode_width is not None and not decode_profiled:
+            raise RuntimeError("No decode-only round matched the requested profile width")
         row.update({"queue_wall_ms": elapsed * 1000, "queue_completed_requests_per_s": len(prompts) / elapsed,
                     "queue_output_tokens_per_s": (len(prompts) + decode_calls) / elapsed,
                     "queue_idle_wait_ms": idle_wait * 1000,
@@ -576,6 +585,8 @@ def main():
                         choices=("serial", "layerwise", "direct_slots", "first_slot", "fused_first_slot",
                                  "grouped", "expert_scan"),
                         default="serial")
+    parser.add_argument("--profile-decode-width", type=int, choices=range(1, 9),
+                        help="Profile one decode-only queue round with this many live requests")
     parser.add_argument("--queue-warmup", action="store_true", help="Drain a warmup queue before measuring")
     parser.add_argument("--queue-output-lengths", type=int, nargs="+",
                         help="Output tokens for each queued request, including its prefill token")
@@ -628,6 +639,8 @@ def main():
         parser.error("Time the fixed-output queue with --complete-queue")
     if args.queue_decode_plan != "serial" and (not args.complete_queue or args.slots > 8):
         parser.error("Layerwise queue decode supports the complete queue with up to eight live requests")
+    if args.profile_decode_width is not None and (not args.timed_queue or args.profile_decode_width > args.slots):
+        parser.error("Select an available decode-only width in a timed queue")
     if (args.cpu_delivery or args.queue_warmup or args.phase_log is not None) and not args.timed_queue:
         parser.error("Host delivery, warmup and phase logging apply to the timed queue")
     if args.queue_whole_spill and not (args.complete_queue and whole_kv):

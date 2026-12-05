@@ -1,0 +1,8 @@
+capture,model,plan,offset,round_index,width,kernel_launches,gpu_span_ns,profiled_host_span_ns,attention_calls,attention_reduction_launches,fc1_launches,fc1_kernel_ns,fc2_launches,fc2_kernel_ns,combine_launches,combine_kernel_ns,attention_launches,attention_kernel_ns,fused_pack_launches,torch_cat_launches
+granite-204800-width8-direct_slots-nsys,granitemoe,direct_slots,204800,8,8,8784,68141064,68431080,192,192,24,2686982,24,852929,24,29954,384,2242874,0,464
+granite-204800-width8-layerwise-nsys,granitemoe,layerwise,204800,8,8,9216,81190493,81490664,192,192,192,4257540,192,1564574,192,227109,384,2257121,0,392
+granite-204800-width8-serial-nsys,granitemoe,serial,204800,8,8,9216,87439958,87763326,192,192,192,5625127,192,2093056,192,227516,384,2230979,0,392
+olmoe-204800-width8-direct_slots-nsys,olmoe,direct_slots,204800,8,8,7568,58775472,59058799,128,128,16,9221345,16,2332896,16,27550,256,4361696,0,312
+olmoe-204800-width8-first_slot-nsys,olmoe,first_slot,204800,8,8,7568,58833951,59109477,128,128,16,8760326,16,2363134,16,26848,256,2608928,0,312
+olmoe-204800-width8-layerwise-nsys,olmoe,layerwise,204800,8,8,7856,68095637,68392397,128,128,128,22164356,128,4768800,128,161472,256,2616288,0,264
+olmoe-204800-width8-serial-nsys,olmoe,serial,204800,8,8,7856,69991769,70319470,128,128,128,17809122,128,6546203,128,165791,256,2599207,0,264
