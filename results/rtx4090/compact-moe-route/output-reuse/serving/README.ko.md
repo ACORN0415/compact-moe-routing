@@ -637,6 +637,28 @@ KV 레이어 한 쌍을 페이지 하나에 두고 2,048토큰 요청 두 개의
 
 S-LoRA는 어댑터 가중치와 KV를 한 페이지 풀에 두고, MoE-Lightning은 페이지 테이블로 전문가 가중치를 읽는다. 이 구현에서는 요청에 이미 배정된 미기록 KV 레이어가 프리필 중 FC1·FC2의 짧은 수명을 가진 두 중간값을 맡고, 전문가 실행이 끝나면 해당 레이어의 KV가 같은 페이지에 기록된다. [S-LoRA](https://arxiv.org/abs/2311.03285) · [MoE-Lightning](https://pschafhalter.com/papers/2025-asplos-moe-lightning.pdf)
 
+##### 낮은 예약 상한과 Nsight
+
+별도 개발 입력에서 비연속·연속 대조의 최대 예약 피크에 4 MiB를 더해 두 번째 상한을 정했다. 같은 두 프리필 Graph를 쓰는 공유 외부 버퍼의 최대 묶음을 512·768·1,024·1,536·2,048토큰으로 바꿨다. 개발에서 모델별 다섯 조건 모두 Graph 캡처에서 OOM이었다. 같은 일정의 2,048토큰 외부 조건은 두 검증 입력에서도 모두 OOM이었다.
+
+| 상한 | 검증 입력 교체 라운드, 연속 → 비연속 | 검증 예약 피크, 두 방식 |
+| --- | --- | ---: |
+| Granite 2,882 MiB | 39.87→30.24 ms, 40.41→25.16 ms | 2,878 MiB |
+| OLMoE 14,072 MiB | 96.99→85.00 ms, 93.10→85.31 ms | 14,068 MiB |
+
+넉넉한 상한에서 오프셋 209920의 교체를 Nsight로 다시 기록했다. 표의 각 값은 커널 실행시간 합이며, CUDA 커널 중첩 시간을 포함한 라운드 벽시계와 별개다.
+
+| 모델 · 경로 | 라우팅 메타데이터 | FC1 | FC2 | 병합 | 병합 호출 수 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Granite · 연속 | 0.534 ms | 14.158 ms | 6.012 ms | 0.788 ms | 408 |
+| Granite · 비연속 | 0.353 ms | 8.513 ms | 4.661 ms | 0.624 ms | 168 |
+| Granite · 같은 일정의 외부 버퍼 | 0.349 ms | 8.507 ms | 4.616 ms | 0.426 ms | 168 |
+| OLMoE · 연속 | 0.378 ms | 46.151 ms | 23.714 ms | 0.785 ms | 288 |
+| OLMoE · 비연속 | 0.336 ms | 37.690 ms | 19.239 ms | 0.879 ms | 184 |
+| OLMoE · 같은 일정의 외부 버퍼 | 0.336 ms | 38.144 ms | 19.397 ms | 0.618 ms | 184 |
+
+더 큰 묶음에 따라 두 모델에서 FC1·FC2 실행시간 합이 줄었다. 병합 합은 Granite에서 줄고 OLMoE에서 늘었다. 같은 일정을 쓰는 외부 배치와 비교하면 두 모델 모두 비연속 페이지에서 병합 합이 컸다. 낮은 상한과 프로파일을 합쳐 성공한 14개 조건에서 각각 두 번의 소유권 전환 검증을 통과했다. [낮은 상한 원본](kv-layer-pages-tight-cap.csv) · [Nsight 원본](kv-layer-pages-nsight.csv)
+
 #### FC1과 FC2가 공유하는 라우팅 맵
 
 기준은 FC1의 토큰 ID와 병합의 역순열을 저장한다. 토큰 순서 기록 방식은 역순열 대신 전문가 정렬 행에서 원래 라우팅 위치로 가는 맵을 저장한다. FC2가 해당 위치에 직접 기록하면 병합은 토큰의 top-k 순서를 그대로 읽는다. 공유 맵 방식은 FC1도 같은 맵에서 토큰 ID를 계산한다. 전문가 정렬 순서의 FC1 출력과 FP16 병합 순서는 유지한다. 2,048토큰·top-8의 두 벡터 64 KiB가 32 KiB로 줄었다. Int32 전문가 오프셋과 라우팅 중 생성되는 임시 정렬 버퍼는 별도다.
@@ -1058,6 +1080,8 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 길이별 전체 슬롯에는 `--kv-overflow whole`을 지정했다. 연속 복사에는 `--copy-whole-kv`를 더했다. 오프셋 245760의 16스텝 추적 중 두 번째 교체에서 `--nsight --nsight-wave 1`로 프리필·디코드를, `--nsight-relocation`까지 지정해 이동 자체를 따로 수집했다. 이동 SQLite는 `summarize_indexed_kv_relocation`으로 집계했다.
 
 비연속 KV 페이지 대조는 `bench_kv_graph_capacity`의 동일 프롬프트 길이 기준에 `--oracle-mode --slots 2 --steps 8`을 주고, 같은 모델·corpus·오프셋 117760 및 209920을 `bench_layer_pages`에 지정했다. `--policy paged`, `contiguous_lease`, `matched_external`을 비교했다. Granite는 `--cap-mib 3040 --block-m 32 --low-mib 4.5 --high-mib 9`, OLMoE는 `--cap-mib 14540 --block-m 16 --low-mib 8.5 --high-mib 18`이다. 전문가 커널은 `bench_paged_expert_scratch`의 기본 64/256 KiB 페이지를 사용했다.
+
+낮은 상한에서는 개발 오프셋 117760에서 외부 자료의 `--window-limit 512|768|1024|1536|2048`을 탐색하고 검증 오프셋 209920, 237568에서 비교했다. Nsight는 기존 상한과 209920에서 `--nsight`를 추가하고 SQLite를 `summarize_indexed_arrival_overlap`으로 집계했다.
 
 공유 라우팅 맵은 `python -m experiments.compact_moe_route.check_route_store`로 경계를 검증했다. 5×2048의 오프셋 225280, 258048에 `--prefill-route-store sorted`, `token_order`, `single_map`을 지정했다. 두 오프셋에서 Nsight를 수집했다.
 
