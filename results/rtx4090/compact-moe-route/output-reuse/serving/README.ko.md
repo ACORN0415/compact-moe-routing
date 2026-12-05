@@ -73,6 +73,19 @@ DynamicCache와 StaticCache의 어텐션 실행 경로는 별도로 비교했다
 
 별도 개발 입력에서 두 스트림을 사용하는 사전 지정 대조의 피크로 상한을 다시 정했다. 검증에서 레이어별 계획과 가장 빠른 균일 정책은 새 할당 상한(Granite 2,927,077,376 B, OLMoE 14,470,937,088 B)을 10/10개 무대기 실행에서 지켰다. 할당이 끝난 뒤 스트림 작업을 기다리는 블록도 포함하는 native allocator의 활성 상한은 Granite 2,927,077,376 B, OLMoE 14,538,205,696 B였다. 레이어별 계획은 이 상한을 Granite 10/10개, OLMoE 2/10개에서 지켰다. 동일 상한을 정하는 데 사용한 대조도 OLMoE 검증에서는 5/10개만 맞췄다. 활성 블록은 실행 간 달라질 수 있는 관측값이다. [Granite 재설정](granite-overlap-recap-503.csv) · [OLMoE 재설정](olmoe-overlap-recap-503.csv).
 
+### 호스트 제출 순서와 KV 스트림 소유권
+
+새 요청 프리필을 먼저 제출하고 이벤트 대기 유무를 비교했다. 정렬·프리필 정책은 고정했다. 대기 없는 Nsight 분기에서 레이어별 계획은 두 모델 모두 4/4개 추적에서 실제 커널이 겹쳤다. 교차 시간은 Granite 2.49–5.30 ms, OLMoE 13.97–17.40 ms였다. 두 모델의 대기 대조는 20/20개에서 교차 시간 0이었다. Nsight 밖에서 측정한 전체 wall time은 레이어별 계획의 대기 대조 대비 Granite 2.59%, OLMoE 1.48% 늘었다. 새 요청의 첫 토큰 준비 지연은 각각 7.12%, 30.09% 줄었고 기존 요청의 첫 토큰 준비 지연은 15.26%, 23.95% 늘었다. 같은 커널의 제출 순서로 두 요청 사이의 지연 배분이 바뀌었다. [Granite 541](granite-overlap-reverse-541.csv) · [OLMoE 541](olmoe-overlap-reverse-541.csv) · [역순 Nsight 교차 집계](reverse-overlap-nsight.csv)
+
+별도로 기존 요청의 KV를 디코드 스트림에서 생성하고 모든 후속 디코드에서 같은 스트림을 사용했다. 새 요청도 처음부터 끝까지 프리필 스트림에 머무른다. 대조는 기존 요청을 기본 스트림에서 초기화하고, 첫 라운드 후 두 요청을 기본 스트림으로 되돌린다. 동일 워밍업 프로세스에서 첫 라운드 제출 순서, 단계별 동기화, 입력과 레이어 계획을 맞췄다. 개발 입력에서 이동 경로의 사전 지정 대조로 상한을 정했다. 표는 레이어별 계획의 이벤트 대기 없는 조건이다.
+
+| 모델 | 양쪽 할당 피크 | 활성 블록 최대, 이동 → 스트림 유지 | 활성 상한 이내, 이동 → 스트림 유지 | 전체 wall time 변화 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 2,927,077,376 B | 2,930,850,304 → 2,927,077,376 B | 9/10 → 10/10 | −1.09% |
+| OLMoE | 14,470,937,088 B | 14,605,942,272 → 14,470,937,088 B | 3/10 → 10/10 | −0.87% |
+
+OLMoE 활성 상한은 14,521,564,672 B, Granite 활성 상한은 2,927,077,376 B였다. PyTorch 활성 블록에는 프로그램이 해제했으나 다른 스트림의 사용 완료를 기다리는 할당도 포함된다. 모델별 예약 피크는 두 대조에서 같았다. 스트림 기록에 따른 지연과 스트림별 재사용 풀을 함께 바꾸므로 이 비교의 단위는 KV 소유권 정책 전체다. 두 제출 순서 및 소유권 실험에서 검증 입력의 전체 logits와 토큰이 기준과 비트 단위로 일치했다. [Granite 551](granite-overlap-locality-551.csv) · [OLMoE 551](olmoe-overlap-locality-551.csv)
+
 ## 정렬 없는 FP16 소배치 전문가 디스패치
 
 작은 디코드 배치에서 라우터의 top-k ID를 양쪽 투영이 직접 읽는다. FC1은 토큰 행을 읽고 원래 배정 슬롯에 활성값을 쓴다. FC2도 같은 슬롯 순서로 읽고 쓴다. 병합은 기존 FP16 경계, 원래 top-k 합산 순서와 FP32 누적을 유지하고 역위치 조회 없이 슬롯을 읽는다. 실험은 유효하고 토큰별로 서로 다른 최대 8개 전문가 ID, 최대 8개 토큰을 지원한다.
@@ -183,3 +196,5 @@ python -m experiments.compact_moe_route.bench_decode_workspace \
 슬롯 디코드와 레이어별 프리필의 조합은 `bench_serving_workspace`에 `--loads 4 --decode-dispatch direct_slots expert_scan first_slot --seed 509`를 추가했다. 독립 실행은 시드 521을 사용했다.
 
 슬롯 경로의 고정 캐시 비교는 `bench_decode_graph`에 `--profiles 1:512 4:512 --slot-methods direct_slots expert_scan first_slot --seed 527`을 추가했다.
+
+첫 CUDA 스트림을 바꾸려면 `bench_serving_overlap`에 `--arrival-first-submit --limit-from-overlap --seed 541`을 지정한다. Nsight 교차 집계의 시드는 547이다. KV 스트림 소유권 비교는 `--compare-cache-ownership --limit-from-overlap --seed 551`을 지정한다.

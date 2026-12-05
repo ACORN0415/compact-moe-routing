@@ -96,18 +96,21 @@ def trace_rows(database):
                 range_start, range_end, thread, _ = branches_by_name[region]
                 first = bisect_left(launch_starts[thread], range_start)
                 last = bisect_left(launch_starts[thread], range_end)
-                descendants = {tuple(stream) for _, a, b, *stream in launches[thread][first:last]
-                               if start <= a and b <= end}
+                branch_launches = [(a, b, tuple(stream)) for _, a, b, *stream in launches[thread][first:last]
+                                   if start <= a and b <= end]
+                descendants = {stream for _, _, stream in branch_launches}
                 if len(descendants) != 1:
                     raise ValueError(f"Expected a unique CUDA device, context and stream in {region} for {label}")
                 destination = descendants.pop()
                 destinations.append(destination)
-                branches.append([(a, b) for a, b, *stream in request_kernels if tuple(stream) == destination])
+                begin, finish = min(r[0] for r in branch_launches), max(r[1] for r in branch_launches)
+                branches.append([(a, b) for a, b, *stream in request_kernels
+                                 if tuple(stream) == destination and begin <= a and b <= finish])
             if destinations[0][:2] != destinations[1][:2] or destinations[0] == destinations[1]:
                 raise ValueError(f"Expected two launch streams in the same CUDA context for {label}")
             bg, fg = (union(items) for items in branches)
             common = intersection(bg, fg)
-            if execution == "streams_serial" and common:
+            if execution.startswith("streams_serial") and common:
                 raise ValueError(f"Unexpected intersection in serialized control {label}")
             bg_ns, fg_ns = (sum(b - a for a, b in area) for area in (bg, fg))
             yield {**record, "incumbent_kernels": len(branches[0]), "arrival_kernels": len(branches[1]),
