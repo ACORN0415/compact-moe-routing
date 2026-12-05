@@ -2730,12 +2730,12 @@ the CPU, so online CUDA preparation time and peak are unmeasured.
 | Synthetic, 28 of 29 experts | 2 | Dense8, 52,264 / 3.52 | 51,277 / 3.97 |
 | Synthetic, all 32 experts | 2 | Dense8, 59,648 / 13.50 | 57,993 / 9.06 |
 
-These are medians over three Qwen windows at one offset, six
+These are medians over three Qwen layers from one window, six
 Granite cases and four cases per synthetic density. On Qwen,
 dense8 uses 188,416 bytes and takes 4.90 µs for the combine map.
-At 28 of 29 experts, the payload capacity bound equals the
-measured resident size, so this saving also fits a shape-sized
-allocation. With all experts selected, a specialized mapping
+At 28 of 29 experts, the payload reaches its capacity bound,
+so a shape-sized allocation preserves the storage saving.
+With all experts selected, a specialized mapping
 can derive the stable row from the expert and token alone.
 The all-expert row above measures the generic cutoff path.
 
