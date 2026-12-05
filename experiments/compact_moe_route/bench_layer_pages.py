@@ -27,7 +27,7 @@ from experiments.compact_moe_route.workspace_output import run_output_workspace
 
 
 WINDOWS = (2048, 1536, 1024, 768, 512, 384, 256, 192, 128, 64, 32)
-POLICIES = ("paged", "contiguous_lease", "matched_external")
+POLICIES = ("paged", "contiguous_lease", "matched_external", "transient_external")
 
 
 class LayerPageExperts(KVArenaExperts):
@@ -40,7 +40,7 @@ class LayerPageExperts(KVArenaExperts):
     def choose(self, remaining):
         for window, (act, panel) in self.window_slabs:
             if remaining > 0 and act + panel <= self.page_elements:
-                return window, act, panel, "external" if self.policy == "matched_external" else "single"
+                return window, act, panel, "external" if self.policy.endswith("_external") else "single"
             if self.policy == "contiguous_lease":
                 if remaining >= 2 and max(act, panel) <= self.page_elements:
                     return window, act, panel, "separate"
@@ -84,7 +84,8 @@ class LayerPageExperts(KVArenaExperts):
                     scratch = self.shared_workspace if external else arena.storage[0]
                     indexed = None if external else (pages[0], arena.storage.shape[0], page_elements)
                     full_route_donor(x, routes, weights_per_token, weights, self.panel, self.block_m,
-                                     scratch=scratch, indexed_scratch=indexed)
+                                     scratch=scratch, indexed_scratch=indexed,
+                                     pack_workspace=external and scratch is None)
             return a
 
         return layer
@@ -170,6 +171,7 @@ def main():
     parser.add_argument("--high-mib", type=float, required=True)
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--window-limit", type=int, choices=WINDOWS, default=2048)
+    parser.add_argument("--single-prefill-graph", action="store_true")
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--nsight", action="store_true")
     args = parser.parse_args()
@@ -185,7 +187,8 @@ def main():
     torch.cuda.reset_peak_memory_stats()
     row = {"policy": args.policy, "offset": args.offset, "tokens": args.tokens, "steps": args.steps,
            "cap_mib": args.cap_mib, "window_limit": args.window_limit, "prefill_policy": args.policy,
-           "requested_slots": 2, "survivor_decode": "overlap", "status": "starting"}
+           "requested_slots": 2, "prefill_graphs": 1 if args.single_prefill_graph else 2,
+           "survivor_decode": "overlap", "status": "starting"}
     stage = "model"
     try:
         model, ids = load_inputs(args.model, args.corpus, args.offset + 2 * args.tokens)
@@ -221,7 +224,9 @@ def main():
         memberships = tuple(tuple(range(lane, 2 * stages, 2)) for lane in range(2))
         indices = tuple(torch.tensor(membership, device=model.device, dtype=torch.int32) for membership in memberships)
         lanes = [PagedPrefill(backing, destinations, indices[0].clone(), memberships, indices,
-                             prompts[0].clone(), torch.cuda.Stream()) for _ in range(2)]
+                             prompts[0].clone(), torch.cuda.Stream()) for _ in range(row["prefill_graphs"])]
+        arrival_lane = lanes[-1]
+        decode_stream = torch.cuda.Stream() if args.single_prefill_graph else lanes[0].stream
         row["page_table_bytes"] = sum(t.nbytes for t in (*indices, *(lane.table for lane in lanes)))
         stage = "capture"
         for lane in lanes:
@@ -238,14 +243,14 @@ def main():
             if prefix_digest(old, first_in) != expected[0][0]:
                 raise AssertionError("Incumbent prefill differs from the eager reference")
             (new_in, new), outputs, _, _, _ = replay_with_decode(
-                model, lanes[1], pair[1], prompts[1], args.tokens, lanes[0].stream, [(0, old)], order="overlap",
+                model, arrival_lane, pair[1], prompts[1], args.tokens, decode_stream, [(0, old)], order="overlap",
             )
             _, token, logits = outputs[0]
             new_prefix = prefix_digest(new, new_in) == expected[1][0]
-            with torch.cuda.stream(lanes[0].stream):
+            with torch.cuda.stream(decode_stream):
                 old_exact = finish(model, first_in, old, [digest((token, logits))], expected[0], args.steps)
                 new_exact = finish(model, new_in, new, [], expected[1], args.steps)
-            lanes[0].stream.synchronize()
+            decode_stream.synchronize()
             if not new_prefix or not old_exact or not new_exact:
                 raise AssertionError("A lease replay changed valid KV, logits or tokens")
             del old, new, first_in, new_in, outputs, token, logits
@@ -263,7 +268,7 @@ def main():
             tag = f"kv-indexed-arrival/{row['model']}/overlap/0"
             with capture_range(profile), torch.cuda.nvtx.range(tag) if profile else nullcontext():
                 _, _, elapsed, first, survivors = replay_with_decode(
-                    model, lanes[1], 1, prompts[1], args.tokens, lanes[0].stream, [(0, old)], order="overlap",
+                    model, arrival_lane, 1, prompts[1], args.tokens, decode_stream, [(0, old)], order="overlap",
                 )
             if profile:
                 row["profiled_group_ms"], row["profiled_prefill_ms"] = elapsed, first

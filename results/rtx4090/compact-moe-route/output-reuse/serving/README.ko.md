@@ -659,6 +659,12 @@ S-LoRA는 어댑터 가중치와 KV를 한 페이지 풀에 두고, MoE-Lightnin
 
 더 큰 묶음에 따라 두 모델에서 FC1·FC2 실행시간 합이 줄었다. 병합 합은 Granite에서 줄고 OLMoE에서 늘었다. 같은 일정을 쓰는 외부 배치와 비교하면 두 모델 모두 비연속 페이지에서 병합 합이 컸다. 낮은 상한과 프로파일을 합쳐 성공한 14개 조건에서 각각 두 번의 소유권 전환 검증을 통과했다. [낮은 상한 원본](kv-layer-pages-tight-cap.csv) · [Nsight 원본](kv-layer-pages-nsight.csv)
 
+##### Graph 풀 내부의 외부 공간과 단일 Graph 대조
+
+같은 낮은 상한에서 외부 작업 공간을 Graph 풀 내부에 필요할 때만 할당하는 방식도 시험했다. 측정한 512·1,024·2,048토큰 중 두 프리필 Graph를 캡처한 가장 큰 묶음은 Granite 1,024토큰과 OLMoE 512토큰이었다. 입력 237568에서 같은 예약 피크의 교체 라운드는 외부 풀과 비연속 페이지 순서로 Granite 30.34→25.16 ms, OLMoE 129.87→85.31 ms였다.
+
+프리필 Graph 하나를 기존 요청의 최초 프리필과 신규 요청에 순차 재사용하고, 기존 요청의 디코드는 별도 스트림에서 실행하는 대조도 같은 상한에 들어갔다. 두 모델 모두 외부 버퍼로 2,048토큰 묶음을 사용했다. 같은 입력의 단일 Graph에서 비연속 페이지→공유 외부 버퍼의 교체 라운드는 Granite 27.18→27.92 ms, OLMoE 86.32→83.61 ms였다. 비연속 페이지의 예약 피크는 각각 24 MiB와 40 MiB 낮았다. 36개 조건 중 성공한 26개에서 각 두 번 소유권을 바꿔 비트 검증을 통과했다. [Graph 수와 외부 할당 대조](kv-layer-pages-strong-controls.csv)
+
 #### FC1과 FC2가 공유하는 라우팅 맵
 
 기준은 FC1의 토큰 ID와 병합의 역순열을 저장한다. 토큰 순서 기록 방식은 역순열 대신 전문가 정렬 행에서 원래 라우팅 위치로 가는 맵을 저장한다. FC2가 해당 위치에 직접 기록하면 병합은 토큰의 top-k 순서를 그대로 읽는다. 공유 맵 방식은 FC1도 같은 맵에서 토큰 ID를 계산한다. 전문가 정렬 순서의 FC1 출력과 FP16 병합 순서는 유지한다. 2,048토큰·top-8의 두 벡터 64 KiB가 32 KiB로 줄었다. Int32 전문가 오프셋과 라우팅 중 생성되는 임시 정렬 버퍼는 별도다.
@@ -1096,7 +1102,9 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 
 비연속 KV 페이지 대조는 `bench_kv_graph_capacity`의 동일 프롬프트 길이 기준에 `--oracle-mode --slots 2 --steps 8`을 주고, 같은 모델·corpus·오프셋 117760 및 209920을 `bench_layer_pages`에 지정했다. `--policy paged`, `contiguous_lease`, `matched_external`을 비교했다. Granite는 `--cap-mib 3040 --block-m 32 --low-mib 4.5 --high-mib 9`, OLMoE는 `--cap-mib 14540 --block-m 16 --low-mib 8.5 --high-mib 18`이다. 전문가 커널은 `bench_paged_expert_scratch`의 기본 64/256 KiB 페이지를 사용했다.
 
-낮은 상한에서는 개발 오프셋 117760에서 외부 자료의 `--window-limit 512|768|1024|1536|2048`을 탐색하고 검증 오프셋 209920, 237568에서 비교했다. Nsight는 기존 상한과 209920에서 `--nsight`를 추가하고 SQLite를 `summarize_indexed_arrival_overlap`으로 집계했다.
+낮은 상한에서는 개발 오프셋 117760에서 외부 작업 공간의 `--window-limit 512|768|1024|1536|2048`을 탐색하고 검증 오프셋 209920, 237568에서 비교했다. Nsight는 기존 상한과 209920에서 `--nsight`를 추가하고 SQLite를 `summarize_indexed_arrival_overlap`으로 집계했다.
+
+같은 낮은 상한과 오프셋 117760, 237568에서 Graph 풀 내부 외부 공간은 `--policy transient_external`을, 단일 프리필 Graph는 `--single-prefill-graph`를 지정했다.
 
 공유 라우팅 맵은 `python -m experiments.compact_moe_route.check_route_store`로 경계를 검증했다. 5×2048의 오프셋 225280, 258048에 `--prefill-route-store sorted`, `token_order`, `single_map`을 지정했다. 두 오프셋에서 Nsight를 수집했다.
 
