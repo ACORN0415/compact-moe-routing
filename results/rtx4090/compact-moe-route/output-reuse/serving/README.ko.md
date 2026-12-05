@@ -376,6 +376,19 @@ OLMoE의 14,832 MiB 대조에서는 cuBLAS와 cuBLASLt 작업 공간을 모두 0
 
 두 상한에서 모든 요청의 KV를 복사하는 단일 Graph는 4개를 검증했다. 마지막 요청을 스테이징에 그대로 남기는 복사 대조와 재매핑은 각각 5개를 검증했다. 두 경로의 5요청 전체 예약 피크는 Granite에서 3,132 MiB, OLMoE에서 14,754 MiB로 각각 같았다. 5요청 프리필의 실제 벽시계 시간은 마지막 요청을 그대로 둔 복사와 재매핑 순으로 Granite 128.06/132.45 ms, OLMoE 421.37/417.61 ms였다. 닫힌 요청 묶음에서 복사 대조도 추가 스테이징 물리 공간을 피할 수 있다. [가상 주소 및 복사 대조 원본](kv-graph-vmm-pilot.csv)
 
+### 진행 중인 다섯 요청 중 하나를 교체
+
+다섯 프리필을 유지한 상태에서 각 요청의 디코드 4스텝을 실행했다. 한 요청을 종료하고 새 프롬프트를 받았다. 나머지 네 요청은 이어서 4스텝, 새 요청은 8스텝을 검증했다. 단일 스테이징 Graph의 복사 대조는 스테이징을 사용 중인 요청이 계속 살아 있으면 그 요청의 유효 KV를 해제된 슬롯에 옮긴다. 재매핑 경로는 해제된 슬롯의 물리 메모리를 스테이징 가상 주소에 다시 연결한다.
+
+| 모델 | 종료 요청 | 복사 대조의 KV 이동 | 재매핑의 KV 이동 | 교체 구간 벽시계 시간, 복사 / 재매핑 | 전체 예약 피크 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Granite | 먼저 들어온 요청 | 100,859,904 B | 0 B | 24.22 / 24.47 ms | 3,130 MiB |
+| Granite | 스테이징을 쓰던 마지막 요청 | 0 B | 0 B | 30.20 / 24.40 ms | 3,130 MiB |
+| OLMoE | 먼저 들어온 요청 | 268,959,744 B | 0 B | 80.41 / 80.24 ms | 14,752 MiB |
+| OLMoE | 스테이징을 쓰던 마지막 요청 | 0 B | 0 B | 85.61 / 91.26 ms | 14,752 MiB |
+
+두 코드 경로 모두 실제 3,200/14,832 MiB 상한에서 다섯 요청을 유지했다. 총 8개 개발 실행에서 초기 프리필, 종료된 요청의 디코드, 새 요청 프리필과 교체 후 살아 있는 모든 요청의 토큰·로짓·KV가 일치했다. 위 시간은 조건별 단일 관측이다. [교체 실험 원본](kv-graph-recycle-pilot.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -520,3 +533,5 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 레이어 묶음은 `bench_kv_layered_service`에 `--layers-per-graph 4 8 32 --placements arena_split_borrow arena_split_same_schedule --offsets 266240 282624 --repeats 4`와 모델별 native 상한을 주었다. Nsight는 `--layers-per-graph 4 --repeats 1 --nsight --seed 841`의 노드 추적을 `summarize_kv_layered_trace`로 분석했다.
 
 전체 타일 공유는 `bench_serving_hybrid_tiles --block-m 32 --prefill-tokens 2048 --offsets 266240 282624 --seed 829 --repeats 5`를 실행했다. 1,024토큰 Nsight는 `--prefill-tokens 1024 --seed 841 --repeats 1 --nsight`로 실행하고 `summarize_hybrid_moe_trace`로 분석했다.
+
+요청 교체는 `bench_kv_graph_recycle --slots 5 --cut 4 --steps 8 --offset 237568`에서 `--victim 0`과 `--victim 4`, `--mode copy_last`와 `--mode remap`을 비교했다. 기준 해시는 같은 오프셋에서 `bench_kv_graph_capacity --oracle-mode --slots 6`으로 생성했다.
