@@ -1,0 +1,18 @@
+prepare token_count, cases, vLLM_us, mixed_us, project_int32_us, paired_pct_change, mixed_wins, vLLM_reported_bytes, mixed_reported_bytes, project_int32_reported_bytes
+1, 9, 11.88, 8.04, 7.56, -31.1, 9, 296, 152, 192
+32, 9, 12.93, 9.09, 8.55, -29.8, 8, 1288, 896, 2176
+128, 9, 13.64, 23.99, 24.12, +78.2, 0, 4360, 4224, 8320
+512, 9, 17.20, 31.00, 34.41, +103.9, 0, 16648, 16512, 32896
+2048, 9, 53.84, 41.67, 42.37, -23.3, 9, 65800, 65664, 131200
+combine token_count, cases, vLLM_us, mixed_us, project_int32_us, paired_pct_change, mixed_wins, vLLM_reported_bytes, mixed_reported_bytes, project_int32_reported_bytes
+1, 9, 8.37, 8.01, 8.14, -3.9, 6
+32, 9, 9.50, 10.37, 9.40, -2.1, 5
+128, 9, 8.65, 8.68, 8.42, +0.2, 4
+512, 9, 17.33, 17.33, 17.30, -0.1, 5
+2048, 9, 56.99, 56.27, 56.27, -0.8, 5
+forward token_count, cases, vLLM_us, mixed_us, project_int32_us, paired_pct_change, mixed_wins, vLLM_reported_bytes, mixed_reported_bytes, project_int32_reported_bytes
+1, 9, 58.98, 149.32, 144.82, +151.5, 0, 27136, 26112, 26112
+32, 9, 256.92, 382.92, 388.81, +54.8, 0, 856064, 787968, 788992
+128, 9, 254.98, 453.63, 442.93, +81.6, 0, 3421696, 3150336, 3154432
+512, 9, 560.26, 563.00, 594.02, +3.0, 4, 13657600, 12599808, 12616192
+2048, 9, 1899.90, 1641.52, 1654.50, -12.8, 9, 54609920, 50397696, 50463232

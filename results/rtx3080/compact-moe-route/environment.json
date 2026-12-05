@@ -1,0 +1,13 @@
+{
+  "base_commit": "e9d3fa898ec9f5e5f4ad57a97481bbad6bb54d27",
+  "gpu": "NVIDIA GeForce RTX 3080",
+  "driver": "610.88",
+  "pytorch": "2.14.0+cu132",
+  "triton": "3.8.0",
+  "transformers": "5.22.2",
+  "checkpoint_revision": "ffec3c35bdfd97a06f0b4cd5fcc92cd9b1584445",
+  "checkpoint_safetensors_sha256": "f7ae1cee56a9ea6c5360437b1c0407f8d84816b2cc75470f4e7e5236fa2a07dc",
+  "wikitext_test_sha256": "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91",
+  "local_trace_file_sha256": "0e077a46a8d0d7703de74cc60ed52bbe165620a495f16546d27d3e9d6eda907d",
+  "timing": "CUDA Graph replay, no GPU clock lock or exclusive access requested"
+}
