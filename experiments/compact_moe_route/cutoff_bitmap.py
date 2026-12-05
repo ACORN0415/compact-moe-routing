@@ -259,6 +259,22 @@ def local_cutoff_predecessor(payload, directory, key, valid, compact: tl.constex
     # A high bit in each byte prevents a borrow from crossing valid keys.
     target = (local_key & 127).to(tl.uint32) * 0x01010101 | 0x80808080
     left = tl.where(active & ~bitmap_group, length, 0)
+    if group_words == 8:
+        # Finish with one packed compare after excluding the long prefix
+        # and suffix of a sorted byte list.
+        lo = tl.full(key.shape, 0, tl.int32)
+        hi = left
+        narrow = hi - lo > 4
+        while tl.max(narrow.to(tl.int32), 0) > 0:
+            mid = (lo + hi) // 2
+            pivot = tl.load(payload + start + mid, narrow, 0).to(tl.int32)
+            right = narrow & (pivot <= local_key)
+            lo = tl.where(right, mid + 1, lo)
+            hi = tl.where(narrow & ~right, mid, hi)
+            narrow = hi - lo > 4
+        rank += lo
+        start += lo
+        left = hi - lo
     while tl.max(left, 0) > 0:
         count = tl.minimum(left, 4)
         values = _load_local_word(payload, start, count, left > 0)

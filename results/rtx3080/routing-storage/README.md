@@ -2111,3 +2111,39 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
 ```
 
 [Per-case 256-key results](cutoff-local-256-rtx3080.csv)
+
+### Shorten lookup in 256-key lists
+
+The 256-key decoder now binary-searches long sorted lists until
+at most four candidates remain, then uses the existing packed
+comparison for those candidates. It adds the number of keys
+that the search has already counted as predecessors. Bitmap
+groups, the 128-key decoder, and the allocation layout keep
+their existing paths.
+
+The shared-lock RTX 3080 A/B compared the code from `625ded8`
+with this change in one process after six consecutive samples
+at 2–3% GPU utilization. Both stable maps agreed for all
+six Qwen cases and six Granite CUDA captures. Qwen uses residue
+width 4 and Granite width 2.
+
+| Input | Variant | Resident (B) | Graph prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | 256-key scan | 157,696 | 26.06 | 8.69 | 6.99 |
+| | 256-key search | 157,696 | 26.09 | 6.42 | 4.83 |
+| | Four-word dense | 176,128 | 22.40 | 4.90 | 3.21 |
+| Granite, 2,048 tokens | 256-key scan | 18,816 | 15.69 | 4.27 | 4.22 |
+| | 256-key search | 18,816 | 15.66 | 3.20 | 3.13 |
+| | Four-word dense | 16,768 | 9.34 | 2.05 | 1.90 |
+
+The paired reductions in combine-map time were 28.3–40.9% in
+Qwen and 21.8–27.3% in Granite. This restores some of the lookup
+cost of larger groups without giving up their directory savings.
+The sampled dense bitmap still produces the maps faster in this
+run, and is also the smaller of these formats in Granite.
+
+[Per-case 256-key search A/B](cutoff-local-256-search-ab.csv)
+
+Fused combine also matched the reference on graph replay over
+changing Qwen IDs, using synthetic expert outputs and equal
+routing weights.
