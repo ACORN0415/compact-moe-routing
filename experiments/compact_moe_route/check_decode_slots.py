@@ -5,7 +5,7 @@ import torch
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
-from experiments.compact_moe_route.decode_slots import decode_slot_pair, decode_slots, project
+from experiments.compact_moe_route.decode_slots import _dispatch_pair, decode_slot_pair, decode_slots, project
 from moe_forward import combine, prepare_route
 
 
@@ -36,14 +36,18 @@ def main():
             return fc1.index_select(0, order), fc2.index_select(0, order), combine(fc2, route.inverse, probs)
 
         graph_modes = {}
-        methods = [("direct_slots", None), ("expert_scan", None), ("first_slot", None)]
+        methods = [("direct_slots", None), ("expert_scan", None), ("first_slot", None),
+                   ("direct_slots+first_slot", None), ("expert_scan+direct_slots", None)]
         if batch > 1:
             methods.extend((("first_slot", batch // 2), ("first_slot", batch)))
         old_up, old_down, expected = reference()
         for method, cohort_rows in methods:
             slot_options = {"method": method, "cohort_rows": cohort_rows}
-            activation = project(a, weights[0], ids, block_m, swiglu=True, **slot_options)
-            projected = project(activation, weights[1], ids, block_m, swiglu=False, **slot_options)
+            up_method, down_method = _dispatch_pair(method)
+            activation = project(a, weights[0], ids, block_m, swiglu=True, method=up_method,
+                                 cohort_rows=cohort_rows)
+            projected = project(activation, weights[1], ids, block_m, swiglu=False, method=down_method,
+                                cohort_rows=cohort_rows)
             assert_bitwise_equal(activation, old_up)
             assert_bitwise_equal(projected, old_down)
 
@@ -56,7 +60,7 @@ def main():
             cut = batch // 2
             first = tuple(t[:cut].clone() for t in (a, ids, probs))
             second = tuple(t[cut:].clone() for t in (a, ids, probs))
-            for method in ("direct_slots", "expert_scan", "first_slot"):
+            for method in ("direct_slots", "expert_scan", "first_slot", "direct_slots+first_slot"):
                 def compute_pair():
                     return decode_slot_pair(first, second, weights, block_m, method=method)
 

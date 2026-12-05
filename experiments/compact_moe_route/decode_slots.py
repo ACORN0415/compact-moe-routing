@@ -116,12 +116,25 @@ def _valid_cohort(a, ids, probs):
             and ids.device == probs.device == a.device)
 
 
-def _valid_projection(a, up, down, block_m, method):
+_SLOT_METHODS = frozenset(("direct_slots", "expert_scan", "first_slot"))
+
+
+def _dispatch_pair(method):
+    if isinstance(method, str):
+        if method in _SLOT_METHODS:
+            return method, method
+        first, separator, second = method.partition("+")
+        if separator and first in _SLOT_METHODS and second in _SLOT_METHODS:
+            return first, second
+    raise ValueError("Expected a supported FC1 and FC2 slot dispatch")
+
+
+def _valid_projection(a, up, down, block_m):
     return (up.device == down.device == a.device
             and up.ndim == down.ndim == 3 and up.dtype == down.dtype == a.dtype
             and min(down.shape) > 0 and a.shape[1] == down.shape[2]
             and up.shape == (down.shape[0], a.shape[1], 2 * down.shape[1])
-            and block_m in (16, 32, 64) and method in ("direct_slots", "expert_scan", "first_slot"))
+            and block_m in (16, 32, 64))
 
 
 def _valid_residual(residual, activation):
@@ -151,20 +164,23 @@ def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohor
     A donated input must be private, at its last use, and otherwise unobserved.
     For first_slot, cohort_rows can restrict expert sharing to either side of
     a row boundary. Passing the full batch keeps every row in the same cohort.
+    A plus-separated pair selects distinct FC1 and FC2 dispatches with the same slot order.
     A residual input makes the ordered combine write the final decoder state.
     """
     up, down = weights
-    if not (_valid_cohort(a, ids, probs) and _valid_projection(a, up, down, block_m, method)):
+    first, second = _dispatch_pair(method)
+    if not (_valid_cohort(a, ids, probs) and _valid_projection(a, up, down, block_m)):
         raise ValueError("Expected up to eight FP16 tokens with up to eight top-k assignments")
-    if cohort_rows is not None and (method != "first_slot" or not 1 <= cohort_rows <= a.shape[0]):
+    if cohort_rows is not None and (first != "first_slot" or second != "first_slot"
+                                    or not 1 <= cohort_rows <= a.shape[0]):
         raise ValueError("Expected a valid first_slot cohort boundary")
     if donate and (a.requires_grad or not torch.is_inference_mode_enabled()):
         raise ValueError("Input donation requires inference mode and an input without gradients")
     if residual is not None and (donate or not _valid_residual(residual, a)):
         raise ValueError("Residual combine requires a contiguous FP16 residual and a fresh output")
     with torch.cuda.device(a.device):
-        activation = project(a, up, ids, block_m, swiglu=True, method=method, cohort_rows=cohort_rows)
-        projected = project(activation, down, ids, block_m, swiglu=False, method=method, cohort_rows=cohort_rows)
+        activation = project(a, up, ids, block_m, swiglu=True, method=first, cohort_rows=cohort_rows)
+        projected = project(activation, down, ids, block_m, swiglu=False, method=second, cohort_rows=cohort_rows)
         del activation
         probs = probs.contiguous()
         if residual is not None:
@@ -178,8 +194,9 @@ def decode_slot_pair(first, second, weights, block_m, *, method, residuals=None,
     a, ids, probs = first
     a2, ids2, probs2 = second
     up, down = weights
+    up_method, down_method = _dispatch_pair(method)
     if not (_valid_cohort(a, ids, probs) and _valid_cohort(a2, ids2, probs2)
-            and _valid_projection(a, up, down, block_m, method)
+            and _valid_projection(a, up, down, block_m)
             and a.shape[0] + a2.shape[0] <= 8 and a.device == a2.device
             and a.shape[1] == a2.shape[1] and a.stride() == a2.stride()
             and ids.shape[1] == ids2.shape[1] and ids.dtype == ids2.dtype
@@ -189,8 +206,8 @@ def decode_slot_pair(first, second, weights, block_m, *, method, residuals=None,
     if residuals is not None and not (_valid_residual(residual, a) and _valid_residual(residual2, a2)):
         raise ValueError("Expected a contiguous FP16 residual for each cohort")
     with torch.cuda.device(a.device):
-        activation = project(a, up, ids, block_m, swiglu=True, method=method, secondary_a=a2, secondary_ids=ids2)
-        projected = project(activation, down, ids, block_m, swiglu=False, method=method, secondary_ids=ids2)
+        activation = project(a, up, ids, block_m, swiglu=True, method=up_method, secondary_a=a2, secondary_ids=ids2)
+        projected = project(activation, down, ids, block_m, swiglu=False, method=down_method, secondary_ids=ids2)
         del activation
         return _combine_slots(projected, probs, secondary_probs=probs2, residual=residual,
                               secondary_residual=residual2, residual_scale=residual_scale)

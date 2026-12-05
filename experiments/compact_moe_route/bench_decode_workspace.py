@@ -1,6 +1,7 @@
 """Evaluate output donation during real KV-cached FP16 decoding."""
 
 import argparse
+from itertools import permutations
 from pathlib import Path
 import random
 from statistics import median
@@ -151,19 +152,27 @@ def main():
     parser.add_argument("--seed", type=int, default=401)
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--compare-slot-dispatch", action="store_true")
+    parser.add_argument("--stage-dispatch", action="store_true")
+    parser.add_argument("--offsets", type=int, nargs=3, default=(34816, 38912, 43008))
     args = parser.parse_args()
     profiles = [tuple(map(int, profile.split(":"))) for profile in args.profiles]
     if args.steps < 1 or args.repeats < 1 or any(b < 1 or p < 1 or b * p > 4096 for b, p in profiles):
         parser.error("Use positive steps, repeats, batch and prompt, with at most 4096 prompt tokens per batch")
-    offsets = {"development": 34816, "validation": 38912, "unseen": 43008}
+    span = max(b * p for b, p in profiles)
+    ordered_offsets = sorted(args.offsets)
+    if ordered_offsets[0] < 0 or any(right - left < span for left, right in zip(ordered_offsets, ordered_offsets[1:])):
+        parser.error("Development and validation prompt groups must be disjoint")
+    offsets = dict(zip(("development", "validation", "unseen"), args.offsets, strict=True))
     model, ids = load_inputs(args.model, args.corpus, max(offsets.values()) + max(b * p for b, p in profiles))
     if any(p + args.steps > model.config.max_position_embeddings for _, p in profiles):
         parser.error("Prompt and decode steps exceed the checkpoint context")
     path = DecodeExperts(model)
     options = choices_for_decode()
     families = ["int32", "preserve", "donate"]
-    slot_methods = ("direct_slots", "expert_scan", "first_slot") if args.compare_slot_dispatch else ()
-    if args.compare_slot_dispatch:
+    slot_methods = ("direct_slots", "expert_scan", "first_slot") if args.compare_slot_dispatch or args.stage_dispatch else ()
+    if args.stage_dispatch:
+        slot_methods += tuple(f"{up}+{down}" for up, down in permutations(slot_methods, 2))
+    if slot_methods:
         if any(batch > 8 for batch, _ in profiles):
             parser.error("Slot dispatch supports at most eight decode tokens")
         families.extend(slot_methods)
@@ -190,7 +199,7 @@ def main():
                              "name": name, "policy": name, "bitwise_equal": True, **stats})
         picked = {}
         for family in families:
-            picked[family] = min((name for name in options if name.startswith(family)),
+            picked[family] = min((name for name in options if name.rsplit("_m", 1)[0] == family),
                                  key=lambda name: median(samples[name]))
         picked["donate_matched"] = "donate_" + picked["preserve"].split("_", 1)[1]
         for family in slot_methods:

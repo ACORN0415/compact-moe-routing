@@ -1,6 +1,7 @@
 """Measure tiny-batch expert kernels using captured inputs from real decoding."""
 
 import argparse
+from itertools import permutations
 from pathlib import Path
 
 import torch
@@ -49,16 +50,24 @@ def main():
     parser.add_argument("corpus", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--seed", type=int, default=491)
+    parser.add_argument("--stage-dispatch", action="store_true")
+    parser.add_argument("--offsets", type=int, nargs=2, default=tuple(OFFSETS.values()))
     parser.add_argument("--block-m", type=int, choices=(16, 32, 64), default=16)
     args = parser.parse_args()
-    model, ids = load_inputs(args.model, args.corpus, max(OFFSETS.values()) + 2048)
+    if min(args.offsets) < 0 or abs(args.offsets[0] - args.offsets[1]) < 2048:
+        parser.error("Use two disjoint prompt groups")
+    offsets = dict(zip(OFFSETS, args.offsets, strict=True))
+    model, ids = load_inputs(args.model, args.corpus, max(args.offsets) + 2048)
     path = DecodeExperts(model)
     rows = []
     for batch, prompt in ((1, 512), (4, 512), (8, 256)):
-        for split, offset in OFFSETS.items():
+        for split, offset in offsets.items():
             inputs, weights = collect(model, prompt_batch(ids, offset, prompt, batch), path)
             for layer, tensors in inputs.items():
-                methods = ("preserve", "direct_slots", "expert_scan", "first_slot")
+                slots = ("direct_slots", "expert_scan", "first_slot")
+                methods = ("preserve", *slots)
+                if args.stage_dispatch:
+                    methods += tuple(f"{up}+{down}" for up, down in permutations(slots, 2))
                 _, expert_ids, _ = tensors
                 expert_count = weights[layer][1].shape[0]
                 counts = expert_ids.cpu().flatten().bincount(minlength=expert_count)
