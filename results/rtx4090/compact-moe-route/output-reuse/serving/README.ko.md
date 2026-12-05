@@ -534,6 +534,19 @@ Nsight에서 Graph 노드를 조건별로 한 번 계측했고, 각 구간의 FC
 
 OLMoE의 13,974 MiB 상한과 24 MiB 작업 공간 한도에서 같은 비교를 수행했다. 고정 폭 256열 61.99 ms, 층별 선택 61.48 ms, 외부 계획 104.59 ms였다. 고정 폭 대비 네 쌍 중 세 쌍에서 빨랐으며 쌍별 중앙값은 0.88% 감소했다. 두 경로의 Graph 풀은 90 MiB였다. Nsight에서 층별 선택의 병합 호출은 152→49회였고 시간 합은 510.43→3,304.38 µs였다. 층별 선택의 프로파일 한 번에 2,253.69 µs 커널 한 건이 포함됐다. 같은 층별 일정에서 향후 KV 대신 외부 공간을 사용한 프로파일은 병합 1,066.05 µs였다. 이번 측정에서 호출 감소에 따른 일관된 병합 개선은 관측되지 않았다. [OLMoE 원본](olmoe-hybrid-adaptive-panel.csv) · [단계별 Nsight](olmoe-hybrid-adaptive-panel-nsight.csv)
 
+#### 병합 출력을 수명이 끝난 잔차에 기록
+
+FC2 패널의 top-k 순서, FP16 반올림과 잔차 연산을 유지하면서 두 코호트의 잔차 주소에 병합 결과를 직접 기록한다. 묶음이 나뉠 때에는 정규화된 다음 묶음의 입력을 보존한다. 외부 배치와 KV 활용 각각에서 같은 전문가 기하로 비교했다.
+
+| 모델 · 계획 | 추가 할당 피크, 별도 출력 → 잔차 사용 | 전체 Graph 지연 |
+| --- | ---: | ---: |
+| Granite · 외부 | 32,296,960 → 30,191,616 B | 29.36 → 28.50 ms |
+| Granite · KV 활용 | 30,175,232 → 29,926,912 B | 25.89 → 25.99 ms |
+| OLMoE · 외부 | 76,580,352 B 동일 | 104.35 → 104.49 ms |
+| OLMoE · KV 활용 | 76,580,352 B 동일 | 63.25 → 63.50 ms |
+
+두 입력을 A→B→A로 재생해 24개 결과의 로짓·토큰·유효 KV가 일치했다. Graph 풀과 native 예약 피크는 각 쌍에서 같았다. 별도 CUDA Graph 검사에서는 두 코호트의 서로 다른 행 간격, 마지막 짧은 패널, 아직 읽지 않은 묶음과의 겹침을 확인했다. 일반적인 입력·출력 저장소 공유에는 선행 구현이 있다. [실행 원본](hybrid-residual-donation-pilot.csv) · [OpenXLA 입력·출력 공유](https://openxla.org/xla/aliasing)
+
 #### 마지막 레이어에서 첫 토큰에 필요한 전문가 계산만 실행
 
 프리필의 마지막 레이어에서 어텐션이 전체 KV를 기록한 뒤, 새 요청에서 반환할 마지막 위치의 전문가 계산만 수행했다. 기존 요청의 디코드 행과 라우터 계산은 모두 유지했다. 마지막 어텐션 뒤에 요청한 출력 위치만 골라 FFN을 실행하는 구현은 두 아키텍처 모두에서 이미 공개돼 있다. [llama.cpp Granite](https://github.com/ggml-org/llama.cpp/blob/master/src/models/granite.cpp) · [llama.cpp OLMoE](https://github.com/ggml-org/llama.cpp/blob/master/src/models/olmoe.cpp)
@@ -655,5 +668,7 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 --cut 4 --steps 8 --victim 0 --offset 237568`의 `--mode direct`와 `--mode one_layer_staging`을 비교했다.
 
 슬롯에 따라 작업 공간도 이동하는 대조는 `python -m experiments.compact_moe_route.check_indexed_expert_scratch`로 먼저 검사했다. 이어서 같은 `--slots 5 --offset 188416 --victim 2`의 기준 해시를 만들고 `bench_kv_graph_indexed --mode direct --match-static-output-copies`와 `bench_kv_graph_recycle --mode pool --packed-slots`에 `--prefill-policy arena_big_borrow` 또는 `arena_big_same_schedule`을 지정했다. 모델별 M은 Granite 32, OLMoE 16이다.
+
+동일한 패널·묶음 설정에서 `bench_serving_hybrid_graph`에 `--donate-residual`을 주어 잔차에 직접 기록했다. 잔차 배치 비교는 `--offsets 167936 217088 --seed 937`이다. 모든 행의 전문가 출력과 메모리 경계는 `python -m experiments.compact_moe_route.check_hybrid_expert_tiles`로 확인했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.

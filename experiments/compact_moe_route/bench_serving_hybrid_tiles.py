@@ -19,7 +19,7 @@ from experiments.compact_moe_route.bench_prefill_decode_tile_capacity import exp
 from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
 from experiments.compact_moe_route.bench_serving_overlap import CapacityKVLayer
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
-from experiments.compact_moe_route.hybrid_expert_tiles import hybrid_experts, joint_sorted_inputs
+from experiments.compact_moe_route.hybrid_expert_tiles import _check_donated_residuals, hybrid_experts, joint_sorted_inputs
 from experiments.compact_moe_route.workspace_output import workspace_sizes
 
 
@@ -87,7 +87,7 @@ def borrow_panel_workspace(arena, layer, routed, weights, width):
 
 
 def budgeted_experts(primary, decode, residuals, weights, block, panel_width, arena, layer, limit, placement,
-                     *, mapped, virtual, scale, epilogue):
+                     *, mapped, virtual, scale, epilogue, donate_residual=False):
     a, ids, _ = primary
     intermediate, hidden = weights[1].shape[1:]
     rows, incumbent_rows, top = a.shape[0], decode[0].shape[0], ids.shape[1]
@@ -95,6 +95,9 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
     panel = min(max(panel_width) if adaptive else panel_width, hidden)
     possible = sum(workspace_sizes(rows + incumbent_rows, top, intermediate, panel))
     tail = arena.scratch_after(layer, possible)
+    if donate_residual:
+        live = (a, decode[0], *primary[1:], *decode[1:], *weights)
+        _check_donated_residuals(residuals, live, (tail,) if placement == "borrow" else ())
     available = 0 if placement == "external_plan" else tail.numel()
     if adaptive:
         window, panel = select_hybrid_geometry(limit, available, rows, incumbent_rows, top, intermediate, hidden,
@@ -109,11 +112,13 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
     project = hybrid_experts if virtual else joint_sorted_inputs
     options = {"compact_grid": True} if virtual else {}
     cropped, decoded = project(first, decode, weights, block, mapped=mapped, residuals=skips,
-                               residual_scale=scale, panel_width=panel, workspace=parts, **options)
+                               residual_scale=scale, panel_width=panel, workspace=parts,
+                               donate_residual=donate_residual, **options)
     if window == a.shape[0]:
         return (cropped, decoded), (window, panel)
-    a[:window].copy_(cropped)
-    decoded = decoded.clone()
+    if not donate_residual:
+        a[:window].copy_(cropped)
+        decoded = decoded.clone()
     del cropped
     for start in range(window, a.shape[0], window):
         stop = min(start + window, a.shape[0])
@@ -125,12 +130,14 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
         if epilogue:
             if scale != 1.0:
                 chunk[0].mul_(scale)
-            torch.add(residuals[0][start:stop], chunk[0], out=chunk[0])
-    return (a, decoded), (window, panel)
+            skip = residuals[0][start:stop]
+            torch.add(skip, chunk[0], out=skip if donate_residual else chunk[0])
+    output = residuals if donate_residual else (a, decoded)
+    return output, (window, panel)
 
 
 def joint_step(decoder, cohorts, mode, ready, incumbent_first, panel_width=None, placement=None, limit=None,
-               windows=None, *, final_token_experts_only=False):
+               windows=None, *, final_token_experts_only=False, donate_residual=False):
     states = [decoder.inputs(cohort) for cohort in cohorts]
     epilogue = mode in EPILOGUE
     pointer_path = mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only"))
@@ -146,7 +153,7 @@ def joint_step(decoder, cohorts, mode, ready, incumbent_first, panel_width=None,
             outputs, geometry = budgeted_experts(*routed, skips, weights, decoder.block_m, panel_width,
                                                  cohorts[0].cache.layers[0].arena, index, limit, placement,
                                                  mapped="_mapped" in mode, virtual=mode.startswith("virtual"),
-                                                 scale=scale, epilogue=epilogue)
+                                                 scale=scale, epilogue=epilogue, donate_residual=donate_residual)
             if windows is not None:
                 windows.append(geometry)
             del skips
@@ -159,11 +166,11 @@ def joint_step(decoder, cohorts, mode, ready, incumbent_first, panel_width=None,
             if mode.startswith("virtual"):
                 outputs = hybrid_experts(*routed, weights, decoder.block_m, compact_grid=True,
                                          mapped=mapped, residuals=skips, residual_scale=scale, panel_width=panel_width,
-                                         workspace=scratch)
+                                         workspace=scratch, donate_residual=donate_residual)
             else:
                 outputs = joint_sorted_inputs(*routed, weights, decoder.block_m, mapped=mapped,
                                               residuals=skips, residual_scale=scale, panel_width=panel_width,
-                                              workspace=scratch)
+                                              workspace=scratch, donate_residual=donate_residual)
             del skips, scratch
         else:
             outputs = expert_arms(*routed, weights, decoder.block_m, include_mapped=mode in MAPPED)[mode]()

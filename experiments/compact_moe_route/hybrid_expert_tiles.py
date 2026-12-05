@@ -128,27 +128,32 @@ def _project(a, b, route, secondary, decode_ids, prefill_rows, block, joint, mas
 
 
 def _ordered_outputs(projection, route, primary_probs, decode_probs, *, raw_decode, residuals, residual_scale,
-                     output=None):
+                     output=None, donate_residual=False):
     primary, top_k = primary_probs.shape
-    if output is None:
-        output = projection.new_empty((primary + decode_probs.shape[0], projection.shape[1]))
+    rows, hidden = primary + decode_probs.shape[0], projection.shape[1]
     first, second = (None, None) if residuals is None else residuals
-    _combine_kernel[(triton.cdiv(output.numel(), 256),)](
-        projection, route.inverse, primary_probs, output, output.numel(), projection.stride(0), output.stride(0),
-        output.shape[1], top_k, 256, secondary_probs=decode_probs, PRIMARY_ROWS=primary,
+    if donate_residual:
+        output = first
+    elif output is None:
+        output = projection.new_empty((rows, hidden))
+    total = rows * hidden
+    _combine_kernel[(triton.cdiv(total, 256),)](
+        projection, route.inverse, primary_probs, output, total, projection.stride(0), output.stride(0),
+        hidden, top_k, 256, secondary_probs=decode_probs, PRIMARY_ROWS=primary,
         SECONDARY_RAW_SLOTS=raw_decode, residual=first, secondary_residual=second, RESIDUAL_SCALE=residual_scale,
         RESIDUAL_STRIDE=first.stride(0) if first is not None else 0,
+        SECONDARY_RESIDUAL_STRIDE=second.stride(0) if second is not None else 0, DONATE_RESIDUAL=donate_residual,
     )
-    return output[:primary], output[primary:]
+    return residuals if donate_residual else (output[:primary], output[primary:])
 
 
 def _panel_outputs(activate, down, route, probs, d_probs, project, width, *, raw_decode, residuals, residual_scale,
-                   panel):
+                   panel, donate_residual):
     hidden = down.shape[-1]
     if width < 1:
         raise ValueError("FC2 panel width must be positive")
     width = min(width, hidden)
-    output = activate.new_empty((probs.shape[0] + d_probs.shape[0], hidden))
+    output = None if donate_residual else activate.new_empty((probs.shape[0] + d_probs.shape[0], hidden))
     if panel is None:
         panel = activate.new_empty((activate.shape[0], width))
     elif panel.shape != (activate.shape[0], width) or panel.device != activate.device or panel.dtype != activate.dtype:
@@ -159,17 +164,39 @@ def _panel_outputs(activate, down, route, probs, d_probs, project, width, *, raw
         project(down[..., start:stop], source)
         skips = None if residuals is None else tuple(residual[:, start:stop] for residual in residuals)
         _ordered_outputs(source, route, probs, d_probs, raw_decode=raw_decode, residuals=skips,
-                         residual_scale=residual_scale, output=output[:, start:stop])
-    return output[:probs.shape[0]], output[probs.shape[0]:]
+                         residual_scale=residual_scale, output=output[:, start:stop] if output is not None else None,
+                         donate_residual=donate_residual)
+    return residuals if donate_residual else (output[:probs.shape[0]], output[probs.shape[0]:])
+
+
+def _check_donated_residuals(residuals, inputs, workspace):
+    if residuals is None:
+        raise ValueError("Residual donation requires both cohort residuals")
+
+    def span(tensor):
+        start = tensor.data_ptr()
+        if tensor.numel() == 0:
+            return start, start
+        elements = 1 + sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride(), strict=True))
+        return start, start + elements * tensor.element_size()
+
+    first, second = residuals
+    live = tuple(tensor for tensor in (*inputs, *workspace) if tensor is not None)
+    for result, others in ((first, (second, *live)), (second, live)):
+        start, end = span(result)
+        if any(start < stop and base < end for base, stop in map(span, others)):
+            raise ValueError("Donated residuals must be disjoint from each other, inputs and expert scratch")
 
 
 @torch.no_grad()
 def joint_sorted_inputs(prefill, decode, weights, block, *, mapped=False, residuals=None, residual_scale=1.0,
-                        panel_width=None, workspace=(None, None)):
+                        panel_width=None, workspace=(None, None), donate_residual=False):
     a, ids, probs = prefill
     d, d_ids, d_probs = decode
     if residuals is not None and not all(_valid_residual(r, x) for r, x in zip(residuals, (a, d), strict=True)):
         raise ValueError("Expected separate contiguous FP16 residual inputs for prefill and decode")
+    if donate_residual:
+        _check_donated_residuals(residuals, (a, d, ids, d_ids, probs, d_probs, *weights), workspace)
     with torch.cuda.device(a.device):
         combined_ids = torch.cat((ids, d_ids))
         experts = weights[1].shape[0]
@@ -185,11 +212,11 @@ def joint_sorted_inputs(prefill, decode, weights, block, *, mapped=False, residu
 
             return _panel_outputs(activation, weights[1], route, probs, d_probs, project, panel_width,
                                   raw_decode=False, residuals=residuals, residual_scale=residual_scale,
-                                  panel=workspace[1])
+                                  panel=workspace[1], donate_residual=donate_residual)
         projection = grouped_gemm_direct(activation, weights[1], route.offsets, config=config, tile_owners=owners)
         del activation
         return _ordered_outputs(projection, route, probs, d_probs, raw_decode=False, residuals=residuals,
-                                residual_scale=residual_scale)
+                                residual_scale=residual_scale, donate_residual=donate_residual)
 
 
 def _tile_owners(a, assignments, experts, block):
@@ -198,7 +225,7 @@ def _tile_owners(a, assignments, experts, block):
 
 @torch.no_grad()
 def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_grid=False, mapped=False,
-                   residuals=None, residual_scale=1.0, panel_width=None, workspace=(None, None)):
+                   residuals=None, residual_scale=1.0, panel_width=None, workspace=(None, None), donate_residual=False):
     """Use two input pointers and unique, in-range top-k IDs per token."""
     a, ids, probs = prefill
     d, d_ids, d_probs = decode
@@ -212,6 +239,8 @@ def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_g
         raise ValueError("Expected FP16 prefill and up to eight decode rows with matching experts and top-k")
     if residuals is not None and not all(_valid_residual(r, x) for r, x in zip(residuals, (a, d), strict=True)):
         raise ValueError("Expected separate contiguous FP16 residual inputs for prefill and decode")
+    if donate_residual:
+        _check_donated_residuals(residuals, (a, d, ids, d_ids, probs, d_probs, *weights), workspace)
     with torch.cuda.device(a.device):
         experts = weights[1].shape[0]
         joint = torch.empty(experts, device=a.device, dtype=torch.int32) if compact_grid else None
@@ -230,9 +259,9 @@ def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_g
 
             return _panel_outputs(activation, weights[1], route, probs, d_probs, project, panel_width,
                                   raw_decode=True, residuals=residuals, residual_scale=residual_scale,
-                                  panel=workspace[1])
+                                  panel=workspace[1], donate_residual=donate_residual)
         projection = _project(activation, weights[1], route, None, d_ids, a.shape[0], block, joint, masks, owners,
                               swiglu=False, fill_tail=fill_tail)
         del activation
         return _ordered_outputs(projection, route, probs, d_probs, raw_decode=True, residuals=residuals,
-                                residual_scale=residual_scale)
+                                residual_scale=residual_scale, donate_residual=donate_residual)

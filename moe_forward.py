@@ -199,6 +199,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     secondary_probs=None, PRIMARY_ROWS: tl.constexpr = 0,
                     residual=None, secondary_residual=None, RESIDUAL_SCALE: tl.constexpr = 1.0,
                     SECONDARY_RAW_SLOTS: tl.constexpr = False, RESIDUAL_STRIDE: tl.constexpr = 0,
+                    SECONDARY_RESIDUAL_STRIDE: tl.constexpr = 0, DONATE_RESIDUAL: tl.constexpr = False,
                     workspace_slot=None, workspace_slots=0, source_slot_stride=0):
     index = tl.program_id(0) * block + tl.arange(0, block)
     token, column = index // hidden, index % hidden
@@ -237,13 +238,18 @@ def _combine_kernel(source, inverse, probabilities, output, total,
         if secondary_residual is not None:
             residual_base = tl.where(second, secondary_residual, residual)
             stride: tl.constexpr = RESIDUAL_STRIDE if RESIDUAL_STRIDE else hidden
-            residual_offset = tl.where(second, token - PRIMARY_ROWS, token) * stride + column
+            second_stride: tl.constexpr = SECONDARY_RESIDUAL_STRIDE if SECONDARY_RESIDUAL_STRIDE else stride
+            row = token.to(tl.int64)
+            residual_offset = tl.where(second, (row - PRIMARY_ROWS) * second_stride, row * stride) + column
         else:
             residual_base = residual
             residual_offset = index
         current = tl.load(residual_base + residual_offset, live, 0).to(tl.float32)
         acc = current + acc
-    tl.store(output + token.to(tl.int64) * output_stride + column, acc, live)
+        if DONATE_RESIDUAL:
+            tl.store(residual_base + residual_offset, acc, live)
+    if not DONATE_RESIDUAL:
+        tl.store(output + token.to(tl.int64) * output_stride + column, acc, live)
 
 
 @triton.jit

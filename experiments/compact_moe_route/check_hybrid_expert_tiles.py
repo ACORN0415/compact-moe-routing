@@ -1,5 +1,7 @@
 """Check tile boundaries and changing CUDA Graph routes in the hybrid expert call."""
 
+from itertools import product
+
 import torch
 
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
@@ -23,7 +25,7 @@ def check_windowed(primary, decode, weights, skips, separate, stream):
     keys = activation[None, None, :, :]
     scale = 0.21875
 
-    def run(placement):
+    def run(placement, donate):
         arena = KVArena(layers, capacity)
         arena.storage = storage
         results, geometry = [], []
@@ -31,22 +33,25 @@ def check_windowed(primary, decode, weights, skips, separate, stream):
             for target in arena.layer_storage(index, keys, keys):
                 target.fill_(index + 1)
             current = activation.clone(), *primary[1:]
-            output, plan = budgeted_experts(current, decode, skips, weights, 32, (48, 96, 128), arena, index,
+            inputs = tuple(skip.clone() for skip in skips) if donate else skips
+            output, plan = budgeted_experts(current, decode, inputs, weights, 32, (48, 96, 128), arena, index,
                                             64 * 1024, placement, mapped=False, virtual=True, scale=scale,
-                                            epilogue=True)
+                                            epilogue=True, donate_residual=donate)
+            if donate:
+                assert all(out.data_ptr() == src.data_ptr() for out, src in zip(output, inputs, strict=True))
             results.append(output)
             geometry.append(plan)
         return results, geometry
 
     captures = {}
-    for placement in ("borrow", "external", "external_plan"):
+    for placement, donate in product(("borrow", "external", "external_plan"), (False, True)):
         with torch.cuda.stream(stream):
-            run(placement)
+            run(placement, donate)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            outputs, geometry = run(placement)
-        captures[placement] = graph, outputs
+            outputs, geometry = run(placement, donate)
+        captures[placement, donate] = graph, outputs
         expected_geometry = ([(32, 48)] * layers if placement == "external_plan" else
                              [(65, 96), (32, 128), (32, 48)])
         assert geometry == expected_geometry, (placement, geometry)
@@ -65,7 +70,55 @@ def check_windowed(primary, decode, weights, skips, separate, stream):
                 for index, layer in enumerate(storage):
                     assert torch.all(layer == index + 1)
     stream.synchronize()
-    print("Adaptive expert windows preserve all rows, live KV and arena guards across replays", flush=True)
+    with torch.cuda.stream(stream):
+        arena = KVArena(layers, capacity)
+        arena.storage = storage
+        for index in range(layers):
+            arena.layer_storage(index, keys, keys)
+        window = 32
+        shifted = activation.new_zeros((activation.shape[0] + window, activation.shape[1]))
+        current = shifted[:-window], *primary[1:]
+        overlaps_next_window = shifted[window:], skips[1]
+        try:
+            budgeted_experts(current, decode, overlaps_next_window, weights, 32, (48, 96, 128), arena,
+                             layers - 1, 64 * 1024, "borrow", mapped=False, virtual=True, scale=scale,
+                             epilogue=True, donate_residual=True)
+        except ValueError as error:
+            assert "disjoint" in str(error)
+        else:
+            raise AssertionError("Donating into an unread expert window was accepted")
+    stream.synchronize()
+    print("Adaptive windows and residual donation preserve all rows, live KV and guards", flush=True)
+
+
+def check_residual_pitches(primary, decode, weights, skips):
+    primary = tuple(tensor[-1:] for tensor in primary)
+    hidden = primary[0].shape[1]
+    guard = 48
+    first = primary[0].new_full((1, hidden + 2 * guard), -17)
+    second = decode[0].new_full((decode[0].shape[0] + 2, hidden), -17)
+    destinations = first[:, guard:-guard], second[1:-1]
+    source = skips[0][-1:], skips[1]
+    scale = 0.21875
+    arms = expert_arms(primary, decode, weights, 32)
+    expected = tuple(skip + expert * scale for skip, expert in zip(source, arms["separate_direct"](), strict=True))
+    for project, width in product((hybrid_experts, joint_sorted_inputs), (None, 48)):
+        for dest, ref in zip(destinations, source, strict=True):
+            dest.copy_(ref)
+        result = project(primary, decode, weights, 32, residuals=destinations, residual_scale=scale,
+                         panel_width=width, donate_residual=True)
+        check(result, expected)
+        assert torch.all(first[:, :guard] == -17) and torch.all(first[:, -guard:] == -17)
+        assert torch.all(second[0] == -17) and torch.all(second[-1] == -17)
+    overlapping = decode[0].clone()
+    for project in (hybrid_experts, joint_sorted_inputs):
+        try:
+            project(primary, decode, weights, 32, residuals=(overlapping[:1], overlapping), donate_residual=True)
+        except ValueError as error:
+            assert "disjoint" in str(error)
+        else:
+            raise AssertionError("Overlapping donated residual outputs were accepted")
+    print("Residual donation preserves separate singleton and batched row pitches", flush=True)
 
 
 @torch.inference_mode()
@@ -132,6 +185,7 @@ def main():
     stream.synchronize()
     print("Separate-pointer joint routes match changed-input graph replays", flush=True)
     check_windowed(primary, decode, weights, skips, arms["separate_direct"], stream)
+    check_residual_pitches(primary, decode, weights, skips)
 
 
 if __name__ == "__main__":
