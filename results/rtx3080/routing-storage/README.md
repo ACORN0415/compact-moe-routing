@@ -93,3 +93,39 @@ has 56.0 µs median versus 11.5 µs for mixed arrays across the four routes.
 python -m experiments.compact_moe_route.bench_routing_storage \
   results/rtx3080/routing-storage/sampled-synthetic.csv
 ```
+
+## 2. Use the expert-major rank as a byte address
+
+A tile with `n` routed tokens owns exactly `n` bytes starting at its first
+expert-major row. For a tile of `B` tokens, an occupied tile stores either
+`n` sorted byte positions when `n < B/8`, or a `B/8`-byte bitmap when
+`n >= B/8`. Empty tiles have repeated starts and use no payload bytes.
+Dense tiles can leave unused bytes. The adjacent prefix or expert end gives
+`n`, so the same prefix determines the byte address, the encoding, and the
+global row for combining. The fixed top-k contract reserves exactly `T*k`
+payload bytes without reading counts on the CPU, allocating a data-dependent
+buffer, or storing a second directory for byte offsets.
+
+The array/bitmap choice itself follows Roaring. Here the first expert row doubles
+as a byte address, which trades dense-tile padding for a statically sized buffer
+and direct access through the same directory. The pilot builder uses a temporary
+ordinary bitmap, which is included in preparation peak.
+
+On 2,048 tokens, 128 experts and top-2, 256-token tiles take 6,656 B, compared
+with 16,896 B for mixed arrays, 49,664 B for the regular bitmap, and 35,328 B for
+the sampled bitmap. The respective preparation peaks are 39,424 B, 98,304 B,
+49,664 B and 35,328 B. Both mapping directions matched in all 132 cases.
+The lookup penalty was visible in this sparse setting. In the four routes with
+that shape, the 256-token tile select took 43.9 µs median compared with 15.6 µs
+for mixed arrays and 20.2 µs for the bitmap. The 64-token tile gave a smaller
+select penalty (26.9 µs) at 12,800 B. When routing is dense, the fixed
+one-byte-per-assignment payload can exceed the bitmap. The dense Granite-like
+shape (2,048 tokens, 32 experts, top-8) illustrates that limit even before the
+fused expert benchmark.
+
+```sh
+python -m experiments.compact_moe_route.bench_routing_storage \
+  results/rtx3080/routing-storage/rank-payload-synthetic.csv \
+  --tokens 33 513 2048 8192 --experts 32 64 128 --top-k 2 4 8 \
+  --sample-words 8 --rank-payload 32 64 128 256
+```

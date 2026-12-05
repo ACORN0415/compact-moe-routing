@@ -12,12 +12,14 @@ from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal,
 from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bitmap_route import (
     BitmapRoute, bitmap_down_slot_order, bitmap_up, combine_bitmap, combine_slot_order, prepare_bitmap,
+    prepare_rank_payload,
 )
 from experiments.compact_moe_route.bitmap_upstream import upstream_input, upstream_route
+from experiments.compact_moe_route.rank_payload import RankPayloadRoute
 from moe_forward import combine, prepare_route
 
 
-def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=()):
+def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=()):
     a, ids, probs = inputs[:3]
     up, down = weights
     experts = up.shape[0]
@@ -31,6 +33,12 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         preparations[f"bitmap_sample_{sample}"] = (
             lambda sample=sample: prepare_bitmap(ids, experts, implicit_gather=True, sample_words=sample)
         )
+    for tile in payload_tiles:
+        preparations[f"rank_payload_{tile}"] = (
+            lambda tile=tile: prepare_rank_payload(ids, experts, tile_tokens=tile)
+        )
+    if payload_tiles:
+        preparations["bitmap_parallel_ranks"] = preparations["bitmap_bidir"]
     if upstream:
         ready = upstream_input(ids, experts)
         preparations["triton_upstream"] = lambda: upstream_route(probs, experts, upstream_input(ids, experts))
@@ -48,11 +56,13 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
     if upstream:
         check_equal(routes["stable_sort"], routes["triton_upstream"])
 
-    def expert_rows(route, *, slot_order=False, slot_major=False):
+    def fc1(route):
         if route.tokens is None:
-            first = bitmap_up(a, up, route, ids.numel())
-        else:
-            first = grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True)
+            return bitmap_up(a, up, route, ids.numel())
+        return grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True)
+
+    def expert_rows(route, *, slot_order=False, slot_major=False):
+        first = fc1(route)
         if slot_order:
             return bitmap_down_slot_order(first, down, route, ids, slot_major=slot_major)
         return grouped_gemm_direct(first, down, route.offsets)
@@ -61,11 +71,14 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         if name.startswith("bitmap_slot_"):
             return combine_slot_order(source, probs, slot_major="major" in name,
                                       block=1024 if name.endswith("n1024") else 256)
+        if isinstance(route, RankPayloadRoute) or name == "bitmap_parallel_ranks":
+            return combine_bitmap(source, ids, probs, route, schedule="parallel_ranks")
         if isinstance(route, BitmapRoute):
             block = int(name.rsplit("_n", 1)[-1]) if name.startswith("bitmap_bidir_n") else 256
             return combine_bitmap(source, ids, probs, route, block=block)
         return combine(source, route.inverse, probs, token_tiles=True)
 
+    first_reference = fc1(routes["stable_sort"])
     source = expert_rows(routes["stable_sort"])
     expected = combine(source, routes["stable_sort"].inverse, probs)
     slot_source = None
@@ -93,6 +106,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
 
     functions = {
         "prepare": preparations,
+        "fc1": {name: lambda route=route: fc1(route) for name, route in routes.items()},
         "expert": {name: lambda name=name, route=route: run_expert(name, route) for name, route in routes.items()},
         "combine": {name: lambda name=name, route=route: reduce(name, source_for(name), route)
                     for name, route in routes.items()},
@@ -106,6 +120,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             graph.replay()
             if stage != "prepare":
                 expected_output = expected
+                if stage == "fc1":
+                    expected_output = first_reference
                 if stage == "expert":
                     expected_output = source_for(name)
                 assert_bitwise_equal(output, expected_output)
@@ -129,6 +145,7 @@ def main():
     parser.add_argument("--slot-output", action="store_true", help="Compare FC2 writing directly in token/slot order")
     parser.add_argument("--slot-sweep", action="store_true", help="Also compare slot-major and wider output tiles")
     parser.add_argument("--sample-words", type=int, nargs="+", choices=(2, 4, 8), default=())
+    parser.add_argument("--rank-payload", type=int, nargs="+", choices=(32, 64, 128, 256), default=())
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -140,10 +157,11 @@ def main():
                 continue
             for layer, tensors in layers.items():
                 for measured in compare(tensors, weights[layer], args.seed, args.upstream,
-                                        args.combine_blocks, args.slot_output, args.slot_sweep, args.sample_words):
+                                        args.combine_blocks, args.slot_output, args.slot_sweep, args.sample_words,
+                                        args.rank_payload):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
-                        writer = csv.DictWriter(file, fieldnames=row.keys())
+                        writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
                         writer.writeheader()
                     writer.writerow(row)
                 file.flush()

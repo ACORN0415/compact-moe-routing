@@ -13,6 +13,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
     grouped_gemm_direct_kernel,
     num_row_slots,
 )
+from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, encode_rank_payload
 from moe_forward import Route, _combine_token_kernel, _route_index_dtype
 
 
@@ -131,6 +132,13 @@ def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
     return BitmapRoute(token_ids, offsets, words, bases, sample_words)
 
 
+def prepare_rank_payload(ids, experts, *, tile_tokens=64):
+    if tile_tokens not in (32, 64, 128, 256):
+        raise ValueError("Rank-addressed payloads require a 32-, 64-, 128- or 256-token bucket")
+    bitmap = prepare_bitmap(ids, experts, implicit_gather=True, sample_words=tile_tokens // 32)
+    return encode_rank_payload(bitmap, ids.numel())
+
+
 def bitmap_up(a, up, route, assignments):
     """Gather original tokens through rank-select inside the unchanged GEMM tile."""
     experts, hidden, doubled = up.shape
@@ -138,13 +146,19 @@ def bitmap_up(a, up, route, assignments):
     out = a.new_empty((assignments, width))
     cfg = DEFAULT_CONFIG
     slots = num_row_slots(assignments, experts, cfg["BLOCK_M"])
+    payload_route = isinstance(route, RankPayloadRoute)
     with torch.cuda.device(a.device):
         grouped_gemm_direct_kernel[(slots * triton.cdiv(width, cfg["BLOCK_N"]),)](
             a, up, out, route.offsets, assignments, width, hidden, experts, slots,
             *_strides(a, up, out), BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
             BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=cfg["GROUP_M"],
-            SWIGLU=True, input_rows=a.shape[0], bitmap_words=route.words, bitmap_bases=route.bases,
-            BITMAP_WORDS=route.words.shape[1], BITMAP_SAMPLE_WORDS=route.sample_words,
+            SWIGLU=True, input_rows=a.shape[0], bitmap_bases=route.bases,
+            bitmap_words=None if payload_route else route.words,
+            BITMAP_WORDS=0 if payload_route else route.words.shape[1],
+            BITMAP_SAMPLE_WORDS=1 if payload_route else route.sample_words,
+            route_payload=route.payload if payload_route else None,
+            PAYLOAD_BUCKETS=route.bases.shape[1] if payload_route else 0,
+            PAYLOAD_TOKENS=route.tile_tokens if payload_route else 0,
             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
         )
     return out
@@ -204,14 +218,19 @@ def _combine(source, ids, probs, words, bases, out, source_stride,
 def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_stride,
                       word_count: tl.constexpr, hidden: tl.constexpr, top_k: tl.constexpr,
                       block: tl.constexpr, slot_block: tl.constexpr, preload_rows: tl.constexpr,
-                      sample_words: tl.constexpr = 1):
+                      sample_words: tl.constexpr = 1, ends=None,
+                      payload_tokens: tl.constexpr = 0):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
     assignments = token * top_k + slot
     if inverse is None:
         expert = tl.load(ids + assignments, slot < top_k, 0).to(tl.int32)
-        rows = _rank(words, bases, expert, token, word_count, slot < top_k, sample_words)
+        if payload_tokens:
+            rows = _payload_rank(words, bases, ends, expert, token + tl.zeros(slot.shape, tl.int32),
+                                 slot < top_k, word_count, payload_tokens)
+        else:
+            rows = _rank(words, bases, expert, token, word_count, slot < top_k, sample_words)
     else:
         rows = tl.load(inverse + assignments, slot < top_k, 0).to(tl.int32)
     weights = tl.load(probs + assignments, slot < top_k, 0).to(tl.float32)
@@ -236,7 +255,15 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
     out = source.new_empty((tokens, hidden))
     with torch.cuda.device(ids.device):
         grid = (tokens, triton.cdiv(hidden, block))
-        if schedule == "serial":
+        if isinstance(route, RankPayloadRoute):
+            if schedule not in ("parallel_ranks", "parallel_rows"):
+                raise ValueError("Rank-addressed payloads require parallel rank decoding")
+            _combine_parallel[grid](
+                source, ids, None, probs, route.payload, route.bases, out, source.stride(0),
+                route.bases.shape[1], hidden, top_k, block, triton.next_power_of_2(top_k),
+                schedule == "parallel_rows", 1, route.offsets, route.tile_tokens, num_warps=num_warps,
+            )
+        elif schedule == "serial":
             _combine[grid](source, ids, probs, route.words, route.bases, out, source.stride(0),
                            route.words.shape[1], hidden, top_k, block, route.sample_words, num_warps=num_warps)
         elif schedule in ("parallel_ranks", "parallel_rows"):

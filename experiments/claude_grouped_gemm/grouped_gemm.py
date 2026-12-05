@@ -29,6 +29,8 @@ import torch
 import triton
 import triton.language as tl
 
+from experiments.compact_moe_route.rank_payload import _payload_select, _select_bucket
+
 
 DEFAULT_CONFIG = dict(BLOCK_M=64, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
 
@@ -50,17 +52,8 @@ def _int4_weight(pointers, packed_rows, k_left, scales):
 @triton.jit
 def _bitmap_token_select(words, bases, expert, rows, valid, WORDS: tl.constexpr,
                          SAMPLE_WORDS: tl.constexpr = 1):
-    # Use upper_bound so empty groups with duplicate prefixes are skipped.
-    lo = tl.full(rows.shape, 0, tl.int32)
     SAMPLES: tl.constexpr = tl.cdiv(WORDS, SAMPLE_WORDS)
-    hi = tl.where(valid, SAMPLES, 0)
-    while tl.sum((lo < hi).to(tl.int32)) > 0:
-        active = lo < hi
-        mid = lo + (hi - lo) // 2
-        base = tl.load(bases + expert * SAMPLES + mid, active, 0)
-        lo = tl.where(active & (base <= rows), mid + 1, lo)
-        hi = tl.where(active & (base > rows), mid, hi)
-    sample = tl.maximum(lo - 1, 0)
+    sample = _select_bucket(bases, expert, rows, valid, SAMPLES)
     base = tl.load(bases + expert * SAMPLES + sample, valid, 0)
     if SAMPLE_WORDS == 1:
         word = sample
@@ -98,6 +91,8 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
                bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
                BITMAP_SAMPLE_WORDS: tl.constexpr = 1,
+               route_payload=None, route_ends=None, PAYLOAD_BUCKETS: tl.constexpr = 0,
+               PAYLOAD_TOKENS: tl.constexpr = 0,
                output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -106,9 +101,12 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     mask_n = cols < N
     # Clamp masked rows/cols to a valid address so loads never form wild pointers.
     safe_rows = tl.where(mask_m, rows, row_start).to(tl.int64)
-    bitmap_gather: tl.constexpr = bitmap_words is not None and output_route_ids is None
+    bitmap_gather: tl.constexpr = (bitmap_words is not None or route_payload is not None) and output_route_ids is None
     if token_ids is not None or bitmap_gather:
-        if bitmap_words is not None:
+        if route_payload is not None:
+            tokens = _payload_select(route_payload, bitmap_bases, route_ends, expert, rows, mask_m,
+                                     PAYLOAD_BUCKETS, PAYLOAD_TOKENS)
+        elif bitmap_words is not None:
             tokens = _bitmap_token_select(bitmap_words, bitmap_bases, expert, rows, mask_m, BITMAP_WORDS, BITMAP_SAMPLE_WORDS)
         else:
             tokens = tl.load(token_ids + rows, mask=mask_m, other=0)
@@ -245,6 +243,7 @@ def grouped_gemm_direct_kernel(
         ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
         bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
         BITMAP_SAMPLE_WORDS: tl.constexpr = 1,
+        route_payload=None, PAYLOAD_BUCKETS: tl.constexpr = 0, PAYLOAD_TOKENS: tl.constexpr = 0,
         output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     e_idx = tl.arange(0, BLOCK_E)
@@ -267,6 +266,8 @@ def grouped_gemm_direct_kernel(
                    ordered_carry=ordered_carry, FIRST_SLOT=FIRST_SLOT,
                    bitmap_words=bitmap_words, bitmap_bases=bitmap_bases, BITMAP_WORDS=BITMAP_WORDS,
                    BITMAP_SAMPLE_WORDS=BITMAP_SAMPLE_WORDS,
+                   route_payload=route_payload, route_ends=offs_ptr,
+                   PAYLOAD_BUCKETS=PAYLOAD_BUCKETS, PAYLOAD_TOKENS=PAYLOAD_TOKENS,
                    output_route_ids=output_route_ids, OUTPUT_SLOT_MAJOR=OUTPUT_SLOT_MAJOR,
                    output_tokens=output_tokens)
 
