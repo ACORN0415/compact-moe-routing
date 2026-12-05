@@ -86,6 +86,8 @@ DynamicCache와 StaticCache의 어텐션 실행 경로는 별도로 비교했다
 
 OLMoE 활성 상한은 14,521,564,672 B, Granite 활성 상한은 2,927,077,376 B였다. PyTorch 활성 블록에는 프로그램이 해제했으나 다른 스트림의 사용 완료를 기다리는 할당도 포함된다. 모델별 예약 피크는 두 대조에서 같았다. 스트림 기록에 따른 지연과 스트림별 재사용 풀을 함께 바꾸므로 이 비교의 단위는 KV 소유권 정책 전체다. 두 제출 순서 및 소유권 실험에서 검증 입력의 전체 logits와 토큰이 기준과 비트 단위로 일치했다. [Granite 551](granite-overlap-locality-551.csv) · [OLMoE 551](olmoe-overlap-locality-551.csv)
 
+독립 실행은 같은 할당·활성 상한을 고정하고 오프셋 143,360과 151,552를 사용했다. OLMoE에서 이동 경로의 활성 상한 준수는 5/10개, 원래 스트림 유지 경로는 10/10개였다. 두 실행을 합하면 각각 8/20개와 20/20개다. Granite의 재검증은 양쪽 10/10개였다. 모델별·프로세스별로 이동과 유지의 최대 할당 및 예약 피크는 같았다. [Granite 569](granite-overlap-locality-569.csv) · [OLMoE 569](olmoe-overlap-locality-569.csv)
+
 ## 정렬 없는 FP16 소배치 전문가 디스패치
 
 작은 디코드 배치에서 라우터의 top-k ID를 양쪽 투영이 직접 읽는다. FC1은 토큰 행을 읽고 원래 배정 슬롯에 활성값을 쓴다. FC2도 같은 슬롯 순서로 읽고 쓴다. 병합은 기존 FP16 경계, 원래 top-k 합산 순서와 FP32 누적을 유지하고 역위치 조회 없이 슬롯을 읽는다. 실험은 유효하고 토큰별로 서로 다른 최대 8개 전문가 ID, 최대 8개 토큰을 지원한다.
@@ -213,3 +215,5 @@ python -m experiments.compact_moe_route.bench_decode_workspace \
 첫 CUDA 스트림을 바꾸려면 `bench_serving_overlap`에 `--arrival-first-submit --limit-from-overlap --seed 541`을 지정한다. Nsight 교차 집계의 시드는 547이다. KV 스트림 소유권 비교는 `--compare-cache-ownership --limit-from-overlap --seed 551`을 지정한다.
 
 FC2와 병합의 합성 입력 대조는 `python -m experiments.compact_moe_route.bench_decode_fused_combine "$out/fc2-combine-fusion-529.csv"`로 실행했다.
+
+KV 소유권의 새 입력 검증에는 저장된 상한을 `--limit-bytes`와 `--active-limit-bytes`로 주고 `--compare-cache-ownership --offsets 143360 151552 --seed 569`를 사용했다. 두 상한은 Granite 2927077376/2927077376, OLMoE 14470937088/14521564672 B다.
