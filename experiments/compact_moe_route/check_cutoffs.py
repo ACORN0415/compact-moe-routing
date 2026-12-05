@@ -183,6 +183,60 @@ def bucket_stats(ids, experts, rank_bits):
     return tuple(stats)
 
 
+def bidirectional_sample_stats(ids, experts, rank_bits):
+    """Compare both zero-sample scan directions without changing the directory."""
+    keys, query, universe, residue, row, permutation = cutoff_inputs(ids, experts, rank_bits)
+    low_bits = (universe // len(keys)).bit_length() - 1
+    bucket_count = (universe + (1 << low_bits) - 1) >> low_bits
+    highs = np.zeros(len(keys) + bucket_count, dtype=bool)
+    highs[(keys >> low_bits) + np.arange(len(keys))] = True
+    zeros = np.flatnonzero(~highs)
+    active = query >= 0
+    safe_query = np.maximum(query, 0)
+    bucket = safe_query >> low_bits
+    target = safe_query & ((1 << low_bits) - 1)
+    lows = keys & ((1 << low_bits) - 1)
+    stats = []
+    for interval in (32, 16, 8):
+        samples = np.r_[0, zeros[interval - 1::interval] + 1]
+        sample = bucket // interval
+        next_sample = sample + 1
+        # The directory used by CUDA omits a sample at the end of the universe.
+        sample_count = (bucket_count + interval - 1) // interval
+        use_right = active & (next_sample < sample_count) & (bucket % interval >= interval // 2)
+        forward_word = samples[sample] // 32
+        forward_reads = zeros[bucket] // 32 - forward_word + 1
+        reverse_index = next_sample[use_right] * interval
+        # Count zeros from the right sample inclusively. The preceding
+        # delimiter is one farther from the sample than the final delimiter.
+        end_distance = reverse_index - bucket[use_right]
+        reverse_zeros = zeros[::-1]
+        reverse_origin = bucket_count - reverse_index
+        right_end = reverse_zeros[reverse_origin + end_distance - 1]
+        right_previous = reverse_zeros[reverse_origin + end_distance]
+        assert np.array_equal(right_end, zeros[bucket[use_right]])
+        end = zeros[bucket] - bucket
+        start = np.r_[-1, zeros][bucket] - bucket + 1
+        start[use_right] = right_previous - bucket[use_right] + 1
+        end[use_right] = right_end - bucket[use_right]
+        source_words = samples[next_sample[use_right]] - 1
+        paired_reads = forward_reads.copy()
+        paired_reads[use_right] = source_words // 32 - right_previous // 32 + 1
+        while np.any(start < end):
+            opened = start < end
+            mid = (start[opened] + end[opened]) // 2
+            right = lows[mid] <= target[opened]
+            start[opened] = np.where(right, mid + 1, start[opened])
+            end[opened] = np.where(right, end[opened], mid)
+        decoded = (np.where(active, start, 0) << rank_bits) + residue
+        assert np.array_equal(decoded, row)
+        assert np.array_equal(np.argsort(decoded), permutation)
+        stats.extend((float(forward_reads[active].mean()), int(forward_reads[active].max()),
+                      float(paired_reads[active].mean()), int(paired_reads[active].max()),
+                      float(use_right[active].mean())))
+    return tuple(stats)
+
+
 def bitmap_stats(ids, experts, rank_bits):
     """Verify a packed cutoff bitmap with a sampled prefix popcount."""
     keys, query, universe, residue, row, permutation = cutoff_inputs(ids, experts, rank_bits)
@@ -474,6 +528,7 @@ def main():
     parser.add_argument("--sparse-bitmap-stats", action="store_true", help="Verify bitmap rank with empty words omitted")
     parser.add_argument("--frame-stats", action="store_true", help="Verify block residual cutoff packing")
     parser.add_argument("--affine-stats", action="store_true", help="Verify affine cutoff predictors")
+    parser.add_argument("--bidirectional-stats", action="store_true", help="Compare forward and bidirectional zero scans")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
@@ -499,6 +554,11 @@ def main():
     if args.affine_stats:
         fields += tuple(f"{slope}_{metric}_{block}" for slope in ("expert", "endpoints")
                         for block in (8, 16, 32, 64) for metric in ("metadata_bytes", "compressed_blocks"))
+    if args.bidirectional_stats:
+        fields += tuple(f"{metric}_{interval}" for interval in (32, 16, 8) for metric in (
+            "forward_mean_reads", "forward_max_reads", "bidirectional_mean_reads", "bidirectional_max_reads",
+            "reverse_fraction",
+        ))
     writer.writerow(fields)
 
     def write(model, sample, offset, layer, ids, experts):
@@ -522,6 +582,8 @@ def main():
             if args.affine_stats:
                 result += frame_cutoff_stats(ids, experts, bits, slope="expert")
                 result += frame_cutoff_stats(ids, experts, bits, slope="endpoints")
+            if args.bidirectional_stats:
+                result += bidirectional_sample_stats(ids, experts, bits)
             writer.writerow(result)
         sys.stdout.flush()
 

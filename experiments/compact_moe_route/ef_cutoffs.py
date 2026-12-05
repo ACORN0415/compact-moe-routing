@@ -80,11 +80,64 @@ def _bucket_bounds(highs, samples, bucket, active, high_words: tl.constexpr, int
 
 
 @triton.jit
-def cutoff_predecessor(lows, highs, samples, key, valid, low_bits: tl.constexpr, high_words: tl.constexpr, interval: tl.constexpr):
+def _scan_order(bits, reverse):
+    reversed_bits = tl.inline_asm_elementwise(
+        "brev.b32 $0, $1;", "=r,r", (bits,), dtype=tl.uint32, is_pure=True, pack=1,
+    )
+    return tl.where(reverse, reversed_bits, bits)
+
+
+@triton.jit
+def _bidirectional_bounds(highs, samples, bucket, active, high_words: tl.constexpr,
+                          interval: tl.constexpr, sample_count: tl.constexpr):
+    group = bucket // interval
+    within = bucket % interval
+    reverse = (group + 1 < sample_count) & (within >= interval // 2)
+    anchor = tl.load(samples + group + reverse.to(tl.int32), active, 0).to(tl.int32)
+    # A forward sample is stored one past its zero. A reverse scan
+    # includes that zero and finds the preceding delimiter last.
+    cursor = tl.maximum(anchor - reverse.to(tl.int32), 0)
+    word = cursor // 32
+    previous = anchor - 1
+    offset = tl.where(reverse, 31 - cursor % 32, cursor % 32)
+    mask = tl.full(word.shape, 0xffffffff, tl.uint32) << offset
+    zeros = _scan_order(~tl.load(highs + word, active, 0), reverse) & mask
+    needed = tl.where(reverse, interval - within + 1, within + 1)
+    available = _popcount(zeros)
+    advance = active & (needed > available)
+    while tl.max(advance.to(tl.int32), 0) > 0:
+        last_bit = 31 - tl.inline_asm_elementwise(
+            "clz.b32 $0, $1;", "=r,r", (zeros,), dtype=tl.int32, is_pure=True, pack=1,
+        )
+        last_bit = tl.where(reverse, 31 - last_bit, last_bit)
+        previous = tl.where(advance & (available > 0), 32 * word + last_bit, previous)
+        needed -= tl.where(advance, available, 0)
+        word += tl.where(advance, tl.where(reverse, -1, 1), 0)
+        following = ~tl.load(highs + word, advance & (word >= 0) & (word < high_words), 0)
+        zeros = tl.where(advance, _scan_order(following, reverse), zeros)
+        available = _popcount(zeros)
+        advance = active & (needed > available)
+
+    last = _find_bit(zeros, needed)
+    prior = _find_bit(zeros, needed - 1)
+    last = 32 * word + tl.where(reverse, 31 - last, last)
+    prior = 32 * word + tl.where(reverse, 31 - prior, prior)
+    prior = tl.where(needed > 1, prior, previous)
+    preceding = tl.where(reverse, last, prior)
+    delimiter = tl.where(reverse, prior, last)
+    return tl.where(active, preceding - bucket + 1, 0), tl.where(active, delimiter - bucket, 0)
+
+
+@triton.jit
+def cutoff_predecessor(lows, highs, samples, key, valid, low_bits: tl.constexpr, high_words: tl.constexpr, interval: tl.constexpr,
+                       sample_count: tl.constexpr = 0):
     active = valid & (key >= 0)
     safe_key = tl.maximum(key, 0)
     bucket = safe_key >> low_bits
-    start, end = _bucket_bounds(highs, samples, bucket, active, high_words, interval)
+    if sample_count:
+        start, end = _bidirectional_bounds(highs, samples, bucket, active, high_words, interval, sample_count)
+    else:
+        start, end = _bucket_bounds(highs, samples, bucket, active, high_words, interval)
     if low_bits and low_bits <= 2:
         # Each low value can appear at most once in a bucket. Read its
         # entire packed span (at most eight bits) before comparing the lows.

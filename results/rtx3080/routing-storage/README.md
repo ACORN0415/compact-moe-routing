@@ -2580,3 +2580,50 @@ The test uses prebuilt frames and excludes online encoding.
 
 [Per-case probe timings](cutoff-affine-leaf-cuda.csv) ·
 [Experiment patch](cutoff-affine-leaf-experiment.patch)
+
+### Bidirectional Elias–Fano zero scans
+
+The decoder uses the next zero sample when a bucket is in the second
+half of a sampled interval and that sample exists. The reverse scan
+includes the zero at the next sample, then takes the two zeros delimiting
+the bucket. The last sampled interval always scans forward. Both
+decoders use the same encoded buffers and sample positions.
+
+The CPU model matched stable routing in all 150 cases across residues
+1–5 and intervals 8, 16 and 32. At interval 16, the median of per-case
+mean high-stream reads for Qwen 12,288-token residue 3 fell from 2.013
+to 1.581, and the worst case fell from 11 reads to 7. For Granite
+2,048-token residue 2, the corresponding counts fell from 1.591 to
+1.340 and from 4 to 3. These counts cover word reads per query. The GPU
+cost also includes lane direction selection and bit reversal.
+
+RTX 3080 timing held the shared GPU lock after six preflight samples at
+3–4% utilization. The five formats reproduced both stable maps in all
+90 rows. The table gives medians over six cases per input and residue.
+Select materializes the FC1 input map and rank materializes the combine
+map. The timings cover those lookup kernels.
+Another 42 CUDA graph replays with changed synthetic routing matched
+stable maps and the forward decoder's fused combine output at intervals
+8, 16 and 32, including inputs with only one sample.
+
+| Input | Residue bits | EF16 resident bytes | EF16 peak preparation bytes | Select forward → bidirectional (µs) | Rank forward → bidirectional (µs) |
+|---|---:|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | 2 | 148,480 | 174,080 | 15.008 → 14.384 | 13.936 → 13.312 |
+| Qwen, 12,288 tokens | 3 | 148,480 | 174,080 | 13.616 → 12.432 | 12.320 → 10.624 |
+| Granite, 2,048 tokens | 2 | 17,024 | 18,432 | 9.888 → 9.968 | 9.520 → 9.632 |
+
+At residue 3, the bidirectional decoder improved both Qwen maps in all
+six pairs. At residue 2 the changes varied by case. For Qwen residue 3,
+`dense4` took 8.688 µs for select and 5.968 µs for rank at 191,488
+resident bytes. For Granite, `dense4` took 6.272 and 5.936 µs at
+16,768 bytes. The bidirectional decoder is opt-in through
+`prepare_windowed_inverse(..., ef_cutoffs=16, ef_bidirectional=True)`.
+
+Use `check_cutoffs` with `--granite MODEL CORPUS --bidirectional-stats`
+to reproduce the per-query counts and `bench_sparse_cutoffs` with
+`--qwen-rank-bits 2 3 --granite MODEL CORPUS --granite-rank-bits 2
+--ef-bidirectional --timing` for GPU timings. Both commands accept the
+Qwen trace as their positional input.
+
+[CPU word-read counts](cutoff-ef-bidirectional-cpu.csv) ·
+[RTX 3080 paired timings](cutoff-ef-bidirectional-cuda.csv)
