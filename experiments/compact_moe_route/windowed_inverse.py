@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
+from experiments.compact_moe_route.quotient_route import QuotientRoute
 
 
 @triton.jit
@@ -36,12 +37,26 @@ def _checkpoint_scan(checkpoints, totals, windows: tl.constexpr, block: tl.const
 
 
 @triton.jit
-def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, size: tl.constexpr,
+def _quotient_directory(checkpoints, ends, directory, windows: tl.constexpr, groups: tl.constexpr,
+                        stride: tl.constexpr, rank_bits: tl.constexpr, block: tl.constexpr):
+    expert = tl.program_id(0)
+    first = tl.load(ends + expert - 1, expert > 0, 0)
+    end = tl.load(ends + expert)
+    group = tl.arange(0, block)
+    position = group * stride
+    before = tl.load(checkpoints + expert * windows + position, position < windows, 0).to(tl.int32)
+    previous = tl.where(position < windows, first + tl.maximum(before - 1, 0), tl.maximum(end - 1, first))
+    tl.store(directory + expert * (groups + 1) + group, previous >> rank_bits, group <= groups)
+
+
+@triton.jit
+def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, size: tl.constexpr,
                           experts: tl.constexpr, expert_block: tl.constexpr,
                           tile_routes: tl.constexpr, tile_block: tl.constexpr,
                           tiles_per_window: tl.constexpr, windows: tl.constexpr,
                           window_block: tl.constexpr, bits: tl.constexpr, words: tl.constexpr,
-                          output_block: tl.constexpr, candidates: tl.constexpr):
+                          output_block: tl.constexpr, candidates: tl.constexpr, top_k: tl.constexpr,
+                          rank_bits: tl.constexpr):
     tile = tl.program_id(0)
     window = tile // tiles_per_window
     window_routes: tl.constexpr = tile_routes * tiles_per_window
@@ -68,7 +83,15 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, size: tl.const
     run_start = tl.where((local == 0) | (previous != expert), local, 0)
     before = tl.associative_scan(run_start, 0, _max_pair)
     row = tl.gather(base, tl.minimum(expert, experts - 1), 0) + local - before
-    slot_key = tl.where(expert < experts, ((slot << bits) | row).to(tl.uint32), 0xffffffff)
+    if rank_bits:
+        boundary = (expert < experts) & (row > 0) & ((row & ((1 << rank_bits) - 1)) == 0)
+        cutoff_index = (row >> rank_bits) - 1
+        token = (tile * tile_routes + slot) // top_k
+        tl.store(cutoffs + cutoff_index, token, boundary)
+        code = (expert << rank_bits) | (row & ((1 << rank_bits) - 1))
+    else:
+        code = row
+    slot_key = tl.where(expert < experts, ((slot << bits) | code).to(tl.uint32), 0xffffffff)
     ordered = tl.sort(slot_key, descending=False)
 
     local_word = tl.arange(0, output_block)
@@ -84,15 +107,20 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, size: tl.const
     tl.store(packed + output_word, result, (local_word < tile_words) & (output_word < words))
 
 
-def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4):
-    """Pack stable rows without materializing a bitmap or an inverse array."""
+def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0):
+    """Pack stable rows directly, optionally splitting their quotient and remainder."""
     tokens, top_k = ids.shape
     if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not 1 <= top_k <= min(32, experts) or not 1 <= experts <= 1024
-            or not 1 <= tokens <= 16384 or tiles_per_window not in (2, 4, 8)):
+            or not 1 <= tokens <= 16384 or tiles_per_window not in (2, 4, 8)
+            or rank_bits not in (0, 3, 4, 5, 6, 7, 8) or directory_stride not in (0, 1, 2, 4)
+            or directory_stride and not rank_bits):
         raise ValueError("Unsupported packed inverse checkpoint shape")
     size = ids.numel()
-    bits = max(1, (size - 1).bit_length())
+    if rank_bits:
+        bits = max(1, (experts - 1).bit_length()) + rank_bits
+    else:
+        bits = max(1, (size - 1).bit_length())
     tile_tokens = 1 << ((256 // top_k).bit_length() - 1)
     tile_routes = tile_tokens * top_k
     if tile_routes * bits % 32:
@@ -106,14 +134,26 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4):
     totals = torch.empty(experts, dtype=torch.int32, device=ids.device)
     ends = torch.empty_like(totals)
     packed = torch.empty(words, dtype=torch.uint32, device=ids.device)
+    cutoffs = torch.empty((size - 1) >> rank_bits, dtype=torch.uint16, device=ids.device) if rank_bits else None
+    groups = triton.cdiv(windows, directory_stride) if directory_stride else 0
+    directory_dtype = torch.uint16 if ((size - 1) >> rank_bits) < 65536 else torch.int32
+    directory = torch.empty((experts, groups + 1), dtype=directory_dtype, device=ids.device) if groups else None
     with torch.cuda.device(ids.device):
         _checkpoint_counts[(windows,)](ids, checkpoints, size, experts, window_routes, windows,
                                       expert_block, window_block)
         _checkpoint_scan[(experts,)](checkpoints, totals, windows, triton.next_power_of_2(windows))
         _encode_inverse_tiles[(triton.cdiv(size, tile_routes),)](
-            ids, checkpoints, totals, ends, packed, size, experts, expert_block, tile_routes,
+            ids, checkpoints, totals, ends, packed, cutoffs, size, experts, expert_block, tile_routes,
             triton.next_power_of_2(tile_routes), tiles_per_window, windows, window_block, bits, words,
             triton.next_power_of_2(tile_routes * bits // 32),
-            triton.next_power_of_2(triton.cdiv(32, bits) + 1),
+            triton.next_power_of_2(triton.cdiv(32, bits) + 1), top_k, rank_bits,
         )
+        if groups:
+            _quotient_directory[(experts,)](
+                checkpoints, ends, directory, windows, groups, directory_stride,
+                rank_bits, triton.next_power_of_2(groups + 1), num_warps=1,
+            )
+    if rank_bits:
+        group_tokens = tile_tokens * tiles_per_window * directory_stride
+        return QuotientRoute(None, ends, packed, cutoffs, directory, bits, rank_bits, group_tokens)
     return PackedInverseRoute(None, ends, packed, bits)

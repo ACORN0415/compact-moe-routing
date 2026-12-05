@@ -926,3 +926,101 @@ python -m experiments.compact_moe_route.bench_jetmoe JETMOE_PREFIX WIKITEXT_PARQ
   results/rtx3080/routing-storage/planes-jetmoe.csv --sizes 512 2048 --seeds 47 53 \
   --plane-groups 32 64 --windowed-inverse 4 8
 ```
+
+## 7. Recover the upper bits of stable rows from token cutoffs
+
+A different slot-ordered format stores each expert ID together with
+only the bottom `r` bits of the slot's global expert-major row. It
+records one token cutoff at each positive multiple of `2^r` in
+global row order, indexed directly by that multiple. Within each
+expert the stable rows follow increasing token order, so the
+expert's existing output interval gives the relevant slice of the
+cutoff array. Counting the cutoffs at or before the queried token
+recovers the upper bits. Top-k supplies distinct experts per token,
+so two rows for one expert cannot tie on token ID. The builder
+writes a cutoff alongside the packed code whenever it computes a
+row on a sampling boundary. There is no extra packing pass or
+persistent scan for the basic variant.
+
+For example, take four top-2 tokens with expert IDs
+`[2,0], [1,0], [2,1], [1,2]`. Expert 1 occupies stable rows
+2–4, at tokens 1–3. With two low bits, the sole boundary is row 4,
+which stores token 3. At token 2 the code for expert 1 has low
+bits 3. Token 2 precedes the boundary, yielding row 3. At token 3
+the code has low bits 0 and the boundary is reached, yielding row 4.
+With `N=T*k` and 16-bit token IDs, the bytes are
+`4E + 4*ceil(N*(max(1,ceil(log2(E)))+r)/32)
++ 2*floor((N-1)/2^r)`. The optional directory adds two-byte
+quotient checkpoints at group starts to narrow the search.
+
+Succinct sequence [rank/select and predecessor indexes](https://arxiv.org/abs/1111.2621)
+provide relevant prior art. [Quasi-Succinct Indices](https://arxiv.org/abs/1206.4300)
+describes splitting monotone values and sampling for efficient seeks.
+The MoE-specific design here uses local monotonicity inside the
+existing expert intervals to share one array sampled at **global row**
+boundaries. The codes stay in the original router slot order and the
+same exact row decoder serves both consumers. Novelty beyond this
+specific construction requires additional prior-art comparison.
+
+| Qwen recorded rows | Format | Resident (B) | Prepare peak (B) | Prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---:|---|---:|---:|---:|---:|---:|
+| 2,048 | Windowed packed inverse | 29,696 | 34,816 | 7.68 | 1.57 | 1.24 |
+| 2,048 | Cutoffs, 4 low bits | 27,646 | 32,768 | 7.81 | 3.55 | 3.39 |
+| 4,096 | Windowed packed inverse | 62,464 | 71,680 | 8.35 | 1.98 | 1.28 |
+| 4,096 | Cutoffs, 4 low bits | 54,270 | 63,488 | 8.51 | 4.13 | 3.65 |
+| 12,288 aggregated | Windowed packed inverse | 209,920 | 235,520 | 12.70 | 3.66 | 1.60 |
+| 12,288 aggregated | Cutoffs, 4 low bits | 160,766 | 186,368 | 12.99 | 6.69 | 4.91 |
+| 12,288 aggregated | Cutoffs, 4 low bits, 256-token directory | 185,854 | 211,456 | 14.32 | 5.06 | 3.63 |
+
+At 12,288 recorded rows, the basic variant saves 23.4% of resident
+routing bytes and 20.9% of preparation peak against the windowed
+packed inverse. Prepare time is similar and both lookup passes
+are slower. The 256-token directory trades some space for shorter
+searches. Every configuration matches the explicit maps in all 24
+trace runs. An additional 144 synthetic comparisons cover tails,
+one-token batches, non-power-of-two expert counts, and clustered
+and uniform routing. The Qwen timings cover routing only.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/quotient-qwen36.csv --tokens 2048 4096 \
+  --layers 0 19 39 --offsets 64 --bitmap-scan-block 256 \
+  --ticket-compact-scans 256 --inverse-only --packed-inverse --windowed-inverse 8 \
+  --quotient-bits 3 4 5 --quotient-directory 0 1 2 4
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/quotient-qwen36-aggregated.csv --tokens 4096 \
+  --layers 0 19 39 --offsets 64 256 --combine-topics --bitmap-scan-block 256 \
+  --ticket-compact-scans 256 --ticket-narrow-scans 256 --inverse-only --packed-inverse \
+  --windowed-inverse 8 --quotient-bits 3 4 5 --quotient-directory 0 1 2 4
+```
+
+### Full-layer check on Granite
+
+Granite's routed MLP has 32 experts and top-8. On its actual
+checkpoint activations and expert weights, the same packed code
+expands the FC1 map and decodes rows inside the ordered combine
+kernel. All FC1, expert, combine and total outputs match bitwise
+in both corpora across layers 0, 12 and 23 at both sizes.
+
+| Granite, 2,048 tokens | Resident (B) | Prepare peak (B) | Prepare (µs) | Combine (µs) | Layer (µs) |
+|---|---:|---:|---:|---:|---:|
+| Sampled bitmap | 25,216 | 9,216 | 3.58 | 58.94 | 1,023 |
+| Bitmap to packed inverse | 28,800 | 41,472 | 5.24 | 56.25 | 1,051 |
+| Windowed packed inverse | 28,800 | 30,208 | 8.00 | 56.00 | 1,030 |
+| Cutoffs, 4 low bits | 20,606 | 22,016 | 8.13 | 59.39 | 1,041 |
+| Cutoffs, 4 low bits, 64-token directory | 20,926 | 22,528 | 9.09 | 58.87 | 1,038 |
+
+Against the windowed packed inverse, four low bits save 28.5%
+of resident bytes and 27.1% of preparation peak at 2,048 tokens.
+Paired median combine time rises 6.1%, with all six cases slower.
+Paired layer time rises 0.7%, with one win out of six. At 512
+tokens the same format uses 16.4% fewer resident bytes. The
+sampled bitmap still prepares more quickly and has a lower
+preparation peak at both Granite sizes.
+
+```sh
+python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/quotient-granite.csv --sizes 512 2048 \
+  --sample-words 8 --batched-timing --inverse-only --packed-inverse \
+  --windowed-inverse 8 --quotient-bits 3 4 5 --quotient-directory 0 2
+```

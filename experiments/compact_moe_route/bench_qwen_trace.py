@@ -30,6 +30,8 @@ def main():
     parser.add_argument("--inverse-only", action="store_true")
     parser.add_argument("--packed-inverse", action="store_true")
     parser.add_argument("--windowed-inverse", type=int, choices=(2, 4, 8), nargs="+", default=())
+    parser.add_argument("--quotient-bits", type=int, choices=(3, 4, 5, 6, 7, 8), nargs="+", default=())
+    parser.add_argument("--quotient-directory", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     args = parser.parse_args()
     if any(i < 0 or i >= 40 for i in args.layers):
         parser.error("Expected Qwen layers in [0, 39]")
@@ -74,7 +76,8 @@ def main():
                                            ticket_narrow_scans=args.ticket_narrow_scans,
                                            ticket_cutoff_scans=args.ticket_cutoff_scans,
                                            inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
-                                           windowed_inverse=args.windowed_inverse):
+                                           windowed_inverse=args.windowed_inverse, quotient_bits=args.quotient_bits,
+                                           quotient_directory=args.quotient_directory):
                             result = dict(trace_sha256=sha, topic=label, offset=offset, tokens=tokens, layer=layer,
                                           experts=256, top_k=8, seed=args.seed, **row)
                             if writer is None:

@@ -18,6 +18,7 @@ from experiments.compact_moe_route.bitmap_route import BitmapRoute, _rank, prepa
 from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank, _list_select, prepare_bucket_list
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute, expand_packed_inverse
 from experiments.compact_moe_route.plane_route import PlaneRoute, expand_planes
+from experiments.compact_moe_route.quotient_route import QuotientRoute, expand_quotients
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, _payload_select
 from experiments.compact_moe_route.tile_ticket import TicketRoute, expand_tickets, prepare_tickets
 from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
@@ -91,6 +92,12 @@ def maps(ids, route, *, output_dtype=torch.int32):
 
         def rank():
             return expand_packed_inverse(route, output, ids.shape[1], expert_order=False)
+    elif isinstance(route, QuotientRoute):
+        def select():
+            return expand_quotients(route, output, ids.shape[1], expert_order=True)
+
+        def rank():
+            return expand_quotients(route, output, ids.shape[1], expert_order=False)
     elif isinstance(route, PlaneRoute):
         def select():
             return expand_planes(route, output, ids.shape[1], expert_order=True)
@@ -212,7 +219,8 @@ def coded_route_metrics(ids, route):
 
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
-            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False, ticket_byte_ends=False, windowed_inverse=()):
+            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False, ticket_byte_ends=False, windowed_inverse=(),
+            quotient_bits=(), quotient_directory=(0,)):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
     if inverse_only:
         calls["inverse_sort"] = lambda: prepare_route(
@@ -303,7 +311,19 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                 calls[f"windowed_inverse_{window}"] = (
                     lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
                 )
-    coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse or windowed_inverse)
+    for rank_bits in quotient_bits:
+        top_k = ids.shape[1]
+        bits = max(1, (experts - 1).bit_length()) + rank_bits
+        tile_tokens = 1 << ((256 // top_k).bit_length() - 1)
+        if tile_tokens * top_k * bits % 32 == 0:
+            for stride in quotient_directory:
+                suffix = f"_dir_{stride}" if stride else ""
+                calls[f"quotient_{rank_bits}{suffix}"] = (
+                    lambda rank_bits=rank_bits, stride=stride: prepare_windowed_inverse(
+                        ids, experts, tiles_per_window=8, rank_bits=rank_bits, directory_stride=stride,
+                    )
+                )
+    coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse or windowed_inverse or quotient_bits)
     captured = {name: capture(call) for name, call in calls.items()}
     if batched_timing:
         for graph, _ in captured.values():
@@ -373,6 +393,8 @@ def main():
     parser.add_argument("--packed-inverse", action="store_true")
     parser.add_argument("--ticket-byte-ends", action="store_true")
     parser.add_argument("--windowed-inverse", type=int, choices=(2, 4, 8), nargs="+", default=())
+    parser.add_argument("--quotient-bits", type=int, choices=(3, 4, 5, 6, 7, 8), nargs="+", default=())
+    parser.add_argument("--quotient-directory", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -400,7 +422,8 @@ def main():
                                                ticket_narrow_scans=args.ticket_narrow_scans,
                                                ticket_cutoff_scans=args.ticket_cutoff_scans, inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
                                                ticket_byte_ends=args.ticket_byte_ends,
-                                               windowed_inverse=args.windowed_inverse):
+                                               windowed_inverse=args.windowed_inverse, quotient_bits=args.quotient_bits,
+                                               quotient_directory=args.quotient_directory):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:
