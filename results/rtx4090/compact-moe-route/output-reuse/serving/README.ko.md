@@ -402,6 +402,17 @@ Granite의 5요청 조건은 전체 지연의 쌍별 중앙값을 14.53% 줄였�
 
 두 코드 경로 모두 실제 3,200/14,832 MiB 상한에서 다섯 요청을 유지했다. 총 8개 개발 실행에서 초기 프리필, 종료된 요청의 디코드, 새 요청 프리필과 교체 후 살아 있는 모든 요청의 토큰·로짓·KV가 일치했다. 위 시간은 조건별 단일 관측이다. [교체 실험 원본](kv-graph-recycle-pilot.csv)
 
+### GPU 슬롯 인덱스로 Graph의 KV 목적지 선택
+
+캡처된 Graph는 GPU에 놓인 정수 슬롯을 읽어 프리필 K/V를 각 요청에 예약한 연속 저장소로 직접 쓴다. 이때 어텐션이 현재 레이어에서 생성된 K/V를 그대로 읽는 경로와, 한 레이어 분량의 스테이징에 같은 K/V를 써서 읽는 경로를 비교했다. 두 모드 모두 최초 다섯 프롬프트와 교체 프롬프트의 목적지를 검증 전에 NaN으로 채웠다. 초기 프리필의 마지막 위치 로짓과 전체 유효 KV, 교체 후 살아 있는 요청의 8스텝 토큰·로짓·최종 KV가 두 체크포인트의 네 실행에서 모두 일치했다.
+
+| 모델 | 스테이징 없이 줄인 최대 할당 | 전용 Graph 풀, 두 경로 | 예약 피크, 스테이징 → 직접 | 새 요청 교체, 스테이징 → 직접 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 4,210,688 B | 44 MiB | 3,122 → 3,122 MiB | 39.35 → 39.25 ms |
+| OLMoE | 16,842,752 B | 90 MiB | 14,766 → 14,748 MiB | 148.00 → 157.94 ms |
+
+두 모델의 실제 상한은 각각 3,200 MiB와 14,832 MiB였다. 입력 그룹 하나에서 얻은 단일 시간 관측이다. 이 대조의 두 경로는 모두 `arena_uniform`을 사용했다. 위 재매핑 실험은 다른 전문가 묶음 정책을 사용하므로 시간 수치를 직접 비교할 수 없다. [슬롯별 기록](kv-graph-indexed-pilot.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -548,3 +559,5 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 전체 타일 공유는 `bench_serving_hybrid_tiles --block-m 32 --prefill-tokens 2048 --offsets 266240 282624 --seed 829 --repeats 5`를 실행했다. 1,024토큰 Nsight는 `--prefill-tokens 1024 --seed 841 --repeats 1 --nsight`로 실행하고 `summarize_hybrid_moe_trace`로 분석했다.
 
 요청 교체는 `bench_kv_graph_recycle --slots 5 --cut 4 --steps 8 --offset 237568`에서 `--victim 0`과 `--victim 4`, `--mode copy_last`와 `--mode remap`을 비교했다. 기준 해시는 같은 오프셋에서 `bench_kv_graph_capacity --oracle-mode --slots 6`으로 생성했다.
+
+GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 --cut 4 --steps 8 --victim 0 --offset 237568`의 `--mode direct`와 `--mode one_layer_staging`을 비교했다.
