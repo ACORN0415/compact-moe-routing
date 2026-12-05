@@ -1363,3 +1363,22 @@ ends, with measured tensor sizes matching CPU byte accounting.
 The fused parallel-ranks combine also matched an exact
 reference at width 2, using one routing case from each model
 with synthetic expert outputs and equal routing weights.
+
+For Elias–Fano low widths 1 and 2, a bucket can contain at most
+two or four entries respectively because the composite keys are
+strictly increasing. The decoder loads the contiguous packed span
+once, with a second 32-bit word only if the span crosses a word
+boundary, then counts the in-range lows at or below the query
+in parallel. This removes the per-bucket binary search for those
+widths and leaves storage unchanged. Larger widths still use the
+binary search. With a two-bit residue, each of the six Granite
+CPU captures exercised empty buckets and spans that crossed a
+32-bit word boundary.
+
+Untimed RTX 3080 checks matched the stable maps, expert ends,
+and expected resident bytes for these six Granite captures and
+three synthetic cases with 8, 16, and 32 experts at top-8. The
+checks covered residue widths 1, 2, and 3 and directory intervals
+8, 16, and 32. Fused combine matched the reference in all nine
+cases at residue width 2 for every interval, with synthetic
+expert outputs and equal routing weights.

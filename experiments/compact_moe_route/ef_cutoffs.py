@@ -85,7 +85,24 @@ def cutoff_predecessor(lows, highs, samples, key, valid, low_bits: tl.constexpr,
     safe_key = tl.maximum(key, 0)
     bucket = safe_key >> low_bits
     start, end = _bucket_bounds(highs, samples, bucket, active, high_words, interval)
-    if low_bits:
+    if low_bits and low_bits <= 2:
+        # Each low value can appear at most once in a bucket. Read its
+        # entire packed span (at most eight bits) before comparing the lows.
+        position = start * low_bits
+        word = position // 32
+        shift = position % 32
+        count = end - start
+        lower = tl.load(lows + word, count > 0, 0)
+        upper = tl.load(lows + word + 1, shift + count * low_bits > 32, 0)
+        packed = tl.inline_asm_elementwise(
+            "shf.r.wrap.b32 $0, $1, $2, $3;", "=r,r,r,r", (lower, upper, shift),
+            dtype=tl.uint32, is_pure=True, pack=1,
+        )
+        lane = tl.arange(0, 1 << low_bits)
+        values = (packed[:, None] >> (lane[None, :] * low_bits)) & ((1 << low_bits) - 1)
+        target = safe_key & ((1 << low_bits) - 1)
+        result = start + tl.sum((lane[None, :] < count[:, None]) & (values <= target[:, None]), 1)
+    elif low_bits:
         target = safe_key & ((1 << low_bits) - 1)
         open_range = start < end
         while tl.max(open_range.to(tl.int32), 0) > 0:
