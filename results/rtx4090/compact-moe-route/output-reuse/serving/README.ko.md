@@ -1334,6 +1334,25 @@ RTX 4090의 Granite와 OLMoE에서 같은 24개 요청을 실제 시간 간격�
 
 검증의 네 Nsight 캡처에서 프리필 두 개 중 가장 긴 FC1 커널은 Granite 2.67→0.20 ms, OLMoE 4.40→2.95 ms였다. 병합 커널 시간 합은 Granite 4.34→1.88 ms, OLMoE 5.29→6.91 ms였다. 병합 커널 자체는 동일하며, 이 값에는 동시 실행 중의 간섭이 포함된다. FC1 조각을 줄인 효과는 두 검증 입력에서 일관된 전체 지연 개선으로 이어지지 않았다. [Nsight 합계와 최대 커널 시간](fc1-cta-slicing/nsight.csv)
 
+### 기존 접두부를 보존한 새 프롬프트 구간의 KV 작업 공간
+
+같은 요청에 텍스트가 추가되면 모든 레이어에 이미 기록된 접두부 KV가 있다. 이후 레이어의 각 K/V 헤드에서 이번 입력이 기록할 토큰 구간만 작업 공간 페이지로 사용한다. 헤드 사이에는 기존 접두부와 디코드 예비 영역을 포함한 stride가 있다. FC1 활성값과 FC2 패널에 서로 겹치지 않는 미래 페이지를 배정하고, 현재 레이어가 KV를 쓴 뒤 같은 스트림에서 전문가 연산을 마친다. 뒤에 빌릴 공간이 줄 때는 이미 예약한 외부 버퍼에 맞는 크기도 후보로 유지한다. VAMP는 전문가 가중치와 KV 사이의 HBM 재분할을, WriteScope는 CPU·GPU KV 배치와 연산 분담을 연구했다. [VAMP](https://arxiv.org/html/2609.13537v1#S4) · [WriteScope](https://arxiv.org/html/2609.14507v1#S4)
+
+RTX 4090에서 실제 Granite·OLMoE FP16 가중치로 WikiText 접두부를 먼저 채우고, 512 또는 1,024토큰을 추가했다. 표의 지연은 두 입력별 CUDA Graph 재생 중앙값의 평균이다. 외부 비교는 같은 scratch 크기에서 가장 큰 외부 묶음으로 실행했다. 세 입력 형태 모두 두 경로의 추가 할당 피크와 Graph 예약 피크가 같았다. [24개 실행 원본](kv-suffix-reuse/cached-prefix-append.csv)
+
+| 모델 | 기존 → 추가 토큰 수 | 같은 외부 scratch MiB | 외부 → KV 재사용 ms | 감소 | 추가 할당 피크 B |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Granite | 512 → 512 | 2 | 25.72 → 12.67 | 50.7% | 13,247,488 |
+| Granite | 2,048 → 512 | 2 | 27.03 → 16.78 | 37.9% | 22,815,744 |
+| Granite | 2,048 → 1,024 | 2 | 52.42 → 21.24 | 59.5% | 35,931,136 |
+| OLMoE | 512 → 512 | 4 | 78.40 → 38.11 | 51.4% | 25,960,448 |
+| OLMoE | 2,048 → 512 | 4 | 80.32 → 42.40 | 47.2% | 27,009,024 |
+| OLMoE | 2,048 → 1,024 | 4 | 157.61 → 57.84 | 63.3% | 50,741,248 |
+
+같은 묶음을 연속 외부 공간으로 실행한 2,048+1,024 조건에서는 Granite 21.23 ms, OLMoE 58.56 ms였다. 그 경우 외부 scratch는 12 MiB와 20 MiB가 필요했고, 재사용 대비 추가 할당 피크가 각각 10 MiB와 16 MiB 늘었다. 같은 묶음을 외부 페이지 경로로 실행한 대조도 기록했다. 속도상의 이점은 같은 scratch 한도에서 가능한 묶음 크기가 달라진 데서 확인했다.
+
+각 실행에서 두 입력의 모든 추가 위치 로짓을 eager 기준과 비트 비교했다. 같은 Graph를 A→B→A로 재생해 기존 접두부와 디코드 예비 영역의 canary를 확인하고 마지막 위치 로짓, 전체 KV와 이후 8개 디코드 스텝을 비트 비교했다. Graph 기준은 같은 마지막 위치 투영 형상과 일반 고정 KV 바인딩을 사용했다. 이 실행의 외부 scratch 한도와 관측된 피크는 각각 기록했다.
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1535,3 +1554,5 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 공유 가중치 상수 대조는 `3b04158`에 위 혼합 패치, static geometry 패치와 [공유 대조 패치](packed-decode/shared-static-geometry.patch)를 `git apply --unidiff-zero`로 적용했다. 혼합 재실행과 같은 조건에 `--weight-layout checkpoint-static|split-static|packed-static --static-prefill-geometry`를 지정했다. 분리 타일의 프리필 상수 대조는 마지막 옵션만 제거했다. 검증 입력 245760의 체크포인트와 분리 타일을 `--nsight`로 기록하고 같은 패치의 집계 모듈에 넘겼다.
 
 비트맵 재사용은 별도 작업 트리의 `c0753ec`에 [패치](joint-queue-bitmap/reuse-first-slot.patch)를 `git apply --unidiff-zero`로 적용했다. `check_decode_bitmap_reuse --gpu`로 마스크와 Graph 입력 변경을 확인하고, 같은 FIFO 설정의 세 경로 `direct_slots|first_slot|reuse_first_slot`을 실행했다. Nsight는 204800의 `--profile-decode-width 8`을 사용했다.
+
+기존 접두부에 덧붙이는 대조는 `bench_kv_suffix_reuse`에 원본 행의 두 오프셋, 접두부·추가 길이, M 타일과 외부 scratch 한도를 넘겼다. `--policy`는 `borrow|external_same_scratch|external_same_chunks|external_same_paged_chunks` 중 하나다. 모델별 외부 한도는 Granite 2 MiB, OLMoE 4 MiB였고, 정확성 재생에 사용한 디코드 예비 구간은 8토큰이다.

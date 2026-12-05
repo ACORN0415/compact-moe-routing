@@ -1,0 +1,309 @@
+"""Use only future heads' unwritten suffix cells during cached-prefix MoE prefill."""
+
+import argparse
+from dataclasses import dataclass
+from pathlib import Path
+from statistics import median
+
+import torch
+import triton
+from transformers.cache_utils import Cache
+
+from experiments.compact_moe_route.bench import capture
+from experiments.compact_moe_route.bench_decode_workspace import decode_expert, load_inputs, prompt_batch
+from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, decode_step, prefill_digest
+from experiments.compact_moe_route.bench_model import ExpertPath, measure
+from experiments.compact_moe_route.bench_model_peak_budget import full_route_donor, write_csv
+from experiments.compact_moe_route.bench_paged_expert_scratch import planned_route
+from experiments.compact_moe_route.bench_serving_hard_cap import digest
+from experiments.compact_moe_route.bench_serving_overlap import CapacityKVLayer
+from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+from experiments.compact_moe_route.workspace_output import workspace_sizes
+
+
+POLICIES = ("borrow", "external_same_chunks", "external_same_paged_chunks", "external_same_scratch")
+TAIL_SENTINEL = -1751.0
+WINDOWS = (2048, 1024, 768, 512, 384, 256, 192, 128, 96, 64, 48, 32, 16)
+
+
+@dataclass(frozen=True)
+class Window:
+    tokens: int
+    fc1_pages: int = 0
+    fc2_pages: int = 0
+
+    @property
+    def pages(self):
+        return self.fc1_pages + self.fc2_pages
+
+
+def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, external_elements):
+    page_elements = suffix * width
+    if page_elements % intermediate or page_elements % panel:
+        raise ValueError("Each head suffix must hold whole FC1 and FC2 rows")
+    candidates = tuple(sorted({min(suffix, window) for window in WINDOWS}, reverse=True))
+    partitions = [(window, *workspace_sizes(window, top_k, intermediate, panel))
+                  for window in candidates]
+    fallback = next((Window(window) for window, a, b in partitions if a + b <= external_elements), None)
+    if fallback is None:
+        raise ValueError("The external scratch limit must fit one fallback window")
+    plan = []
+    for layer in range(layers):
+        available = (layers - layer - 1) * 2 * heads
+        choices = (Window(window, triton.cdiv(a, page_elements), triton.cdiv(b, page_elements))
+                   for window, a, b in partitions)
+        plan.append(next((choice for choice in choices
+                          if choice.tokens > fallback.tokens and choice.pages <= available), fallback))
+    return plan, fallback
+
+
+class SuffixBank:
+    def __init__(self, backing, prefix, suffix):
+        if (backing.ndim != 6 or backing.shape[1:3] != (2, 1) or not backing.is_contiguous()
+                or min(prefix, suffix) < 1 or prefix + suffix > backing.shape[-2]):
+            raise ValueError("Expected one fixed contiguous K/V bank with a reserved prefix and suffix")
+        self.backing = backing
+        self.prefix = prefix
+        self.suffix = suffix
+        self.head_pages = 2 * backing.shape[-3]
+        self.cap = backing.shape[-2]
+        self.head_dim = backing.shape[-1]
+        stride = self.cap * self.head_dim
+        self.pages = backing.view(-1, stride)[:, prefix * self.head_dim:(prefix + suffix) * self.head_dim]
+        self.ids = torch.arange(self.pages.shape[0], device=backing.device, dtype=torch.int32)
+        self.visible = 0
+        self.stream = None
+
+    def start(self):
+        self.visible = 0
+        self.stream = torch.cuda.current_stream(self.backing.device)
+        return Cache(layers=[SuffixLayer(self, index) for index in range(self.backing.shape[0])])
+
+    def check_append(self, index, key, value):
+        if (index != self.visible or torch.cuda.current_stream(self.backing.device) != self.stream
+                or key.shape != value.shape or key.shape[-2] != self.suffix):
+            raise ValueError("Suffix writes must match the planned shape and follow layer order on the owning stream")
+
+    def future(self, index, count):
+        if self.visible != index + 1 or torch.cuda.current_stream(self.backing.device) != self.stream:
+            raise ValueError("Borrow only future head suffixes on the owning stream")
+        begin = self.visible * self.head_pages
+        end = begin + count
+        if end > self.pages.shape[0]:
+            raise ValueError("The workspace would extend beyond the planned suffixes")
+        return self.ids[begin:end]
+
+
+class SuffixLayer(CapacityKVLayer):
+    def __init__(self, bank, index):
+        super().__init__(bank.cap)
+        self.bank, self.index = bank, index
+        self.bind_storage(*bank.backing[index])
+        self.keys = self.key_storage[..., :bank.prefix, :]
+        self.values = self.value_storage[..., :bank.prefix, :]
+
+    def update(self, key, value, *args, **kwargs):
+        if self.get_seq_length() != self.bank.prefix:
+            raise ValueError("Each layer must append exactly one planned suffix")
+        self.bank.check_append(self.index, key, value)
+        views = super().update(key, value, *args, **kwargs)
+        self.bank.visible += 1
+        return views
+
+
+class SuffixExperts(ExpertPath):
+    def __init__(self, model, bank, plan, fallback, block_m, panel, common_elements):
+        self.bank, self.plan, self.fallback = bank, plan, fallback
+        self.block_m, self.panel = block_m, panel
+        self.intermediate = model.config.intermediate_size
+        self.top_k = model.config.num_experts_per_tok
+        self.index = 0
+        self.policy = None
+        self.external = None
+        self.external_ids = None
+        self.common_elements = common_elements
+        super().__init__(model, False)
+
+    def setup(self, policy):
+        self.policy = policy
+        pages = max(chunk.pages for chunk in self.plan) if policy == "external_same_paged_chunks" else 0
+        page_elements = self.bank.pages.shape[1]
+        needed = self.common_elements
+        if policy == "external_same_chunks":
+            needed = max(needed, max(sum(workspace_sizes(chunk.tokens, self.top_k, self.intermediate, self.panel))
+                                     for chunk in self.plan))
+        self.external = self.bank.backing.new_empty(max(needed, pages * page_elements))
+        self.external_ids = torch.arange(pages, device=self.external.device, dtype=torch.int32)
+
+    def make_forward(self, experts):
+        index = self.index
+        self.index += 1
+        weights = experts.gate_up_proj.transpose(1, 2), experts.down_proj.transpose(1, 2)
+
+        def forward(a, ids, probs):
+            if self.policy is None:
+                return decode_expert(a, ids, probs, weights, self.block_m, "mixed", False)
+            chunk = self.fallback if self.policy == "external_same_scratch" else self.plan[index]
+            paged = bool(chunk.pages) and self.policy in ("borrow", "external_same_paged_chunks")
+            if paged:
+                if self.policy == "borrow":
+                    pages = self.bank.future(index, chunk.pages)
+                    workspace = self.bank.pages
+                else:
+                    pages = self.external_ids[:chunk.pages]
+                    workspace = self.external[:self.external_ids.numel() * self.bank.pages.shape[1]]
+                    workspace = workspace.view(self.external_ids.numel(), self.bank.pages.shape[1])
+            for start in range(0, a.shape[0], chunk.tokens):
+                stop = min(start + chunk.tokens, a.shape[0])
+                x, selected, scores = a[start:stop], ids[start:stop], probs[start:stop]
+                if paged:
+                    planned_route(x, selected, scores, weights, x, workspace, workspace, self.panel, self.block_m,
+                                  page_elements=self.bank.pages.shape[1], activation_pages=pages[:chunk.fc1_pages],
+                                  panel_pages=pages[chunk.fc1_pages:], page_stride=workspace.stride(0))
+                else:
+                    full_route_donor(x, selected, scores, weights, self.panel, self.block_m, scratch=self.external)
+            return a
+
+        return forward
+
+
+def snapshot_prefix(model, prompt):
+    state, _ = prefill(model, prompt)
+    return tuple((layer.keys.cpu(), layer.values.cpu()) for layer in state.cache.layers)
+
+
+def restore_prefix(bank, saved):
+    prefix, end = bank.prefix, bank.prefix + bank.suffix
+    for layer, (key, value) in zip(bank.backing, saved, strict=True):
+        layer[0, ..., :prefix, :].copy_(key)
+        layer[1, ..., :prefix, :].copy_(value)
+    bank.backing[..., prefix:end, :].fill_(float("nan"))
+    bank.backing[..., end:, :].fill_(TAIL_SENTINEL)
+
+
+def exact_replay(model, bank, output):
+    length = bank.prefix + bank.suffix
+    state = Cohort(output.argmax(dim=-1), bind_cache(bank.backing, length))
+    hashes = [prefill_digest(state, output)]
+    hashes.extend(decode_step(model, state) for _ in range(bank.cap - length))
+    hashes.append(prefill_digest(state, output))
+    return hashes
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("corpus", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--offsets", type=int, nargs=2, required=True)
+    parser.add_argument("--prefix", type=int, required=True)
+    parser.add_argument("--suffix", type=int, required=True)
+    parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
+    parser.add_argument("--scratch-mib", type=float, required=True)
+    parser.add_argument("--policy", choices=POLICIES, required=True)
+    parser.add_argument("--repeats", type=int, default=5)
+    args = parser.parse_args()
+    prefix, suffix, steps = args.prefix, args.suffix, 8
+    if min(prefix, suffix, args.repeats) < 1 or abs(args.offsets[0] - args.offsets[1]) < prefix + suffix:
+        parser.error("Use positive lengths and independent prefixes")
+    model, tokens = load_inputs(args.model, args.corpus, max(args.offsets) + prefix + suffix)
+    config = model.config
+    capacity = prefix + suffix + steps
+    if capacity > config.max_position_embeddings:
+        parser.error("The two turns and their decode tail must fit the model context")
+    mem = int(args.scratch_mib * 2**19)
+    layers, heads = config.num_hidden_layers, config.num_key_value_heads
+    dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
+    panel = min(256, config.hidden_size)
+    plan, fallback = plan_suffix(suffix, layers, heads, dim, config.intermediate_size,
+                                 config.num_experts_per_tok, panel, mem)
+    backing = torch.empty((layers, 2, 1, heads, capacity, dim), dtype=model.dtype, device=model.device)
+    bank = SuffixBank(backing, prefix, suffix)
+    path = SuffixExperts(model, bank, plan, fallback, args.block_m, panel, mem)
+    fixtures = [snapshot_prefix(model, prompt_batch(tokens, offset, prefix, 1)) for offset in args.offsets]
+    prompts = [prompt_batch(tokens, offset + prefix, suffix, 1) for offset in args.offsets]
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    reference = []
+    for saved, prompt in zip(fixtures, prompts, strict=True):
+        restore_prefix(bank, saved)
+        exact = model(prompt, past_key_values=bind_cache(backing, prefix), use_cache=True, logits_to_keep=0).logits
+        all_positions = digest((exact,))
+        del exact
+        # Match the vocabulary projection shape of the timed, last-position Graph.
+        restore_prefix(bank, saved)
+        _, final = prefill(model, prompt, cache=bind_cache(backing, prefix))
+        reference.append((all_positions, exact_replay(model, bank, final)))
+        del final
+    common = torch.cuda.memory_allocated()
+    path.setup(args.policy)
+
+    def verify(address):
+        before = digest((backing[..., :prefix, :],))
+        exact = model(prompts[address], past_key_values=bank.start(), use_cache=True, logits_to_keep=0).logits
+        assert digest((exact,)) == reference[address][0]
+        assert before == digest((backing[..., :prefix, :],))
+        assert (backing[..., prefix + suffix:, :] == TAIL_SENTINEL).all().item()
+
+    for address in (0, 1):
+        restore_prefix(bank, fixtures[address])
+        verify(address)
+    restore_prefix(bank, fixtures[0])
+    input_buffer = prompts[0].clone()
+
+    def call():
+        return prefill(model, input_buffer, cache=bank.start())[1]
+
+    _, memory = measure(call, None, False, True)
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats()
+    graph, output = capture(call)
+    graph_peak_allocated = torch.cuda.max_memory_allocated()
+    graph_peak_reserved = torch.cuda.max_memory_reserved()
+    elapsed = ([], [])
+    for address in (0, 1, 0):
+        input_buffer.copy_(prompts[address])
+        restore_prefix(bank, fixtures[address])
+        prior = digest((backing[..., :prefix, :],))
+        graph.replay()
+        assert prior == digest((backing[..., :prefix, :],))
+        assert (backing[..., prefix + suffix:, :] == TAIL_SENTINEL).all().item()
+        active_policy = path.policy
+        path.policy = None
+        hashes = exact_replay(model, bank, output)
+        if hashes != reference[address][1]:
+            differences = [i for i, (current, expected) in enumerate(zip(hashes, reference[address][1], strict=True))
+                           if current != expected]
+            raise AssertionError(f"Graph round {address} differs from the reference at verification stages {differences}")
+        path.policy = active_policy
+        restore_prefix(bank, fixtures[address])
+        for _ in range(args.repeats):
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            graph.replay()
+            end.record()
+            end.synchronize()
+            elapsed[address].append(start.elapsed_time(end))
+    chosen = [fallback] * layers if args.policy == "external_same_scratch" else plan
+    write_csv(args.output, [{"policy": args.policy, "model": config.model_type, "offsets": "|".join(map(str, args.offsets)),
+                             "prefix": prefix, "suffix": suffix, "steps": steps, "block_m": args.block_m,
+                             "kv_backing_bytes": backing.nbytes, "head_page_bytes": bank.pages.shape[1] * backing.element_size(),
+                             "external_scratch_bytes": path.external.nbytes, "reference_allocated_bytes": common,
+                             "absolute_additional_peak_bytes": memory["peak_allocated_bytes"] - common,
+                             "graph_cuda_ms": (median(elapsed[0]) + median(elapsed[1])) / 2,
+                             "graph_cuda_a_each_ms": "|".join(map(str, elapsed[0])),
+                             "graph_cuda_b_each_ms": "|".join(map(str, elapsed[1])),
+                             "graph_peak_allocated_bytes": graph_peak_allocated,
+                             "graph_peak_reserved_bytes": graph_peak_reserved,
+                             "captured_final_suffix_and_decode_exact": 3, "eager_all_suffix_logits_exact": 2,
+                             "never_lend_decode_tail_bytes": backing[..., prefix + suffix:, :].nbytes,
+                             "maximum_loan_bytes": (max(chunk.pages for chunk in chosen) * bank.pages.shape[1]
+                                                    * backing.element_size() if args.policy == "borrow" else 0),
+                             "plan_windows": "|".join(str(chunk.tokens) for chunk in chosen),
+                             "plan_paged_workspace": "|".join(str(chunk.pages) for chunk in chosen),
+                             **memory}])
+
+
+if __name__ == "__main__":
+    main()
