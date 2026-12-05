@@ -1,6 +1,7 @@
 """Check budget transitions and alias safety on changed CUDA Graph inputs."""
 
 import itertools
+from math import ceil
 
 import torch
 
@@ -37,6 +38,40 @@ def check_planner():
     print("Exhaustive placement and maximal next-chunk checks passed")
 
 
+def check_variable_panels():
+    tokens, hidden, intermediate, experts, top_k = 35, 64, 57, 7, 3
+    widths = (13, 26, 52, 64)
+    route_bytes = 3 * 512
+    output_bytes = ceil(tokens * hidden * 2 / 512) * 512
+    for scratch_bytes, penalty in itertools.product((512, 4096, 8192), (0, 4, 16)):
+        cap = output_bytes + route_bytes + scratch_bytes
+        expected = [(0, 0)] * (tokens + 1)
+        for start in range(tokens - 1, -1, -1):
+            candidates = []
+            for stop, width in itertools.product(range(start + 1, tokens + 1), widths):
+                count = (stop - start) * top_k
+                a = ceil(count * intermediate / 8) * 8
+                p = count * width
+                tail = (tokens - stop) * hidden
+                if any(a * a_tail + p * p_tail <= tail
+                       and a * (not a_tail) + p * (not p_tail) <= scratch_bytes // 2
+                       for a_tail, p_tail in itertools.product((False, True), repeat=2)):
+                    cost, chunks = expected[stop]
+                    candidates.append((cost + penalty + ceil(hidden / width), chunks + 1))
+            expected[start] = min(candidates)
+        plan = plan_workspace(tokens, hidden, intermediate, experts, top_k, widths[0], cap,
+                              reuse=True, chunk_penalty=penalty)
+        assert plan.allocated_bytes <= cap
+        assert (sum(penalty + ceil(hidden / chunk.panel_cols) for chunk in plan.chunks),
+                len(plan.chunks)) == expected[0]
+        replay = plan_workspace(*plan.shape, widths[0], cap, reuse=False, fixed_schedule=plan)
+        assert [(c.start, c.stop, c.panel_cols) for c in replay.chunks] == [
+            (c.start, c.stop, c.panel_cols) for c in plan.chunks
+        ]
+        assert all(not (c.activation_in_output or c.panel_in_output) for c in replay.chunks)
+    print("Variable panel objective matches exhaustive boundary and width enumeration")
+
+
 @torch.inference_mode()
 def check_cuda():
     torch.manual_seed(11)
@@ -49,23 +84,27 @@ def check_cuda():
         down = torch.randn(experts, intermediate, hidden, **opts) * 0.1
         ids = torch.rand(tokens, experts, device="cuda").topk(top_k).indices
         probs = torch.rand(tokens, top_k, **opts)
-        plan = plan_workspace(tokens, hidden, intermediate, experts, top_k, 37, budget, reuse=True)
-        def run():
-            return run_output_workspace(a, ids, probs, (up, down), plan, 16)
+        for options in ({}, {"widen": True}, {"chunk_penalty": 4}):
+            plan = plan_workspace(tokens, hidden, intermediate, experts, top_k, 37, budget,
+                                  reuse=True, **options)
 
-        graph, out = capture(run)
-        ids.copy_(torch.rand(tokens, experts, device="cuda").topk(top_k).indices)
-        a.neg_()
-        probs.copy_(torch.rand_like(probs))
-        graph.replay()
-        expected = moe_forward(a, up, down, ids, probs, fused_swiglu=True,
-                               config={"BLOCK_M": 16}, route_kernel_sort=True)
-        assert_bitwise_equal(out, expected)
-        torch.cuda.empty_cache()
-        assert peak_bytes(run) <= budget
+            def run():
+                return run_output_workspace(a, ids, probs, (up, down), plan, 16)
+
+            graph, out = capture(run)
+            ids.copy_(torch.rand(tokens, experts, device="cuda").topk(top_k).indices)
+            a.neg_()
+            probs.copy_(torch.rand_like(probs))
+            graph.replay()
+            expected = moe_forward(a, up, down, ids, probs, fused_swiglu=True,
+                                   config={"BLOCK_M": 16}, route_kernel_sort=True)
+            assert_bitwise_equal(out, expected)
+            torch.cuda.empty_cache()
+            assert peak_bytes(run) <= budget
     print("Bitwise changed-input graph replay, partial panels and measured-cap checks passed")
 
 
 if __name__ == "__main__":
     check_planner()
+    check_variable_panels()
     check_cuda()

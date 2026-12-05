@@ -13,7 +13,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from experiments.compact_moe_route.bench_checkpoint import WINDOWS, assert_bitwise_equal
 from experiments.compact_moe_route.bench_model import ExpertPath, measure
-from experiments.compact_moe_route.bench_output_workspace import parse_candidate
+from experiments.compact_moe_route.bench_output_workspace import make_plan, parse_candidate
 from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace
 from moe_forward import moe_forward
 
@@ -55,7 +55,7 @@ def main():
     parser.add_argument("corpus", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--budget", type=float, required=True, metavar="MIB")
-    parser.add_argument("--candidates", nargs=2, required=True, metavar="POLICY:PANEL_COLS:BLOCK_M")
+    parser.add_argument("--candidates", nargs="+", required=True, metavar="POLICY:PANEL_COLS:BLOCK_M")
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--repeats", type=int, default=4)
@@ -76,10 +76,11 @@ def main():
     budget = int(args.budget * 2**20)
     shape = (args.tokens, hidden, intermediate, experts, config.num_experts_per_tok)
     candidates = [parse_candidate(spec) for spec in args.candidates]
-    if {policy for policy, _, _ in candidates} != {"fixed", "reuse"}:
-        parser.error("--candidates needs one fixed and one reuse configuration")
+    policies = {policy for policy, _, _ in candidates}
+    if not {"fixed", "reuse"} <= policies or len(policies) != len(candidates):
+        parser.error("--candidates needs fixed and reuse configurations and one entry per policy")
     schedules = {
-        policy: (plan_workspace(*shape, width, budget, reuse=policy == "reuse"), width, m)
+        policy: (make_plan(shape, (policy, width, m), budget), width, m)
         for policy, width, m in candidates
     }
     schedules["uncapped"] = (None, hidden, schedules["fixed"][2])
@@ -124,10 +125,11 @@ def main():
                 rng.shuffle(order)
                 for policy in order:
                     path.schedule, width, path.block_m = schedules[policy]
-                    chunk_count = len(path.schedule.chunks) if path.schedule else 1
-                    panels = ceil(hidden / width)
+                    panel_widths = [chunk.panel_cols for chunk in path.schedule.chunks] if path.schedule else [hidden]
+                    chunk_count = len(panel_widths)
+                    panels = sum(ceil(hidden / cols) for cols in panel_widths)
                     label = (f"output-workspace/{config.model_type}/{split}/{args.tokens}/{args.seed}/"
-                             f"{repeat}/{policy}/{chunk_count}/{panels}/{layer_count}")
+                             f"{repeat}/{policy}/{chunk_count}/{panels}p/{layer_count}")
                     output, stats = measure(prefill, label, args.nsight, memory)
                     assert_bitwise_equal(output.logits.cpu(), expected)
                     del output
@@ -135,7 +137,7 @@ def main():
                            "seed": args.seed, "repeat": repeat,
                            "trial": "nsight" if args.nsight else ("memory" if memory else "timing"),
                            "policy": policy, "expert_cap_bytes": budget if path.schedule else None,
-                           "chunk_count": chunk_count,
+                           "chunk_count": chunk_count, "combine_launches_per_layer": panels,
                            "panel_cols": width, "block_m": path.block_m, "bitwise_equal": True, **stats,
                            "tokens_per_s": args.tokens * 1000 / stats["wall_ms"]}
                     if writer is None:

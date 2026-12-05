@@ -1,6 +1,6 @@
 """Reuse unwritten output storage for ordered FP16 expert temporaries."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import triton
@@ -15,6 +15,7 @@ class Chunk:
     stop: int
     activation_in_output: bool
     panel_in_output: bool
+    panel_cols: int
 
 
 @dataclass(frozen=True)
@@ -56,13 +57,15 @@ def placements(start, count, tokens, hidden, intermediate, top_k, panel_cols, re
 
 
 def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, budget, *, reuse,
-                   fixed_schedule=None):
+                   fixed_schedule=None, widen=False, chunk_penalty=None):
     """Select the largest feasible next chunk and its two placements.
 
     The budget counts the returned output, the dedicated reusable routing
     buffers and the external arena. The planner estimates native CUDA tensor
     allocation sizes; the benchmark independently measures actual allocator peaks.
     A fixed_schedule replay disables aliasing while preserving every boundary.
+    With widening, keep the narrow-panel boundaries and enlarge each panel
+    when it fits. A chunk_penalty selects boundaries and widths jointly.
     """
     if not (tokens > 0 and hidden > 0 and hidden % 8 == 0 and intermediate > 0
             and 1 <= experts <= 1024 and 1 <= top_k <= 16 and panel_cols > 0):
@@ -76,32 +79,65 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
     if fixed_schedule is not None:
         if fixed_schedule.shape != shape or fixed_schedule.panel_cols != panel_cols:
             raise ValueError("The placement ablation preserves the original shape and panel width")
-        chunks = tuple(Chunk(c.start, c.stop, False, False) for c in fixed_schedule.chunks)
-        external = max(sum(workspace_sizes(c.stop - c.start, top_k, intermediate, panel_cols)) for c in chunks)
+        chunks = tuple(replace(c, activation_in_output=False, panel_in_output=False)
+                       for c in fixed_schedule.chunks)
+        external = max(sum(workspace_sizes(c.stop - c.start, top_k, intermediate, c.panel_cols))
+                       for c in chunks)
         return Schedule(shape, chunks, panel_cols, external, fixed_bytes + round_allocation(2 * external))
 
     external_limit = (budget - fixed_bytes) // 512 * 256
     if external_limit < sum(workspace_sizes(1, top_k, intermediate, panel_cols)):
         raise ValueError("Budget cannot hold the output, routing buffers and the final one-token chunk")
 
+    def placement(start, count, width):
+        return placements(start, count, tokens, hidden, intermediate, top_k, width, reuse)
+
+    def max_chunk_at(start, width):
+        if placement(start, 1, width)[0] > external_limit:
+            return 0
+        lo, hi = 1, min(max_chunk, tokens - start)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if placement(start, mid, width)[0] <= external_limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    widths = [panel_cols]
+    while widths[-1] < hidden and (widen or chunk_penalty is not None):
+        widths.append(min(2 * widths[-1], hidden))
+
+    if chunk_penalty is not None:
+        if chunk_penalty < 0 or widen:
+            raise ValueError("Choose either widening or a nonnegative chunk penalty")
+        costs = [(0, 0)] * (tokens + 1)
+        steps = [(0, 0)] * tokens
+        for start in range(tokens - 1, -1, -1):
+            options = []
+            for width in widths:
+                count = max_chunk_at(start, width)
+                if count:
+                    after, remaining_chunks = costs[start + count]
+                    options.append((after + chunk_penalty + triton.cdiv(hidden, width),
+                                    remaining_chunks + 1, -count, width))
+            cost, count_chunks, negative_count, width = min(options)
+            costs[start] = cost, count_chunks
+            steps[start] = -negative_count, width
+
     chunks = []
     start = 0
     external = 0
     while start < tokens:
-        lo, hi = 1, min(max_chunk, tokens - start)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            need, _, _ = placements(start, mid, tokens, hidden, intermediate, top_k, panel_cols, reuse)
-            if need <= external_limit:
-                lo = mid
-            else:
-                hi = mid - 1
-        need, activation_in_output, panel_in_output = placements(
-            start, lo, tokens, hidden, intermediate, top_k, panel_cols, reuse,
-        )
+        if chunk_penalty is not None:
+            count, width = steps[start]
+        else:
+            count = max_chunk_at(start, panel_cols)
+            width = next(w for w in reversed(widths) if placement(start, count, w)[0] <= external_limit)
+        need, activation_in_output, panel_in_output = placement(start, count, width)
         external = max(external, need)
-        chunks.append(Chunk(start, start + lo, activation_in_output, panel_in_output))
-        start += lo
+        chunks.append(Chunk(start, start + count, activation_in_output, panel_in_output, width))
+        start += count
     allocated = fixed_bytes + round_allocation(2 * external)
     assert allocated <= budget
     return Schedule(shape, tuple(chunks), panel_cols, external, allocated)
@@ -134,15 +170,14 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m):
         for chunk in schedule.chunks:
             start, stop = chunk.start, chunk.stop
             count = (stop - start) * top_k
+            panel_cols = chunk.panel_cols
             # The current combine destination and every completed row are outside the scratch views.
             tail = out.view(-1)[stop * hidden:]
             act_storage = tail if chunk.activation_in_output else external
             panel_storage = tail if chunk.panel_in_output else external
             activation = act_storage[:count * intermediate].view(count, intermediate)
             panel_offset = align(count * intermediate) if act_storage is panel_storage else 0
-            panel = panel_storage[panel_offset:panel_offset + count * schedule.panel_cols].view(
-                count, schedule.panel_cols,
-            )
+            panel = panel_storage[panel_offset:panel_offset + count * panel_cols].view(count, panel_cols)
             _route_small[(1,)](
                 ids[start:stop], token_ids, offsets, inverse, None, count,
                 experts, top_k, max(16, triton.next_power_of_2(count)),
@@ -150,8 +185,8 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m):
             )
             grouped_gemm_direct(a[start:stop], up, offsets, out=activation,
                                 token_ids=token_ids[:count], swiglu=True, config=config)
-            for col in range(0, hidden, schedule.panel_cols):
-                end = min(col + schedule.panel_cols, hidden)
+            for col in range(0, hidden, panel_cols):
+                end = min(col + panel_cols, hidden)
                 source = panel[:, :end - col]
                 grouped_gemm_direct(activation, down[..., col:end], offsets, out=source, config=config)
                 combine(source, inverse[:count], probs[start:stop], out=out[start:stop, col:end])
