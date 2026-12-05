@@ -16,6 +16,7 @@ import triton
 
 from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
 from experiments.compact_moe_route.bench_kv_graph_indexed import mark_queue_phase, prefix_digest
+from experiments.compact_moe_route.bench_layer_page_flow import GroupedPrefill, capture_grouped, replay_with_group_limit
 from experiments.compact_moe_route.bench_layer_pages import LayerPageExperts, PagedPrefill, WINDOWS, capture, finish
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
@@ -100,7 +101,12 @@ def submit_decode(model, incumbent, events, outputs, delivery=None, start_index=
 
 
 def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order, *, steps, verify=False,
-                    cpu_delivery=False):
+                    cpu_delivery=False, group_ahead=None, group_barrier=False):
+    if group_ahead is not None:
+        if cpu_delivery:
+            raise ValueError("Grouped replay measures GPU events")
+        return Burst(*replay_with_group_limit(lanes, memberships, prompts, incumbent, model, peer,
+                                              steps=steps, ahead=group_ahead, barrier=group_barrier, verify=verify))
     main = torch.cuda.current_stream()
     start = torch.cuda.Event(enable_timing=True)
     decoded = tuple(torch.cuda.Event(enable_timing=True) for _ in range(steps))
@@ -174,6 +180,9 @@ def main():
     parser.add_argument("--steps", type=int, default=8, help="Number of reference decode steps per request")
     parser.add_argument("--incumbent-steps", type=int, default=1, help="Existing request steps in the timed burst")
     parser.add_argument("--cpu-delivery", action="store_true", help="Deliver token IDs to an in-process host reader")
+    parser.add_argument("--layers-per-graph", type=int, choices=(2, 4, 8))
+    parser.add_argument("--group-ahead", type=int, help="Number of prefill groups allowed ahead of decode events")
+    parser.add_argument("--group-barrier", action="store_true", help="Also gate decode on the previous prefill groups")
     parser.add_argument("--nsight", action="store_true")
     args = parser.parse_args()
     if min(args.cap_mib, args.repeats) < 1 or args.offset < 0:
@@ -184,6 +193,14 @@ def main():
         parser.error("Profile the GPU observation separately from host delivery")
     if not 1 <= args.incumbent_steps <= args.steps:
         parser.error("The timed decode must fit within the reference steps")
+    grouped = args.layers_per_graph is not None
+    if grouped and args.cpu_delivery:
+        parser.error("Collect GPU event timing for the grouped prefill benchmark")
+    if grouped and (args.serial_arrivals or args.policy == "external_shared" or args.order != "overlap"
+                    or args.group_ahead is None or args.group_ahead < 1):
+        parser.error("Grouped prefill requires two overlapping Graph lanes with a positive group limit")
+    if not grouped and (args.group_ahead is not None or args.group_barrier):
+        parser.error("Group limits and barriers require layered Graphs")
     tokens, steps, requests = 2048, args.steps, 3
     free, total = torch.cuda.mem_get_info()
     cap = args.cap_mib * 2**20
@@ -194,6 +211,8 @@ def main():
     row = {"policy": args.policy, "order": args.order, "offset": args.offset, "tokens": tokens,
            "steps": steps, "incumbent_steps": args.incumbent_steps,
            "cpu_delivery": args.cpu_delivery,
+           "layers_per_graph": args.layers_per_graph, "group_ahead": args.group_ahead,
+           "group_barrier": args.group_barrier,
            "cap_mib": args.cap_mib, "window_limit": args.window_limit,
            "block_m": args.block_m, "low_mib": args.low_mib, "panel_cols": 256,
            "decode_priority": args.decode_priority, "status": "starting"}
@@ -218,6 +237,8 @@ def main():
         layers = config.num_hidden_layers
         alignment = lcm(256, config.intermediate_size)
         page_elements = triton.cdiv(prod(shape), alignment) * alignment
+        if grouped and triton.cdiv(layers, args.layers_per_graph) > args.incumbent_steps:
+            parser.error("Decode must have at least one step per prefill group")
         stage = "storage"
         backing = torch.empty((requests * layers, page_elements), dtype=model.dtype, device=model.device)
         destinations = backing[:, :prod(shape)].unflatten(1, shape)
@@ -234,8 +255,9 @@ def main():
         memberships = tuple(tuple(range(i, requests * layers, requests)) for i in range(requests))
         indices = tuple(torch.tensor(membership, device=model.device, dtype=torch.int32) for membership in memberships)
         prefill_graphs = 1 if args.serial_arrivals or args.policy == "external_shared" else 2
-        lanes = [PagedPrefill(backing, destinations, indices[0].clone(), memberships, indices,
-                             prompts[0].clone(), torch.cuda.Stream()) for _ in range(prefill_graphs)]
+        lane_type = GroupedPrefill if grouped else PagedPrefill
+        lanes = [lane_type(backing, destinations, indices[0].clone(), memberships, indices,
+                           prompts[0].clone(), torch.cuda.Stream()) for _ in range(prefill_graphs)]
         peer = torch.cuda.Stream(priority=-1 if args.decode_priority else 0)
         external = []
         if policy == "matched_external":
@@ -247,7 +269,11 @@ def main():
         stage = "capture"
         for i, lane in enumerate(lanes):
             path.shared_workspace = external[i] if external else None
-            capture(model, path, lane)
+            if grouped:
+                capture_grouped(model, path, lane, args.layers_per_graph)
+            else:
+                capture(model, path, lane)
+        row["graphs_per_prefill_lane"] = len(lanes[0].graphs) if grouped else 1
         row["layer_windows"] = "|".join(path.plans[layer].split(":", 1)[0] for layer in range(layers))
         row["layer_placements"] = "|".join(path.plans[layer].split(":", 1)[1] for layer in range(layers))
         arrival_lanes = lanes if prefill_graphs == 2 else [lanes[0], lanes[0]]
@@ -267,7 +293,8 @@ def main():
             if args.cpu_delivery and expected_initial is None:
                 expected_initial = incumbent.token.item()
             burst = replay_arrivals(arrival_lanes, permutation[1:], prompts[1:], incumbent, model, peer, args.order,
-                                    steps=args.incumbent_steps, verify=True)
+                                    steps=args.incumbent_steps, verify=True, group_ahead=args.group_ahead,
+                                    group_barrier=args.group_barrier)
             if any(prefix_digest(state, output) != expected[i][0]
                    for i, (output, state) in enumerate(burst.states, 1)):
                 raise AssertionError("An admitted request differs from its eager oracle")
@@ -311,7 +338,8 @@ def main():
             mark_queue_phase(f"timed_{index}_start", phase_log)
             with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
                 burst = replay_arrivals(arrival_lanes, (1, 2), prompts[1:], incumbent, model, peer, args.order,
-                                        steps=args.incumbent_steps, cpu_delivery=args.cpu_delivery)
+                                        steps=args.incumbent_steps, cpu_delivery=args.cpu_delivery,
+                                        group_ahead=args.group_ahead, group_barrier=args.group_barrier)
             mark_queue_phase(f"timed_{index}_end", phase_log)
             if profile:
                 row["profiled_group_ms"] = burst.wall_ms

@@ -53,11 +53,22 @@ def summarize(database):
             FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.shortName
             WHERE k.start >= ? AND k.start < ? ORDER BY k.start
         """, (begin, end)).fetchall()
+    launch_count = int(reference.get("graphs_per_prefill_lane", 1))
     used = {event[3] for event in events if event[3] in launches}
-    if len(used) != 2 or not events or any(event[1] > end for event in events):
+    if len(used) != 2 * launch_count or not events or any(event[1] > end for event in events):
         raise ValueError(f"Expected two complete prefill graph replays in {database.name}")
     graphs = [[event for event in events if event[3] == launch]
               for launch in sorted(used, key=launches.__getitem__)]
+    if launch_count > 1:
+        by_stream = {}
+        for group in graphs:
+            stream = group[0][2]
+            if any(event[2] != stream for event in group):
+                raise ValueError(f"A prefill group uses multiple streams in {database.name}")
+            by_stream.setdefault(stream, []).append(group)
+        if sorted(map(len, by_stream.values())) != [launch_count, launch_count]:
+            raise ValueError(f"Missing a prefill group in {database.name}")
+        graphs = [[event for group in groups for event in group] for groups in by_stream.values()]
     graph_streams = {event[2] for graph in graphs for event in graph}
     decode = [event for event in events if event[2] not in graph_streams]
     if len(graph_streams) != int(reference["prefill_graphs"]) or len({event[2] for event in decode}) != 1:
@@ -69,6 +80,7 @@ def summarize(database):
         raise ValueError(f"Capture and manifest differ in {database.name}")
     row = {"capture": database.stem, "model": model, "policy": policy, "order": order, "offset": offset,
            "prefill_graphs": len(graph_streams), "decode_kernels": len(decode),
+           "graphs_per_prefill_lane": launch_count,
            "incumbent_steps": int(reference.get("incumbent_steps", 1)),
            "prefill_overlap_ns": intersection(first, second),
            "prefill0_decode_overlap_ns": intersection(first, peer),

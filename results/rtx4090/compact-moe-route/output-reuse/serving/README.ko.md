@@ -1174,6 +1174,20 @@ Granite에서 같은 측정 피크로 두 새 요청을 비슷한 시점에 준�
 
 프로젝트 내부에서는 8회 실행의 세 물리 배치가 동일 FP16 기준과 정확히 일치했다. CPU 전달 토큰도 프로젝트 두 정책에서 모든 반복 동일했다. 외부 대조에서 Granite는 두 입력의 모든 요청 수열이 일치했다. OLMoE 검증의 청크 128과 512에서는 기존 요청 수열이 다르고 두 신규 수열은 일치했다. 각 모델의 별도 스케줄 추적에서 버스트 내 처리 위치는 청크 재계산 없이 4,128개였다. NVML은 10 ms 간격을 요청한 프로세스 트리 샘플 피크이며, 메모리 초기화에 사용한 vLLM의 장치 예산과 구분했다. [프로젝트 CPU 전달 원본](staged-vllm/native.csv) · [vLLM CPU 전달과 수열 비교](staged-vllm/vllm.csv)
 
+### 두 프리필 레이어 그룹과 디코드 이벤트 제한
+
+두 신규 요청의 프리필을 4레이어 단위 Graph로 나눴다. 각 lane은 별도의 Graph 풀과 배정 KV 페이지를 사용하고, lane 내부는 그룹을 캡처 순서로 재생한다. 한 그룹의 두 Graph를 제출하고 기존 요청의 디코드 한 스텝을 제출하는 순서를 유지했다. 이벤트 제한에서는 프리필 그룹이 완료된 디코드 토큰보다 한 그룹 또는 두 그룹 이상 앞서 진행하려 할 때 디코드 이벤트까지 기다린다. 양방향 대조는 디코드뿐 아니라 앞선 두 lane의 프리필 그룹 완료도 기다린다. 두 엔진 간 동기식 레이어 분할에는 Layered Prefill의 vLLM 제안이 있고, Bullet은 고정 레이어 수 경계에서 CPU 제어와 SM 배정을 사용한다. 이 실험은 단일 GPU의 같은 KV 페이지 배치에서 이벤트 방향과 대기를 교차했다. [Layered Prefill](https://arxiv.org/abs/2510.08055) · [vLLM RFC](https://github.com/vllm-project/vllm/issues/62689) · [Bullet](https://arxiv.org/html/2504.19516v2#S3.SS3)
+
+| 검증 225280 · 스케줄 | Granite 기존 최악 대기 / 두 신규 준비 (ms) | OLMoE 기존 최악 대기 / 두 신규 준비 (ms) |
+|---|---:|---:|
+| 단일 Graph씩 전체 프리필 | 9.63 / 44.97 | 19.91 / 204.05 |
+| 레이어 그룹, 이벤트 제한 없음 | 11.76 / 51.60 | 19.28 / 202.42 |
+| 레이어 그룹, 한 그룹 앞까지 | 9.96 / 51.86 | 19.45 / 208.82 |
+| 레이어 그룹, 두 그룹 앞까지 | 10.49 / 52.80 | 18.17 / 207.23 |
+| 레이어 그룹, 양방향 대기 | 10.76 / 53.79 | 48.13 / 168.64 |
+
+모든 정책의 예약 피크가 Granite 3,002 MiB, OLMoE 14,358 MiB로 같았다. OLMoE의 두 그룹 한도는 동일 그룹·제출 순서의 무제한 대조보다 기존 최대 대기를 개발·검증에서 1.16·1.11 ms 줄였고, 검증에서 두 신규 준비는 4.81 ms 늦었다. Granite는 두 입력 모두 전체 프리필 Graph가 두 새 요청을 더 빨리 준비했다. 별도 Nsight에서 OLMoE 검증의 두 그룹 한도는 프리필 두 개와 디코드가 37.77 ms 겹쳤고, 양방향 대기에서는 8.49 ms였다. 28개 실행에서 세 물리 배치의 프리필·32스텝 디코드 및 최종 KV가 일치했다. [Granite 실행](layer-event-flow/granite.csv) · [OLMoE 실행](layer-event-flow/olmoe.csv) · [그룹별 Nsight](layer-event-flow/nsight.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1321,6 +1335,8 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 32스텝 버스트에는 동일한 오프셋에서 `bench_kv_graph_capacity --oracle-mode --slots 3 --steps 32`와 `bench_layer_page_burst --steps 32 --incumbent-steps 32`를 사용했다. 상한은 Granite 3,200 MiB와 OLMoE 14,880 MiB였다. Nsight는 검증 입력 225280의 두 선행과 두 높은 우선순위 조건에서 수집했다.
 
 CPU 전달 비교의 프로젝트 실행에는 `--cpu-delivery --decode-priority`를 추가했다. 같은 모델·오프셋에서 `prepare_queue_workload --prompt-lengths 2048 2048 2048 --output-lengths 33 1 1`로 vLLM 입력을 만들었다. `bench_vllm_queue --staged-incumbent --gpu-blocks 416 --bounded-graphs --repeats 5`에 위 토큰 예산을 넘기고 양쪽에 `monitor_gpu_process_tree`를 적용했다. 별도 스케줄 계측에서는 `--diagnostic --repeats 1`을 사용했다.
+
+레이어 이벤트 대조에는 같은 두 오프셋의 32스텝 기준과 `--policy paged --decode-priority`를 사용했다. 전체 프리필 Graph 대조에서는 레이어 옵션을 생략했다. 그룹 조건은 `--layers-per-graph 4 --group-ahead 32|1|2`였고, 양방향 대조는 한 그룹 한도에 `--group-barrier`를 추가했다. 검증의 네 그룹 조건은 `--nsight`로 기록했다.
 
 공유 라우팅 맵은 `python -m experiments.compact_moe_route.check_route_store`로 경계를 검증했다. 5×2048의 오프셋 225280, 258048에 `--prefill-route-store sorted`, `token_order`, `single_map`을 지정했다. 두 오프셋에서 Nsight를 수집했다.
 
