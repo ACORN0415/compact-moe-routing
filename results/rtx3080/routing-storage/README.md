@@ -1156,3 +1156,81 @@ python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQ
   --windowed-inverse 8 --quotient-bits 4 5 --quotient-directory 0 2 \
   --quotient-forecast 1 2 --quotient-slot 1 2 --quotient-relative 2 4 8
 ```
+
+### External controls on the same routing IDs
+
+The official [LeMonHash](https://doi.org/10.4230/LIPIcs.ESA.2023.46)
+integer implementation can encode all assignments in one monotone
+minimal perfect hash. A composite key has expert as its major
+coordinate and token as its minor coordinate. Its hash value is
+then exactly the stable global row. We retain one byte per slot
+for the original expert sequence and four bytes per expert for
+GEMM ends, in addition to the index size reported by the official
+library. The CPU harness checks every forward row and the entire
+reverse gather map. The reported CPU timings include neither
+GPU upload nor an end-to-end CPU/GPU comparison.
+
+| Qwen recorded rows | LeMonHash linear resident (B) | LeMonHash PGM resident (B) | Cutoffs, four low bits (B) |
+|---:|---:|---:|---:|
+| 2,048 | 29,478 | 27,664 | 27,646 |
+| 4,096 | 55,780 | 52,084 | 54,270 |
+| 12,288 aggregated | 173,876 | 149,376 | 160,766 |
+
+At 12,288 rows, the PGM implementation uses 7.1% fewer
+resident bytes than the GPU cutoff format. It takes a median
+4.49 ms to sort composite keys and 9.99 ms to construct the
+index on the local Ryzen 5 5600. Its result establishes a
+smaller published static representation for this workload.
+The cutoff representation is constructed online on the GPU
+and supports exact replay with changing inputs.
+
+The native [vLLM](https://github.com/vllm-project/vllm/blob/main/docs/design/fused_moe_modular_kernel.md)
+0.34.0 scatter path also matches both stable routing maps in
+all 24 cases. We preallocate the scratch as vLLM does before
+timing to exclude allocator overhead. The peak column charges
+that entire retained workspace once. Resident bytes in the
+table refer to logical route outputs; the warm workspace
+retains those outputs along with reusable scratch arrays.
+
+| Qwen, 12,288 aggregated | Logical route (B) | Prepare peak incl. preallocation (B) | GPU prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---:|---:|---:|---:|---:|
+| vLLM warm scatter | 395,272 | 3,561,991 | 38.75 | 3.65 | 1.68 |
+| Windowed packed inverse | 209,920 | 235,520 | 12.74 | 3.64 | 1.65 |
+| Cutoffs, four low bits | 160,766 | 186,368 | 13.01 | 6.62 | 5.09 |
+| Relative slot certificates, five low bits | 191,486 | 192,512 | 13.60 | 4.72 | 3.33 |
+
+Against this vLLM path the cutoff format uses 59.3% fewer
+resident route bytes and 94.8% lower preparation peak
+with its workspace included. That workspace belongs to
+the shared native scatter implementation and is reusable
+across layers. This is a routing comparison on RTX 3080.
+The packed inverse still leads both compact cutoff
+variants in the isolated lookup passes.
+
+Use CMake 3.25 or newer, a C++20 compiler, and Boost
+headers. Pin the official LeMonHash implementation and
+initialize its submodules.
+
+```sh
+git clone --recurse-submodules https://github.com/ByteHamster/LeMonHash.git LEMONHASH_DIR
+git -C LEMONHASH_DIR checkout 3f6f2c120c2c60fa58d6aa58cc04845a5d35c1c4
+git -C LEMONHASH_DIR submodule update --init --recursive
+cmake -S experiments/compact_moe_route/lemonhash_control -B /tmp/moe-lemonhash-build \
+  -DLEMONHASH_SOURCE="$(realpath LEMONHASH_DIR)" -DCMAKE_BUILD_TYPE=Release
+cmake --build /tmp/moe-lemonhash-build -j4
+python -m experiments.compact_moe_route.bench_lemonhash QWEN_JSONL \
+  /tmp/moe-lemonhash-build/moe_lemonhash results/rtx3080/routing-storage/lemonhash-qwen36.csv \
+  --tokens 2048 4096 --layers 0 19 39 --offsets 64
+python -m experiments.compact_moe_route.bench_lemonhash QWEN_JSONL \
+  /tmp/moe-lemonhash-build/moe_lemonhash results/rtx3080/routing-storage/lemonhash-qwen36-aggregated.csv \
+  --tokens 4096 --layers 0 19 39 --offsets 64 256 --combine-topics
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/native-qwen36.csv --tokens 2048 4096 \
+  --layers 0 19 39 --offsets 64 --bitmap-scan-block 256 --inverse-only --packed-inverse \
+  --windowed-inverse 8 --quotient-bits 4 5 --quotient-directory 0 --quotient-relative 16 --vllm-scatter
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/native-qwen36-aggregated.csv --tokens 4096 \
+  --layers 0 19 39 --offsets 64 256 --combine-topics --bitmap-scan-block 256 \
+  --inverse-only --packed-inverse --windowed-inverse 8 --quotient-bits 4 5 \
+  --quotient-directory 0 --quotient-relative 16 --vllm-scatter
+```

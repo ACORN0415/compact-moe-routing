@@ -22,7 +22,7 @@ from experiments.compact_moe_route.quotient_route import QuotientRoute, expand_q
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, _payload_select
 from experiments.compact_moe_route.tile_ticket import TicketRoute, expand_tickets, prepare_tickets
 from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse, quotient_preparations
-from moe_forward import prepare_route
+from moe_forward import Route, prepare_route
 
 
 @triton.jit
@@ -233,8 +233,23 @@ def coded_route_metrics(ids, route, *, forecast_metrics=False):
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
             materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False, ticket_byte_ends=False, windowed_inverse=(),
-            quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=()):
+            quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), vllm_scatter=False):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
+    native_name = "vllm_warm_scatter"
+    if vllm_scatter:
+        from vllm import __version__ as vllm_version
+        from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import MoEPermuteScratch, moe_prepare_scatter
+
+        native_ids = ids.to(torch.int32)
+        scratch = MoEPermuteScratch(experts, experts, ids.device)
+        scratch.reserve(ids.numel())
+        scratch_bytes = sum(t.untyped_storage().nbytes() for t in vars(scratch).values() if isinstance(t, torch.Tensor))
+
+        def native_route():
+            ends, inverse = moe_prepare_scatter(native_ids, None, scratch)
+            return Route(None, ends[1:], inverse.flatten())
+
+        calls[native_name] = native_route
     if inverse_only:
         calls["inverse_sort"] = lambda: prepare_route(
             ids, experts, index_layout="mixed", kernel_sort=True, inverse_only=True,
@@ -325,7 +340,7 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                     lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
                 )
     calls.update(quotient_preparations(ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast, quotient_slot, quotient_relative))
-    coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse or windowed_inverse or quotient_bits)
+    coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse or windowed_inverse or quotient_bits or vllm_scatter)
     captured = {name: capture(call) for name, call in calls.items()}
     if batched_timing:
         for graph, _ in captured.values():
@@ -339,7 +354,7 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
     lookup_dtype = torch.uint8 if experts <= 256 else torch.uint16
     lookup_ids = ids.to(lookup_dtype) if coded_bench else ids
     for name, (_, route) in captured.items():
-        torch.testing.assert_close(route.offsets, reference.offsets, rtol=0, atol=0)
+        torch.testing.assert_close(route.offsets.to(reference.offsets.dtype), reference.offsets, rtol=0, atol=0)
         select, rank = maps(lookup_ids, route)
         select_calls[name], rank_calls[name] = select, rank
         select_graphs[name], selected = capture(select)
@@ -352,6 +367,18 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                           prepare_peak_bytes=peak_bytes(calls[name]), maps_equal=True)
         if coded_bench:
             rows[name].update(coded_route_metrics(lookup_ids, route, forecast_metrics=bool(quotient_forecast or quotient_slot or quotient_relative)))
+        if vllm_scatter:
+            row = rows[name]
+            warm_reserved = scratch_bytes if name == native_name else 0
+            row.update(prepare_preallocated_bytes=warm_reserved,
+                       prepare_peak_including_preallocated_bytes=row["prepare_peak_bytes"] + warm_reserved,
+                       vllm_version=vllm_version)
+            if name == native_name:
+                # The comparison slices the leading offset for the common API,
+                # but the native route keeps the whole tensor.
+                leading_offset_bytes = route.offsets.element_size()
+                row["metadata_bytes"] += leading_offset_bytes
+                row["resident_index_bytes"] += leading_offset_bytes
     select_us = (time_batched(select_calls, seed + 1) if batched_timing
                  else time_calls(select_graphs, seed + 1))
     rank_us = (time_batched(rank_calls, seed + 2) if batched_timing else time_calls(rank_graphs, seed + 2))
@@ -401,6 +428,7 @@ def main():
     parser.add_argument("--quotient-forecast", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
     parser.add_argument("--quotient-slot", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
     parser.add_argument("--quotient-relative", type=int, choices=(2, 4, 8, 16), nargs="+", default=())
+    parser.add_argument("--vllm-scatter", action="store_true")
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -431,7 +459,7 @@ def main():
                                                windowed_inverse=args.windowed_inverse, quotient_bits=args.quotient_bits,
                                                quotient_directory=args.quotient_directory, quotient_leaf=args.quotient_leaf,
                                                quotient_forecast=args.quotient_forecast, quotient_slot=args.quotient_slot,
-                                               quotient_relative=args.quotient_relative):
+                                               quotient_relative=args.quotient_relative, vllm_scatter=args.vllm_scatter):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:
