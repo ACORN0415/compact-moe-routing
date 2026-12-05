@@ -6,12 +6,30 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
 from experiments.compact_moe_route.decode_slots import _dispatch_pair, decode_slot_pair, decode_slots, project
-from moe_forward import combine, prepare_route
+from moe_forward import _combine_kernel, combine, prepare_route
+
+
+def check_residual_rounding():
+    # Rounding the product before the add changes this FP16 result by one ULP.
+    hidden, primary, secondary = 128, 65, 8
+    scale = 0.21875
+    opts = {"device": "cuda", "dtype": torch.float16}
+    projection = torch.full((primary + secondary, hidden), 0.0570068359375, **opts)
+    skips = torch.full_like(projection, -0.07257080078125)
+    probabilities = torch.ones((primary + secondary, 1), device="cuda", dtype=torch.float32)
+    output = torch.empty_like(projection)
+    _combine_kernel[((output.numel() + 255) // 256,)](
+        projection, None, probabilities[:primary], output, output.numel(), hidden, hidden, hidden, 1, 256,
+        secondary_probs=probabilities[primary:], PRIMARY_ROWS=primary, residual=skips[:primary],
+        secondary_residual=skips[primary:], RESIDUAL_SCALE=scale,
+    )
+    assert_bitwise_equal(output, skips + projection * scale)
 
 
 @torch.inference_mode()
 def main():
     torch.manual_seed(479)
+    check_residual_rounding()
     for batch, top_k in ((1, 8), (4, 8), (7, 5), (8, 8)):
         experts, block_m = 72, 16
         hidden, intermediate = (81, 95) if top_k == 5 else (80, 96)

@@ -5,6 +5,7 @@ from typing import NamedTuple
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct, grouped_gemm_mapped
 from moe_tile_policy import select_int8_tile
@@ -204,7 +205,8 @@ def _combine_kernel(source, inverse, probabilities, output, total,
         # Match the FP16 tensor boundaries of combine, scale, and residual add.
         acc = acc.to(output.dtype.element_ty).to(tl.float32)
         if RESIDUAL_SCALE != 1.0:
-            acc = (acc * RESIDUAL_SCALE).to(output.dtype.element_ty).to(tl.float32)
+            # Explicit rounding also prevents contraction with the residual add.
+            acc = libdevice.mul_rn(acc, RESIDUAL_SCALE).to(output.dtype.element_ty).to(tl.float32)
         if secondary_residual is not None:
             residual_base = tl.where(second, secondary_residual, residual)
             residual_offset = tl.where(second, token - PRIMARY_ROWS, token) * hidden + column
