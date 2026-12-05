@@ -1,0 +1,30 @@
+{
+  "model_file_sha256": {
+    "config.json": "42ea6f5fe31e9243290ba3c348a4ad615b88a6fbc6e10544e21a87b6dff5da6c",
+    "generation_config.json": "77cf3f0caaa5e6d6972d910c70ca03f64fc47eccb4374082bdc8fc7b2c524a45",
+    "model-00001-of-00003.safetensors": "6c79ac0487c3f23e8ee3d38752197d1e4a1a39d6c1438ec5fd7862874bb19321",
+    "model-00002-of-00003.safetensors": "b58ca7a9f28f35d76b56b0ec40fc46c356fd84ccf078083b251a3ad6a2da9a35",
+    "model-00003-of-00003.safetensors": "e93653ed509223e63eabae6f72ac8ea5a41115c5c7785574b9b2068ca0961c45",
+    "model.safetensors.index.json": "0e2e1e0d8d357ac7af817cff28410c3dbad398f060c517a433e4076b2aae5579",
+    "special_tokens_map.json": "cf22141a130514760f6280166b8d1c9a56610578188aad0790eb6eaf6ea1eb08",
+    "tokenizer.json": "b1fb1517c84c6d516ff43adcebe7a1986ce7ed3e2533dc2c22b40337d2d24167",
+    "tokenizer_config.json": "d3079f9c26a02fd28ee8d9bdfea4e96da7f5e803e06707ec8d1511acaaac7864"
+  },
+  "corpus_file_sha256": "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91",
+  "source_commit": "a88013189e5105c499d4f6488a4eaafc4c967b8e",
+  "source_dirty": true,
+  "cuda_device_index": 0,
+  "gpu_uuid": "GPU-cd592b89-8723-ac96-9fb6-ee3da78a36dd",
+  "driver": "560.28.03",
+  "triton": "3.8.0",
+  "transformers": "5.20.2",
+  "model_type": "olmoe",
+  "layers": 16,
+  "torch": "2.14.1+cu126",
+  "cuda": "12.6",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "dtype": "float16",
+  "attention": "sdpa",
+  "decode_steps": 32,
+  "order_seed": 29
+}

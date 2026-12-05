@@ -48,6 +48,28 @@ def _int4_weight(pointers, packed_rows, k_left, scales):
 
 
 @triton.jit
+def _bitmap_token_select(words, bases, expert, rows, valid, WORDS: tl.constexpr):
+    # Repeated prefix values are empty words. upper_bound selects the last
+    # prefix <= row, i.e. the word containing that expert-major row.
+    lo = tl.full(rows.shape, 0, tl.int32)
+    hi = tl.where(valid, WORDS, 0)
+    while tl.sum((lo < hi).to(tl.int32)) > 0:
+        active = lo < hi
+        mid = lo + (hi - lo) // 2
+        base = tl.load(bases + expert * WORDS + mid, active, 0)
+        lo = tl.where(active & (base <= rows), mid + 1, lo)
+        hi = tl.where(active & (base > rows), mid, hi)
+    word = tl.maximum(lo - 1, 0)
+    mask = tl.load(words + expert * WORDS + word, valid, 0)
+    base = tl.load(bases + expert * WORDS + word, valid, 0)
+    bit = tl.inline_asm_elementwise(
+        "fns.b32 $0, $1, 0, $2;", constraints="=r,r,r",
+        args=(mask, rows - base + 1), dtype=tl.int32, is_pure=True, pack=1,
+    )
+    return word * 32 + bit
+
+
+@triton.jit
 def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
                BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
@@ -55,7 +77,9 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                combine_assignments=None, combine_weights=None, TOP_K: tl.constexpr = 1,
                weight_scales=None, INT4_GROUP: tl.constexpr = 0, scale_expert_stride=0, scale_group_stride=0,
                activation_scales=None, INT4_SCALE_AFTER_DOT: tl.constexpr = False,
-               SWIGLU_IEEE: tl.constexpr = False, output_weights=None):
+               SWIGLU_IEEE: tl.constexpr = False, output_weights=None,
+               ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
+               bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
@@ -63,8 +87,11 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     mask_n = cols < N
     # Clamp masked rows/cols to a valid address so loads never form wild pointers.
     safe_rows = tl.where(mask_m, rows, row_start).to(tl.int64)
-    if token_ids is not None:
-        tokens = tl.load(token_ids + rows, mask=mask_m, other=0)
+    if token_ids is not None or bitmap_words is not None:
+        if bitmap_words is not None:
+            tokens = _bitmap_token_select(bitmap_words, bitmap_bases, expert, rows, mask_m, BITMAP_WORDS)
+        else:
+            tokens = tl.load(token_ids + rows, mask=mask_m, other=0)
         if tokens.dtype == tl.uint8 or tokens.dtype == tl.uint16:
             tokens = tokens.to(tl.int32)
         mask_m = mask_m & (tokens >= 0) & (tokens < input_rows)
@@ -81,7 +108,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     for k in range(0, tl.cdiv(K, BLOCK_K)):
         k_left = K - k * BLOCK_K
         input_mask = rk[None, :] < k_left
-        if token_ids is not None:
+        if token_ids is not None or bitmap_words is not None:
             input_mask = input_mask & mask_m[:, None]
         a = tl.load(a_ptrs, mask=input_mask, other=0.0)
         if INT4_GROUP:
@@ -136,8 +163,17 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
         token = (assignment // TOP_K).to(tl.int64)
         dst = c_ptr + token[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
         rounded = acc.to(a_ptr.dtype.element_ty).to(tl.float32)
-        tl.atomic_add(dst, rounded * probability[:, None].to(tl.float32),
-                      mask=valid[:, None] & mask_n[None, :], sem="relaxed")
+        write_mask = valid[:, None] & mask_n[None, :]
+        if ordered_carry is None:
+            tl.atomic_add(dst, rounded * probability[:, None].to(tl.float32),
+                          mask=write_mask, sem="relaxed")
+        else:
+            previous = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+            if not FIRST_SLOT:
+                previous = tl.load(ordered_carry + token[:, None] * N + cols.to(tl.int64)[None, :],
+                                   mask=write_mask, other=0)
+            tl.store(dst, tl.fma(rounded, probability[:, None].to(tl.float32), previous),
+                     mask=write_mask)
     else:
         rounded = acc.to(c_ptr.dtype.element_ty)
         if output_weights is not None:
@@ -173,7 +209,9 @@ def grouped_gemm_direct_kernel(
         BLOCK_E: tl.constexpr, GROUP_M: tl.constexpr, token_ids=None, input_rows=0,
         SWIGLU: tl.constexpr = False, combine_assignments=None, combine_weights=None, TOP_K: tl.constexpr = 1,
         weight_scales=None, INT4_GROUP: tl.constexpr = 0, scale_expert_stride=0, scale_group_stride=0,
-        activation_scales=None, INT4_SCALE_AFTER_DOT: tl.constexpr = False):
+        activation_scales=None, INT4_SCALE_AFTER_DOT: tl.constexpr = False,
+        ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
+        bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     e_idx = tl.arange(0, BLOCK_E)
     live = e_idx < E
@@ -191,7 +229,9 @@ def grouped_gemm_direct_kernel(
                    stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
                    BLOCK_M, BLOCK_N, BLOCK_K, token_ids, input_rows, SWIGLU,
                    combine_assignments, combine_weights, TOP_K, weight_scales, INT4_GROUP,
-                   scale_expert_stride, scale_group_stride, activation_scales, INT4_SCALE_AFTER_DOT)
+                   scale_expert_stride, scale_group_stride, activation_scales, INT4_SCALE_AFTER_DOT,
+                   ordered_carry=ordered_carry, FIRST_SLOT=FIRST_SLOT,
+                   bitmap_words=bitmap_words, bitmap_bases=bitmap_bases, BITMAP_WORDS=BITMAP_WORDS)
 
 
 @triton.jit

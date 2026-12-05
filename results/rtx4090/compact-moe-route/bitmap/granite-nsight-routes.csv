@@ -1,0 +1,7 @@
+nvtx_range,route_calls,gpu_kernels,route_kernel_sum_us
+granitemoe/development/2048/bitmap_materialized/prefill,24,72,104.64
+granitemoe/development/2048/stable_sort/prefill,24,288,1140.106
+granitemoe/development/2048/bitmap_bidir/prefill,24,48,66.209
+granitemoe/validation/2048/stable_sort/prefill,24,288,1140.126
+granitemoe/validation/2048/bitmap_bidir/prefill,24,48,66.018
+granitemoe/validation/2048/bitmap_materialized/prefill,24,72,104.702

@@ -1,0 +1,113 @@
+"""Ablate stable sort, bitmap materialization and implicit ordered combine."""
+
+import argparse
+import csv
+from pathlib import Path
+
+import torch
+
+from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
+from experiments.compact_moe_route.bench import bytes_used, capture, check_equal
+from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, peak_bytes
+from experiments.compact_moe_route.bench_workspace import time_calls
+from experiments.compact_moe_route.bitmap_route import BitmapRoute, bitmap_up, combine_bitmap, prepare_bitmap
+from experiments.compact_moe_route.bitmap_upstream import upstream_input, upstream_route
+from moe_forward import combine, prepare_route
+
+
+def compare(inputs, weights, seed, upstream, blocks):
+    a, ids, probs = inputs[:3]
+    up, down = weights
+    experts = up.shape[0]
+    preparations = {
+        "stable_sort": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True),
+        "bitmap_materialized": lambda: prepare_bitmap(ids, experts, materialize=True),
+        "bitmap_inverse": lambda: prepare_bitmap(ids, experts),
+        "bitmap_bidir": lambda: prepare_bitmap(ids, experts, implicit_gather=True),
+    }
+    if upstream:
+        ready = upstream_input(ids, experts)
+        preparations["triton_upstream"] = lambda: upstream_route(probs, experts, upstream_input(ids, experts))
+        preparations["triton_ready"] = lambda: upstream_route(probs, experts, ready)
+    default_gather = preparations["bitmap_bidir"]
+    for block in blocks:
+        preparations[f"bitmap_bidir_n{block}"] = default_gather
+    routes = {name: fn() for name, fn in preparations.items()}
+    check_equal(routes["stable_sort"], routes["bitmap_materialized"])
+    if upstream:
+        check_equal(routes["stable_sort"], routes["triton_upstream"])
+
+    def expert_rows(route):
+        if route.tokens is None:
+            first = bitmap_up(a, up, route, ids.numel())
+        else:
+            first = grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True)
+        return grouped_gemm_direct(first, down, route.offsets)
+
+    def reduce(name, source, route):
+        if isinstance(route, BitmapRoute):
+            block = int(name.rsplit("_n", 1)[-1]) if name.startswith("bitmap_bidir_n") else 256
+            return combine_bitmap(source, ids, probs, route, block=block)
+        return combine(source, route.inverse, probs, token_tiles=True)
+
+    source = expert_rows(routes["stable_sort"])
+    expected = combine(source, routes["stable_sort"].inverse, probs)
+
+    def total(name, prep):
+        route = prep()
+        return reduce(name, expert_rows(route), route)
+
+    functions = {
+        "prepare": preparations,
+        "expert": {name: lambda route=route: expert_rows(route) for name, route in routes.items()},
+        "combine": {name: lambda name=name, route=route: reduce(name, source, route)
+                    for name, route in routes.items()},
+        "total": {name: lambda name=name, prep=prep: total(name, prep) for name, prep in preparations.items()},
+    }
+    results = {name: {"method": name, "metadata_bytes": bytes_used(route)} for name, route in routes.items()}
+    for stage, calls in functions.items():
+        graphs = {}
+        for name, call in calls.items():
+            graph, output = capture(call)
+            graph.replay()
+            if stage != "prepare":
+                assert_bitwise_equal(output, source if stage == "expert" else expected)
+            graphs[name] = graph
+            results[name][f"{stage}_peak_bytes"] = peak_bytes(call)
+        for name, elapsed in time_calls(graphs, seed).items():
+            results[name][f"{stage}_us"] = elapsed
+    return results.values()
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("corpus", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--sizes", type=int, nargs="+", default=(128, 512, 2048))
+    parser.add_argument("--seed", type=int, default=31)
+    parser.add_argument("--upstream", action="store_true", help="Include pinned triton_kernels SortTokens")
+    parser.add_argument("--combine-blocks", type=int, nargs="+", choices=(128, 512, 1024), default=())
+    args = parser.parse_args()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model, weights, cases = capture_checkpoint(args.model, args.corpus)
+    torch.cuda.empty_cache()
+    with args.output.open("w", newline="") as file:
+        writer = None
+        for (split, size), layers in cases.items():
+            if size not in args.sizes:
+                continue
+            for layer, tensors in layers.items():
+                for measured in compare(tensors, weights[layer], args.seed, args.upstream, args.combine_blocks):
+                    row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
+                    if writer is None:
+                        writer = csv.DictWriter(file, fieldnames=row.keys())
+                        writer.writeheader()
+                    writer.writerow(row)
+                file.flush()
+                print(f"{model}: {split}, {size} tokens, layer {layer}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

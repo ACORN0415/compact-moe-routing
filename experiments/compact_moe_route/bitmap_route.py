@@ -1,0 +1,165 @@
+"""Keep expert membership and rank prefixes live through ordered MoE combine."""
+
+from typing import NamedTuple
+
+import torch
+import triton
+import triton.language as tl
+from triton.language.extra.cuda import libdevice
+
+from experiments.claude_grouped_gemm.grouped_gemm import (
+    DEFAULT_CONFIG,
+    _strides,
+    grouped_gemm_direct_kernel,
+    num_row_slots,
+)
+from moe_forward import Route, _route_index_dtype
+
+
+class BitmapRoute(NamedTuple):
+    tokens: torch.Tensor | None
+    offsets: torch.Tensor
+    words: torch.Tensor
+    bases: torch.Tensor
+
+
+@triton.jit
+def _pack(ids, words, tokens, word_count: tl.constexpr, experts: tl.constexpr,
+          top_k: tl.constexpr, k_block: tl.constexpr):
+    word = tl.program_id(0)
+    plane = tl.program_id(1)
+    lane = tl.arange(0, 32)
+    slot = tl.arange(0, k_block)
+    token = word * 32 + lane
+    expert = tl.load(ids + token[:, None] * top_k + slot[None, :],
+                     (token[:, None] < tokens) & (slot[None, :] < top_k), other=-1)
+    relative = expert.to(tl.int32) - plane * 32
+    hit = (relative >= 0) & (relative < 32)
+    selected = tl.where(hit, tl.full((), 1, tl.uint32) << (relative & 31), 0)
+    token_masks = tl.reduce_or(selected, 1)
+    membership = (token_masks[None, :] >> lane[:, None]) & 1
+    packed = tl.sum(membership << lane[None, :], 1)
+    global_expert = plane * 32 + lane
+    tl.store(words + global_expert * word_count + word, packed, global_expert < experts)
+
+
+@triton.jit
+def _prefix(words, bases, ends, word_count: tl.constexpr, experts: tl.constexpr,
+            block: tl.constexpr):
+    i = tl.arange(0, block)
+    word = tl.load(words + i, i < experts * word_count, 0)
+    count = libdevice.popc(word.to(tl.int32))
+    end = tl.cumsum(count)
+    tl.store(bases + i, end - count, i < experts * word_count)
+    tl.store(ends + i // word_count, end, (i < experts * word_count) & (i % word_count == word_count - 1))
+
+
+@triton.jit
+def _rank(words, bases, expert, token, word_count: tl.constexpr, valid):
+    index = expert * word_count + token // 32
+    bitmap = tl.load(words + index, valid, 0)
+    base = tl.load(bases + index, valid, 0)
+    earlier = (tl.full((), 1, tl.uint32) << (token & 31)) - 1
+    return base + libdevice.popc((bitmap & earlier).to(tl.int32))
+
+
+@triton.jit
+def _emit(ids, words, bases, token_ids, inverse, assignments,
+          count, word_count: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr):
+    i = tl.program_id(0) * block + tl.arange(0, block)
+    valid = i < count
+    expert = tl.load(ids + i, valid, 0).to(tl.int32)
+    token = i // top_k
+    row = _rank(words, bases, expert, token, word_count, valid)
+    tl.store(token_ids + row, token, valid)
+    if inverse is not None:
+        tl.store(inverse + i, row, valid)
+    if assignments is not None:
+        tl.store(assignments + row, i, valid)
+
+
+def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
+                   keep_assignments=False, index_layout="mixed"):
+    """Requires contiguous, valid, distinct top-k experts per token."""
+    tokens, top_k = ids.shape
+    word_count = triton.cdiv(tokens, 32)
+    count = ids.numel()
+    if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
+            or not (1 <= top_k <= experts <= 128) or not 1 <= word_count <= 256
+            or word_count * experts > 16384):
+        raise ValueError("Unsupported bitmap routing shape")
+    if keep_assignments and not materialize:
+        raise ValueError("Assignments require materialized routing")
+    if materialize and implicit_gather:
+        raise ValueError("Materialized routing requires explicit gather IDs")
+    words = torch.empty((experts, word_count), dtype=torch.uint32, device=ids.device)
+    # Allow the prefix of an empty trailing word to equal count.
+    base_dtype = torch.uint16 if count < 65536 else torch.int32
+    bases = torch.empty_like(words, dtype=base_dtype)
+    offsets = torch.empty(experts, dtype=torch.int32, device=ids.device)
+    token_layout = "uint16" if index_layout == "mixed" else index_layout
+    token_ids = (None if implicit_gather else
+                 torch.empty(count, dtype=_route_index_dtype(tokens, token_layout), device=ids.device))
+    inverse = (torch.empty_like(token_ids, dtype=_route_index_dtype(count, index_layout))
+               if materialize else None)
+    assignments = torch.empty_like(inverse) if keep_assignments else None
+    with torch.cuda.device(ids.device):
+        _pack[(word_count, triton.cdiv(experts, 32))](
+            ids, words, tokens, word_count, experts, top_k, triton.next_power_of_2(top_k),
+        )
+        _prefix[(1,)](words, bases, offsets, word_count, experts,
+                      max(16, triton.next_power_of_2(word_count * experts)), num_warps=8)
+        if token_ids is not None:
+            _emit[(triton.cdiv(count, 256),)](
+                ids, words, bases, token_ids, inverse, assignments, count, word_count, top_k, 256,
+            )
+    if materialize:
+        return Route(token_ids, offsets, inverse, assignments)
+    return BitmapRoute(token_ids, offsets, words, bases)
+
+
+def bitmap_up(a, up, route, assignments):
+    """Gather original tokens through rank-select inside the unchanged GEMM tile."""
+    experts, hidden, doubled = up.shape
+    width = doubled // 2
+    out = a.new_empty((assignments, width))
+    cfg = DEFAULT_CONFIG
+    slots = num_row_slots(assignments, experts, cfg["BLOCK_M"])
+    with torch.cuda.device(a.device):
+        grouped_gemm_direct_kernel[(slots * triton.cdiv(width, cfg["BLOCK_N"]),)](
+            a, up, out, route.offsets, assignments, width, hidden, experts, slots,
+            *_strides(a, up, out), BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
+            BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=cfg["GROUP_M"],
+            SWIGLU=True, input_rows=a.shape[0], bitmap_words=route.words, bitmap_bases=route.bases,
+            BITMAP_WORDS=route.words.shape[1], num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+        )
+    return out
+
+
+@triton.jit
+def _combine(source, ids, probs, words, bases, out, source_stride,
+             word_count: tl.constexpr, hidden: tl.constexpr, top_k: tl.constexpr,
+             block: tl.constexpr):
+    token = tl.program_id(0)
+    cols = tl.program_id(1) * block + tl.arange(0, block)
+    acc = tl.full((block,), 0, tl.float32)
+    for slot in tl.static_range(top_k):
+        assignment = token * top_k + slot
+        expert = tl.load(ids + assignment).to(tl.int32)
+        row = _rank(words, bases, expert, token, word_count, True)
+        value = tl.load(source + row.to(tl.int64) * source_stride + cols, cols < hidden, 0)
+        weight = tl.load(probs + assignment)
+        acc += value.to(tl.float32) * weight.to(tl.float32)
+    tl.store(out + token.to(tl.int64) * hidden + cols, acc, cols < hidden)
+
+
+def combine_bitmap(source, ids, probs, route, *, block=256):
+    tokens, top_k = ids.shape
+    hidden = source.shape[1]
+    out = source.new_empty((tokens, hidden))
+    with torch.cuda.device(ids.device):
+        _combine[(tokens, triton.cdiv(hidden, block))](
+            source, ids, probs, route.words, route.bases, out, source.stride(0),
+            route.words.shape[1], hidden, top_k, block,
+        )
+    return out
