@@ -15,6 +15,14 @@ RTX 4090에서 검증 입력의 세 레이어와 두 프로세스를 비교했�
 
 Granite 512토큰에서는 같은 피크로 여섯 쌍 모두 빨랐다. 피크 계측을 Graph 캡처 이전으로 옮긴 별도 반복에서는 기존 비용 일정 대비 5.63%, 실측 비용·최대 묶음 대비 4.29% 빨랐고, 여섯 쌍의 피크는 다시 5,259,776 B였다. 비교 경로 모두 4.5 MiB를 초과했다. OLMoE 512토큰에서는 더 작은 경계를 허용한 경로의 피크가 기존 비용 일정 대비 1,540,096 B 낮아졌고, 시간은 입력과 순서에 따라 섞였다. 288개 원래 실행과 48개 피크 감사 실행의 출력은 모두 기준 FP16 전문가 출력과 비트 일치했다. [Granite 원본](granite.csv) · [OLMoE 원본](olmoe.csv) · [별도 피크 감사](granite-512-memory-audit.csv)
 
+### 요청 크기와 실제 할당의 차이
+
+Granite 512토큰에서 PyTorch native allocator의 최대 요청 바이트와 할당 바이트를 별도로 기록했다. 여유분 없이 계획한 네 경로의 추가 요청 피크는 4,210,816–4,714,624 B였고, 추가 할당 피크는 모두 5,259,776 B였다. 요청 피크가 4.5 MiB보다 작아도 실측 할당은 한도를 넘었다.
+
+같은 비용표를 유지하고 계획 한도에서 1 MiB를 제하면 두 실측 비용 경로는 동일한 일정과 3,666,432 B 피크를 선택했다. 한도를 같은 방식으로 줄인 기존 비용 일정은 3,658,240 B였다. 검증 여섯 쌍에서 실측 비용 경로가 모두 빨랐고, 쌍별 중앙값은 16.85% 감소했다. 여유분을 주기 전의 작은 경계 경로보다 10.87% 느렸다. 엄격한 추가 할당 한도를 만족한 결과이며, 1 MiB 여유분과 일정 수치는 Granite 512토큰 조건에서 관측했다. 96개 출력은 모두 FP16 기준과 비트 일치했다. [할당 감사 원본](granite-512-allocator-guard.csv)
+
 ## 재현
 
 별도 작업 트리의 `cc8fc7c`에 [실험 패치](profiled-schedules.patch)를 `git apply --unidiff-zero`로 적용한다. `bench_profiled_workspace <model> <corpus> <output>`으로 개발 비용표를 만든다. 같은 진입점에 `--costs <calibration.csv> --budget-mib 4.5|8.5 --seed 947|953`을 지정해 검증한다. 메모리 감사에는 `--isolate-memory --sizes 512`를 더했다. 두 모델에서 패널 최소 폭 128, M 타일 16을 유지했다. [Granite 비용표](granite-calibration.csv) · [OLMoE 비용표](olmoe-calibration.csv)
+
+요청·할당 감사에는 위 패치에 이어 [계측 패치](allocator-audit.patch)를 `git apply --unidiff-zero`로 적용한다. Granite의 두 시드에 `--sizes 512 --isolate-memory --planning-margin-mib 0|1`을 지정했다.

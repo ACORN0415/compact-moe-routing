@@ -1,0 +1,31 @@
+diff --git a/experiments/compact_moe_route/bench_profiled_workspace.py b/experiments/compact_moe_route/bench_profiled_workspace.py
+index d2242dc..3921906 100644
+--- a/experiments/compact_moe_route/bench_profiled_workspace.py
++++ b/experiments/compact_moe_route/bench_profiled_workspace.py
+@@ -11 +11 @@ from experiments.compact_moe_route.bench import capture
+-from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, peak_bytes
++from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint
+@@ -82,0 +83,12 @@ def calibrate(model, weights, layers, block_m, panel_min, seed, samples, replays
++def allocation_peaks(call):
++    torch.cuda.synchronize()
++    before = torch.cuda.memory_stats()
++    torch.cuda.reset_peak_memory_stats()
++    output = call()
++    torch.cuda.synchronize()
++    after = torch.cuda.memory_stats()
++    del output
++    return {name: after[f"{name}.all.peak"] - before[f"{name}.all.current"]
++            for name in ("allocated_bytes", "requested_bytes")}
++
++
+@@ -114 +126 @@ def validate(model, weights, cases, costs, budget, panel_min, block_m, seed, sam
+-                    peaks[key] = peak_bytes(call)
++                    peaks[key] = allocation_peaks(call)
+@@ -122 +134 @@ def validate(model, weights, cases, costs, budget, panel_min, block_m, seed, sam
+-                    peaks[key] = peak_bytes(call)
++                    peaks[key] = allocation_peaks(call)
+@@ -129,2 +141,2 @@ def validate(model, weights, cases, costs, budget, panel_min, block_m, seed, sam
+-                       "predicted_gpu_us": predicted, "gpu_us": times[key], "allocated_bytes": peaks[key],
+-                       "within_budget": peaks[key] <= budget,
++                       "predicted_gpu_us": predicted, "gpu_us": times[key], **peaks[key],
++                       "within_budget": peaks[key]["allocated_bytes"] <= budget,
