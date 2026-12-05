@@ -39,6 +39,26 @@ RTX 4090에서 Granite 3.0 1B A400M Instruct와 OLMoE-1B-7B-0924-Instruct를 FP1
 - Granite 서빙 [419](granite-service-419.csv) · [431](granite-service-431.csv) · [레이어 선택 419](granite-service-419.layers.csv) · [레이어 선택 431](granite-service-431.layers.csv).
 - OLMoE 서빙 [419](olmoe-service-419.csv) · [431](olmoe-service-431.csv) · [레이어 선택 419](olmoe-service-419.layers.csv) · [레이어 선택 431](olmoe-service-431.layers.csv).
 
+## 고정 KV 캐시의 CUDA Graph 디코드
+
+별도 실험에서 요청 크기별 고정 KV 캐시에 단일 스텝을 캡처했다. 그래프 안에서 GPU 위치 카운터로 4차원 유효 KV 마스크를 만들고, 다음 greedy 토큰을 같은 입력 주소에 기록한다. 캡처와 다른 두 프롬프트의 실제 프리필 KV를 복원해 16스텝을 재생했다. 같은 그래프 객체로 A → B → A 요청도 반복했고, 모든 레이어의 최종 캐시 위치 및 모든 스텝의 FP16 로짓과 생성 토큰이 같은 고정 캐시의 eager 실행과 일치했다.
+
+| 모델 | 배치 | 동일 고정 캐시 eager 대비 Graph 디코드 감소 | 개선 쌍 | Graph의 모델 전체 할당 피크 |
+|---|---:|---:|---:|---:|
+| Granite | 1 | 59.31% | 16/16 | 2,712,370,176 B |
+| Granite | 4 | 42.67% | 16/16 | 2,790,534,144 B |
+| Granite | 8 | 34.20% | 15/16 | 2,797,741,568 B |
+| OLMoE | 1 | 19.15% | 13/16 | 13,924,688,896 B |
+| OLMoE | 4 | 1.59% | 10/16 | 14,132,620,800 B |
+| OLMoE | 8 | 5.75% | 15/16 | 14,141,410,304 B |
+
+표의 두 정책은 입력을 보존하고 M16을 공통 사용했다. Graph에서 입력 버퍼를 추가로 재사용해도 같은 모델 피크와 전용 풀을 관측했고, 일관된 지연 이점이 나오지 않았다. 그래프 전용 allocator 풀의 예약량은 개별 그래프당 22 MiB였다. 워밍업과 KV 복원은 디코드 시간에서 분리했고, 순수 캡처 시간 중앙값은 조건에 따라 약 8.8–12.0 ms였다. 해당 실험은 한 번에 그래프 인스턴스 하나를 유지한다.
+
+DynamicCache와 StaticCache의 어텐션 실행 경로는 별도로 비교했다. 두 체크포인트에서 전체 고정/가변 캐시 로짓은 비트 일치하지 않았다. OLMoE 배치 1의 한 프롬프트에서 생성 토큰도 달랐다. 위 Graph 비교의 정확성 범위는 같은 고정 캐시와 마스크를 쓴 eager 대조다.
+
+- Granite Graph [443](granite-graph-443.csv) · [449](granite-graph-449.csv).
+- OLMoE Graph [443](olmoe-graph-443.csv) · [449](olmoe-graph-449.csv).
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -57,3 +77,13 @@ python -m experiments.compact_moe_route.bench_serving_workspace \
 ```
 
 디코드 독립 실행은 시드 409, 서빙 독립 실행은 시드 431을 사용했다. OLMoE는 `results/local/olmoe-input`, `--fallback-mib 8.5 --fallback-width 256 --block-m 16`이다.
+
+
+고정 캐시와 CUDA Graph 비교는 별도 실행이다.
+
+```bash
+python -m experiments.compact_moe_route.bench_decode_graph \
+  "$model" "$corpus" "$out/granite-graph-443.csv" --steps 16 --seed 443
+```
+
+독립 실행은 시드 449를 썼다.
