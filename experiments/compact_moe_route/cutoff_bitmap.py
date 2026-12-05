@@ -176,7 +176,8 @@ def sparse_bitmap_predecessor(payload, directory, key, valid):
 
 @triton.jit
 def pack_local_cutoffs(bitmap, prefixes, payload, directory, pair_directory, words: tl.constexpr,
-                       groups: tl.constexpr, block: tl.constexpr, compact: tl.constexpr, group_words: tl.constexpr):
+                       groups: tl.constexpr, block: tl.constexpr, compact: tl.constexpr, group_words: tl.constexpr,
+                       interleaved: tl.constexpr = False):
     group = tl.program_id(0) * block + tl.arange(0, block)
     lane = tl.arange(0, group_words)
     word = group[:, None] * group_words + lane[None, :]
@@ -199,15 +200,25 @@ def pack_local_cutoffs(bitmap, prefixes, payload, directory, pair_directory, wor
         fields = tl.sum(relative.to(tl.uint64) << shift[None, :], 1)
         entry = base.to(tl.uint64) | (length.to(tl.uint64) << 32)
         entry |= tl.where(bitmap_group, fields, 0)
-    if pair_directory is None:
+    if pair_directory is None and not interleaved:
         tl.store(directory + group, entry, valid)
     else:
         odd = group % 2 != 0
-        tl.store(directory + group // 2, entry, valid & ~odd)
         pair_base = tl.load(prefixes + group - 2, valid & odd & (group >= 2), 0).to(tl.uint32)
         first_count = (base & 8191) - (pair_base & 8191)
         second = first_count | (length.to(tl.uint32) << 8)
-        tl.store(pair_directory + group // 2, second.to(tl.uint16), valid & odd)
+        if interleaved:
+            # Words 0 and 2 hold two headers. The two halves of word 1
+            # hold their side entries, so an incomplete block needs only
+            # its leading one, two, or three words.
+            header = (group // 4) * 3 + (group % 4 // 2) * 2
+            side = (group // 4) * 6 + 2 + group % 4 // 2
+            tl.store(directory + header, entry, valid & ~odd)
+            sides = directory.to(tl.pointer_type(tl.uint16))
+            tl.store(sides + side, second.to(tl.uint16), valid & odd)
+        else:
+            tl.store(directory + group // 2, entry, valid & ~odd)
+            tl.store(pair_directory + group // 2, second.to(tl.uint16), valid & odd)
 
     # A bitmap group stores all of its words, even in a final partial group.
     byte = tl.arange(0, 4)
@@ -241,12 +252,15 @@ def _load_local_word(payload, byte_offset, length, active):
 
 @triton.jit
 def local_cutoff_predecessor(payload, directory, pair_directory, key, valid,
-                             compact: tl.constexpr, group_words: tl.constexpr):
+                             compact: tl.constexpr, group_words: tl.constexpr, interleaved: tl.constexpr = False):
     active = valid & (key >= 0)
     safe_key = tl.maximum(key, 0)
     local_key = safe_key % (32 * group_words)
     group = safe_key // (32 * group_words)
-    if pair_directory is None:
+    if interleaved:
+        header = (group // 4) * 3 + (group % 4 // 2) * 2
+        entry = tl.load(directory + header, active, 0)
+    elif pair_directory is None:
         entry = tl.load(directory + group, active, 0)
     else:
         entry = tl.load(directory + group // 2, active, 0)
@@ -256,9 +270,14 @@ def local_cutoff_predecessor(payload, directory, pair_directory, key, valid,
         base = (entry & 8191).to(tl.int32)
         start = ((entry >> 13) & 8191).to(tl.int32)
         length = (entry >> 26).to(tl.int32)
-        if pair_directory is not None:
+        if pair_directory is not None or interleaved:
             odd = group % 2 != 0
-            second = tl.load(pair_directory + group // 2, active & odd, 0).to(tl.int32)
+            if interleaved:
+                side = (group // 4) * 6 + 2 + group % 4 // 2
+                sides = directory.to(tl.pointer_type(tl.uint16))
+                second = tl.load(sides + side, active & odd, 0).to(tl.int32)
+            else:
+                second = tl.load(pair_directory + group // 2, active & odd, 0).to(tl.int32)
             base += second & 255
             start += tl.where(odd, length, 0)
             length = tl.where(odd, second >> 8, length)

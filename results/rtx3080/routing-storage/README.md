@@ -2309,3 +2309,42 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
 ```
 
 [Per-case paired directory timing](cutoff-local-paired-timing.csv)
+
+### Interleaved 48-bit directory pairs
+
+The interleaved option keeps two pair headers and their two
+16-bit side entries in three 32-bit words within one allocation.
+The middle word holds the side entries and the outside words
+hold the headers. The middle word can be partially used when
+the last two groups form only one pair. An odd group still
+loads its side entry, now from the same small block as its
+header. The payload encoding and prefix arithmetic stay the
+same. Padding may add two bytes at the end of the directory
+when it contains an odd number of complete pairs.
+
+Use `--interleaved-local-directory` alongside
+`--paired-local-directory` to compare interleaved and separate
+arrays. The compact fallback rules are the same.
+
+The shared-lock run began after six samples at 3–4% GPU
+utilization. The 144 rows reproduce both maps on six cases
+per model and residue width. Separate CUDA tests covered one
+through eight groups to check every partial block length.
+A graph that rebuilt the Qwen route over changing IDs also
+matched both maps and a fused combine reference with synthetic
+expert rows and equal weights.
+
+| Input | Residue bits | Resident (B), both | Separate combine map (µs) | Interleaved combine map (µs) |
+|---|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | 4 | 159,232 | 7.57 | 7.46 |
+| Qwen, 12,288 tokens | 5 | 166,144 | 7.02 | 7.01 |
+| Granite, 2,048 tokens | 2 | 18,944 | 4.24 | 4.27 |
+| Granite, 2,048 tokens | 3 | 18,752 | 4.19 | 4.22 |
+
+These differences are small. Interleaving saved 512 bytes of
+peak allocation at both tested Granite widths, where the
+separate arrays rounded up independently. Resident bytes were
+identical in all four workload and width combinations. This
+comparison covers routing maps rather than whole-layer timing.
+
+[Interleaved directory timing](cutoff-local-interleaved-timing.csv)

@@ -37,7 +37,8 @@ def eager_times(calls):
 
 
 def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False,
-            compact_local_directory=False, comparison_formats=False, wide_local_groups=False, paired_local_directory=False):
+            compact_local_directory=False, comparison_formats=False, wide_local_groups=False, paired_local_directory=False,
+            interleaved_local_directory=False):
     gpu_ids = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     def build(**options):
         return prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits, **options)
@@ -59,6 +60,9 @@ def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False
     if paired_local_directory:
         builders["local4_paired"] = lambda: build(local_bitmap_cutoffs=True, compact_local_directory=True,
                                                    paired_local_directory=True)
+    if interleaved_local_directory:
+        builders["local4_interleaved"] = lambda: build(local_bitmap_cutoffs=True, compact_local_directory=True,
+                                                         paired_local_directory=True, interleaved_local_directory=True)
     if comparison_formats:
         builders.update({
             "rounded": lambda: build(rounded_cutoffs=True),
@@ -103,6 +107,7 @@ def main():
     parser.add_argument("--compact-local-directory", action="store_true")
     parser.add_argument("--local-256", action="store_true", help="Include 256-key compact local groups")
     parser.add_argument("--paired-local-directory", action="store_true")
+    parser.add_argument("--interleaved-local-directory", action="store_true")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("model", "sample", "offset", "layer", "tokens", "rank_bits", "method",
@@ -115,7 +120,7 @@ def main():
         for bits in (args.qwen_rank_bits if model == "qwen" else args.granite_rank_bits):
             for result in compare(ids, experts, bits, args.timing, args.capacity_words, args.local_cutoffs,
                                   args.compact_local_directory, args.comparison_formats, args.local_256,
-                                  args.paired_local_directory):
+                                  args.paired_local_directory, args.interleaved_local_directory):
                 writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 

@@ -176,7 +176,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              forecast_stride=0, slot_certificate=False, relative_forecast=False,
                              rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0,
                              sparse_bitmap_cutoffs=False, sparse_capacity_words=None,
-                             local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False, paired_local_directory=False):
+                             local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False, paired_local_directory=False,
+                             interleaved_local_directory=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
@@ -185,6 +186,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     Local bitmaps and key lists share a fixed capacity of one byte per cutoff.
     """
     tokens, top_k = ids.shape
+    if interleaved_local_directory and not paired_local_directory:
+        raise ValueError("Interleaving requires paired local directories")
     if paired_local_directory and (not compact_local_directory or wide_local_groups):
         raise ValueError("Paired local directories require compact 128-key groups")
     if wide_local_groups and not compact_local_directory:
@@ -240,6 +243,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     cutoff_count = (size - 1) >> rank_bits
     compact_local = compact_local_directory and cutoff_count <= 8191
     paired_local = compact_local and paired_local_directory
+    interleaved_local = paired_local and interleaved_local_directory
     local_group_words = 8 if compact_local and wide_local_groups else 4
     local_bitmap_bytes = (5 * local_group_words - 1 if compact_local else 16) if local_bitmap_cutoffs else 0
     cutoff_bits = max(1, ((tokens - 1) >> rank_bits).bit_length()) if rounded_cutoffs else 0
@@ -318,13 +322,17 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                     prefix = counts.cumsum(0)
                 directory_dtype = torch.uint32 if compact_local else torch.uint64
                 directory_groups = triton.cdiv(bitmap_groups, 2) if paired_local else bitmap_groups
+                if interleaved_local:
+                    directory_bytes = 6 * (bitmap_groups // 2) + 4 * (bitmap_groups % 2)
+                    directory_groups = triton.cdiv(directory_bytes, 4)
                 cutoff_samples = torch.empty(directory_groups, dtype=directory_dtype, device=ids.device)
                 if local_bitmap_cutoffs:
-                    if paired_local:
+                    if paired_local and not interleaved_local:
                         directory = torch.empty(bitmap_groups // 2, dtype=torch.uint16, device=ids.device)
                     payload = torch.empty(4 * triton.cdiv(cutoff_count, 4), dtype=torch.uint8, device=ids.device)
                     pack_local_cutoffs[grid](cutoff_highs, prefix, payload, cutoff_samples, directory,
-                                             high_words, bitmap_groups, 128, compact_local, local_group_words)
+                                             high_words, bitmap_groups, 128, compact_local, local_group_words,
+                                             interleaved_local)
                 elif sparse_capacity_words is None:
                     payload_words = prefix[-1].item() >> 16
                     payload = torch.empty(payload_words, dtype=torch.uint32, device=ids.device)
@@ -373,7 +381,10 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                 rank_bits, triton.next_power_of_2(groups + 1), num_warps=1,
             )
     if local_bitmap_cutoffs:
-        cutoff_interval = (-4 if wide_local_groups else -3) if compact_local else -2
+        if interleaved_local:
+            cutoff_interval = -5
+        else:
+            cutoff_interval = (-4 if wide_local_groups else -3) if compact_local else -2
     elif sparse_bitmap_cutoffs:
         cutoff_interval = 0 if sparse_capacity_words is None else -1
     if rank_bits:
