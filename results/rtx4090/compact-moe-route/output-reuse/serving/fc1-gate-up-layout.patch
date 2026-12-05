@@ -1,0 +1,168 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index da222d1..b725e85 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -87 +87,2 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-               output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1):
++               output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
++               PACKED_GATE_UP: tl.constexpr = False):
+@@ -122,2 +123,12 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-    b_ptrs = (b_ptr + expert.to(tl.int64) * stride_be
+-              + weight_rows[:, None] * stride_bk + safe_cols[None, :] * stride_bn)
++    if PACKED_GATE_UP:
++        packed_tile = 2 * BLOCK_K * BLOCK_N
++        reductions = K // BLOCK_K
++        base = b_ptr + (expert.to(tl.int64) * (N // BLOCK_N) + pid_n) * reductions * packed_tile
++        b_ptrs = base + rk[:, None] + tl.arange(0, BLOCK_N)[None, :] * BLOCK_K
++        up_offset = BLOCK_K * BLOCK_N
++        weight_step = packed_tile
++    else:
++        b_ptrs = (b_ptr + expert.to(tl.int64) * stride_be
++                  + weight_rows[:, None] * stride_bk + safe_cols[None, :] * stride_bn)
++        up_offset = N * stride_bn
++        weight_step = (BLOCK_K // 2 if INT4_GROUP else BLOCK_K) * stride_bk
+@@ -154 +165 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-                up = tl.load(b_ptrs + N * stride_bn, mask=rk[:, None] < k_left, other=0.0).to(a.dtype)
++                up = tl.load(b_ptrs + up_offset, mask=rk[:, None] < k_left, other=0.0).to(a.dtype)
+@@ -157 +168 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-        b_ptrs += (BLOCK_K // 2 if INT4_GROUP else BLOCK_K) * stride_bk
++        b_ptrs += weight_step
+@@ -263 +274,2 @@ def grouped_gemm_direct_kernel(
+-        output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1):
++        output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
++        PACKED_GATE_UP: tl.constexpr = False):
+@@ -296 +308,2 @@ def grouped_gemm_direct_kernel(
+-                   output_assignment_rows=output_assignment_rows, TOKEN_ASSIGNMENT_TOP_K=TOKEN_ASSIGNMENT_TOP_K)
++                   output_assignment_rows=output_assignment_rows, TOKEN_ASSIGNMENT_TOP_K=TOKEN_ASSIGNMENT_TOP_K,
++                   PACKED_GATE_UP=PACKED_GATE_UP)
+@@ -415 +428 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-                        token_assignment_top_k=1):
++                        token_assignment_top_k=1, _packed_gate_up=None):
+@@ -489,0 +503,7 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
++    if _packed_gate_up is not None:
++        block_n, block_k = cfg["BLOCK_N"], cfg["BLOCK_K"]
++        if (not swiglu or weight_scales is not None or activation_scales is not None
++                or N % block_n or K % block_k or _packed_gate_up.device != a.device
++                or not _packed_gate_up.is_contiguous() or _packed_gate_up.dtype != a.dtype
++                or _packed_gate_up.shape != (E, N // block_n, K // block_k, 2, block_n, block_k)):
++            raise ValueError("Expected contiguous FP16/BF16 gate and up tiles matching the GEMM geometry")
+@@ -507 +527 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-            a, b, out, offs, M, N, K, E, slots, *_strides(a, b, out),
++            a, b if _packed_gate_up is None else _packed_gate_up, out, offs, M, N, K, E, slots, *_strides(a, b, out),
+@@ -522,0 +543 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
++            PACKED_GATE_UP=_packed_gate_up is not None,
+diff --git a/experiments/compact_moe_route/bench_fc1_weight_layout.py b/experiments/compact_moe_route/bench_fc1_weight_layout.py
+new file mode 100644
+index 0000000..c5c5314
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_fc1_weight_layout.py
+@@ -0,0 +1,79 @@
++import csv
++from pathlib import Path
++import statistics
++import sys
++
++import torch
++
++from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
++from experiments.compact_moe_route.bench import capture, time_graphs
++from experiments.compact_moe_route.bench_checkpoint import capture_checkpoint
++from experiments.compact_moe_route.decode_slots import project
++from moe_forward import prepare_route
++
++
++def packed_copy(weights, bn=128, bk=32):
++    expert_count, hidden, doubled = weights.shape
++    intermediate = doubled // 2
++    cpu = weights.detach().transpose(1, 2).cpu()
++    packed = cpu.view(expert_count, 2, intermediate // bn, bn, hidden // bk, bk)
++    packed = packed.permute(0, 2, 4, 1, 3, 5).contiguous()
++    return packed.to(device=weights.device)
++
++
++@torch.inference_mode()
++def main():
++    model, corpus, output = map(Path, sys.argv[1:])
++    model_type, weights, batches = capture_checkpoint(model, corpus)
++    records = []
++    block_m = 16 if model_type == "olmoe" else 32
++    cfg = {"BLOCK_M": block_m, "BLOCK_N": 128, "BLOCK_K": 32}
++    for layer, (up, _) in weights.items():
++        normalized = up.contiguous()
++        packed = packed_copy(up)
++        assert up.nbytes == normalized.nbytes == packed.nbytes
++        for split in ("development", "validation"):
++            for tokens in (1, 2048):
++                a, ids, _, _ = batches[split, tokens][layer]
++                route = prepare_route(ids, up.shape[0], kernel_sort=True, index_layout="mixed")
++
++                def run(w, tiled=None):
++                    if tokens == 1:
++                        return project(a, w, ids, block_m, swiglu=True, method="direct_slots", _packed_gate_up=tiled)
++                    return grouped_gemm_direct(a, w, route.offsets, config=cfg, token_ids=route.tokens, swiglu=True,
++                                               _packed_gate_up=tiled)
++
++                paths = {"checkpoint": lambda: run(up), "column_contiguous": lambda: run(normalized),
++                         "gate_up_tiles": lambda: run(up, packed)}
++                graphs = {name: capture(call) for name, call in paths.items()}
++                times = time_graphs({name: pair[0] for name, pair in graphs.items()}, 1009 + layer + tokens)
++                base = graphs["checkpoint"][1].view(torch.int16)
++                for name, (_, value) in graphs.items():
++                    equal = torch.equal(base, value.view(torch.int16))
++                    records.append({"model": model_type, "layer": layer, "split": split, "tokens": tokens,
++                                    "layout": name, "fc1_us": times[name], "bitwise_equal": equal,
++                                    "fc1_weight_bytes": up.nbytes, "block_m": block_m})
++                print(model_type, split, layer, tokens, times, [r["bitwise_equal"] for r in records[-3:]], flush=True)
++        del packed, normalized, graphs, base, value
++    with output.open("w", newline="") as dest:
++        writer = csv.DictWriter(dest, records[0].keys())
++        writer.writeheader()
++        writer.writerows(records)
++
++    by_key = {}
++    for row in records:
++        key = row["layer"], row["split"], row["tokens"]
++        by_key.setdefault(key, {})[row["layout"]] = row
++    prefill, decode = [], []
++    for (_, _, tokens), rows in by_key.items():
++        baseline = min(rows["checkpoint"]["fc1_us"], rows["column_contiguous"]["fc1_us"])
++        speed = 1 - rows["gate_up_tiles"]["fc1_us"] / baseline
++        (prefill if tokens > 1 else decode).append(speed)
++    accepted = (all(r["bitwise_equal"] for r in records) and sum(p > 0 for p in prefill) >= 5
++                and statistics.median(prefill) >= 0.05 and statistics.median(decode) >= -0.02)
++    print("pilot", accepted, "prefill median fraction", statistics.median(prefill),
++          "decode median fraction", statistics.median(decode), flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/decode_slots.py b/experiments/compact_moe_route/decode_slots.py
+index 22e3b80..07f99c1 100644
+--- a/experiments/compact_moe_route/decode_slots.py
++++ b/experiments/compact_moe_route/decode_slots.py
+@@ -34 +34,2 @@ def _slot_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-                  SWIGLU: tl.constexpr, secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr):
++                  SWIGLU: tl.constexpr, secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr,
++                  PACKED_GATE_UP: tl.constexpr = False):
+@@ -49 +50 @@ def _slot_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-               BLOCK_M, 128, 32, SWIGLU=SWIGLU)
++               BLOCK_M, 128, 32, SWIGLU=SWIGLU, PACKED_GATE_UP=PACKED_GATE_UP)
+@@ -87 +88,2 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secondary_a=None, secondary_ids=None):
++def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secondary_a=None, secondary_ids=None,
++            _packed_gate_up=None):
+@@ -90,0 +93,7 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
++    if _packed_gate_up is not None and (
++        not swiglu or method != "direct_slots" or columns % 128 or reduction % 32
++        or _packed_gate_up.shape != (weights.shape[0], columns // 128, reduction // 32, 2, 128, 32)
++        or _packed_gate_up.device != a.device or _packed_gate_up.dtype != a.dtype
++        or not _packed_gate_up.is_contiguous()
++    ):
++        raise ValueError("Expected contiguous gate and up tiles for direct-slot FC1")
+@@ -93 +102,2 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
+-    kernel_args = (a, weights, out, ids, columns, reduction, *a.stride(), *weights.stride())
++    backing = weights if _packed_gate_up is None else _packed_gate_up
++    kernel_args = (a, backing, out, ids, columns, reduction, *a.stride(), *weights.stride())
+@@ -105 +115 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
+-            num_warps=4, num_stages=3,
++            num_warps=4, num_stages=3, PACKED_GATE_UP=_packed_gate_up is not None,
