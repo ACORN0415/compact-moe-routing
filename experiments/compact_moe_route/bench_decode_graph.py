@@ -97,6 +97,7 @@ def verify_graph_reuse(model, path, capture_prompt, snapshots, references, block
             actual = static_loop(state, step, steps, verify=True)
             compare_trace(actual, references[split])
             state.check_length(steps)
+        del step, state
 
 
 def capture_step(state, snapshot):
