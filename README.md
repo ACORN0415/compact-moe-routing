@@ -7,10 +7,11 @@ RTX 3080에서 실제 Granite 라우팅으로 비교한 결과, 혼합 폭은 32
 - [선행 연구, 형식 설계, 재현 명령](experiments/compact_moe_route/README.ko.md)
 - [RTX 3080 원본 기록과 환경](results/rtx3080/compact-moe-route/)
 - [vLLM 0.34.0 비교](results/rtx3080/compact-moe-route/vllm/README.ko.md)
+- [RTX 4090 실제 체크포인트의 인덱스 폭·피크 할당량 비교](results/rtx4090/compact-moe-route/README.ko.md)
 
 ## 실행 환경
 
-측정에는 Python 3.12, PyTorch 2.14.0+cu132, Triton 3.8.0, Transformers 5.22.2를 사용했습니다. 라우팅 트레이스를 수집하려면 `transformers`, `pyarrow`, `huggingface_hub`가 필요합니다. vLLM 비교에는 같은 PyTorch/CUDA 환경의 `vllm==0.34.0`이 필요합니다.
+RTX 3080 측정에는 Python 3.12, PyTorch 2.14.0+cu132, Triton 3.8.0, Transformers 5.22.2를 사용했습니다. 라우팅 트레이스를 수집하려면 `transformers`, `pyarrow`, `huggingface_hub`가 필요합니다. vLLM 비교에는 같은 PyTorch/CUDA 환경의 `vllm==0.34.0`이 필요합니다.
 
 저장소 루트에서 `python granite_prepare.py results/local/granite-input`으로 고정 리비전의 Granite 모델과 WikiText를 준비한 뒤 연구 문서의 명령으로 캡처와 벤치마크를 실행할 수 있습니다.
 
