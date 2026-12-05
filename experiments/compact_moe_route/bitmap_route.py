@@ -294,14 +294,15 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
                       plane_routes: tl.constexpr = 0, rank_bits: tl.constexpr = 0,
                       quotient_directory=None, quotient_group: tl.constexpr = 0,
                       quotient_stride: tl.constexpr = 0, quotient_leaf: tl.constexpr = 0,
-                      quotient_max: tl.constexpr = 0):
+                      quotient_max: tl.constexpr = 0, forecast_row_bits: tl.constexpr = 0):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
     assignments = token * top_k + slot
     if rank_bits:
         rows = _quotient_row(inverse, ends, words, quotient_directory, assignments, slot < top_k,
-                             top_k, packed_bits, rank_bits, quotient_group, quotient_stride, quotient_leaf, quotient_max)
+                             top_k, packed_bits, rank_bits, quotient_group, quotient_stride, quotient_leaf,
+                             quotient_max, forecast_row_bits)
     elif plane_routes:
         rows = _plane_row(words, bases, assignments, slot < top_k, expert_bits, plane_routes)
     elif inverse is None:
@@ -373,6 +374,7 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
                 quotient_stride=route.directory.shape[1] if route.directory is not None else 0,
                 quotient_leaf=route.leaf_width,
                 quotient_max=triton.cdiv(route.group_tokens or tokens, 1 << route.rank_bits),
+                forecast_row_bits=route.forecast_row_bits,
                 num_warps=num_warps,
             )
         elif isinstance(route, PlaneRoute):

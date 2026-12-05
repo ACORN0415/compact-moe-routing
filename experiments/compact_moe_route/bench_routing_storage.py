@@ -200,7 +200,7 @@ def external_expert_id_bytes(ids, route):
     return 0
 
 
-def coded_route_metrics(ids, route):
+def coded_route_metrics(ids, route, *, forecast_metrics=False):
     metadata = bytes_used(route)
     id_bytes = external_expert_id_bytes(ids, route)
     markers = None
@@ -215,12 +215,21 @@ def coded_route_metrics(ids, route):
             guessed = route.positions[(base + (code >> expert_bits)).long()]
             misses = guessed != tokens % route.tile_tokens
         markers = float(misses.float().mean())
-    return dict(resident_index_bytes=metadata + id_bytes, compact_expert_id_bytes=id_bytes, overflow_fraction=markers)
+    metrics = dict(resident_index_bytes=metadata + id_bytes,
+                   compact_expert_id_bytes=id_bytes, overflow_fraction=markers)
+    if forecast_metrics:
+        fraction = None
+        if isinstance(route, QuotientRoute) and route.forecast_row_bits:
+            group = torch.arange(ids.shape[0], device=ids.device)[:, None] // route.group_tokens
+            entry = route.directory.to(torch.int64)[ids.long(), group]
+            fraction = float(((entry & 0x80000000) == 0).float().mean())
+        metrics["certified_fraction"] = fraction
+    return metrics
 
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
             materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False, ticket_byte_ends=False, windowed_inverse=(),
-            quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,)):
+            quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=()):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
     if inverse_only:
         calls["inverse_sort"] = lambda: prepare_route(
@@ -311,7 +320,7 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                 calls[f"windowed_inverse_{window}"] = (
                     lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
                 )
-    calls.update(quotient_preparations(ids, experts, quotient_bits, quotient_directory, quotient_leaf))
+    calls.update(quotient_preparations(ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast))
     coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse or windowed_inverse or quotient_bits)
     captured = {name: capture(call) for name, call in calls.items()}
     if batched_timing:
@@ -338,7 +347,7 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
         rows[name] = dict(method=name, metadata_bytes=bytes_used(route), prepare_us=prepare_us[name],
                           prepare_peak_bytes=peak_bytes(calls[name]), maps_equal=True)
         if coded_bench:
-            rows[name].update(coded_route_metrics(lookup_ids, route))
+            rows[name].update(coded_route_metrics(lookup_ids, route, forecast_metrics=bool(quotient_forecast)))
     select_us = (time_batched(select_calls, seed + 1) if batched_timing
                  else time_calls(select_graphs, seed + 1))
     rank_us = (time_batched(rank_calls, seed + 2) if batched_timing else time_calls(rank_graphs, seed + 2))
@@ -385,6 +394,7 @@ def main():
     parser.add_argument("--quotient-bits", type=int, choices=(3, 4, 5, 6, 7, 8), nargs="+", default=())
     parser.add_argument("--quotient-directory", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     parser.add_argument("--quotient-leaf", type=int, choices=(0, 2, 4, 8, 16), nargs="+", default=(0,))
+    parser.add_argument("--quotient-forecast", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -413,7 +423,8 @@ def main():
                                                ticket_cutoff_scans=args.ticket_cutoff_scans, inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
                                                ticket_byte_ends=args.ticket_byte_ends,
                                                windowed_inverse=args.windowed_inverse, quotient_bits=args.quotient_bits,
-                                               quotient_directory=args.quotient_directory, quotient_leaf=args.quotient_leaf):
+                                               quotient_directory=args.quotient_directory, quotient_leaf=args.quotient_leaf,
+                                               quotient_forecast=args.quotient_forecast):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:

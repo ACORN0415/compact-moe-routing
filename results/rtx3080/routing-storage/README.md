@@ -1008,7 +1008,7 @@ in both corpora across layers 0, 12 and 23 at both sizes.
 | Bitmap to packed inverse | 28,800 | 41,472 | 5.24 | 56.25 | 1,051 |
 | Windowed packed inverse | 28,800 | 30,208 | 8.00 | 56.00 | 1,030 |
 | Cutoffs, 4 low bits | 20,606 | 22,016 | 8.13 | 59.39 | 1,041 |
-| Cutoffs, 4 low bits, 64-token directory | 20,926 | 22,528 | 9.09 | 58.87 | 1,038 |
+| Cutoffs, 4 low bits, 512-token directory | 20,926 | 22,528 | 9.09 | 58.87 | 1,038 |
 
 Against the windowed packed inverse, four low bits save 28.5%
 of resident bytes and 27.1% of preparation peak at 2,048 tokens.
@@ -1038,9 +1038,8 @@ ablation with no persistent storage difference.
 On six 12,288-row Qwen replays, four-way comparisons with the
 256-token directory and four low bits increase paired median
 FC1-map time by 9.4% and combine-map time by 18.1%. Eight-way
-comparisons increase them by 24.2% and 43.9%. On Granite, the
-64-token directory bounds the four-bit search to at most four
-cutoffs. The parallel decoder lowers paired median combine time
+comparisons increase them by 24.2% and 43.9%. On Granite, both decoders use the same 512-token directory.
+The parallel decoder lowers paired median combine time
 by 0.3%, with no consistent full-layer improvement. Both map
 directions and the full-layer outputs continue to match exactly.
 
@@ -1054,4 +1053,56 @@ python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQ
   results/rtx3080/routing-storage/quotient-vector-granite.csv --sizes 2048 \
   --sample-words 8 --batched-timing --inverse-only --packed-inverse \
   --windowed-inverse 8 --quotient-bits 4 --quotient-directory 0 2 --quotient-leaf 0 2 4
+```
+
+### Certified interpolation of the row quotient
+
+For each expert and token group, approximate the stable row by
+interpolating between its row at the start of the group and the
+number of assignments in the group. The builder flags the
+descriptor if any exact row lies outside the interpolation's
+centered `2^r`-row interval. In a certified group, the stored
+remainder picks the unique row in that interval with the
+matching low bits. An uncertified group uses the existing
+cutoffs, restricted to the exact row range from the descriptor.
+The builder stores the base, count and flag in one 32-bit word.
+Certification is rebuilt on device for each capture replay.
+
+The [PGM-index](https://arxiv.org/abs/1910.06169) and
+[RadixSpline](https://arxiv.org/abs/2004.14541) give relevant
+bounded-error position predictors. The experiment here uses a
+certified interval plus a per-assignment remainder to recover
+a known routed row exactly. The interpolation predicts position
+and the remainder resolves it without inspecting candidate rows.
+
+| Workload | Format | Resident (B) | Certified assignments | Prepare (µs) | Combine map or kernel (µs) |
+|---|---|---:|---:|---:|---:|
+| Qwen, 12,288 aggregated | Windowed packed inverse | 209,920 | — | 12.74 | 1.65 |
+| Qwen, 12,288 aggregated | 5 low bits, 512-token cutoff directory | 179,710 | — | 14.43 | 3.57 |
+| Qwen, 12,288 aggregated | 5 low bits, 512-token forecast | 191,486 | 80.4% | 15.68 | 3.68 |
+| Granite, 2,048 tokens | Windowed packed inverse | 28,800 | — | 8.06 | 56.38 |
+| Granite, 2,048 tokens | 5 low bits, 512-token cutoff directory | 21,950 | — | 9.09 | 58.62 |
+| Granite, 2,048 tokens | 5 low bits, 512-token forecast | 22,142 | 87.2% | 9.60 | 57.86 |
+
+The forecast does not improve Qwen's space–lookup tradeoff
+against the two-byte cutoff directory. It lowers Granite
+combine time by 2.3% paired relative to the corresponding
+directory, with a 5.7% increase in preparation and a 0.1%
+decrease in total layer time. All six Qwen replays per variant
+match both maps exactly. Both mappings and every full-layer
+stage on Granite match bitwise. CUDA Graph checks with changed
+IDs also pass at 1, 2,049 and 16,384 tokens, including skew
+with empty experts and the last partial token group.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/quotient-forecast-qwen36.csv --tokens 4096 \
+  --layers 0 19 39 --offsets 64 256 --combine-topics --bitmap-scan-block 256 \
+  --inverse-only --packed-inverse --windowed-inverse 8 --quotient-bits 4 5 \
+  --quotient-directory 0 1 2 --quotient-forecast 1 2 4
+python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/quotient-forecast-granite.csv --sizes 2048 \
+  --sample-words 8 --batched-timing --inverse-only --packed-inverse \
+  --windowed-inverse 8 --quotient-bits 4 5 --quotient-directory 0 2 \
+  --quotient-forecast 2 4 8
 ```
