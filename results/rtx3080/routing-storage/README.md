@@ -1106,3 +1106,53 @@ python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQ
   --windowed-inverse 8 --quotient-bits 4 5 --quotient-directory 0 2 \
   --quotient-forecast 2 4 8
 ```
+
+### Per-assignment certification and reuse of builder checkpoints
+
+A one-bit per-assignment certificate lets each good prediction
+skip the cutoff search even if another assignment to the same
+expert in the group misses the interpolation bound. This
+moves the certificate from the shared descriptor to the
+packed stream and removes its atomic update. A relative
+variant also retains the builder's existing 16-bit expert
+prefix checkpoints. The decoder reads the expert start and
+two checkpoints to recover the base and slope. The last group
+uses the expert end as the terminal checkpoint. This removes
+the separate forecast descriptor and its construction kernel.
+
+| Workload | Format | Resident (B) | Prepare peak (B) | Prepare (µs) | Combine map or kernel (µs) |
+|---|---|---:|---:|---:|---:|
+| Qwen, 12,288 aggregated | Windowed packed inverse | 209,920 | 235,520 | 12.80 | 1.63 |
+| Qwen, 12,288 aggregated | 5 low bits, 512-token group certificate | 191,486 | 217,088 | 15.70 | 3.62 |
+| Qwen, 12,288 aggregated | 5 low bits, 512-token relative slot certificate | 191,486 | 192,512 | 13.41 | 3.33 |
+| Granite, 2,048 tokens | Windowed packed inverse | 28,800 | 30,208 | 8.06 | 56.37 |
+| Granite, 2,048 tokens | 4 low bits, 64-token relative slot certificate | 24,702 | 25,600 | 7.61 | 57.79 |
+
+On Qwen the five-bit relative format certifies 94.6% of assignments
+at a 512-token group, compared with 80.4% under a per-expert group
+certificate of the same span. It keeps 8.8% fewer resident bytes
+and 18.3% lower preparation peak than the windowed packed inverse,
+with slower lookup. Granite's 64-token relative variant certifies
+99.95% of assignments with four low bits. It keeps 14.2% fewer
+resident bytes than the windowed packed inverse. All recorded
+maps and full layers remain exact. The earlier binary-search-only
+format remains smaller.
+
+The closest additional antecedent is [LeMonHash](https://doi.org/10.4230/LIPIcs.ESA.2023.46).
+It also predicts rank and resolves ambiguity with a compact
+per-key correction. Its learned buckets and retrieval structure
+are a relevant baseline for claims about conveying exact rank
+without full position values.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/quotient-slot-qwen36.csv --tokens 4096 \
+  --layers 0 19 39 --offsets 64 256 --combine-topics --bitmap-scan-block 256 \
+  --inverse-only --packed-inverse --windowed-inverse 8 --quotient-bits 4 5 \
+  --quotient-directory 0 2 --quotient-forecast 2 4 --quotient-slot 2 4 --quotient-relative 8 16
+python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/quotient-slot-granite.csv --sizes 2048 \
+  --sample-words 8 --batched-timing --inverse-only --packed-inverse \
+  --windowed-inverse 8 --quotient-bits 4 5 --quotient-directory 0 2 \
+  --quotient-forecast 1 2 --quotient-slot 1 2 --quotient-relative 2 4 8
+```

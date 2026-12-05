@@ -29,7 +29,7 @@ from moe_forward import Route, combine, prepare_route
 
 def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=(), ticket_tiles=(),
             batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False, ticket_byte_ends=False,
-            plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=()):
+            plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=()):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -50,7 +50,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         preparations[f"windowed_inverse_{window}"] = (
             lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
         )
-    preparations.update(quotient_preparations(ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast))
+    preparations.update(quotient_preparations(ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast, quotient_slot, quotient_relative))
     if inverse_only:
         preparations["inverse_sort"] = lambda: prepare_route(
             ids, experts, index_layout="mixed", kernel_sort=True, inverse_only=True,
@@ -209,7 +209,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
     results = {name: {"method": name, "metadata_bytes": bytes_used(route)} for name, route in routes.items()}
     if coded_bench:
         for name, route in routes.items():
-            results[name].update(coded_route_metrics(lookup_ids, route, forecast_metrics=bool(quotient_forecast)))
+            results[name].update(coded_route_metrics(lookup_ids, route, forecast_metrics=bool(quotient_forecast or quotient_slot or quotient_relative)))
     for stage, calls in functions.items():
         graphs = {}
         for name, call in calls.items():
@@ -272,6 +272,8 @@ def main():
     parser.add_argument("--quotient-directory", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     parser.add_argument("--quotient-leaf", type=int, choices=(0, 2, 4, 8, 16), nargs="+", default=(0,))
     parser.add_argument("--quotient-forecast", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
+    parser.add_argument("--quotient-slot", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
+    parser.add_argument("--quotient-relative", type=int, choices=(2, 4, 8, 16), nargs="+", default=())
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -290,7 +292,8 @@ def main():
                                         inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
                                         ticket_byte_ends=args.ticket_byte_ends, windowed_inverse=args.windowed_inverse,
                                         quotient_bits=args.quotient_bits, quotient_directory=args.quotient_directory, quotient_leaf=args.quotient_leaf,
-                                        quotient_forecast=args.quotient_forecast):
+                                        quotient_forecast=args.quotient_forecast, quotient_slot=args.quotient_slot,
+                                        quotient_relative=args.quotient_relative):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

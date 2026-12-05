@@ -20,23 +20,41 @@ class QuotientRoute(NamedTuple):
     group_tokens: int
     leaf_width: int = 0
     forecast_row_bits: int = 0
+    slot_certificate: bool = False
+    relative_forecast: bool = False
 
 
 @triton.jit
 def _quotient_row(words, ends, cutoffs, directory, index, valid, top_k: tl.constexpr,
                   bits: tl.constexpr, rank_bits: tl.constexpr, group_tokens: tl.constexpr,
                   directory_stride: tl.constexpr, leaf_width: tl.constexpr, max_candidates: tl.constexpr,
-                  forecast_row_bits: tl.constexpr):
+                  forecast_row_bits: tl.constexpr, slot_certificate: tl.constexpr, relative_forecast: tl.constexpr):
     code = _unpack_row(words, index, valid, bits)
-    expert = code >> rank_bits
+    if slot_certificate:
+        slot_exact = (code >> (bits - 1)) == 0
+        expert = (code & ((1 << (bits - 1)) - 1)) >> rank_bits
+    else:
+        expert = code >> rank_bits
     token = index // top_k
     residue_mask: tl.constexpr = (1 << rank_bits) - 1
     if forecast_row_bits:
-        ptr = directory + expert * directory_stride + token // group_tokens
-        entry = tl.load(ptr, valid, 0)
-        base = (entry & ((1 << forecast_row_bits) - 1)).to(tl.int32)
-        count = (((entry & 0x7fffffff) >> forecast_row_bits) + 1).to(tl.int32)
-        certified = (entry & 0x80000000) == 0
+        group = token // group_tokens
+        ptr = directory + expert * directory_stride + group
+        if relative_forecast:
+            first = tl.load(ends + expert - 1, valid & (expert > 0), 0)
+            before = tl.load(ptr, valid, 0).to(tl.int32)
+            last_group = group == directory_stride - 1
+            next_prefix = tl.load(ptr + 1, valid & ~last_group, 0).to(tl.int32)
+            end = tl.load(ends + expert, valid & last_group, 0)
+            after = tl.where(last_group, end - first, next_prefix)
+            base = first + before
+            count = after - before
+            certified = slot_exact
+        else:
+            entry = tl.load(ptr, valid, 0)
+            base = (entry & ((1 << forecast_row_bits) - 1)).to(tl.int32)
+            count = (((entry & 0x7fffffff) >> forecast_row_bits) + 1).to(tl.int32)
+            certified = slot_exact if slot_certificate else (entry & 0x80000000) == 0
         center = base + ((token % group_tokens) * count) // group_tokens
         lower = center - (1 << (rank_bits - 1))
         predicted_row = lower + ((code - lower) & residue_mask)
@@ -78,12 +96,12 @@ def _expand_quotients(words, ends, cutoffs, directory, destination, size: tl.con
                       top_k: tl.constexpr, bits: tl.constexpr, rank_bits: tl.constexpr,
                       block: tl.constexpr, expert_order: tl.constexpr,
                       group_tokens: tl.constexpr, directory_stride: tl.constexpr, leaf_width: tl.constexpr,
-                      forecast_row_bits: tl.constexpr):
+                      forecast_row_bits: tl.constexpr, slot_certificate: tl.constexpr, relative_forecast: tl.constexpr):
     max_candidates: tl.constexpr = tl.cdiv(group_tokens if group_tokens else size // top_k, 1 << rank_bits)
     index = tl.program_id(0) * block + tl.arange(0, block)
     valid = index < size
     row = _quotient_row(words, ends, cutoffs, directory, index, valid, top_k,
-                        bits, rank_bits, group_tokens, directory_stride, leaf_width, max_candidates, forecast_row_bits)
+                        bits, rank_bits, group_tokens, directory_stride, leaf_width, max_candidates, forecast_row_bits, slot_certificate, relative_forecast)
     if expert_order:
         tl.store(destination + row, index // top_k, valid)
     else:
@@ -98,6 +116,6 @@ def expand_quotients(route, destination, top_k, *, expert_order):
             route.words, route.offsets, route.cutoffs, route.directory, destination, size, top_k,
             route.bits, route.rank_bits, block, expert_order, route.group_tokens,
             route.directory.shape[1] if route.directory is not None else 0, route.leaf_width,
-            route.forecast_row_bits,
+            route.forecast_row_bits, route.slot_certificate, route.relative_forecast,
         )
     return destination

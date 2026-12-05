@@ -34,6 +34,8 @@ def main():
     parser.add_argument("--quotient-directory", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     parser.add_argument("--quotient-leaf", type=int, choices=(0, 2, 4, 8, 16), nargs="+", default=(0,))
     parser.add_argument("--quotient-forecast", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
+    parser.add_argument("--quotient-slot", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
+    parser.add_argument("--quotient-relative", type=int, choices=(2, 4, 8, 16), nargs="+", default=())
     args = parser.parse_args()
     if any(i < 0 or i >= 40 for i in args.layers):
         parser.error("Expected Qwen layers in [0, 39]")
@@ -80,7 +82,8 @@ def main():
                                            inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
                                            windowed_inverse=args.windowed_inverse, quotient_bits=args.quotient_bits,
                                            quotient_directory=args.quotient_directory, quotient_leaf=args.quotient_leaf,
-                                           quotient_forecast=args.quotient_forecast):
+                                           quotient_forecast=args.quotient_forecast, quotient_slot=args.quotient_slot,
+                                           quotient_relative=args.quotient_relative):
                             result = dict(trace_sha256=sha, topic=label, offset=offset, tokens=tokens, layer=layer,
                                           experts=256, top_k=8, seed=args.seed, **row)
                             if writer is None:

@@ -77,7 +77,7 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, descr
                           window_block: tl.constexpr, bits: tl.constexpr, words: tl.constexpr,
                           output_block: tl.constexpr, candidates: tl.constexpr, top_k: tl.constexpr,
                           rank_bits: tl.constexpr, forecast_windows: tl.constexpr, groups: tl.constexpr,
-                          group_tokens: tl.constexpr):
+                          group_tokens: tl.constexpr, slot_certificate: tl.constexpr):
     tile = tl.program_id(0)
     window = tile // tiles_per_window
     window_routes: tl.constexpr = tile_routes * tiles_per_window
@@ -125,8 +125,11 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, descr
             diff = local_rank - estimate
             radius: tl.constexpr = 1 << (rank_bits - 1)
             uncertified = (expert < experts) & ((diff < -radius) | (diff >= radius))
-            tl.atomic_or(descriptors + expert * groups + group, 0x80000000,
-                         uncertified, sem="relaxed")
+            if slot_certificate:
+                code |= uncertified.to(tl.int32) << (bits - 1)
+            else:
+                tl.atomic_or(descriptors + expert * groups + group, 0x80000000,
+                             uncertified, sem="relaxed")
     else:
         code = row
     slot_key = tl.where(expert < experts, ((slot << bits) | code).to(tl.uint32), 0xffffffff)
@@ -145,20 +148,23 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, descr
     tl.store(packed + output_word, result, (local_word < tile_words) & (output_word < words))
 
 
-def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0, forecast_stride=0):
+def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0,
+                             forecast_stride=0, slot_certificate=False, relative_forecast=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder."""
     tokens, top_k = ids.shape
     if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not 1 <= top_k <= min(32, experts) or not 1 <= experts <= 1024
-            or not 1 <= tokens <= 16384 or tiles_per_window not in (2, 4, 8)
+            or not 1 <= tokens <= 16384 or tiles_per_window not in (2, 4, 8, 16)
             or rank_bits not in (0, 3, 4, 5, 6, 7, 8) or directory_stride not in (0, 1, 2, 4)
             or forecast_stride not in (0, 1, 2, 4, 8)
             or (directory_stride or forecast_stride) and not rank_bits
-            or directory_stride and forecast_stride):
+            or directory_stride and forecast_stride
+            or slot_certificate and not forecast_stride
+            or relative_forecast and (not slot_certificate or forecast_stride != 1)):
         raise ValueError("Unsupported packed inverse checkpoint shape")
     size = ids.numel()
     if rank_bits:
-        bits = max(1, (experts - 1).bit_length()) + rank_bits
+        bits = max(1, (experts - 1).bit_length()) + rank_bits + int(slot_certificate)
     else:
         bits = max(1, (size - 1).bit_length())
     tile_tokens = 1 << ((256 // top_k).bit_length() - 1)
@@ -179,7 +185,9 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     groups = triton.cdiv(windows, group_stride) if group_stride else 0
     group_tokens = tile_tokens * tiles_per_window * group_stride
     row_bits = max(1, (size - 1).bit_length())
-    if forecast_stride:
+    if relative_forecast:
+        directory = checkpoints
+    elif forecast_stride:
         if row_bits + (group_tokens - 1).bit_length() > 31:
             raise ValueError("Rank forecast does not fit its 32-bit descriptor")
         directory = torch.empty((experts, groups), dtype=torch.uint32, device=ids.device)
@@ -192,7 +200,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         _checkpoint_counts[(windows,)](ids, checkpoints, size, experts, window_routes, windows,
                                       expert_block, window_block)
         _checkpoint_scan[(experts,)](checkpoints, totals, windows, triton.next_power_of_2(windows))
-        if forecast_stride:
+        if forecast_stride and not relative_forecast:
             _write_rank_forecasts[(groups,)](checkpoints, totals, directory, experts, windows, groups,
                                              forecast_stride, row_bits, expert_block)
         _encode_inverse_tiles[(triton.cdiv(size, tile_routes),)](
@@ -200,7 +208,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             triton.next_power_of_2(tile_routes), tiles_per_window, windows, window_block, bits, words,
             triton.next_power_of_2(tile_routes * bits // 32),
             triton.next_power_of_2(triton.cdiv(32, bits) + 1), top_k, rank_bits,
-            forecast_stride, groups, group_tokens,
+            forecast_stride, groups, group_tokens, slot_certificate,
         )
         if directory_stride:
             _quotient_directory[(experts,)](
@@ -209,33 +217,43 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             )
     if rank_bits:
         return QuotientRoute(None, ends, packed, cutoffs, directory, bits, rank_bits, group_tokens,
-                             forecast_row_bits=row_bits if forecast_stride else 0)
+                             forecast_row_bits=row_bits if forecast_stride else 0,
+                             slot_certificate=slot_certificate, relative_forecast=relative_forecast)
     return PackedInverseRoute(None, ends, packed, bits)
 
 
-def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_choices, forecast_choices=()):
+def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_choices,
+                          forecast_choices=(), slot_choices=(), relative_choices=()):
     """Name configurations consistently across routing and layer benchmarks."""
     if not rank_choices:
         return
     top_k = ids.shape[1]
     tile_routes = top_k << ((256 // top_k).bit_length() - 1)
     expert_bits = max(1, (experts - 1).bit_length())
+    modes = [(stride, 0, False, 0) for stride in directory_choices]
+    modes += [(0, stride, False, 0) for stride in forecast_choices]
+    modes += [(0, stride, True, 0) for stride in slot_choices]
+    modes += [(0, 1, True, window) for window in relative_choices]
     for rank_bits in rank_choices:
-        if tile_routes * (expert_bits + rank_bits) % 32:
-            continue
-        modes = [(stride, 0) for stride in directory_choices]
-        modes += [(0, stride) for stride in forecast_choices]
-        for stride, forecast in modes:
+        for stride, forecast, slot, relative in modes:
+            if tile_routes * (expert_bits + rank_bits + int(slot)) % 32:
+                continue
             for leaf in leaf_choices:
                 directory_suffix = f"_dir_{stride}" if stride else ""
                 forecast_suffix = f"_forecast_{forecast}" if forecast else ""
+                slot_suffix = "_slot" if slot else ""
                 leaf_suffix = f"_leaf_{leaf}" if leaf else ""
-                name = f"quotient_{rank_bits}{directory_suffix}{forecast_suffix}{leaf_suffix}"
+                if relative:
+                    name = f"quotient_{rank_bits}_relative_{relative}{leaf_suffix}"
+                else:
+                    name = f"quotient_{rank_bits}{directory_suffix}{forecast_suffix}{slot_suffix}{leaf_suffix}"
 
-                def prepare(rank_bits=rank_bits, stride=stride, forecast=forecast, leaf=leaf):
+                def prepare(rank_bits=rank_bits, stride=stride, forecast=forecast, leaf=leaf,
+                            slot=slot, relative=relative):
                     route = prepare_windowed_inverse(
-                        ids, experts, tiles_per_window=8, rank_bits=rank_bits,
-                        directory_stride=stride, forecast_stride=forecast,
+                        ids, experts, tiles_per_window=relative or 8,
+                        rank_bits=rank_bits, directory_stride=stride,
+                        forecast_stride=forecast, slot_certificate=slot, relative_forecast=bool(relative),
                     )
                     return route._replace(leaf_width=leaf)
 
