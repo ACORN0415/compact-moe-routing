@@ -101,6 +101,30 @@ def check_cuda():
             assert_bitwise_equal(out, expected)
             torch.cuda.empty_cache()
             assert peak_bytes(run) <= budget
+
+        donor = torch.empty_like(a)
+        donation = plan_workspace(tokens, hidden, intermediate, experts, top_k, 37, budget,
+                                  reuse=False, donate_input=True)
+        preserve = plan_workspace(*donation.shape, 37, budget, reuse=False, fixed_schedule=donation)
+        assert preserve.allocated_bytes - donation.allocated_bytes == ceil(a.nbytes / 512) * 512
+
+        def run_donation():
+            return run_output_workspace(donor.copy_(a), ids, probs, (up, down), donation, 16,
+                                        donate_input=True)
+
+        graph, out = capture(run_donation)
+        a.neg_()
+        ids.copy_(torch.rand(tokens, experts, device="cuda").topk(top_k).indices)
+        probs.copy_(torch.rand_like(probs))
+        snapshot = a.clone()
+        graph.replay()
+        assert out.data_ptr() == donor.data_ptr()
+        assert_bitwise_equal(a, snapshot)
+        expected = run_output_workspace(a, ids, probs, (up, down), preserve, 16)
+        assert_bitwise_equal(out, expected)
+        assert_bitwise_equal(a, snapshot)
+        torch.cuda.empty_cache()
+        assert peak_bytes(run_donation) <= budget
     print("Bitwise changed-input graph replay, partial panels and measured-cap checks passed")
 
 

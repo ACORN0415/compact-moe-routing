@@ -30,7 +30,10 @@ class OutputWorkspaceExperts(ExpertPath):
             if self.schedule is None:
                 return moe_forward(a, up, down, ids, probs, fused_swiglu=True,
                                    route_kernel_sort=True, config={"BLOCK_M": self.block_m})
-            return run_output_workspace(a, ids, probs, (up, down), self.schedule, self.block_m)
+            # The pinned Granite and OLMoE blocks pass the dead RMSNorm output
+            # after routing, with the decoder residual in separate storage.
+            return run_output_workspace(a, ids, probs, (up, down), self.schedule, self.block_m,
+                                        donate_input=self.schedule.donate_input)
 
         return forward
 
@@ -84,6 +87,11 @@ def main():
         for policy, width, m in candidates
     }
     schedules["uncapped"] = (None, hidden, schedules["fixed"][2])
+    if "donate" in schedules:
+        donated, width, block_m = schedules["donate"]
+        schedules["donate_preserve"] = (
+            plan_workspace(*shape, width, budget, reuse=False, fixed_schedule=donated), width, block_m,
+        )
     if args.nsight:
         reused, width, block_m = schedules["reuse"]
         schedules["fixed_matched"] = (plan_workspace(*shape, width, budget, reuse=False), width, block_m)
@@ -108,10 +116,18 @@ def main():
         if sequence.shape[-1] != args.tokens:
             raise ValueError("Corpus cannot provide the requested input")
 
-        def prefill(sequence=sequence):
-            return model(sequence, use_cache=True, logits_to_keep=1)
+        def prefill(logits_to_keep=1, sequence=sequence):
+            return model(sequence, use_cache=True, logits_to_keep=logits_to_keep)
 
         cases[split] = prefill
+
+    if "donate" in schedules:
+        for prefill in cases.values():
+            # Compare every position in a separate check, outside the memory trials.
+            path.schedule, _, path.block_m = schedules["uncapped"]
+            expected = prefill(logits_to_keep=0).logits.cpu()
+            path.schedule, _, path.block_m = schedules["donate"]
+            assert_bitwise_equal(prefill(logits_to_keep=0).logits.cpu(), expected)
 
     traced_references = {split: warmup(prefill) for split, prefill in cases.items()} if args.nsight else {}
     layer_count = len(model.model.layers)
@@ -136,9 +152,12 @@ def main():
                     row = {"model": config.model_type, "split": split, "tokens": args.tokens,
                            "seed": args.seed, "repeat": repeat,
                            "trial": "nsight" if args.nsight else ("memory" if memory else "timing"),
-                           "policy": policy, "expert_cap_bytes": budget if path.schedule else None,
+                           "policy": policy, "expert_cap_bytes": (
+                               budget if path.schedule and path.schedule.allocated_bytes <= budget else None
+                           ),
                            "chunk_count": chunk_count, "combine_launches_per_layer": panels,
-                           "panel_cols": width, "block_m": path.block_m, "bitwise_equal": True, **stats,
+                           "panel_cols": width, "block_m": path.block_m, "bitwise_equal": True,
+                           "all_positions_bitwise_equal": True if policy == "donate" else None, **stats,
                            "tokens_per_s": args.tokens * 1000 / stats["wall_ms"]}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys())

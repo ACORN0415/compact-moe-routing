@@ -25,6 +25,7 @@ class Schedule:
     panel_cols: int
     external_elements: int
     allocated_bytes: int
+    donate_input: bool = False
 
 
 def round_allocation(size):
@@ -57,7 +58,7 @@ def placements(start, count, tokens, hidden, intermediate, top_k, panel_cols, re
 
 
 def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, budget, *, reuse,
-                   fixed_schedule=None, widen=False, chunk_penalty=None):
+                   fixed_schedule=None, widen=False, chunk_penalty=None, donate_input=False):
     """Select the largest feasible next chunk and its two placements.
 
     The budget counts the returned output, the dedicated reusable routing
@@ -66,15 +67,20 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
     A fixed_schedule replay disables aliasing while preserving every boundary.
     With widening, keep the narrow-panel boundaries and enlarge each panel
     when it fits. A chunk_penalty selects boundaries and widths jointly.
+    A donated input owns the final output storage. Its unread rows are live
+    input, so both temporary buffers use the external arena.
     """
     if not (tokens > 0 and hidden > 0 and hidden % 8 == 0 and intermediate > 0
             and 1 <= experts <= 1024 and 1 <= top_k <= 16 and panel_cols > 0):
         raise ValueError("Expected supported nonempty FP16 shapes and an aligned hidden size")
     max_chunk = min(tokens, 4096 // top_k)
+    if reuse and donate_input:
+        raise ValueError("The donated input has no available tail for scratch")
     panel_cols = min(panel_cols, hidden)
     shape = (tokens, hidden, intermediate, experts, top_k)
     route_bytes = 2 * round_allocation(max_chunk * top_k * 2) + round_allocation(experts * 4)
-    fixed_bytes = round_allocation(tokens * hidden * 2) + route_bytes
+    output_bytes = 0 if donate_input else round_allocation(tokens * hidden * 2)
+    fixed_bytes = output_bytes + route_bytes
 
     if fixed_schedule is not None:
         if fixed_schedule.shape != shape or fixed_schedule.panel_cols != panel_cols:
@@ -83,7 +89,8 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
                        for c in fixed_schedule.chunks)
         external = max(sum(workspace_sizes(c.stop - c.start, top_k, intermediate, c.panel_cols))
                        for c in chunks)
-        return Schedule(shape, chunks, panel_cols, external, fixed_bytes + round_allocation(2 * external))
+        return Schedule(shape, chunks, panel_cols, external, fixed_bytes + round_allocation(2 * external),
+                        donate_input)
 
     external_limit = (budget - fixed_bytes) // 512 * 256
     if external_limit < sum(workspace_sizes(1, top_k, intermediate, panel_cols)):
@@ -140,16 +147,25 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
         start += count
     allocated = fixed_bytes + round_allocation(2 * external)
     assert allocated <= budget
-    return Schedule(shape, tuple(chunks), panel_cols, external, allocated)
+    return Schedule(shape, tuple(chunks), panel_cols, external, allocated, donate_input)
 
 
 @torch.no_grad()
-def run_output_workspace(a, ids, probs, weights, schedule, block_m):
-    """Run on one CUDA stream with fixed-order combine and valid in-range IDs."""
+def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_input=False):
+    """Run on one CUDA stream with fixed-order combine and valid in-range IDs.
+
+    A donated input must be dead at the call boundary, with no live observers
+    or aliases to weights, probabilities or IDs. Return the input storage
+    after writing the result. Capture the input producer in a replayable graph.
+    """
     up, down = weights
     tokens, hidden = a.shape
     experts, intermediate, _ = down.shape
     top_k = ids.shape[1]
+    if schedule.donate_input != donate_input:
+        raise ValueError("Pass donate_input explicitly for a donated schedule")
+    if donate_input and (a.requires_grad or not torch.is_inference_mode_enabled()):
+        raise ValueError("Input donation requires inference mode and an input without gradients")
     if (a.dtype != torch.float16 or not a.is_cuda or not a.is_contiguous()
             or not ids.is_contiguous() or not probs.is_contiguous()
             or ids.dtype not in (torch.int32, torch.int64)
@@ -158,7 +174,7 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m):
             or any(t.device != a.device for t in (ids, probs, up, down))
             or schedule.shape != (tokens, hidden, intermediate, experts, top_k)):
         raise ValueError("Expected contiguous CUDA FP16 activations and top-k inputs")
-    out = a.new_empty((tokens, hidden))
+    out = a if donate_input else a.new_empty((tokens, hidden))
     external = a.new_empty(schedule.external_elements)
     route_capacity = min(tokens, 4096 // top_k) * top_k
     token_ids = torch.empty(route_capacity, device=a.device, dtype=torch.uint16)

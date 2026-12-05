@@ -38,6 +38,7 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
     tokens, hidden = a.shape
     experts, intermediate, _ = down.shape
     shape = (tokens, hidden, intermediate, experts, ids.shape[1])
+    donor = torch.empty_like(a) if any(policy == "donate" for policy, _, _ in candidates) else None
     references = {}
     for _, _, block_m in candidates:
         if block_m not in references:
@@ -52,12 +53,21 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
             plan = make_plan(shape, (policy, width, block_m), budget)
             plans[policy, width, block_m] = plan
             if policy != "fixed" and ablation:
-                label = "same_chunks_external" if policy == "reuse" else f"{policy}_external"
+                if policy == "donate":
+                    label = "donate_preserve"
+                else:
+                    label = "same_chunks_external" if policy == "reuse" else f"{policy}_external"
                 plans[label, width, block_m] = plan_workspace(
                     *shape, width, budget, reuse=False, fixed_schedule=plan,
                 )
         for key, plan in plans.items():
-            calls[key] = lambda plan=plan, block_m=key[2]: run_output_workspace(a, ids, probs, weights, plan, block_m)
+            def call(plan=plan, block_m=key[2]):
+                # Run the input producer again on each donated replay.
+                source = donor.copy_(a) if plan.donate_input else a
+                return run_output_workspace(source, ids, probs, weights, plan, block_m,
+                                            donate_input=plan.donate_input)
+
+            calls[key] = call
         graphs = {}
         peak = {}
         warm_peak = {}
@@ -95,7 +105,7 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
 def parse_candidate(spec):
     policy, width, block_m = spec.split(":")
     adaptive = policy.startswith("adaptive") and policy[8:].isdecimal()
-    if ((policy not in ("fixed", "reuse", "widen") and not adaptive)
+    if ((policy not in ("fixed", "reuse", "widen", "donate") and not adaptive)
             or int(width) <= 0 or int(block_m) not in (16, 32, 64)):
         raise ValueError(f"Unsupported candidate {spec}")
     return policy, int(width), int(block_m)
@@ -104,8 +114,8 @@ def parse_candidate(spec):
 def make_plan(shape, candidate, budget):
     policy, width, _ = candidate
     penalty = int(policy[8:]) if policy.startswith("adaptive") else None
-    return plan_workspace(*shape, width, budget, reuse=policy != "fixed",
-                          widen=policy == "widen", chunk_penalty=penalty)
+    return plan_workspace(*shape, width, budget, reuse=policy not in ("fixed", "donate"),
+                          widen=policy == "widen", chunk_penalty=penalty, donate_input=policy == "donate")
 
 
 @torch.inference_mode()
