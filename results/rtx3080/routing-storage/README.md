@@ -1511,3 +1511,50 @@ bitwise-exact outputs at each stage.
 | Cutoff bitmap, residue 2, interval 8 | 16,640 | 18,432 | 10.49 | 639.74 | 58.30 | 1,026.88 |
 
 [Granite timing CSV](cutoff-bitmap-granite-timing.csv)
+
+### Synthetic routing density sweep
+
+Hold the assignment count at 16,384 (2,048 tokens, top-8) and
+vary the expert count. Each density has two seeds for uniform
+routing and two for routing clustered over 128-token windows.
+The cutoff candidates sweep residue widths 1–5 and include all
+four bitmap directory intervals and Elias–Fano interval 16.
+The same run includes mixed arrays, the full token–expert
+bitmap, and the windowed packed inverse.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_routing_storage \
+  OUTPUT_CSV --tokens 2048 --experts 16 32 64 128 256 --top-k 8 \
+  --patterns uniform clustered --seeds 19 47 --batched-timing \
+  --inverse-only --packed-inverse --windowed-inverse 8 \
+  --quotient-bits 1 2 3 4 5 --rounded-cutoffs --ef-cutoffs 16 \
+  --bitmap-cutoffs 1 2 4 8 --materialized-bitmap
+```
+
+The run used the shared lock after six consecutive 3% GPU samples.
+All 900 rows reproduced both reference maps. For each family in
+the table, select the smallest resident format (ties go to the
+lower median combine-map time). Times are the median of the four
+cases for that configuration.
+
+| Experts (density) | Smallest rounded (B) | Smallest Elias–Fano (B / combine µs) | Smallest cutoff bitmap (B / combine µs) | Windowed inverse (B / combine µs) |
+|---|---:|---:|---:|---:|
+| 16 (50%) | 16,447 | 14,400 / 2.97 | 12,480 / 2.24 | 28,736 / 1.26 |
+| 32 (25%) | 18,559 | 17,024 / 2.93 | 16,640 / 2.14 | 28,800 / 1.25 |
+| 64 (12.5%) | 20,735 | 19,712 / 3.18 | 20,864 / 2.06 | 28,928 / 1.25 |
+| 128 (6.25%) | 23,039 | 22,528 / 7.89 | 25,216 / 4.69 | 29,184 / 3.01 |
+| 256 (3.125%) | 25,599 | 25,600 / 10.24 | 29,824 / 6.06 | 29,696 / 3.60 |
+
+The storage crossover lies between 12.5% and 25% in this sweep.
+The bitmap was smaller than Elias–Fano at both denser points;
+Elias–Fano was smaller at 12.5% and 6.25%. At 3.125%, rounded
+cutoffs were the smallest measured format by one byte. The
+smallest bitmap in each density used eight-word prefix groups.
+For each density the corresponding bitmap produced the combine
+map faster than the smallest Elias–Fano configuration. Absolute
+latencies varied during the run, including on the windowed
+inverse control; read the comparisons within each density.
+The CSV also includes preparation, peak bytes, FC1-map lookup,
+and the full token–expert bitmap and mixed-array controls.
+
+[Density sweep CSV](cutoff-density-rtx3080.csv)
