@@ -11,6 +11,7 @@ from experiments.compact_moe_route.cutoff_bitmap import (
 )
 from experiments.compact_moe_route.ef_cutoffs import cutoff_predecessor
 from experiments.compact_moe_route.frame_cutoffs import frame_predecessor
+from experiments.compact_moe_route.group_run_cutoffs import group_predecessor
 from experiments.compact_moe_route.packed_inverse import _unpack_row
 
 
@@ -160,6 +161,9 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
             quotient = frame_predecessor(cutoffs, highs, samples, directory, ends, expert,
                                          (token - residue) >> rank_bits, valid, rank_bits,
                                          cutoff_bins, cutoff_bits, group_tokens, cutoff_interval == -7)
+        elif cutoff_interval == -10 or cutoff_interval == -11:
+            quotient = group_predecessor(cutoffs, highs, key, valid,
+                                         128 if cutoff_interval == -10 else 256, cutoff_bits)
         else:
             quotient = cutoff_predecessor(cutoffs, highs, samples, key, valid, cutoff_bits,
                                           cutoff_high_words, -cutoff_interval if cutoff_interval < 0 else cutoff_interval,

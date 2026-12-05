@@ -2677,3 +2677,71 @@ Run each under the shared RTX 3080 lock.
 
 [Granite layer timings](cutoff-ef-bidirectional-granite-layer.csv) ·
 [Qwen fused combine timings](cutoff-ef-bidirectional-qwen-combine.csv)
+
+### Missing cutoff keys and ranked runs in local groups
+
+The CPU encoder partitions rounded cutoff keys into groups of 128
+or 256. A two-bit mode selects present keys, a bitmap, missing keys,
+or runs. A missing-key group computes rank by subtracting the
+number of holes up to the queried bin from the length of that
+prefix. A run stores its first bin, last bin, and preceding
+population in three bytes. The decoder finds the latest run start
+and counts only through that run's end.
+
+The tag shares a directory entry with the global cutoff prefix
+and byte offset. The following entry supplies the end offset.
+Entries use 32 bits through 8,191 cutoffs and 64 bits above that.
+The final sentinel participates in the reported directory size.
+For a cutoff universe of size U and K stored cutoffs, the payload
+is bounded by the minimum of K, U−K and the total local bitmap
+payload capacity. This follows by summing the independent present,
+missing and bitmap bounds, and the bound uses only the route shape.
+
+The original Roaring paper proposed storing zero positions in very
+dense containers. Roaring+Run represents consecutive integers by
+their start and length. Here the group prefix and each run's local
+prefix support direct inclusive rank over the rounded routing
+cutoff keys. The CPU comparison uses the same directory and
+bitmap payload layout for its two-mode baseline.
+[Roaring and zero positions](https://arxiv.org/abs/1402.6407) ·
+[Roaring+Run](https://arxiv.org/abs/1603.06549)
+
+Both stable maps matched in all 1,770 CPU rows. Compared with
+present lists and local bitmaps alone, missing keys or runs
+reduced payload in 18 of 240 Qwen configurations, by at most
+17 bytes, and in 7 of 60 Granite configurations, by at most
+28 bytes. Each comparison holds group size and residue width
+fixed. The synthetic cases include uniform and clustered
+routing, fully populated routes and a short final group.
+
+RTX 3080 timing used pre-encoded payloads and directories under the
+shared GPU lock after six samples at 0–3% utilization. All 228 rows
+matched both stable maps. Another 36 CUDA cases checked every key
+in the group universe across all four modes, and six fused combine
+checks matched stable-sort output. Timing covers FC1 and combine
+map materialization. The encoder builds the variable payload on
+the CPU, so online CUDA preparation time and peak are unmeasured.
+
+| Input, 256-key groups | Residue bits | Best same-run global storage control (B / combine map µs) | Local missing keys and runs (B / combine map µs) |
+|---|---:|---:|---:|
+| Qwen, 12,288 tokens | 3 | EF32, 147,712 / 8.22 | 159,972 / 5.89 |
+| Granite, 2,048 tokens | 2 | Dense8, 16,640 / 7.52 | 16,938.5 / 12.46 |
+| Synthetic, 28 of 30 experts | 2 | Dense8, 52,336 / 3.58 | 51,789 / 4.08 |
+| Synthetic, 28 of 29 experts | 2 | Dense8, 52,264 / 3.52 | 51,277 / 3.97 |
+| Synthetic, all 32 experts | 2 | Dense8, 59,648 / 13.50 | 57,993 / 9.06 |
+
+These are medians over three Qwen windows at one offset, six
+Granite cases and four cases per synthetic density. On Qwen,
+dense8 uses 188,416 bytes and takes 4.90 µs for the combine map.
+At 28 of 29 experts, the payload capacity bound equals the
+measured resident size, so this saving also fits a shape-sized
+allocation. With all experts selected, a specialized mapping
+can derive the stable row from the expert and token alone.
+The all-expert row above measures the generic cutoff path.
+
+Run `bench_cutoff_group_runs QWEN_TRACE --granite MODEL CORPUS`
+for CPU validation. Add `--cuda` under the RTX 3080 lock to
+repeat the GPU lookup benchmark.
+
+[CPU sizes and mode counts](cutoff-local-missing-runs-cpu.csv) ·
+[RTX 3080 lookup results](cutoff-local-missing-runs-cuda.csv)
