@@ -6,7 +6,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from experiments.claude_grouped_gemm.grouped_gemm import _gemm_tile
-from moe_forward import combine
+from moe_forward import _combine_kernel, combine
 
 
 @triton.jit
@@ -19,29 +19,48 @@ def _select_bit(word, rank):
 
 
 @triton.jit
+def _load_ids(ids, secondary, slots, valid, PRIMARY_ASSIGNMENTS: tl.constexpr):
+    if secondary is not None:
+        second = slots >= PRIMARY_ASSIGNMENTS
+        base = tl.where(second, secondary, ids)
+        local_slots = tl.where(second, slots - PRIMARY_ASSIGNMENTS, slots)
+        return tl.load(base + local_slots, valid, -1)
+    return tl.load(ids + slots, valid, -1)
+
+
+@triton.jit
 def _slot_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
                   stride_be, stride_bk, stride_bn, TOP_K: tl.constexpr, BLOCK_M: tl.constexpr,
-                  SWIGLU: tl.constexpr):
+                  SWIGLU: tl.constexpr, secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr):
     assignment = tl.program_id(0)
-    expert = tl.load(ids + assignment).to(tl.int32)
+    expert = _load_ids(ids, secondary_ids, assignment, True, PRIMARY_ROWS * TOP_K).to(tl.int32)
     row_start = assignment
     if SWIGLU:
         row_start = 0
-        a += (assignment // TOP_K).to(tl.int64) * stride_am
+        token = assignment // TOP_K
+        if secondary_a is not None:
+            second = token >= PRIMARY_ROWS
+            a = tl.where(second, secondary_a, a)
+            token = tl.where(second, token - PRIMARY_ROWS, token)
+        a += token.to(tl.int64) * stride_am
         out += assignment.to(tl.int64) * hidden
     _gemm_tile(a, b, out, expert, row_start, row_start + 1, tl.program_id(1), hidden, reduction,
                stride_am, stride_ak, stride_be, stride_bk, stride_bn, hidden, 1,
                BLOCK_M, 128, 32, SWIGLU=SWIGLU)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("cohort_boundary",), do_not_specialize_on_alignment=("cohort_boundary",))
 def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
-                    stride_be, stride_bk, stride_bn, ASSIGNMENTS: tl.constexpr, TOP_K: tl.constexpr,
-                    BLOCK_M: tl.constexpr, SWIGLU: tl.constexpr, SLOT_OWNER: tl.constexpr):
+                    stride_be, stride_bk, stride_bn, cohort_boundary, ASSIGNMENTS: tl.constexpr,
+                    TOP_K: tl.constexpr, BLOCK_M: tl.constexpr, SWIGLU: tl.constexpr,
+                    SLOT_OWNER: tl.constexpr, PARTITION_COHORTS: tl.constexpr,
+                    secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr):
     owner = tl.program_id(0)
-    expert = tl.load(ids + owner).to(tl.int32) if SLOT_OWNER else owner
+    expert = _load_ids(ids, secondary_ids, owner, True, PRIMARY_ROWS * TOP_K).to(tl.int32) if SLOT_OWNER else owner
     slots = tl.arange(0, triton.next_power_of_2(ASSIGNMENTS))
-    selected = tl.load(ids + slots, slots < ASSIGNMENTS, -1) == expert
+    selected = _load_ids(ids, secondary_ids, slots, slots < ASSIGNMENTS, PRIMARY_ROWS * TOP_K) == expert
+    if PARTITION_COHORTS:
+        selected = selected & ((slots < cohort_boundary) == (owner < cohort_boundary))
     bits = tl.where(selected, tl.full(slots.shape, 1, tl.uint32) << (slots % 32), 0).to(tl.uint32)
     lo = tl.sum(tl.where(slots < 32, bits, 0)).to(tl.uint32)
     lo_count = libdevice.popc(lo.to(tl.int32))
@@ -62,50 +81,93 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
         _gemm_tile(a, b, out, expert, 0, count, tl.program_id(1), hidden, reduction,
                    stride_am, stride_ak, stride_be, stride_bk, stride_bn, hidden, 1,
                    BLOCK_M, 128, 32, SWIGLU=SWIGLU, assignment_rows=rows,
-                   ASSIGNMENT_TOP_K=TOP_K)
+                   ASSIGNMENT_TOP_K=TOP_K, secondary_a=secondary_a, PRIMARY_ROWS=PRIMARY_ROWS)
 
 
-def project(a, weights, ids, block_m, *, swiglu, method):
+def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secondary_a=None, secondary_ids=None):
     reduction, columns = weights.shape[1:]
     columns = columns // 2 if swiglu else columns
-    assignments = ids.numel()
+    assignments = ids.numel() + (secondary_ids.numel() if secondary_ids is not None else 0)
+    primary_rows = ids.shape[0] if secondary_ids is not None else 0
     out = a.new_empty((assignments, columns))
     kernel_args = (a, weights, out, ids, columns, reduction, *a.stride(), *weights.stride())
     ntiles = triton.cdiv(columns, 128)
     if method != "direct_slots":
         slot_owner = method == "first_slot"
         _expert_project[(assignments if slot_owner else weights.shape[0], ntiles)](
-            *kernel_args, assignments, ids.shape[1], block_m, swiglu, slot_owner, num_warps=4, num_stages=3,
+            *kernel_args, 0 if cohort_rows is None else cohort_rows * ids.shape[1],
+            assignments, ids.shape[1], block_m, swiglu, slot_owner, cohort_rows is not None,
+            secondary_a, secondary_ids, primary_rows, num_warps=4, num_stages=3,
         )
     else:
         _slot_project[(assignments, ntiles)](
-            *kernel_args, ids.shape[1], block_m, swiglu, num_warps=4, num_stages=3,
+            *kernel_args, ids.shape[1], block_m, swiglu, secondary_a, secondary_ids, primary_rows,
+            num_warps=4, num_stages=3,
         )
     return out
 
 
-@torch.no_grad()
-def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False):
-    """Compute up to eight tokens with unique, in-range HF top-k IDs per token.
-
-    A donated input must be private, at its last use, and otherwise unobserved.
-    """
-    up, down = weights
-    if not (a.ndim == ids.ndim == 2 and a.is_cuda and a.dtype == torch.float16
+def _valid_cohort(a, ids, probs):
+    return (a.ndim == ids.ndim == 2 and a.is_cuda and a.dtype == torch.float16
             and a.is_contiguous() and ids.is_contiguous() and ids.shape[0] == a.shape[0]
             and 1 <= a.shape[0] <= 8 and 1 <= ids.shape[1] <= 8 and ids.shape == probs.shape
             and ids.dtype in (torch.int32, torch.int64)
             and probs.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and all(t.device == a.device for t in (ids, probs, up, down))
+            and ids.device == probs.device == a.device)
+
+
+def _valid_projection(a, up, down, block_m, method):
+    return (up.device == down.device == a.device
             and up.ndim == down.ndim == 3 and up.dtype == down.dtype == a.dtype
             and min(down.shape) > 0 and a.shape[1] == down.shape[2]
             and up.shape == (down.shape[0], a.shape[1], 2 * down.shape[1])
-            and block_m in (16, 32, 64) and method in ("direct_slots", "expert_scan", "first_slot")):
+            and block_m in (16, 32, 64) and method in ("direct_slots", "expert_scan", "first_slot"))
+
+
+@torch.no_grad()
+def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohort_rows=None):
+    """Compute up to eight tokens with unique, in-range HF top-k IDs per token.
+
+    A donated input must be private, at its last use, and otherwise unobserved.
+    For first_slot, cohort_rows can restrict expert sharing to either side of
+    a row boundary. Passing the full batch keeps every row in the same cohort.
+    """
+    up, down = weights
+    if not (_valid_cohort(a, ids, probs) and _valid_projection(a, up, down, block_m, method)):
         raise ValueError("Expected up to eight FP16 tokens with up to eight top-k assignments")
+    if cohort_rows is not None and (method != "first_slot" or not 1 <= cohort_rows <= a.shape[0]):
+        raise ValueError("Expected a valid first_slot cohort boundary")
     if donate and (a.requires_grad or not torch.is_inference_mode_enabled()):
         raise ValueError("Input donation requires inference mode and an input without gradients")
     with torch.cuda.device(a.device):
-        activation = project(a, up, ids, block_m, swiglu=True, method=method)
-        projected = project(activation, down, ids, block_m, swiglu=False, method=method)
+        activation = project(a, up, ids, block_m, swiglu=True, method=method, cohort_rows=cohort_rows)
+        projected = project(activation, down, ids, block_m, swiglu=False, method=method, cohort_rows=cohort_rows)
         del activation
         return combine(projected, None, probs.contiguous(), out=a if donate else None)
+
+
+@torch.no_grad()
+def decode_slot_pair(first, second, weights, block_m, *, method):
+    """Read two contiguous cohorts directly while keeping original top-k assignments."""
+    a, ids, probs = first
+    a2, ids2, probs2 = second
+    up, down = weights
+    if not (_valid_cohort(a, ids, probs) and _valid_cohort(a2, ids2, probs2)
+            and _valid_projection(a, up, down, block_m, method)
+            and a.shape[0] + a2.shape[0] <= 8 and a.device == a2.device
+            and a.shape[1] == a2.shape[1] and a.stride() == a2.stride()
+            and ids.shape[1] == ids2.shape[1] and ids.dtype == ids2.dtype
+            and probs.dtype == probs2.dtype and probs.is_contiguous() and probs2.is_contiguous()):
+        raise ValueError("Expected two nonempty contiguous FP16 cohorts with matched hidden and top-k widths")
+    tokens = a.shape[0] + a2.shape[0]
+    with torch.cuda.device(a.device):
+        activation = project(a, up, ids, block_m, swiglu=True, method=method, secondary_a=a2, secondary_ids=ids2)
+        projected = project(activation, down, ids, block_m, swiglu=False, method=method, secondary_ids=ids2)
+        del activation
+        hidden = projected.shape[1]
+        out = a.new_empty((tokens, hidden))
+        _combine_kernel[(triton.cdiv(out.numel(), 256),)](
+            projected, None, probs, out, out.numel(), projected.stride(0), out.stride(0),
+            hidden, ids.shape[1], 256, secondary_probs=probs2, PRIMARY_ROWS=a.shape[0],
+        )
+        return out

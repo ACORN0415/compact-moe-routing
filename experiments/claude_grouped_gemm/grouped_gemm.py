@@ -81,7 +81,8 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
                bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
                output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0,
-               assignment_rows=None, ASSIGNMENT_TOP_K: tl.constexpr = 1):
+               assignment_rows=None, ASSIGNMENT_TOP_K: tl.constexpr = 1,
+               secondary_a=None, PRIMARY_ROWS: tl.constexpr = 0):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
@@ -103,7 +104,13 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
         safe_assignments = tl.where(mask_m, assignment_rows, 0).to(tl.int64)
         safe_rows = safe_assignments // ASSIGNMENT_TOP_K if SWIGLU else safe_assignments
     safe_cols = tl.where(mask_n, cols, 0).to(tl.int64)
-    a_ptrs = a_ptr + safe_rows[:, None] * stride_am + rk[None, :] * stride_ak
+    if secondary_a is not None:
+        second = safe_rows >= PRIMARY_ROWS
+        row_base = tl.where(second, secondary_a, a_ptr)
+        local_rows = tl.where(second, safe_rows - PRIMARY_ROWS, safe_rows)
+        a_ptrs = row_base[:, None] + local_rows[:, None] * stride_am + rk[None, :] * stride_ak
+    else:
+        a_ptrs = a_ptr + safe_rows[:, None] * stride_am + rk[None, :] * stride_ak
     weight_rows = tl.arange(0, BLOCK_K // 2) if INT4_GROUP else rk
     b_ptrs = (b_ptr + expert.to(tl.int64) * stride_be
               + weight_rows[:, None] * stride_bk + safe_cols[None, :] * stride_bn)

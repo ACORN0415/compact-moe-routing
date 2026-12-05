@@ -143,15 +143,23 @@ def _swiglu_kernel(source, output, total, width: tl.constexpr, block: tl.constex
 @triton.jit
 def _combine_kernel(source, inverse, probabilities, output, total,
                     source_stride, output_stride, hidden: tl.constexpr,
-                    top_k: tl.constexpr, block: tl.constexpr):
+                    top_k: tl.constexpr, block: tl.constexpr,
+                    secondary_probs=None, PRIMARY_ROWS: tl.constexpr = 0):
     index = tl.program_id(0) * block + tl.arange(0, block)
     token, column = index // hidden, index % hidden
+    if secondary_probs is not None:
+        second = token >= PRIMARY_ROWS
+        probability_base = tl.where(second, secondary_probs, probabilities)
+        probability_start = tl.where(second, token - PRIMARY_ROWS, token) * top_k
+    else:
+        probability_base = probabilities
+        probability_start = token * top_k
     acc = tl.full((block,), 0, tl.float32)
     for i in tl.static_range(top_k):
         assignment = token * top_k + i
         row = assignment if inverse is None else tl.load(inverse + assignment, index < total, 0)
         value = tl.load(source + row.to(tl.int64) * source_stride + column, index < total, 0)
-        weight = tl.load(probabilities + assignment, index < total, 0)
+        weight = tl.load(probability_base + probability_start + i, index < total, 0)
         acc += value.to(tl.float32) * weight.to(tl.float32)
     tl.store(output + token.to(tl.int64) * output_stride + column, acc, index < total)
 
