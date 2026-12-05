@@ -501,3 +501,50 @@ python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQ
   results/rtx3080/routing-storage/ticket-granite-batched.csv --sizes 512 2048 \
   --sample-words 8 --ticket-tiles 32 --batched-timing
 ```
+
+### More experts and a public Qwen3.6 trace
+
+The displacement variant supports up to 1,024 experts when the
+expert/tile grid fits the scan. Its one-byte local permutation is
+independent of total expert count. The displacement stride is
+`min(experts, tile_tokens * top_k)`, an upper bound on occupied runs.
+When this stride is smaller than the expert count, the implementation
+uses a separate dense construction grid and charges it to peak
+preparation. The ordinary bitmap comparison is included only where
+its word scan fits. External expert IDs use actual UInt8 through 256
+experts and UInt16 above 256.
+
+For a held-out route-pattern test, a public
+[Qwen3.6-35B-A3B-4bit trace](https://gist.github.com/mabaeyens/de8314ba6d90e50ce46d5dd328682e4a)
+provides 13,203 recorded decode rows for 40 MoE layers, with 256 experts
+and top-8. We use layers 0, 19 and 39 and windows starting at offsets
+64 and 2,112 in each of the three topics. Contiguous decode records
+are batched for metadata replay. The benchmark times no expert
+projections and measures no model-level decode throughput.
+The raw trace is read locally. Its SHA-256 is recorded in each result.
+
+| Qwen trace, 2,048 rows | Resident bytes | Prep peak (B) | Prepare (µs) | Gather map (µs) | Rank (µs) |
+|---|---:|---:|---:|---:|---:|
+| Mixed arrays from bitmap | 66,560 | 164,864 | 15.81 | 3.25 | 1.81 |
+| Bidirectional bitmap | 115,712 | 99,328 | 12.48 | 15.82 | 2.54 |
+| 8-word sampled bitmap | 87,040 | 70,656 | 14.96 | 14.96 | 3.34 |
+| 32-token displacement tiles | 52,992 | 53,248 | 36.19 | 2.83 | 2.34 |
+
+All 54 real trace cases reconstruct both mappings exactly. At 2,048
+rows, the displacement path improves gather and rank in all 18 paired
+comparisons with the ordinary bitmap. Against bitmap-built mixed
+arrays, resident bytes fall by 20.4% and preparation peak by 67.7%.
+The direct layout is slower to build in every paired comparison at
+this size, and its rank pass trails the explicit mixed arrays.
+For 2,048 synthetic tokens with 1,024 experts and top-2, the 128-token
+permutation uses 17,088 resident bytes and a 50,176 B preparation peak,
+versus 20,480 and 98,304 B for stable-sort mixed arrays.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/ticket-qwen36-trace.csv
+python -m experiments.compact_moe_route.bench_routing_storage \
+  results/rtx3080/routing-storage/ticket-wide-synthetic.csv --tokens 512 1024 2048 \
+  --experts 256 512 1024 --top-k 2 8 --seeds 47 53 --sample-words 8 \
+  --ticket-tiles 32 128 --batched-timing --materialized-bitmap
+```

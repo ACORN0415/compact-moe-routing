@@ -98,7 +98,7 @@ def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
     word_count = triton.cdiv(tokens, 32)
     count = ids.numel()
     if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
-            or not (1 <= top_k <= experts <= 128) or not 1 <= word_count <= 256
+            or not (1 <= top_k <= experts <= 1024) or not 1 <= word_count <= 256
             or word_count * experts > 16384):
         raise ValueError("Unsupported bitmap routing shape")
     if sample_words not in (1, 2, 4, 8) or (sample_words != 1 and not implicit_gather):
@@ -291,7 +291,7 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
                 schedule == "parallel_rows", payload_tokens=route.tile_tokens,
                 ticket_boundaries=route.boundaries, ticket_active=active, ticket_words=route.boundaries.shape[1],
                 ticket_expert_words=0 if active is None else active.shape[1],
-                ticket_experts=route.offsets.numel(), ticket_direct=route.direct, num_warps=num_warps,
+                ticket_experts=route.bases.shape[0], ticket_direct=route.direct, num_warps=num_warps,
             )
         elif isinstance(route, (RankPayloadRoute, BucketListRoute)):
             list_route = isinstance(route, BucketListRoute)

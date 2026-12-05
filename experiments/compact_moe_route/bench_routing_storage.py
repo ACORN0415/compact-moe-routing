@@ -163,7 +163,7 @@ def external_expert_id_bytes(ids, route):
     if isinstance(route, BucketListRoute) and route.codes is not None:
         return 0
     if isinstance(route, (BitmapRoute, BucketListRoute, RankPayloadRoute)):
-        return ids.numel()
+        return ids.numel() * ids.element_size()
     return 0
 
 
@@ -188,24 +188,28 @@ def coded_route_metrics(ids, route):
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
             materialized_bitmap=False, rank_codes=(), ticket_tiles=()):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
-    if materialized_bitmap:
-        calls["mixed_from_bitmap"] = lambda: prepare_bitmap(ids, experts, materialize=True)
-    for sample in (1, *samples):
-        name = "bitmap" if sample == 1 else f"bitmap_sample_{sample}"
-        calls[name] = lambda sample=sample: prepare_bitmap(ids, experts, implicit_gather=True, sample_words=sample)
-    for tile in payload_tiles:
-        calls[f"rank_payload_{tile}"] = lambda tile=tile: prepare_rank_payload(ids, experts, tile_tokens=tile)
-    for tile, rows in bucket_lists:
-        for code in ("", *rank_codes):
-            name = f"bucket_list_{tile}_{rows}" + (f"_{code}" if code else "")
-            calls[name] = (
-                lambda tile=tile, rows=rows, code=code: prepare_bucket_list(
-                    ids, experts, tile_tokens=tile, sample_rows=rows, code_mode=code,
+    bitmap_supported = triton.cdiv(ids.shape[0], 32) <= 256 and triton.cdiv(ids.shape[0], 32) * experts <= 16384
+    if bitmap_supported:
+        if materialized_bitmap:
+            calls["mixed_from_bitmap"] = lambda: prepare_bitmap(ids, experts, materialize=True)
+        for sample in (1, *samples):
+            name = "bitmap" if sample == 1 else f"bitmap_sample_{sample}"
+            calls[name] = lambda sample=sample: prepare_bitmap(ids, experts, implicit_gather=True, sample_words=sample)
+        for tile in payload_tiles:
+            calls[f"rank_payload_{tile}"] = lambda tile=tile: prepare_rank_payload(ids, experts, tile_tokens=tile)
+    if experts <= 128:
+        for tile, rows in bucket_lists:
+            for code in ("", *rank_codes):
+                name = f"bucket_list_{tile}_{rows}" + (f"_{code}" if code else "")
+                calls[name] = (
+                    lambda tile=tile, rows=rows, code=code: prepare_bucket_list(
+                        ids, experts, tile_tokens=tile, sample_rows=rows, code_mode=code,
+                    )
                 )
-            )
     for tile in ticket_tiles:
-        if tile * ids.shape[1] <= 256:
-            for mode in ("bitmap", "packed", "direct"):
+        if tile * ids.shape[1] <= 256 and triton.cdiv(ids.shape[0], tile) * experts <= 16384:
+            modes = ("bitmap", "packed", "direct") if experts <= 128 else ("direct",)
+            for mode in modes:
                 name = f"ticket_{tile}" + (f"_{mode}" if mode != "bitmap" else "")
                 calls[name] = lambda tile=tile, mode=mode: prepare_tickets(
                     ids, experts, tile_tokens=tile, packed=mode == "packed", direct=mode == "direct",
@@ -221,7 +225,8 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
     reference = captured["mixed_arrays"][1]
     select_graphs, rank_graphs, select_calls, rank_calls = {}, {}, {}, {}
     rows = {}
-    lookup_ids = ids.to(torch.uint8) if coded_bench else ids
+    lookup_dtype = torch.uint8 if experts <= 256 else torch.uint16
+    lookup_ids = ids.to(lookup_dtype) if coded_bench else ids
     for name, (_, route) in captured.items():
         torch.testing.assert_close(route.offsets, reference.offsets, rtol=0, atol=0)
         select, rank = maps(lookup_ids, route)
@@ -275,9 +280,14 @@ def main():
         writer = None
         for tokens in args.tokens:
             for experts in args.experts:
-                if triton.cdiv(tokens, 32) * experts > 16384:
-                    continue
+                bitmap_supported = triton.cdiv(tokens, 32) * experts <= 16384
                 for top_k in args.top_k:
+                    ticket_supported = any(
+                        top_k * tile <= 256 and triton.cdiv(tokens, tile) * experts <= 16384
+                        for tile in args.ticket_tiles
+                    )
+                    if not (bitmap_supported or ticket_supported):
+                        continue
                     for pattern in args.patterns:
                         for seed in args.seeds:
                             ids = synthetic_ids(tokens, experts, top_k, pattern, seed)

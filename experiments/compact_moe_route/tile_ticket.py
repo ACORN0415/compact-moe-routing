@@ -54,11 +54,18 @@ def _ticket_directory(ids, bases, starts, boundaries, active, codes, tokens: tl.
 
     stride: tl.constexpr = 24 if direct else 32
     word = tl.arange(0, triton.next_power_of_2(ticket_words))
-    bit = tl.full((), 1, tl.uint32) << (start % stride)
-    marks = tl.where((word[:, None] == start[None, :] // stride) & is_active[None, :], bit[None, :], 0)
+    if direct and experts > 128:
+        previous = tl.gather(sorted_keys, tl.maximum(local - 1, 0), 0) >> 8
+        head = (sorted_keys != 0xffffffff) & ((local == 0) | ((sorted_keys >> 8) != previous))
+        mark = local
+    else:
+        head = is_active
+        mark = start
+    bit = tl.full((), 1, tl.uint32) << (mark % stride)
+    marks = tl.where((word[:, None] == mark[None, :] // stride) & head[None, :], bit[None, :], 0)
     header = tl.reduce_or(marks, 1)
     if direct:
-        earlier = (start[None, :] < word[:, None] * stride) & is_active[None, :]
+        earlier = (mark[None, :] < word[:, None] * stride) & head[None, :]
         header |= tl.sum(earlier.to(tl.uint32), 1) << stride
     tl.store(boundaries + bucket * ticket_words + word, header, word < ticket_words)
 
@@ -70,12 +77,12 @@ def _ticket_directory(ids, bases, starts, boundaries, active, codes, tokens: tl.
 
 
 @triton.jit
-def _pack_ticket_bases(bases, starts, boundaries, ends, experts: tl.constexpr, buckets: tl.constexpr,
-                       words: tl.constexpr, block: tl.constexpr, direct: tl.constexpr):
+def _pack_ticket_bases(intervals, bases, starts, boundaries, ends, experts: tl.constexpr, buckets: tl.constexpr,
+                       base_stride: tl.constexpr, words: tl.constexpr, block: tl.constexpr, direct: tl.constexpr):
     index = tl.arange(0, block)
     bucket = index % buckets
     valid = index < experts * buckets
-    raw = tl.load(bases + index, valid, 0).to(tl.int32)
+    raw = tl.load(intervals + index, valid, 0).to(tl.int32)
     if direct:
         start = raw & 255
         count = tl.maximum((raw >> 8) - start + 1, 0)
@@ -95,7 +102,7 @@ def _pack_ticket_bases(bases, starts, boundaries, ends, experts: tl.constexpr, b
         # Earlier experts contribute at least as many rows globally
         # as they contributed to this tile. The displacement is unsigned.
         base -= start
-    tl.store(bases + bucket * experts + run, base, valid & (count > 0))
+    tl.store(bases + bucket * base_stride + run, base, valid & (count > 0))
     tl.store(ends + index // buckets, end, valid & (bucket == buckets - 1))
 
 
@@ -163,17 +170,23 @@ def _expand_tickets(codes, boundaries, active, bases, dest, size: tl.constexpr, 
 
 def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False):
     tokens, top_k = ids.shape
+    max_experts = 1024 if direct else 128
     if (tile_tokens not in (32, 64, 128, 256) or not ids.is_cuda or not ids.is_contiguous()
-            or ids.dtype not in (torch.int32, torch.int64) or not 1 <= top_k <= experts <= 128
+            or ids.dtype not in (torch.int32, torch.int64) or not 1 <= top_k <= experts <= max_experts
             or tile_tokens * top_k > 256 or not 1 <= tokens <= 8192):
         raise ValueError("Ticket format requires no more than 256 assignments per token tile")
     buckets = triton.cdiv(tokens, tile_tokens)
+    if experts * buckets > 16384:
+        raise ValueError("Too many expert/tile intervals for the single-CTA scan")
     packed = packed or direct
     ticket_words = triton.cdiv(tile_tokens * top_k, 24 if direct else 32)
     expert_words = triton.cdiv(experts, 32)
     size = ids.numel()
     dtype = torch.uint16 if size < 65536 else torch.int32
-    bases = torch.empty((experts, buckets), dtype=dtype, device=ids.device)
+    base_stride = min(experts, tile_tokens * top_k) if direct else experts
+    bases = torch.empty((base_stride, buckets), dtype=dtype, device=ids.device)
+    intervals = (bases if base_stride == experts else
+                 torch.empty((experts, buckets), dtype=dtype, device=ids.device))
     offsets = torch.empty(experts, dtype=torch.int32, device=ids.device)
     starts = None if direct else torch.empty_like(bases, dtype=torch.uint16 if packed else torch.uint8)
     boundaries = torch.empty((buckets, ticket_words), dtype=torch.uint32, device=ids.device)
@@ -182,14 +195,15 @@ def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False):
     plane_width = 8
     with torch.cuda.device(ids.device):
         _ticket_directory[(buckets,)](
-            ids, bases, starts, boundaries, active, codes, tokens, experts, top_k, tile_tokens, buckets,
+            ids, intervals, starts, boundaries, active, codes, tokens, experts, top_k, tile_tokens, buckets,
             triton.next_power_of_2(experts), triton.next_power_of_2(tile_tokens * top_k),
             ticket_words, expert_words, packed, direct,
         )
         block = max(16, triton.next_power_of_2(experts * buckets))
         if packed:
             _pack_ticket_bases[(1,)](
-                bases, starts, boundaries, offsets, experts, buckets, ticket_words, block, direct, num_warps=8,
+                intervals, bases, starts, boundaries, offsets, experts, buckets,
+                base_stride, ticket_words, block, direct, num_warps=8,
             )
         else:
             _scan_counts[(1,)](bases, offsets, experts, buckets, block, num_warps=8)
@@ -209,6 +223,6 @@ def expand_tickets(route, out, *, expert_order):
             route.codes, route.boundaries, route.active_experts, route.bases, out, size, route.codes.shape[1],
             route.bases.shape[1], route.tile_tokens, route.boundaries.shape[1],
             0 if route.active_experts is None else route.active_experts.shape[1],
-            route.offsets.numel(), block, expert_order, route.direct,
+            route.bases.shape[0], block, expert_order, route.direct,
         )
     return out
