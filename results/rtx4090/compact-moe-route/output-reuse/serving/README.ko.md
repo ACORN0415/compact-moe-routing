@@ -511,6 +511,17 @@ Nsight를 포함한 30회에서 토큰·로짓·KV 검증을 통과했다. 8×10
 
 Sarathi-Serve는 긴 프리필을 청크로 쪼개 기존 디코드와 한 배치에서 실행하고, DistServe는 프리필과 디코드를 별도 GPU에 배치한다. POD-Attention은 두 어텐션을 같은 SM에서 실행하며, NanoFlow는 한 장치에서 연산별 작업과 GPU 자원을 나눈다. QoServe는 토큰 마감 여유를 고려해 청크 크기와 요청 우선순위를 조정한다. 여기서는 같은 단일 GPU 메모리 상한에서 슬롯별 향후 KV 공간을 빌리는 전문가 일정과 두 스트림의 재생 순서를 통제했다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [DistServe](https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin) · [POD-Attention](https://arxiv.org/abs/2410.18038) · [NanoFlow](https://www.usenix.org/conference/osdi25/presentation/zhu-kan) · [QoServe](https://www.microsoft.com/en-us/research/wp-content/uploads/2025/10/QoServe_CC_final_v2.pdf)
 
+#### 동시 실행에서 전문가 작업 공간 위치만 변경
+
+2,048토큰 요청 다섯 개를 유지했고, 두 초기 프리필 스트림과 교체 시 프리필·디코드 중첩을 공통으로 사용했다. 전문가 묶음 크기와 FC2 패널이 같은 상태에서 두 Graph의 외부 작업 공간을 교체 슬롯의 미기록 KV로 옮겼다. 낮은 상한에서는 외부 버퍼가 각 모델의 두 입력 모두 Graph 캡처에서 OOM이었으며, KV를 빌리면 초기 실행과 세 차례 교체를 마쳤다.
+
+| 모델 | 낮은 상한 | 전체 예약 피크, 외부 → KV | Graph 풀, 외부 → KV | 넉넉한 상한에서 라운드 중앙값, 외부 → KV |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 3,166 MiB | 3,214 → 3,166 MiB | 136 → 88 MiB | 34.04 → 32.77 ms |
+| OLMoE | 14,840 MiB | 14,920 → 14,840 MiB | 260 → 180 MiB | 96.08 → 102.77 ms |
+
+성공한 16회에서 토큰·로짓·KV가 일치했다. 이 중 넉넉한 상한의 두 입력에서 KV 배치가 빠른 라운드는 Granite 3/6, OLMoE 2/6이었다. 전체 할당 피크는 Granite에서 8.47 MiB 줄었고 OLMoE에서는 같았다. Nsight의 네 실행에서 모델별 라우팅 준비·FC1·FC2·병합과 디코드 커널의 실행 횟수가 같았다. 이 대조에서 재현된 이점은 두 모델의 예약 메모리와 낮은 상한에서의 실행 가능 범위였다. [상한별 원본](kv-graph-indexed-arrival-placement.csv) · [동일 전문가 일정의 Nsight](kv-graph-indexed-arrival-placement-nsight.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -813,5 +824,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 프리필·디코드 중첩은 위 두 스트림 옵션에 `--retire-sequence 3 4 3 --cut 1 --survivor-decode serial` 또는 `overlap`을 지정했다. `--nsight`로 첫 교체 라운드의 CUDA Graph 노드를 수집하고 CSV와 같은 이름의 SQLite를 `summarize_indexed_arrival_overlap`에 넘겼다.
 
 재생 순서 대조에는 `--survivor-decode decode_first`를 더했다. 5×2048의 오프셋은 180224와 217088이다. 8×1024는 `--slots 8 --tokens 1024 --retire-sequence 1 6 1`과 오프셋 114688, 143360으로, 기준 해시 생성에는 `--slots 11 --tokens 1024`를 지정했다. 상한은 Granite 3,200 MiB, OLMoE 14,840 MiB였고, 8×1024 Nsight는 두 번째 오프셋에서 수집했다.
+
+작업 공간 위치 대조는 5×2048의 동일 입력에서 `--survivor-decode overlap`에 `--prefill-policy arena_big_borrow` 또는 `arena_big_same_schedule`을 지정했다. Granite는 3,166/3,250 MiB, OLMoE는 14,840/15,000 MiB 한도에서 실행했다. 두 번째 오프셋은 넉넉한 한도에서 Nsight를 별도로 수집했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
