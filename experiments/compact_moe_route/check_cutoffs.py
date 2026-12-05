@@ -355,15 +355,23 @@ def partitioned_stats(ids, experts, rank_bits):
     return (payload + tag_bytes * experts, *modes.values())
 
 
-def frame_cutoff_stats(ids, experts, rank_bits, *, minimum_step=1):
+def frame_cutoff_stats(ids, experts, rank_bits, *, minimum_step=1, slope=None):
     """Encode fixed blocks of rounded cutoffs with frame-of-reference residuals."""
     keys, query, universe, residue, row, permutation = cutoff_inputs(ids, experts, rank_bits)
     bins = universe // experts
     expert, local = np.divmod(keys, bins)
     width = max(1, (bins - 1).bit_length())
+    ends = np.bincount(ids.ravel(), minlength=experts).cumsum()
+    expert_counts = np.diff(np.r_[0, np.maximum(ends - 1, 0) >> rank_bits])
+    assert np.array_equal(expert_counts, np.bincount(expert, minlength=experts))
+    base_bits = 14 if slope else 13
+    base_mask = (1 << base_bits) - 1
+    mode_shift = base_bits
+    offset_shift = base_bits + 4
+    offset_limit = 1 << (32 - offset_shift)
     stats = []
     for block in (8, 16, 32, 64):
-        offsets, modes, bases = [], [], []
+        offsets, modes, bases, spans = [], [], [], []
         payload = bytearray()
         compressed = 0
         for start in range(0, len(keys), block):
@@ -371,51 +379,71 @@ def frame_cutoff_stats(ids, experts, rank_bits, *, minimum_step=1):
             values = local[start:stop]
             length = len(values)
             raw_words = (length * width + 31) // 32
-            base, mode, nwords = 0, 15, raw_words
+            base, mode, nwords, span = 0, 15, raw_words, 0
             if expert[start] == expert[stop - 1]:
-                residual = values - values[0] - minimum_step * np.arange(length)
-                assert residual[0] == 0 and np.all(residual[:-1] <= residual[1:])
-                residual_bits = int(residual[-1]).bit_length()
+                if slope == "expert":
+                    step = np.arange(length) * bins // expert_counts[expert[start]]
+                elif slope == "endpoints":
+                    span = int(values[-1] - values[0])
+                    step = np.arange(length) * span // max(1, length - 1)
+                else:
+                    step = minimum_step * np.arange(length)
+                shifted = values - step
+                reference = int(shifted.min())
+                residual = shifted - reference
+                residual_bits = int(residual.max()).bit_length()
                 residual_words = (length * residual_bits + 31) // 32
                 if residual_words < raw_words:
-                    base, mode, nwords = int(values[0]), residual_bits, residual_words
+                    base, mode, nwords = reference, residual_bits, residual_words
                     values = residual
                     compressed += 1
             offsets.append(len(payload) // 4)
             modes.append(mode)
-            bases.append(base)
+            bases.append(base & base_mask)
+            spans.append(span)
             bits = width if mode == 15 else mode
             packed = 0
             for i, value in enumerate(values):
                 packed |= int(value) << (i * bits)
             payload.extend(packed.to_bytes(nwords * 4, "little"))
 
-        # A compact header holds a 13-bit base, a 4-bit mode/width,
-        # and a 15-bit aligned word offset. Mode 15 means raw keys.
-        header_dtype = np.uint32 if len(payload) // 4 < (1 << 15) else np.uint64
-        header = ((np.array(offsets, dtype=np.uint64) << 17)
-                  | (np.array(modes, dtype=np.uint64) << 13)
+        # Linear predictors may need a signed base. The remaining fields
+        # hold a four-bit width (15 for raw keys) and an aligned word offset.
+        header_dtype = np.uint32 if len(payload) // 4 < offset_limit else np.uint64
+        header = ((np.array(offsets, dtype=np.uint64) << offset_shift)
+                  | (np.array(modes, dtype=np.uint64) << mode_shift)
                   | np.array(bases, dtype=np.uint64)).astype(header_dtype)
+        endpoint_spans = np.array(spans, dtype=np.uint16) if slope == "endpoints" else None
 
         decoded = np.empty_like(local)
         for j, entry in enumerate(header):
             entry = int(entry)
             start = j * block
             stop = min(start + block, len(keys))
-            base, mode, offset = entry & 8191, (entry >> 13) & 15, (entry >> 17) * 4
+            base = entry & base_mask
+            if slope and base >= (1 << (base_bits - 1)):
+                base -= 1 << base_bits
+            mode, offset = (entry >> mode_shift) & 15, (entry >> offset_shift) * 4
+            if slope == "expert":
+                numerator, denominator = bins, expert_counts[expert[start]]
+            elif slope == "endpoints":
+                numerator, denominator = int(endpoint_spans[j]), max(1, stop - start - 1)
+            else:
+                numerator, denominator = minimum_step, 1
             bits = width if mode == 15 else mode
             nwords = ((stop - start) * bits + 31) // 32
             packed = int.from_bytes(payload[offset:offset + 4 * nwords], "little")
             mask = (1 << bits) - 1
             for i in range(stop - start):
                 value = (packed >> (i * bits)) & mask
-                decoded[start + i] = value if mode == 15 else value + base + minimum_step * i
+                decoded[start + i] = value if mode == 15 else value + base + i * numerator // denominator
         assert np.array_equal(decoded, local)
         quotient = np.searchsorted(expert * bins + decoded, query, side="right")
         reconstructed = (quotient << rank_bits) + residue
         assert np.array_equal(reconstructed, row)
         assert np.array_equal(np.argsort(reconstructed), permutation)
-        stats.extend((len(payload) + header.nbytes, compressed))
+        span_bytes = endpoint_spans.nbytes if endpoint_spans is not None else 0
+        stats.extend((len(payload) + header.nbytes + span_bytes, compressed))
     return tuple(stats)
 
 
@@ -430,6 +458,7 @@ def main():
     parser.add_argument("--partitioned-stats", action="store_true", help="Model expert-local cutoff formats")
     parser.add_argument("--sparse-bitmap-stats", action="store_true", help="Verify bitmap rank with empty words omitted")
     parser.add_argument("--frame-stats", action="store_true", help="Verify block residual cutoff packing")
+    parser.add_argument("--affine-stats", action="store_true", help="Verify affine cutoff predictors")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
@@ -452,6 +481,9 @@ def main():
         fields += tuple(f"{metric}_{block}" for block in (8, 16, 32, 64)
                         for metric in ("frame_metadata_bytes", "compressed_blocks"))
         fields += tuple(f"frame_without_step_bytes_{block}" for block in (8, 16, 32, 64))
+    if args.affine_stats:
+        fields += tuple(f"{slope}_{metric}_{block}" for slope in ("expert", "endpoints")
+                        for block in (8, 16, 32, 64) for metric in ("metadata_bytes", "compressed_blocks"))
     writer.writerow(fields)
 
     def write(model, sample, offset, layer, ids, experts):
@@ -472,6 +504,9 @@ def main():
             if args.frame_stats:
                 result += frame_cutoff_stats(ids, experts, bits)
                 result += frame_cutoff_stats(ids, experts, bits, minimum_step=0)[::2]
+            if args.affine_stats:
+                result += frame_cutoff_stats(ids, experts, bits, slope="expert")
+                result += frame_cutoff_stats(ids, experts, bits, slope="endpoints")
             writer.writerow(result)
         sys.stdout.flush()
 

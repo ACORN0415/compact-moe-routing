@@ -2393,3 +2393,41 @@ Lookup timing and online CUDA allocation remain unmeasured.
 
 Use `--frame-stats` in the CPU verification command.
 [Per-case cutoff frame results](cutoff-frame-residual-cpu.csv)
+
+### Linear predictors for blocks of rounded cutoffs
+
+Two additional predictors apply only to blocks that belong to
+one expert. The expert predictor advances by the token-bin count
+divided by the expert's stored cutoff count. The decoder can
+derive that count from the expert row ends. The endpoint
+predictor advances by the block's endpoint span divided by its
+number of gaps and charges an extra two bytes per block to
+store the span. Both use integer arithmetic. Subtract the
+prediction and the minimum signed error before packing the
+nonnegative residuals. The signed base uses 14 bits, with four
+width bits and 14 bits for the word offset in a compact header.
+Larger payloads use a wide header. Block offsets, alignment,
+and span storage are included in the following sizes.
+
+All 24 Qwen trace cases and six Granite CPU captures reproduced
+both maps at residue widths 1–5. The table minimizes median
+resident bytes over the tested widths and block lengths per
+format.
+
+| Input | Unit-step frame (B) | Expert slope (B) | Endpoint slope (B) | Best global Elias–Fano (B) |
+|---|---:|---:|---:|---:|
+| Qwen, 2,048 tokens | 25,728 | 25,728 | 25,792 | 25,344 |
+| Qwen, 4,096 tokens | 50,912 | 50,856 | 50,976 | 49,664 |
+| Qwen, 12,288 tokens | 152,762 | 152,344 | 151,840 | 146,944 |
+| Granite, 2,048 tokens | 18,480 | 17,626 | 17,726 | 16,768 |
+
+The best predictor on aggregated Qwen is the endpoint slope,
+which saves 922 bytes over the unit-step frame. The expert
+slope saves 854 bytes on Granite and avoids a stored slope
+field. Global Elias–Fano remains smaller on both workloads.
+The measurements concern CPU reference encoding and resident
+size. Variable-width GPU preparation and direct lookup
+latency remain unmeasured.
+
+Use `--frame-stats --affine-stats` with the CPU verification command.
+[Per-case affine results](cutoff-affine-frame-cpu.csv)
