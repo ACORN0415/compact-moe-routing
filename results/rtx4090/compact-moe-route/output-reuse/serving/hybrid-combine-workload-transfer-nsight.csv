@@ -1,0 +1,9 @@
+capture,model,mode,offset,route_metadata_launches,route_metadata_kernel_ns,fc1_launches,fc1_kernel_ns,fc2_launches,fc2_kernel_ns,combine_launches,combine_kernel_ns,combine_max_kernel_ns,gpu_kernel_span_ns
+granite-16-1024-4-False-1039,granitemoe,virtual_joint_tiles_epilogue,155648,24,85792,24,6320997,28,3221681,28,327841,13920,18881959
+granite-16-1024-4-True-1039,granitemoe,virtual_joint_tiles_epilogue,155648,24,85922,24,8655304,28,3232435,28,182594,7680,22885284
+granite-32-2048-8-False-1039,granitemoe,virtual_joint_tiles_epilogue,155648,28,120094,28,7562492,39,3899476,39,628565,26495,31387634
+granite-32-2048-8-True-1039,granitemoe,virtual_joint_tiles_epilogue,155648,28,119361,28,6918584,39,3889106,39,347605,15583,24305029
+olmoe-16-1024-4-False-1039,olmoe,virtual_joint_tiles_epilogue,155648,16,72960,16,20009497,21,10920102,21,522572,37055,44243613
+olmoe-16-1024-4-True-1039,olmoe,virtual_joint_tiles_epilogue,155648,16,74625,16,19280794,21,8625600,21,500204,36447,41296640
+olmoe-32-2048-8-False-1039,olmoe,virtual_joint_tiles_epilogue,155648,18,106848,18,28512956,25,12706192,25,1135082,83423,67620710
+olmoe-32-2048-8-True-1039,olmoe,virtual_joint_tiles_epilogue,155648,18,106464,18,27232493,25,12243344,25,1329773,314273,67695028
