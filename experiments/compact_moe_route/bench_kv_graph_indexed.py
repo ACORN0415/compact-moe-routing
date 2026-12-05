@@ -136,7 +136,7 @@ def survivor_signature(survivors, *, allow_append):
     return [prefix_digest(state, first) for _, first, state, _ in survivors]
 
 
-def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *, order):
+def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *, order, lead_count=0):
     start = torch.cuda.Event(enable_timing=True)
     prefill_ready = torch.cuda.Event(enable_timing=True)
     survivor_ready = [torch.cuda.Event(enable_timing=True) for _ in survivors]
@@ -153,16 +153,19 @@ def replay_with_decode(model, target, local_slot, prompt, length, peer, survivor
     start.record()
     target.stream.wait_event(start)
     peer.wait_event(start)
-    if order != "decode_first":
+    if order in ("overlap", "serial"):
         arrival = launch_prefill()
     if order == "serial":
         peer.wait_event(prefill_ready)
     with torch.cuda.stream(peer):
         decoded = []
-        for (index, state), ready in zip(survivors, survivor_ready, strict=True):
+        for position, ((index, state), ready) in enumerate(zip(survivors, survivor_ready, strict=True), 1):
             logits = advance(model, state)
             ready.record()
             decoded.append((index, state.token, logits))
+            if position == lead_count:
+                target.stream.wait_event(ready if order == "lead" else start)
+                arrival = launch_prefill()
     if order == "decode_first":
         target.stream.wait_event(survivor_ready[-1])
         arrival = launch_prefill()
@@ -195,8 +198,11 @@ def main():
     parser.add_argument("--overlap-prefills", action="store_true")
     parser.add_argument("--first-prefill-alone", action="store_true",
                         help="Finish slot zero before overlapping the remaining prefills")
-    parser.add_argument("--survivor-decode", choices=("none", "serial", "decode_first", "overlap"), default="none",
+    parser.add_argument("--survivor-decode",
+                        choices=("none", "serial", "decode_first", "overlap", "lead", "soft_lead"), default="none",
                         help="Run one decode step for each survivor during a replacement wave")
+    parser.add_argument("--decode-lead-count", type=int, default=0,
+                        help="Number of survivor launches preceding the prefill in a lead policy")
     parser.add_argument("--decode-on-prefill-stream", action="store_true",
                         help="Reuse lane zero for drained-group decode and its library workspaces")
     parser.add_argument("--per-slot-graphs", action="store_true",
@@ -227,6 +233,11 @@ def main():
         parser.error("Survivor decode during admission needs two warmed, independently owned streams")
     if args.per_slot_graphs and not args.match_static_output_copies:
         parser.error("The per-slot comparison needs persistent output copies outside the shared pool")
+    if args.survivor_decode in ("lead", "soft_lead"):
+        if not 0 < args.decode_lead_count < args.slots - 1:
+            parser.error("Lead policies require at least one survivor before and one after the prefill launch")
+    elif args.decode_lead_count:
+        parser.error("Only lead policies take a decode lead count")
     if torch.cuda.get_allocator_backend() != "native":
         raise RuntimeError("Use the native allocator for capacity experiments")
     cap = args.cap_mib * 2**20
@@ -239,6 +250,7 @@ def main():
            "lanes": args.lanes, "overlap_prefills": args.overlap_prefills,
            "first_prefill_alone": args.first_prefill_alone,
            "decode_on_prefill_stream": args.decode_on_prefill_stream, "survivor_decode": args.survivor_decode,
+           "decode_lead_count": args.decode_lead_count,
            "per_slot_graphs": args.per_slot_graphs,
            "slot_lanes": "|".join(str(i % args.lanes) for i in range(args.slots)),
            "match_static_output_copies": args.match_static_output_copies,
@@ -424,7 +436,7 @@ def main():
                     active = [(index, state) for index, _, state, _ in survivors]
                     arrival, outputs, group, prefill_ms, decode_ms = replay_with_decode(
                         model, target, local_slot, prompts[arriving], length, peer, active,
-                        order=args.survivor_decode,
+                        order=args.survivor_decode, lead_count=args.decode_lead_count,
                     )
                     retained[victim] = arrival
                     arrival_groups.append(group)

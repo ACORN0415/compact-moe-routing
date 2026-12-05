@@ -522,6 +522,21 @@ Sarathi-Serve는 긴 프리필을 청크로 쪼개 기존 디코드와 한 배�
 
 성공한 16회에서 토큰·로짓·KV가 일치했다. 이 중 넉넉한 상한의 두 입력에서 KV 배치가 빠른 라운드는 Granite 3/6, OLMoE 2/6이었다. 전체 할당 피크는 Granite에서 8.47 MiB 줄었고 OLMoE에서는 같았다. Nsight의 네 실행에서 모델별 라우팅 준비·FC1·FC2·병합과 디코드 커널의 실행 횟수가 같았다. 이 대조에서 재현된 이점은 두 모델의 예약 메모리와 낮은 상한에서의 실행 가능 범위였다. [상한별 원본](kv-graph-indexed-arrival-placement.csv) · [동일 전문가 일정의 Nsight](kv-graph-indexed-arrival-placement-nsight.csv)
 
+#### 기존 요청 하나를 먼저 시작하는 순서
+
+기존 요청 한 개 또는 절반의 디코드를 먼저 제출하고, 마지막 선행 요청의 토큰 완료 이벤트 뒤에 같은 프리필 Graph를 실행했다. 선행 요청 하나의 대조에서는 호스트 제출 순서와 CUDA 이벤트 대기 호출 수를 유지하면서 대상 스트림이 공통 시작 이벤트만 기다리게 했다. 디코드가 입력 토큰을 바꾼 뒤에도 기존 토큰의 GPU 메모리는 두 스트림이 합류할 때까지 유지했다.
+
+| 모델 · 슬롯 × 프롬프트 | 첫 기존 토큰, 즉시 중첩 / 완료 대기 / 시작 이벤트만 대기 | 전체 라운드, 같은 순서 |
+| --- | ---: | ---: |
+| Granite · 5×2048 | 13.40 / 9.07 / 9.62 ms | 36.79 / 35.45 / 37.80 ms |
+| Granite · 8×1024 | 9.64 / 8.85 / 8.79 ms | 58.26 / 56.65 / 56.59 ms |
+| OLMoE · 5×2048 | 29.35 / 7.02 / 6.95 ms | 102.38 / 102.24 / 101.19 ms |
+| OLMoE · 8×1024 | 21.84 / 7.19 / 7.29 ms | 88.58 / 87.66 / 90.15 ms |
+
+두 입력에서 세 라운드씩 측정했다. 실제 완료를 기다리면 첫 기존 토큰이 즉시 중첩보다 24쌍 모두 빨랐다. OLMoE에서는 첫 기존 토큰이 66~76% 빨라졌지만 신규 프리필 완료 중앙값은 각각 97.45→102.21 ms와 60.67→64.93 ms였다. 완료 이벤트 없이 호스트 순서만 맞춘 대조에서도 OLMoE의 첫 기존 토큰은 6.95/7.29 ms였다. 완료 대기는 GPU 실행 순서를 고정했고, 측정한 첫 토큰 개선은 제출 순서에서도 나타났다. 먼저 제출한 기존 요청은 모든 대조에서 동일한 순서상 첫 요청이다.
+
+각 모델과 크기에서 예약 피크는 정책을 바꿔도 같았다. 48회에서 토큰·로짓·KV가 일치했고, Nsight에서 두 선행 정책 모두 남은 디코드와 프리필 커널이 실제로 겹쳤다. [순서별 이벤트와 피크](kv-graph-indexed-arrival-lead.csv) · [완료 이벤트 대조의 Nsight](kv-graph-indexed-arrival-lead-nsight.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -826,5 +841,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 재생 순서 대조에는 `--survivor-decode decode_first`를 더했다. 5×2048의 오프셋은 180224와 217088이다. 8×1024는 `--slots 8 --tokens 1024 --retire-sequence 1 6 1`과 오프셋 114688, 143360으로, 기준 해시 생성에는 `--slots 11 --tokens 1024`를 지정했다. 상한은 Granite 3,200 MiB, OLMoE 14,840 MiB였고, 8×1024 Nsight는 두 번째 오프셋에서 수집했다.
 
 작업 공간 위치 대조는 5×2048의 동일 입력에서 `--survivor-decode overlap`에 `--prefill-policy arena_big_borrow` 또는 `arena_big_same_schedule`을 지정했다. Granite는 3,166/3,250 MiB, OLMoE는 14,840/15,000 MiB 한도에서 실행했다. 두 번째 오프셋은 넉넉한 한도에서 Nsight를 별도로 수집했다.
+
+선행 제출에는 `--survivor-decode lead --decode-lead-count 1`을 사용했고, GPU 실행 완료 대기의 대조에는 `soft_lead`를 지정했다. 기존 요청 절반을 선행시키는 조건의 개수는 5개 슬롯에서 2, 8개 슬롯에서 3이다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
