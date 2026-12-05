@@ -494,6 +494,23 @@ KV 목적지와 FC1·FC2 작업 공간이 같은 GPU 슬롯 인덱스를 읽는�
 
 프로파일링을 포함한 12회에서 새 프리필 결과, 진행 중인 요청의 토큰·로짓, 라운드 시작 시점까지 기록된 KV, 마지막에 남은 요청의 최종 KV가 일치했다. 첫 검증의 피크에는 직전 라운드 검증 후 아직 참조 중인 로짓이 포함된다. [라운드 원본](kv-graph-indexed-mixed-arrival.csv) · [Nsight 스트림 교차](kv-graph-indexed-mixed-arrival-nsight.csv)
 
+#### 디코드 우선 대조와 8개 요청
+
+두 스트림에서 프리필을 먼저 시작하는 직렬, 기존 요청을 먼저 모두 처리하는 직렬, 두 작업을 동시에 시작하는 중첩을 비교했다. 각 조건에서 기존 요청을 동일한 순서로 한 요청씩 디코드하고, 각 토큰의 계산 완료를 별도 CUDA 이벤트로 기록했다. 로짓 검증 후 직전 라운드의 GPU 참조를 해제했다.
+
+| 모델 · 활성 슬롯 × 프롬프트 토큰 | 전체 예약 피크 / Graph 풀 | 교체 라운드, 프리필 우선 / 디코드 우선 / 중첩 | 첫 기존 토큰, 디코드 우선 → 중첩 | 마지막 기존 토큰, 디코드 우선 → 중첩 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite · 5×2048 | 3,166 / 88 MiB | 49.67 / 63.05 / 33.69 ms | 9.26 → 10.51 ms | 33.61 → 33.68 ms |
+| Granite · 8×1024 | 3,040 / 56 MiB | 62.80 / 72.40 / 57.47 ms | 8.86 → 9.45 ms | 56.38 → 57.46 ms |
+| OLMoE · 5×2048 | 14,840 / 180 MiB | 112.17 / 113.32 / 101.09 ms | 8.32 → 31.87 ms | 30.79 → 101.08 ms |
+| OLMoE · 8×1024 | 14,534 / 128 MiB | 95.62 / 97.46 / 85.52 ms | 7.22 → 21.32 ms | 46.41 → 85.51 ms |
+
+각 값은 두 입력의 교체 라운드 여섯 개를 합친 중앙값이다. 중첩은 디코드 우선 직렬보다 24쌍 모두에서 전체 라운드가 빨랐다. 프리필 우선과 비교하면 23쌍이 빨랐다. OLMoE에서는 두 크기 모두 기존 토큰 완료가 늦어져, 전체 라운드와 토큰 응답 사이의 상충이 컸다. 8개 슬롯 조건에서는 교체 라운드마다 기존 일곱 요청을 디코드한다.
+
+Nsight를 포함한 30회에서 토큰·로짓·KV 검증을 통과했다. 8×1024의 첫 교체에서 두 직렬의 실제 커널 교차는 0이었고 중첩에서는 Granite 4.93 ms, OLMoE 19.40 ms였다. 같은 교체의 병합 커널 합은 프리필 우선에서 중첩으로 바꿨을 때 Granite 0.282→0.305 ms, OLMoE 0.360→0.673 ms였다. 집계에는 KV 기록, 라우팅 준비, FC1, FC2, 병합별 시간과 상대 스트림과의 교차가 포함된다. 이 실험의 이벤트는 요청 교체 시작점에서 GPU 토큰 계산 완료까지 측정한다. [요청별 완료 이벤트와 피크](kv-graph-indexed-arrival-order.csv) · [Nsight 단계별 커널 시간과 교차](kv-graph-indexed-arrival-order-nsight.csv)
+
+Sarathi-Serve는 긴 프리필을 청크로 쪼개 기존 디코드와 한 배치에서 실행하고, DistServe는 프리필과 디코드를 별도 GPU에 배치한다. POD-Attention은 두 어텐션을 같은 SM에서 실행하며, NanoFlow는 한 장치에서 연산별 작업과 GPU 자원을 나눈다. QoServe는 토큰 마감 여유를 고려해 청크 크기와 요청 우선순위를 조정한다. 여기서는 같은 단일 GPU 메모리 상한에서 슬롯별 향후 KV 공간을 빌리는 전문가 일정과 두 스트림의 재생 순서를 통제했다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [DistServe](https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin) · [POD-Attention](https://arxiv.org/abs/2410.18038) · [NanoFlow](https://www.usenix.org/conference/osdi25/presentation/zhu-kan) · [QoServe](https://www.microsoft.com/en-us/research/wp-content/uploads/2025/10/QoServe_CC_final_v2.pdf)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -794,5 +811,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 연속 교체는 `--retire-sequence 3 4 3 0 4 --cut 1`로, 전체 입력 10개를 포함한 기준 해시는 같은 시작점에서 `bench_kv_graph_capacity --oracle-mode --slots 10`으로 생성했다. 시작 오프셋은 180224와 217088이다.
 
 프리필·디코드 중첩은 위 두 스트림 옵션에 `--retire-sequence 3 4 3 --cut 1 --survivor-decode serial` 또는 `overlap`을 지정했다. `--nsight`로 첫 교체 라운드의 CUDA Graph 노드를 수집하고 CSV와 같은 이름의 SQLite를 `summarize_indexed_arrival_overlap`에 넘겼다.
+
+재생 순서 대조에는 `--survivor-decode decode_first`를 더했다. 5×2048의 오프셋은 180224와 217088이다. 8×1024는 `--slots 8 --tokens 1024 --retire-sequence 1 6 1`과 오프셋 114688, 143360으로, 기준 해시 생성에는 `--slots 11 --tokens 1024`를 지정했다. 상한은 Granite 3,200 MiB, OLMoE 14,840 MiB였고, 8×1024 Nsight는 두 번째 오프셋에서 수집했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.

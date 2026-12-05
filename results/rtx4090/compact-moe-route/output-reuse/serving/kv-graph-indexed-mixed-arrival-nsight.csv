@@ -1,5 +1,5 @@
-capture,model,replay,wave,offset,prefill_kernels,decode_kernels,prefill_active_ns,decode_active_ns,overlap_ns,kernel_span_ns
-granite-217088-3200-overlap-nsys,granitemoe,overlap,0,217088,1695,4608,24979038,16012876,9157721,48263074
-granite-217088-3200-serial-nsys,granitemoe,serial,0,217088,1695,4608,32896401,12897189,0,68410709
-olmoe-217088-14840-overlap-nsys,olmoe,overlap,0,217088,1512,3928,87559411,33501386,26929818,95022116
-olmoe-217088-14840-serial-nsys,olmoe,serial,0,217088,1512,3928,75287476,21930448,0,103297647
+capture,model,replay,wave,prefill_policy,slots,tokens,lead_count,offset,prefill_kernels,decode_kernels,prefill_active_ns,decode_active_ns,overlap_ns,kernel_span_ns,indexed_kv_write_launches,indexed_kv_write_kernel_ns,indexed_kv_write_decode_overlap_ns,route_metadata_launches,route_metadata_kernel_ns,route_metadata_decode_overlap_ns,fc1_launches,fc1_kernel_ns,fc1_decode_overlap_ns,fc2_launches,fc2_kernel_ns,fc2_decode_overlap_ns,combine_launches,combine_kernel_ns,combine_decode_overlap_ns
+granite-217088-3200-overlap-nsys,granitemoe,overlap,0,arena_big_borrow,5,2048,0,217088,1695,4608,24979038,16012876,9157721,48263074,24,105761,47075,40,590336,160378,40,8422893,1601160,160,4663139,1707849,160,473721,323191
+granite-217088-3200-serial-nsys,granitemoe,serial,0,arena_big_borrow,5,2048,0,217088,1695,4608,32896401,12897189,0,68410709,24,108704,0,40,552095,0,40,10560944,0,160,4777022,0,160,2709094,0
+olmoe-217088-14840-overlap-nsys,olmoe,overlap,0,arena_big_borrow,5,2048,0,217088,1512,3928,87559411,33501386,26929818,95022116,16,266426,93530,23,1075775,1030815,23,41723333,5215157,184,21418179,8023576,184,901034,756681
+olmoe-217088-14840-serial-nsys,olmoe,serial,0,arena_big_borrow,5,2048,0,217088,1512,3928,75287476,21930448,0,103297647,16,242402,0,23,299521,0,23,38228093,0,184,18634379,0,184,531288,0

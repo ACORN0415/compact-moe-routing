@@ -6,6 +6,7 @@ from pathlib import Path
 import sqlite3
 
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
+from experiments.compact_moe_route.summarize_indexed_scratch_trace import expert_stage_intervals
 from experiments.compact_moe_route.summarize_serving_overlap import intersection, union
 
 
@@ -33,29 +34,40 @@ def summarize(database):
                 WHERE a.start >= ? AND a.end <= ? AND lower(s.value) LIKE '%graphlaunch%'
             """, (begin, end)))
         events = db.execute("""
-            SELECT start, end, streamId, correlationId FROM CUPTI_ACTIVITY_KIND_KERNEL
-            WHERE start >= ? AND start < ? ORDER BY start
+            SELECT k.start, k.end, k.streamId, k.correlationId, s.value
+            FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.shortName
+            WHERE k.start >= ? AND k.start < ? ORDER BY k.start
         """, (begin, end)).fetchall()
-    graph = [(a, b, stream, correlation) for a, b, stream, correlation in events if correlation in launches]
+    graph = [event for event in events if event[3] in launches]
     graph_streams = {event[2] for event in graph}
     if len({event[3] for event in graph}) != 1 or len(graph_streams) != 1 or any(row[1] > end for row in events):
         raise ValueError(f"Expected one complete prefill graph in {database.name}")
-    decode = [(a, b, stream) for a, b, stream, correlation in events
+    decode = [(a, b, stream) for a, b, stream, correlation, _ in events
               if stream not in graph_streams and correlation not in launches]
     if len({row[2] for row in decode}) != 1:
         raise ValueError(f"Expected decode on one peer stream in {database.name}")
 
-    prefill_intervals = union([(first, last) for first, last, _, _ in graph])
+    prefill_intervals = union([(first, last) for first, last, *_ in graph])
     decode_intervals = union([(first, last) for first, last, _ in decode])
     overlap = intersection(prefill_intervals, decode_intervals)
     _, model, replay, wave = label.split("/")
-    if model != reference["model"] or replay != reference["survivor_decode"] or (replay == "serial" and overlap):
+    if model != reference["model"] or replay != reference["survivor_decode"]:
         raise ValueError(f"Inconsistent replacement control in {database.name}")
-    return {"capture": database.stem, "model": model, "replay": replay, "wave": int(wave),
-            "offset": int(reference["offset"]), "prefill_kernels": len(graph), "decode_kernels": len(decode),
-            "prefill_active_ns": sum(last - first for first, last in prefill_intervals),
-            "decode_active_ns": sum(last - first for first, last in decode_intervals), "overlap_ns": overlap,
-            "kernel_span_ns": max(row[1] for row in events) - min(row[0] for row in events)}
+    if replay in ("serial", "decode_first") and overlap:
+        raise ValueError(f"Overlapping kernels in serial capture {database.name}")
+    row = {"capture": database.stem, "model": model, "replay": replay, "wave": int(wave),
+           "prefill_policy": reference["prefill_policy"], "slots": int(reference["requested_slots"]),
+           "tokens": int(reference["tokens"]), "lead_count": int(reference.get("decode_lead_count", 0)),
+           "offset": int(reference["offset"]), "prefill_kernels": len(graph), "decode_kernels": len(decode),
+           "prefill_active_ns": sum(last - first for first, last in prefill_intervals),
+           "decode_active_ns": sum(last - first for first, last in decode_intervals), "overlap_ns": overlap,
+           "kernel_span_ns": max(item[1] for item in events) - min(item[0] for item in events)}
+    stages = expert_stage_intervals([(a, b, name) for a, b, _, _, name in graph], database.name)
+    for stage, intervals in stages.items():
+        row[f"{stage}_launches"] = len(intervals)
+        row[f"{stage}_kernel_ns"] = sum(b - a for a, b in intervals)
+        row[f"{stage}_decode_overlap_ns"] = intersection(union(intervals), decode_intervals)
+    return row
 
 
 def main():

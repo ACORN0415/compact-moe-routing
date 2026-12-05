@@ -136,30 +136,42 @@ def survivor_signature(survivors, *, allow_append):
     return [prefix_digest(state, first) for _, first, state, _ in survivors]
 
 
-def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *, overlap):
+def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *, order):
     start = torch.cuda.Event(enable_timing=True)
     prefill_ready = torch.cuda.Event(enable_timing=True)
-    decode_ready = torch.cuda.Event(enable_timing=True)
+    survivor_ready = [torch.cuda.Event(enable_timing=True) for _ in survivors]
     main_stream = torch.cuda.current_stream()
+    # The peer may still read these allocations after advance replaces the tokens.
+    prior_tokens = [state.token for _, state in survivors]
+
+    def launch_prefill():
+        arrival = target.replay(local_slot, prompt, length)
+        prefill_ready.record(target.stream)
+        return arrival
+
     tick = perf_counter()
     start.record()
     target.stream.wait_event(start)
     peer.wait_event(start)
-    arrival = target.replay(local_slot, prompt, length)
-    prefill_ready.record(target.stream)
-    if not overlap:
+    if order != "decode_first":
+        arrival = launch_prefill()
+    if order == "serial":
         peer.wait_event(prefill_ready)
     with torch.cuda.stream(peer):
         decoded = []
-        for index, state in survivors:
+        for (index, state), ready in zip(survivors, survivor_ready, strict=True):
             logits = advance(model, state)
+            ready.record()
             decoded.append((index, state.token, logits))
-        decode_ready.record()
+    if order == "decode_first":
+        target.stream.wait_event(survivor_ready[-1])
+        arrival = launch_prefill()
     main_stream.wait_event(prefill_ready)
-    main_stream.wait_event(decode_ready)
+    main_stream.wait_event(survivor_ready[-1])
     main_stream.synchronize()
+    del prior_tokens
     return (arrival, decoded, 1000 * (perf_counter() - tick), start.elapsed_time(prefill_ready),
-            start.elapsed_time(decode_ready))
+            [start.elapsed_time(ready) for ready in survivor_ready])
 
 
 @torch.inference_mode()
@@ -183,7 +195,7 @@ def main():
     parser.add_argument("--overlap-prefills", action="store_true")
     parser.add_argument("--first-prefill-alone", action="store_true",
                         help="Finish slot zero before overlapping the remaining prefills")
-    parser.add_argument("--survivor-decode", choices=("none", "serial", "overlap"), default="none",
+    parser.add_argument("--survivor-decode", choices=("none", "serial", "decode_first", "overlap"), default="none",
                         help="Run one decode step for each survivor during a replacement wave")
     parser.add_argument("--decode-on-prefill-stream", action="store_true",
                         help="Reuse lane zero for drained-group decode and its library workspaces")
@@ -412,7 +424,7 @@ def main():
                     active = [(index, state) for index, _, state, _ in survivors]
                     arrival, outputs, group, prefill_ms, decode_ms = replay_with_decode(
                         model, target, local_slot, prompts[arriving], length, peer, active,
-                        overlap=(args.survivor_decode == "overlap"),
+                        order=args.survivor_decode,
                     )
                     retained[victim] = arrival
                     arrival_groups.append(group)
@@ -426,6 +438,7 @@ def main():
             if extra_decode:
                 for index, token, logits in outputs:
                     history[index].append(digest((token, logits)))
+                del outputs, token, logits
             requests[victim] = arriving
             stage = "replacement_verification"
             unchanged &= survivor_digests == survivor_signature(survivors, allow_append=extra_decode)
@@ -435,7 +448,9 @@ def main():
         if extra_decode:
             row["arrival_group_each_ms"] = "|".join(map(str, arrival_groups))
             row["arrival_prefill_ready_each_ms"] = "|".join(map(str, prefill_times))
-            row["survivor_decode_ready_each_ms"] = "|".join(map(str, survivor_times))
+            row["survivor_first_ready_each_ms"] = "|".join(str(times[0]) for times in survivor_times)
+            row["survivor_decode_ready_each_ms"] = "|".join(str(times[-1]) for times in survivor_times)
+            row["survivor_all_ready_by_wave_ms"] = "|".join(",".join(map(str, times)) for times in survivor_times)
         else:
             row["replacement_wall_ms"] = median(replacement_times)
             row["replacement_wall_each_ms"] = "|".join(map(str, replacement_times))
