@@ -2147,3 +2147,48 @@ run, and is also the smaller of these formats in Granite.
 Fused combine also matched the reference on graph replay over
 changing Qwen IDs, using synthetic expert outputs and equal
 routing weights.
+
+### Local cutoff formats in real Granite layer execution
+
+The layer benchmark now accepts `--local-cutoffs 128 256` to
+include both compact directories. With `--staged-local-rank`,
+each local format also runs a combine variant that expands the
+inverse map once in the stable route's mixed-width index type.
+The staged inverse is temporary. FC1 still expands the
+expert-to-token map and runs grouped GEMM. The fused combine
+variant decodes inside the weighted reduction kernel. Both
+consume the same expert outputs and original routing weights.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_bitmap \
+  GRANITE_MODEL WIKITEXT_PARQUET OUTPUT_CSV --sizes 2048 --batched-timing \
+  --inverse-only --packed-inverse --windowed-inverse 8 --quotient-bits 2 3 \
+  --rounded-cutoffs --ef-cutoffs 16 --bitmap-cutoffs 4 8 \
+  --local-cutoffs 128 256 --staged-local-rank
+```
+
+RTX 3080 timing held the shared lock after six consecutive
+one-second samples at 3–5% GPU utilization. All 156 method-case
+rows produced bitwise-identical FC1, expert, combine, and final
+outputs. Each method ran on the same six CUDA checkpoint
+captures at 2,048 tokens. The table reports medians.
+
+| Route (residue bits) | Resident (B) | Prepare (µs) | FC1 (µs) | Combine (µs) | Combine peak (B) | Whole layer (µs) |
+|---|---:|---:|---:|---:|---:|---:|
+| Windowed packed inverse | 28,800 | 7.94 | 632.83 | 57.47 | 4,194,304 | 1,017.60 |
+| Four-word dense cutoff (2) | 16,768 | 10.29 | 643.20 | 58.11 | 4,194,304 | 1,028.48 |
+| 128-key local, fused (2) | 19,072 | 14.53 | 634.75 | 59.07 | 4,194,304 | 1,045.25 |
+| 128-key local, staged (2) | 19,072 | 14.59 | 637.18 | 61.57 | 4,227,072 | 1,041.02 |
+| 256-key local, fused (3) | 18,688 | 15.61 | 637.11 | 59.65 | 4,194,304 | 1,040.06 |
+| 256-key local, staged (3) | 18,688 | 15.55 | 637.06 | 61.18 | 4,227,072 | 1,044.86 |
+
+Staging increased combine peak by 32,768 B in every local
+configuration and combine latency in 23 of 24 paired cases.
+It did not give a consistent full-layer benefit. The fused
+local variants differ little in absolute combine time at
+this hidden width despite larger differences in the isolated
+map benchmark. In this Granite run the sampled dense cutoff
+bitmap uses less resident memory and takes less median
+full-layer time than either fused local variant in the table.
+
+[Granite layer timings](cutoff-local-granite-layer.csv)

@@ -381,7 +381,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
 
 def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_choices,
                           forecast_choices=(), slot_choices=(), relative_choices=(),
-                          rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=()):
+                          rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(), local_cutoffs=()):
     """Name configurations consistently across routing and layer benchmarks."""
     if not rank_choices:
         return
@@ -434,3 +434,14 @@ def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_ch
                                                 rank_bits=rank_bits, bitmap_cutoffs=interval)
 
             yield f"quotient_{rank_bits}_bitmap_{interval}", prepare_bitmap
+
+        if tile_routes * (expert_bits + rank_bits) % 32 == 0 and ((ids.numel() - 1) >> rank_bits) <= 8191:
+            for group_keys in local_cutoffs:
+                def prepare_local(rank_bits=rank_bits, group_keys=group_keys):
+                    return prepare_windowed_inverse(
+                        ids, experts, tiles_per_window=8, rank_bits=rank_bits,
+                        local_bitmap_cutoffs=True, compact_local_directory=True,
+                        wide_local_groups=group_keys == 256,
+                    )
+
+                yield f"quotient_{rank_bits}_local_{group_keys}", prepare_local

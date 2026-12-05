@@ -29,7 +29,8 @@ from moe_forward import Route, combine, prepare_route
 
 def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=(), ticket_tiles=(),
             batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False, ticket_byte_ends=False,
-            plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=()):
+            plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(),
+            local_cutoffs=(), staged_local_rank=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -50,7 +51,13 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         preparations[f"windowed_inverse_{window}"] = (
             lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
         )
-    preparations.update(quotient_preparations(ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast, quotient_slot, quotient_relative, rounded_cutoffs, ef_cutoffs, bitmap_cutoffs))
+    preparations.update(quotient_preparations(
+        ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast,
+        quotient_slot, quotient_relative, rounded_cutoffs, ef_cutoffs, bitmap_cutoffs, local_cutoffs,
+    ))
+    if staged_local_rank:
+        preparations.update({f"{name}_staged_rank": fn for name, fn in preparations.items()
+                             if name.startswith("quotient_") and "_local_" in name})
     if inverse_only:
         preparations["inverse_sort"] = lambda: prepare_route(
             ids, experts, index_layout="mixed", kernel_sort=True, inverse_only=True,
@@ -143,6 +150,9 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         return grouped_gemm_direct(first, down, route.offsets)
 
     def reduce(name, source, route):
+        if name.endswith("_staged_rank"):
+            inverse = maps(ids, route, output_dtype=routes["stable_sort"].inverse.dtype)[1]()
+            return combine(source, inverse, probs, token_tiles=True)
         if name.endswith("_tile_output"):
             return combine_ticket_output(source, probs, route.codes, route.tile_tokens)
         if name.startswith("bitmap_slot_"):
@@ -277,6 +287,8 @@ def main():
     parser.add_argument("--rounded-cutoffs", action="store_true")
     parser.add_argument("--ef-cutoffs", nargs="?", type=int, choices=(8, 16, 32), const=32, default=False)
     parser.add_argument("--bitmap-cutoffs", type=int, choices=(1, 2, 4, 7, 8, 9), nargs="+", default=())
+    parser.add_argument("--local-cutoffs", type=int, choices=(128, 256), nargs="+", default=())
+    parser.add_argument("--staged-local-rank", action="store_true")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -296,7 +308,8 @@ def main():
                                         ticket_byte_ends=args.ticket_byte_ends, windowed_inverse=args.windowed_inverse,
                                         quotient_bits=args.quotient_bits, quotient_directory=args.quotient_directory, quotient_leaf=args.quotient_leaf,
                                         quotient_forecast=args.quotient_forecast, quotient_slot=args.quotient_slot,
-                                        quotient_relative=args.quotient_relative, rounded_cutoffs=args.rounded_cutoffs, ef_cutoffs=args.ef_cutoffs, bitmap_cutoffs=args.bitmap_cutoffs):
+                                        quotient_relative=args.quotient_relative, rounded_cutoffs=args.rounded_cutoffs, ef_cutoffs=args.ef_cutoffs, bitmap_cutoffs=args.bitmap_cutoffs,
+                                        local_cutoffs=args.local_cutoffs, staged_local_rank=args.staged_local_rank):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
