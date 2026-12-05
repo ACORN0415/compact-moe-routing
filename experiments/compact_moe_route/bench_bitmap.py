@@ -17,7 +17,7 @@ from experiments.compact_moe_route.bitmap_upstream import upstream_input, upstre
 from moe_forward import combine, prepare_route
 
 
-def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False):
+def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=()):
     a, ids, probs = inputs[:3]
     up, down = weights
     experts = up.shape[0]
@@ -27,6 +27,10 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         "bitmap_inverse": lambda: prepare_bitmap(ids, experts),
         "bitmap_bidir": lambda: prepare_bitmap(ids, experts, implicit_gather=True),
     }
+    for sample in sample_words:
+        preparations[f"bitmap_sample_{sample}"] = (
+            lambda sample=sample: prepare_bitmap(ids, experts, implicit_gather=True, sample_words=sample)
+        )
     if upstream:
         ready = upstream_input(ids, experts)
         preparations["triton_upstream"] = lambda: upstream_route(probs, experts, upstream_input(ids, experts))
@@ -124,6 +128,7 @@ def main():
     parser.add_argument("--combine-blocks", type=int, nargs="+", choices=(128, 512, 1024), default=())
     parser.add_argument("--slot-output", action="store_true", help="Compare FC2 writing directly in token/slot order")
     parser.add_argument("--slot-sweep", action="store_true", help="Also compare slot-major and wider output tiles")
+    parser.add_argument("--sample-words", type=int, nargs="+", choices=(2, 4, 8), default=())
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -135,7 +140,7 @@ def main():
                 continue
             for layer, tensors in layers.items():
                 for measured in compare(tensors, weights[layer], args.seed, args.upstream,
-                                        args.combine_blocks, args.slot_output, args.slot_sweep):
+                                        args.combine_blocks, args.slot_output, args.slot_sweep, args.sample_words):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys())

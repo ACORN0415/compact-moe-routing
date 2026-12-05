@@ -48,20 +48,37 @@ def _int4_weight(pointers, packed_rows, k_left, scales):
 
 
 @triton.jit
-def _bitmap_token_select(words, bases, expert, rows, valid, WORDS: tl.constexpr):
-    # Repeated prefix values are empty words. upper_bound selects the last
-    # prefix <= row, i.e. the word containing that expert-major row.
+def _bitmap_token_select(words, bases, expert, rows, valid, WORDS: tl.constexpr,
+                         SAMPLE_WORDS: tl.constexpr = 1):
+    # Use upper_bound so empty groups with duplicate prefixes are skipped.
     lo = tl.full(rows.shape, 0, tl.int32)
-    hi = tl.where(valid, WORDS, 0)
+    SAMPLES: tl.constexpr = tl.cdiv(WORDS, SAMPLE_WORDS)
+    hi = tl.where(valid, SAMPLES, 0)
     while tl.sum((lo < hi).to(tl.int32)) > 0:
         active = lo < hi
         mid = lo + (hi - lo) // 2
-        base = tl.load(bases + expert * WORDS + mid, active, 0)
+        base = tl.load(bases + expert * SAMPLES + mid, active, 0)
         lo = tl.where(active & (base <= rows), mid + 1, lo)
         hi = tl.where(active & (base > rows), mid, hi)
-    word = tl.maximum(lo - 1, 0)
-    mask = tl.load(words + expert * WORDS + word, valid, 0)
-    base = tl.load(bases + expert * WORDS + word, valid, 0)
+    sample = tl.maximum(lo - 1, 0)
+    base = tl.load(bases + expert * SAMPLES + sample, valid, 0)
+    if SAMPLE_WORDS == 1:
+        word = sample
+        mask = tl.load(words + expert * WORDS + word, valid, 0)
+    else:
+        local = tl.arange(0, SAMPLE_WORDS)
+        candidates = sample[:, None] * SAMPLE_WORDS + local[None, :]
+        members = tl.load(words + expert * WORDS + candidates,
+                          valid[:, None] & (candidates < WORDS), 0)
+        counts = tl.inline_asm_elementwise(
+            "popc.b32 $0, $1;", constraints="=r,r", args=(members,),
+            dtype=tl.int32, is_pure=True, pack=1,
+        )
+        earlier = tl.cumsum(counts, 1) - counts
+        hit = (earlier <= (rows - base)[:, None]) & ((rows - base)[:, None] < earlier + counts)
+        word = tl.sum(tl.where(hit, candidates, 0), 1)
+        mask = tl.reduce_or(tl.where(hit, members, 0), 1)
+        base += tl.sum(tl.where(hit, earlier, 0), 1)
     bit = tl.inline_asm_elementwise(
         "fns.b32 $0, $1, 0, $2;", constraints="=r,r,r",
         args=(mask, rows - base + 1), dtype=tl.int32, is_pure=True, pack=1,
@@ -80,6 +97,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                SWIGLU_IEEE: tl.constexpr = False, output_weights=None,
                ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
                bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
+               BITMAP_SAMPLE_WORDS: tl.constexpr = 1,
                output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -91,7 +109,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
     bitmap_gather: tl.constexpr = bitmap_words is not None and output_route_ids is None
     if token_ids is not None or bitmap_gather:
         if bitmap_words is not None:
-            tokens = _bitmap_token_select(bitmap_words, bitmap_bases, expert, rows, mask_m, BITMAP_WORDS)
+            tokens = _bitmap_token_select(bitmap_words, bitmap_bases, expert, rows, mask_m, BITMAP_WORDS, BITMAP_SAMPLE_WORDS)
         else:
             tokens = tl.load(token_ids + rows, mask=mask_m, other=0)
         if tokens.dtype == tl.uint8 or tokens.dtype == tl.uint16:
@@ -177,7 +195,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
             tl.store(dst, tl.fma(rounded, probability[:, None].to(tl.float32), previous),
                      mask=write_mask)
     elif output_route_ids is not None:
-        token = _bitmap_token_select(bitmap_words, bitmap_bases, expert, rows, mask_m, BITMAP_WORDS)
+        token = _bitmap_token_select(bitmap_words, bitmap_bases, expert, rows, mask_m, BITMAP_WORDS, BITMAP_SAMPLE_WORDS)
         slots = tl.arange(0, triton.next_power_of_2(TOP_K))
         ids = tl.load(output_route_ids + token[:, None].to(tl.int64) * TOP_K + slots[None, :],
                       mask_m[:, None] & (slots[None, :] < TOP_K), -1).to(tl.int32)
@@ -226,6 +244,7 @@ def grouped_gemm_direct_kernel(
         activation_scales=None, INT4_SCALE_AFTER_DOT: tl.constexpr = False,
         ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
         bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
+        BITMAP_SAMPLE_WORDS: tl.constexpr = 1,
         output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     e_idx = tl.arange(0, BLOCK_E)
@@ -247,6 +266,7 @@ def grouped_gemm_direct_kernel(
                    scale_expert_stride, scale_group_stride, activation_scales, INT4_SCALE_AFTER_DOT,
                    ordered_carry=ordered_carry, FIRST_SLOT=FIRST_SLOT,
                    bitmap_words=bitmap_words, bitmap_bases=bitmap_bases, BITMAP_WORDS=BITMAP_WORDS,
+                   BITMAP_SAMPLE_WORDS=BITMAP_SAMPLE_WORDS,
                    output_route_ids=output_route_ids, OUTPUT_SLOT_MAJOR=OUTPUT_SLOT_MAJOR,
                    output_tokens=output_tokens)
 

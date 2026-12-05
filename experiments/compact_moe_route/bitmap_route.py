@@ -21,6 +21,7 @@ class BitmapRoute(NamedTuple):
     offsets: torch.Tensor
     words: torch.Tensor
     bases: torch.Tensor
+    sample_words: int = 1
 
 
 @triton.jit
@@ -45,20 +46,29 @@ def _pack(ids, words, tokens, word_count: tl.constexpr, experts: tl.constexpr,
 
 @triton.jit
 def _prefix(words, bases, ends, word_count: tl.constexpr, experts: tl.constexpr,
-            block: tl.constexpr):
+            block: tl.constexpr, sample_words: tl.constexpr):
     i = tl.arange(0, block)
     word = tl.load(words + i, i < experts * word_count, 0)
     count = libdevice.popc(word.to(tl.int32))
     end = tl.cumsum(count)
-    tl.store(bases + i, end - count, i < experts * word_count)
+    word = i % word_count
+    sample = (i // word_count) * tl.cdiv(word_count, sample_words) + word // sample_words
+    tl.store(bases + sample, end - count, (i < experts * word_count) & (word % sample_words == 0))
     tl.store(ends + i // word_count, end, (i < experts * word_count) & (i % word_count == word_count - 1))
 
 
 @triton.jit
-def _rank(words, bases, expert, token, word_count: tl.constexpr, valid):
-    index = expert * word_count + token // 32
-    bitmap = tl.load(words + index, valid, 0)
-    base = tl.load(bases + index, valid, 0)
+def _rank(words, bases, expert, token, word_count: tl.constexpr, valid, sample_words: tl.constexpr = 1):
+    word = token // 32
+    sample = word // sample_words
+    base = tl.load(bases + expert * tl.cdiv(word_count, sample_words) + sample, valid, 0)
+    if sample_words > 1:
+        first = sample * sample_words
+        for lane in tl.static_range(sample_words - 1):
+            earlier_word = tl.load(words + expert * word_count + first + lane,
+                                   valid & (first + lane < word), 0)
+            base = base.to(tl.int32) + libdevice.popc(earlier_word.to(tl.int32))
+    bitmap = tl.load(words + expert * word_count + word, valid, 0)
     earlier = (tl.full((), 1, tl.uint32) << (token & 31)) - 1
     return base + libdevice.popc((bitmap & earlier).to(tl.int32))
 
@@ -79,7 +89,7 @@ def _emit(ids, words, bases, token_ids, inverse, assignments,
 
 
 def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
-                   keep_assignments=False, index_layout="mixed"):
+                   keep_assignments=False, index_layout="mixed", sample_words=1):
     """Requires contiguous, valid, distinct top-k experts per token."""
     tokens, top_k = ids.shape
     word_count = triton.cdiv(tokens, 32)
@@ -88,6 +98,8 @@ def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
             or not (1 <= top_k <= experts <= 128) or not 1 <= word_count <= 256
             or word_count * experts > 16384):
         raise ValueError("Unsupported bitmap routing shape")
+    if sample_words not in (1, 2, 4, 8) or (sample_words != 1 and not implicit_gather):
+        raise ValueError("Sampled prefixes require implicit gather")
     if keep_assignments and not materialize:
         raise ValueError("Assignments require materialized routing")
     if materialize and implicit_gather:
@@ -95,7 +107,8 @@ def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
     words = torch.empty((experts, word_count), dtype=torch.uint32, device=ids.device)
     # Allow the prefix of an empty trailing word to equal count.
     base_dtype = torch.uint16 if count < 65536 else torch.int32
-    bases = torch.empty_like(words, dtype=base_dtype)
+    bases = torch.empty((experts, triton.cdiv(word_count, sample_words)),
+                        dtype=base_dtype, device=ids.device)
     offsets = torch.empty(experts, dtype=torch.int32, device=ids.device)
     token_layout = "uint16" if index_layout == "mixed" else index_layout
     token_ids = (None if implicit_gather else
@@ -108,14 +121,14 @@ def prepare_bitmap(ids, experts, *, materialize=False, implicit_gather=False,
             ids, words, tokens, word_count, experts, top_k, triton.next_power_of_2(top_k),
         )
         _prefix[(1,)](words, bases, offsets, word_count, experts,
-                      max(16, triton.next_power_of_2(word_count * experts)), num_warps=8)
+                      max(16, triton.next_power_of_2(word_count * experts)), sample_words, num_warps=8)
         if token_ids is not None:
             _emit[(triton.cdiv(count, 256),)](
                 ids, words, bases, token_ids, inverse, assignments, count, word_count, top_k, 256,
             )
     if materialize:
         return Route(token_ids, offsets, inverse, assignments)
-    return BitmapRoute(token_ids, offsets, words, bases)
+    return BitmapRoute(token_ids, offsets, words, bases, sample_words)
 
 
 def bitmap_up(a, up, route, assignments):
@@ -131,7 +144,8 @@ def bitmap_up(a, up, route, assignments):
             *_strides(a, up, out), BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
             BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=cfg["GROUP_M"],
             SWIGLU=True, input_rows=a.shape[0], bitmap_words=route.words, bitmap_bases=route.bases,
-            BITMAP_WORDS=route.words.shape[1], num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+            BITMAP_WORDS=route.words.shape[1], BITMAP_SAMPLE_WORDS=route.sample_words,
+            num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
         )
     return out
 
@@ -149,7 +163,8 @@ def bitmap_down_slot_order(activated, down, route, ids, *, slot_major=False):
             *_strides(activated, down, out), BLOCK_M=cfg["BLOCK_M"], BLOCK_N=cfg["BLOCK_N"],
             BLOCK_K=cfg["BLOCK_K"], BLOCK_E=max(16, triton.next_power_of_2(experts)),
             GROUP_M=cfg["GROUP_M"], bitmap_words=route.words, bitmap_bases=route.bases,
-            BITMAP_WORDS=route.words.shape[1], output_route_ids=ids, TOP_K=ids.shape[1],
+            BITMAP_WORDS=route.words.shape[1], BITMAP_SAMPLE_WORDS=route.sample_words,
+            output_route_ids=ids, TOP_K=ids.shape[1],
             OUTPUT_SLOT_MAJOR=slot_major, output_tokens=ids.shape[0],
             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
         )
@@ -171,14 +186,14 @@ def combine_slot_order(source, probs, *, slot_major=False, block=256):
 @triton.jit
 def _combine(source, ids, probs, words, bases, out, source_stride,
              word_count: tl.constexpr, hidden: tl.constexpr, top_k: tl.constexpr,
-             block: tl.constexpr):
+             block: tl.constexpr, sample_words: tl.constexpr):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     acc = tl.full((block,), 0, tl.float32)
     for slot in tl.static_range(top_k):
         assignment = token * top_k + slot
         expert = tl.load(ids + assignment).to(tl.int32)
-        row = _rank(words, bases, expert, token, word_count, True)
+        row = _rank(words, bases, expert, token, word_count, True, sample_words)
         value = tl.load(source + row.to(tl.int64) * source_stride + cols, cols < hidden, 0)
         weight = tl.load(probs + assignment)
         acc += value.to(tl.float32) * weight.to(tl.float32)
@@ -188,14 +203,15 @@ def _combine(source, ids, probs, words, bases, out, source_stride,
 @triton.jit
 def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_stride,
                       word_count: tl.constexpr, hidden: tl.constexpr, top_k: tl.constexpr,
-                      block: tl.constexpr, slot_block: tl.constexpr, preload_rows: tl.constexpr):
+                      block: tl.constexpr, slot_block: tl.constexpr, preload_rows: tl.constexpr,
+                      sample_words: tl.constexpr = 1):
     token = tl.program_id(0)
     cols = tl.program_id(1) * block + tl.arange(0, block)
     slot = tl.arange(0, slot_block)
     assignments = token * top_k + slot
     if inverse is None:
         expert = tl.load(ids + assignments, slot < top_k, 0).to(tl.int32)
-        rows = _rank(words, bases, expert, token, word_count, slot < top_k)
+        rows = _rank(words, bases, expert, token, word_count, slot < top_k, sample_words)
     else:
         rows = tl.load(inverse + assignments, slot < top_k, 0).to(tl.int32)
     weights = tl.load(probs + assignments, slot < top_k, 0).to(tl.float32)
@@ -222,12 +238,12 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
         grid = (tokens, triton.cdiv(hidden, block))
         if schedule == "serial":
             _combine[grid](source, ids, probs, route.words, route.bases, out, source.stride(0),
-                           route.words.shape[1], hidden, top_k, block, num_warps=num_warps)
+                           route.words.shape[1], hidden, top_k, block, route.sample_words, num_warps=num_warps)
         elif schedule in ("parallel_ranks", "parallel_rows"):
             _combine_parallel[grid](
                 source, ids, None, probs, route.words, route.bases, out, source.stride(0),
                 route.words.shape[1], hidden, top_k, block, triton.next_power_of_2(top_k),
-                schedule == "parallel_rows", num_warps=num_warps,
+                schedule == "parallel_rows", route.sample_words, num_warps=num_warps,
             )
         else:
             raise ValueError(f"Unknown combine schedule {schedule}")

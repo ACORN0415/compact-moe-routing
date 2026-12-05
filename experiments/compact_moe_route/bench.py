@@ -17,7 +17,7 @@ LAYOUTS = (*PILOT_LAYOUTS, "mixed")
 
 
 def bytes_used(route):
-    return sum(t.numel() * t.element_size() for t in route if t is not None)
+    return sum(t.numel() * t.element_size() for t in route if isinstance(t, torch.Tensor))
 
 
 def check_equal(reference, candidate):
