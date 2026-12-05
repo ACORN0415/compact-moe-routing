@@ -2547,3 +2547,36 @@ Use `--prediction-bounds` to add the indexed variants with and
 without this arithmetic to the offline frame benchmark.
 
 [Per-case prediction-bound timings](cutoff-affine-prediction-bounds-cuda.csv)
+
+### Parallel final probes for affine blocks
+
+The experiment uses the block maxima index and scalar binary
+steps until up to four or eight candidates remain. It then
+decodes those candidates in parallel and reduces their inclusive
+comparisons. All candidate probes share the selected block's
+header and affine span. The encoded buffers and resident bytes
+are identical to the scalar maxima-only control.
+
+RTX 3080 timing held the shared lock after six samples at 2–3%
+GPU utilization. All 120 results reproduced both stable maps.
+The width-8 variant also passed tests with zero cutoffs,
+31/32/33 cutoffs and wide headers, and exact fused combine on
+small synthetic cases. These medians cover six cases for each
+model and predictor.
+
+| Input | Predictor | Scalar combine map (µs) | Four probes (µs) | Eight probes (µs) |
+|---|---|---:|---:|---:|
+| Qwen, 12,288 tokens, residue 3 | Expert slope | 8.59 | 9.97 | 15.57 |
+| | Endpoint slope | 9.10 | 10.66 | 15.74 |
+| Granite, 2,048 tokens, residue 2 | Expert slope | 5.07 | 5.15 | 5.66 |
+| | Endpoint slope | 5.50 | 5.41 | 5.60 |
+
+Parallel probes did not consistently improve lookup. Qwen's
+combine map was slower in every paired case. The base branch
+retains scalar lookup. Apply the experiment patch to
+`8a414a6` and run the affine benchmark with
+`--parallel-leaves 4 8` to repeat the same-run comparison.
+The test uses prebuilt frames and excludes online encoding.
+
+[Per-case probe timings](cutoff-affine-leaf-cuda.csv) ·
+[Experiment patch](cutoff-affine-leaf-experiment.patch)

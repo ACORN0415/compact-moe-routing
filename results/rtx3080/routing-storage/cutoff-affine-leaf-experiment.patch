@@ -1,0 +1,177 @@
+diff --git a/experiments/compact_moe_route/bench_cutoff_frames.py b/experiments/compact_moe_route/bench_cutoff_frames.py
+index 47789f4..fe7a4c9 100644
+--- a/experiments/compact_moe_route/bench_cutoff_frames.py
++++ b/experiments/compact_moe_route/bench_cutoff_frames.py
+@@ -14,9 +14,9 @@ from experiments.compact_moe_route.check_cutoffs import cutoff_inputs, encode_cu
+ from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
+
+
+-def affine_route(ids, experts, bits, route, slope, *, block_maxima=False, prediction_bounds=False):
+-    if prediction_bounds and not block_maxima:
+-        raise ValueError("Prediction bounds require the block maxima index")
++def affine_route(ids, experts, bits, route, slope, *, block_maxima=False, prediction_bounds=False, leaf_width=0):
++    if (prediction_bounds or leaf_width) and not block_maxima:
++        raise ValueError("Prediction bounds and parallel leaves require the block maxima index")
+     keys, _, universe, _, _, _ = cutoff_inputs(ids, experts, bits)
+     bins = universe // experts
+     expert, local = np.divmod(keys, bins)
+@@ -29,11 +29,11 @@ def affine_route(ids, experts, bits, route, slope, *, block_maxima=False, predic
+         directory=torch.as_tensor(maxima, device=device) if maxima is not None else None,
+         cutoff_samples=torch.as_tensor(spans, device=device) if spans is not None else None,
+         cutoff_bits=max(1, (bins - 1).bit_length()), cutoff_bins=bins,
+-        cutoff_interval=-7 if prediction_bounds else -6, group_tokens=len(keys),
++        cutoff_interval=-7 if prediction_bounds else -6, group_tokens=len(keys), leaf_width=leaf_width,
+     )
+
+
+-def compare(ids, experts, bits, block_maxima=False, prediction_bounds=False):
++def compare(ids, experts, bits, block_maxima=False, prediction_bounds=False, parallel_leaves=()):
+     x = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
+     rounded = prepare_windowed_inverse(x, experts, rank_bits=bits, tiles_per_window=8, rounded_cutoffs=True)
+     routes = {
+@@ -42,7 +42,7 @@ def compare(ids, experts, bits, block_maxima=False, prediction_bounds=False):
+         "expert": affine_route(ids, experts, bits, rounded, "expert"),
+         "endpoints": affine_route(ids, experts, bits, rounded, "endpoints"),
+     }
+-    if block_maxima or prediction_bounds:
++    if block_maxima or prediction_bounds or parallel_leaves:
+         for slope in ("expert", "endpoints"):
+             routes[f"{slope}_maxima"] = affine_route(ids, experts, bits, rounded, slope, block_maxima=True)
+     if prediction_bounds:
+@@ -50,6 +50,11 @@ def compare(ids, experts, bits, block_maxima=False, prediction_bounds=False):
+             routes[f"{slope}_bounds"] = affine_route(
+                 ids, experts, bits, rounded, slope, block_maxima=True, prediction_bounds=True,
+             )
++    for width in parallel_leaves:
++        for slope in ("expert", "endpoints"):
++            routes[f"{slope}_leaf{width}"] = affine_route(
++                ids, experts, bits, rounded, slope, block_maxima=True, leaf_width=width,
++            )
+     order = torch.argsort(x.flatten(), stable=True)
+     expected_tokens = (order // x.shape[1]).int()
+     expected_rows = torch.argsort(order).int()
+@@ -70,6 +75,7 @@ def main():
+     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
+     parser.add_argument("--block-maxima", action="store_true")
+     parser.add_argument("--prediction-bounds", action="store_true")
++    parser.add_argument("--parallel-leaves", type=int, choices=(4, 8), nargs="+", default=())
+     args = parser.parse_args()
+     cases = [case for case in qwen_cases(args.qwen_trace) if len(case[-2]) == 12288]
+     if args.granite:
+@@ -79,7 +85,7 @@ def main():
+                      "resident_bytes", "select_us", "rank_us", "maps_equal"))
+     for model, sample, offset, layer, ids, experts in cases:
+         bits = 3 if model == "qwen" else 2
+-        for result in compare(ids, experts, bits, args.block_maxima, args.prediction_bounds):
++        for result in compare(ids, experts, bits, args.block_maxima, args.prediction_bounds, args.parallel_leaves):
+             writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
+         sys.stdout.flush()
+
+diff --git a/experiments/compact_moe_route/frame_cutoffs.py b/experiments/compact_moe_route/frame_cutoffs.py
+index ec7091f..1c119e2 100644
+--- a/experiments/compact_moe_route/frame_cutoffs.py
++++ b/experiments/compact_moe_route/frame_cutoffs.py
+@@ -4,10 +4,30 @@ import triton
+ import triton.language as tl
+
+
++@triton.jit
++def _frame_key(payload, entry, local, active, numerator, denominator, raw_width: tl.constexpr):
++    mode = ((entry >> 14) & 15).to(tl.int32)
++    width = tl.where(mode == 15, raw_width, mode)
++    base = (entry & 16383).to(tl.int32)
++    base = tl.where(base >= 8192, base - 16384, base)
++    position = local * width
++    word = (entry >> 18).to(tl.int32) + position // 32
++    shift = position % 32
++    low = tl.load(payload + word, active & (width > 0), 0)
++    high = tl.load(payload + word + 1, active & (shift + width > 32), 0)
++    packed = tl.inline_asm_elementwise(
++        "shf.r.wrap.b32 $0, $1, $2, $3;", "=r,r,r,r", (low, high, shift),
++        dtype=tl.uint32, is_pure=True, pack=1,
++    )
++    residual = (packed & ((1 << width) - 1)).to(tl.int32)
++    step = local * numerator // denominator
++    return residual + tl.where(mode == 15, 0, base + step)
++
++
+ @triton.jit
+ def frame_predecessor(payload, headers, spans, maxima, ends, expert, query, valid,
+                       rank_bits: tl.constexpr, bins: tl.constexpr,
+-                      raw_width: tl.constexpr, total: tl.constexpr, prediction_bounds: tl.constexpr):
++                      raw_width: tl.constexpr, total: tl.constexpr, prediction_bounds: tl.constexpr, leaf_width: tl.constexpr):
+     first = tl.load(ends + expert - 1, valid & (expert > 0), 0)
+     last = tl.load(ends + expert, valid, 1) - 1
+     lo = first >> rank_bits
+@@ -63,7 +83,7 @@ def frame_predecessor(payload, headers, spans, maxima, ends, expert, query, vali
+             lo = tl.where(use_prediction, narrowed_lo, lo)
+             hi = tl.where(use_prediction, narrowed_hi, hi)
+
+-    active = lo < hi
++    active = hi - lo > leaf_width
+     while tl.max(active.to(tl.int32), 0) > 0:
+         mid = (lo + hi) // 2
+         block = mid // 32
+@@ -72,32 +92,30 @@ def frame_predecessor(payload, headers, spans, maxima, ends, expert, query, vali
+             entry = tl.load(headers + block, active, 0)
+         else:
+             entry = fixed_header
+-        mode = ((entry >> 14) & 15).to(tl.int32)
+-        width = tl.where(mode == 15, raw_width, mode)
+-        base = (entry & 16383).to(tl.int32)
+-        base = tl.where(base >= 8192, base - 16384, base)
+-        position = local * width
+-        word = (entry >> 18).to(tl.int32) + position // 32
+-        shift = position % 32
+-        low = tl.load(payload + word, active & (width > 0), 0)
+-        high = tl.load(payload + word + 1, active & (shift + width > 32), 0)
+-        packed = tl.inline_asm_elementwise(
+-            "shf.r.wrap.b32 $0, $1, $2, $3;", "=r,r,r,r", (low, high, shift),
+-            dtype=tl.uint32, is_pure=True, pack=1,
+-        )
+-        residual = (packed & ((1 << width) - 1)).to(tl.int32)
+         if spans is None:
+-            step = local * bins // denominator
++            value = _frame_key(payload, entry, local, active, bins, denominator, raw_width)
+         else:
+             if maxima is None:
+-                span = tl.load(spans + block, active & (mode != 15), 0).to(tl.int32)
++                span = tl.load(spans + block, active & (((entry >> 14) & 15) != 15), 0).to(tl.int32)
+             else:
+                 span = fixed_span
+             length = tl.minimum(total - 32 * block, 32)
+-            step = local * span // tl.maximum(length - 1, 1)
+-        value = residual + tl.where(mode == 15, 0, base + step)
++            value = _frame_key(payload, entry, local, active, span, tl.maximum(length - 1, 1), raw_width)
+         right = active & (query >= value)
+         hi = tl.where(active & ~right, mid, hi)
+         lo = tl.where(right, mid + 1, lo)
+-        active = lo < hi
++        active = hi - lo > leaf_width
++
++    if leaf_width:
++        ordinal = lo[:, None] + tl.arange(0, leaf_width)[None, :]
++        exists = ordinal < hi[:, None]
++        if spans is None:
++            decoded = _frame_key(payload, fixed_header[:, None], ordinal % 32, exists, bins,
++                                 denominator[:, None], raw_width)
++        else:
++            length = tl.minimum(total - 32 * lower_block, 32)
++            divisor = tl.maximum(length - 1, 1)
++            decoded = _frame_key(payload, fixed_header[:, None], ordinal % 32, exists, fixed_span[:, None],
++                                 divisor[:, None], raw_width)
++        lo += tl.sum((exists & (decoded <= query[:, None])).to(tl.int32), 1)
+     return lo
+diff --git a/experiments/compact_moe_route/quotient_route.py b/experiments/compact_moe_route/quotient_route.py
+index 3682dc5..f080880 100644
+--- a/experiments/compact_moe_route/quotient_route.py
++++ b/experiments/compact_moe_route/quotient_route.py
+@@ -159,7 +159,7 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
+         elif cutoff_interval == -6 or cutoff_interval == -7:
+             quotient = frame_predecessor(cutoffs, highs, samples, directory, ends, expert,
+                                          (token - residue) >> rank_bits, valid, rank_bits,
+-                                         cutoff_bins, cutoff_bits, group_tokens, cutoff_interval == -7)
++                                         cutoff_bins, cutoff_bits, group_tokens, cutoff_interval == -7, leaf_width)
+         else:
+             quotient = cutoff_predecessor(cutoffs, highs, samples, key, valid, cutoff_bits,
+                                           cutoff_high_words, cutoff_interval)
