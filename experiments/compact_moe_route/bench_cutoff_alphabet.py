@@ -154,7 +154,8 @@ def check(ids, experts, bits, window):
     return words, directory, modes
 
 
-def compare_cuda(ids, experts, bits, windows, combine_hidden=None, online=False, allocation_only=False):
+def compare_cuda(ids, experts, bits, windows, combine_hidden=None, online=False, allocation_only=False,
+                 bounded=False):
     import torch
 
     from experiments.compact_moe_route.bench import bytes_used
@@ -170,6 +171,7 @@ def compare_cuda(ids, experts, bits, windows, combine_hidden=None, online=False,
     }
     base = preparations["ef16"]()
     routes = {"ef16": (base, False), "dense4": (preparations["dense4"](), False)}
+    encoded_bytes = {}
     for window in windows:
         words, directory, _ = check(ids, experts, bits, window)
         route = base
@@ -192,6 +194,16 @@ def compare_cuda(ids, experts, bits, windows, combine_hidden=None, online=False,
                 assert bytes_used(encoded) == bytes_used(route)
                 torch.testing.assert_close(encoded.words, route.words, rtol=0, atol=0)
                 routes[name] = (encoded, encoded.directory is None)
+            if bounded:
+                name = f"bounded_alphabet_{window}"
+                preparations[name] = partial(prepare_alphabet_cutoffs, x, experts, rank_bits=bits, window=window,
+                                              separate_residues=True, bounded=True)
+                encoded = preparations[name]()
+                directory_start = encoded.words[0].item()
+                assert directory_start == (1 + route.words.numel() if len(directory) else 0)
+                torch.testing.assert_close(encoded.words[1:1 + route.words.numel()], route.words, rtol=0, atol=0)
+                routes[name] = (encoded, directory_start == 0)
+                encoded_bytes[name] = bytes_used(route) + 4
     order = torch.argsort(x.flatten(), stable=True)
     expected_tokens, expected_ranks = (order // x.shape[1]).int(), torch.argsort(order).int()
     lookups = {name: maps(x, route) for name, (route, _) in routes.items()}
@@ -206,6 +218,10 @@ def compare_cuda(ids, experts, bits, windows, combine_hidden=None, online=False,
 
         prepare_us = {} if allocation_only else eager_times(preparations)
         prepare_peak = {name: peak_bytes(call) for name, call in preparations.items()}
+    if bounded:
+        graph_preparations = {name: call for name, call in preparations.items()
+                              if name in ("ef16", "dense4") or name.startswith("bounded_alphabet_")}
+        graph_us = {} if allocation_only else time_batched(graph_preparations, 47)
     if combine_hidden:
         from experiments.compact_moe_route.bitmap_route import combine_bitmap
         from moe_forward import combine
@@ -220,9 +236,12 @@ def compare_cuda(ids, experts, bits, windows, combine_hidden=None, online=False,
             torch.testing.assert_close(call(), expected, rtol=0, atol=0)
         combine_us = time_batched(calls, 47, repeats=8)
     for name, (route, fallback) in routes.items():
+        resident = bytes_used(route)
         prepared = (prepare_us.get(name, ""), prepare_peak.get(name, "")) if online else ()
+        graphed = (graph_us.get(name, ""), encoded_bytes.get(name, resident)) if bounded else ()
         fused = (combine_hidden, combine_us[name], True) if combine_hidden else ()
-        yield name, bytes_used(route), select_us.get(name, ""), rank_us.get(name, ""), fallback, True, *prepared, *fused
+        yield (name, resident, select_us.get(name, ""), rank_us.get(name, ""),
+               fallback, True, *prepared, *graphed, *fused)
 
 
 def main():
@@ -232,6 +251,7 @@ def main():
     parser.add_argument("--density-sweep", action="store_true")
     parser.add_argument("--cuda", action="store_true")
     parser.add_argument("--online", action="store_true", help="Compare exact eager GPU encoders and preparation costs")
+    parser.add_argument("--bounded", action="store_true", help="Include fixed-capacity CUDA graph encoding")
     parser.add_argument("--allocation-only", action="store_true", help="Record allocation and correctness without timing")
     parser.add_argument("--combine-hidden", type=int, help="Also time fused combine on synthetic rows of this width")
     args = parser.parse_args()
@@ -239,6 +259,8 @@ def main():
         parser.error("--combine-hidden requires --cuda and a positive width")
     if args.online and not args.cuda:
         parser.error("--online requires --cuda")
+    if args.bounded and not args.online:
+        parser.error("--bounded requires --online")
     if args.allocation_only and (not args.online or args.combine_hidden):
         parser.error("--allocation-only requires --online and excludes combine timing")
     cases = [r for r in qwen_cases(args.qwen_trace) if not args.cuda or len(r[-2]) == 12288]
@@ -252,6 +274,8 @@ def main():
         columns = (*fields, "method", "resident_bytes", "select_us", "rank_us", "fallback", "maps_equal")
         if args.online:
             columns += ("prepare_eager_us", "prepare_peak_bytes")
+        if args.bounded:
+            columns += ("prepare_graph_us", "used_route_bytes")
         if args.combine_hidden:
             columns += ("hidden", "combine_us", "output_equal")
         writer.writerow(columns)
@@ -263,7 +287,7 @@ def main():
             case = (model, sample, offset, layer, *ids.shape, experts, bits)
             if args.cuda:
                 for result in compare_cuda(ids, experts, bits, (2048, 16384), args.combine_hidden,
-                                           args.online, args.allocation_only):
+                                           args.online, args.allocation_only, args.bounded):
                     writer.writerow((*case, *result))
             else:
                 for window in (1024, 2048, 4096, 8192, 16384, 32768):

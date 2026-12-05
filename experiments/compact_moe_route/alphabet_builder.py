@@ -82,27 +82,49 @@ def _allocate_windows(plans, positions, totals, groups: tl.constexpr, block: tl.
 
 
 @triton.jit
-def _encode_windows(source, ids, words, directory, plans, positions, labels, inverse,
-                    size: tl.constexpr, window: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr):
+def _encode_windows(source, ids, words, directory, plans, positions, labels, inverse, totals,
+                    size: tl.constexpr, window: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr,
+                    bounded: tl.constexpr):
     group = tl.program_id(0)
     alphabet: tl.constexpr = 1 << expert_bits
     local = tl.arange(0, window)
     index = group * window + local
     valid = index < size
-    payload = tl.load(positions + 2 * group)
-    dictionary = tl.load(positions + 2 * group + 1)
-    meta = tl.load(plans + 4 * group + 2)
-    active = tl.load(plans + 4 * group + 3)
-    short_width = meta & 15
-    long_width = (meta >> 4) & 15
-    short_count = (meta >> 8) & 65535
-    mode = (meta >> 24) & 3
-    bitmap = dictionary + tl.cdiv(active, 4)
-    header = directory + 4 * group
-    tl.store(header, payload)
-    tl.store(header + 1, tl.where(mode == 2, bitmap, 0))
-    tl.store(header + 2, tl.where(mode != 0, 4 * dictionary, 0))
-    tl.store(header + 3, meta)
+    if bounded:
+        payload_words = tl.load(totals)
+        directory_words = tl.load(totals + 1)
+        compressed = payload_words + directory_words < tl.cdiv(size * (expert_bits + rank_bits), 32)
+        directory_start = tl.where(compressed, 1 + payload_words, 0)
+        tl.store(words, directory_start, group == 0)
+        directory = words + directory_start
+        words += 1
+    else:
+        compressed = True
+
+    if compressed:
+        payload = tl.load(positions + 2 * group)
+        dictionary = tl.load(positions + 2 * group + 1)
+        meta = tl.load(plans + 4 * group + 2)
+        active = tl.load(plans + 4 * group + 3)
+        short_width = meta & 15
+        long_width = (meta >> 4) & 15
+        short_count = (meta >> 8) & 65535
+        mode = (meta >> 24) & 3
+        bitmap = dictionary + tl.cdiv(active, 4)
+        header = directory + 4 * group
+        tl.store(header, payload)
+        tl.store(header + 1, tl.where(mode == 2, bitmap, 0))
+        tl.store(header + 2, tl.where(mode != 0, 4 * dictionary, 0))
+        tl.store(header + 3, meta)
+    else:
+        payload = group * (window * (expert_bits + rank_bits) // 32)
+        short_width = expert_bits
+        mode = 0
+        dictionary = 0
+        bitmap = 0
+        active = 0
+        short_count = 0
+        long_width = 0
 
     if ids is not None:
         expert = tl.load(ids + index, valid, 0).to(tl.int32)
@@ -149,8 +171,8 @@ def _encode_windows(source, ids, words, directory, plans, positions, labels, inv
                  valid & (shift + width > 32), sem="relaxed")
 
 
-def prepare_alphabet_cutoffs(ids, experts, *, rank_bits, window, separate_residues=False):
-    """Prepare a route, reading two GPU size totals for exact eager allocation."""
+def prepare_alphabet_cutoffs(ids, experts, *, rank_bits, window, separate_residues=False, bounded=False):
+    """Use exact eager allocation or a graph-safe buffer sized for plain codes."""
     if not 2 <= experts <= 256 or window not in (2048, 16384):
         raise ValueError("Local expert alphabets require 2–256 experts and windows of 2,048 or 16,384 slots")
     if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
@@ -178,20 +200,26 @@ def prepare_alphabet_cutoffs(ids, experts, *, rank_bits, window, separate_residu
         _plan_windows[(groups,)](ids, plans, labels[0], labels[1], size, window,
                                  expert_bits, rank_bits, num_warps=warps)
         _allocate_windows[(1,)](plans, positions, totals, groups, triton.next_power_of_2(groups))
-        packed_words, directory_words = totals.tolist()
-        if packed_words + directory_words >= plain_words:
-            if separate_residues:
-                del plans, positions, labels, totals
-                return prepare_windowed_inverse(ids, experts, **opts)
-            return base
+        if not bounded:
+            packed_words, directory_words = totals.tolist()
+            if packed_words + directory_words >= plain_words:
+                if separate_residues:
+                    del plans, positions, labels, totals
+                    return prepare_windowed_inverse(ids, experts, **opts)
+                return base
         if separate_residues:
             base, source = prepare_windowed_inverse(ids, experts, **opts, _residue_only=True)
         else:
             source = base.words
-        words = torch.zeros(packed_words, device=ids.device, dtype=torch.uint32)
-        directory = torch.empty(directory_words, device=ids.device, dtype=torch.uint32)
+        if bounded:
+            words = torch.zeros(plain_words + 1, device=ids.device, dtype=torch.uint32)
+            directory = None
+        else:
+            words = torch.zeros(packed_words, device=ids.device, dtype=torch.uint32)
+            directory = torch.empty(directory_words, device=ids.device, dtype=torch.uint32)
         _encode_windows[(groups,)](source, ids if separate_residues else None, words, directory,
-                                   plans, positions, labels[0], labels[1],
-                                   size, window, expert_bits, rank_bits, num_warps=warps)
-    variant = abs(base.cutoff_interval) | 1024 | ((window.bit_length() - 1) << 11)
+                                   plans, positions, labels[0], labels[1], totals,
+                                   size, window, expert_bits, rank_bits, bounded, num_warps=warps)
+    # Keep the Elias–Fano flags below the alphabet marker and window exponent.
+    variant = abs(base.cutoff_interval) | 1024 | ((window.bit_length() - 1) << 11) | (int(bounded) << 16)
     return base._replace(words=words, directory=directory, cutoff_interval=-variant)

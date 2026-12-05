@@ -3,6 +3,8 @@
 import triton
 import triton.language as tl
 
+from experiments.compact_moe_route.packed_inverse import _unpack_row
+
 
 @triton.jit
 def alphabet_assignment(words, directory, index, valid, rank_bits: tl.constexpr, window: tl.constexpr):
@@ -47,3 +49,14 @@ def alphabet_assignment(words, directory, index, valid, rank_bits: tl.constexpr,
     decoded = tl.load(labels + dictionary + dictionary_index, valid & (mode != 0), 0)
     expert = tl.where(mode != 0, decoded.to(tl.int32), expert_code)
     return expert, (value & ((1 << rank_bits) - 1)).to(tl.int32)
+
+
+@triton.jit
+def bounded_alphabet_assignment(arena, index, valid, bits: tl.constexpr, rank_bits: tl.constexpr, window: tl.constexpr):
+    directory_start = tl.load(arena).to(tl.int32)
+    if directory_start != 0:
+        expert, residue = alphabet_assignment(arena + 1, arena + directory_start, index, valid, rank_bits, window)
+    else:
+        code = _unpack_row(arena + 1, index, valid, bits)
+        expert, residue = code >> rank_bits, code & ((1 << rank_bits) - 1)
+    return expert, residue

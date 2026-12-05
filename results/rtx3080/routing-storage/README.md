@@ -3284,3 +3284,64 @@ lock for all CUDA runs.
 
 [Initial online timings](cutoff-local-alphabet-online.csv) ·
 [Separate-residue allocation checks](cutoff-local-alphabet-residue-allocation.csv)
+
+### Fixed-capacity local alphabets under CUDA graph replay
+
+The fixed-capacity encoder reserves one assignment buffer at the
+ordinary packed size plus a four-byte header. After the GPU
+prefix scan, the emitter reads the size totals on device and
+decides whether the attempt saves space. If it does, the buffer
+holds the packed symbols followed by their directory. Otherwise
+the buffer holds ordinary packed assignments. A zero header
+selects the ordinary lookup path. A nonzero header gives the
+directory's word offset. Both paths share the Elias–Fano cutoff
+stream and can switch within one captured graph as the IDs
+change.
+
+The buffer can hold ordinary codes for any supported input. This
+removes the size synchronization from graph preparation. The
+capacity reservation still counts as resident memory even for a
+shorter packed payload. The benchmark reports the reservation
+and the used bytes separately. Exact eager allocation is the
+path that releases the unused space.
+[PyTorch CUDA graph constraints](https://docs.pytorch.org/docs/stable/notes/cuda.html#cuda-graphs)
+
+Sixteen CUDA graph replays across both window sizes and residue
+widths 2–3 switched between raw, mixed and narrow assignments.
+The header and packed words matched the CPU reference. Both
+maps and fused combine also matched, including the partial
+last window.
+
+| Qwen layer 19, residue 2 | Resident capacity (B) | Used route bytes (B) | Eager preparation peak (B) |
+|---|---:|---:|---:|
+| Plain EF16 | 148,480 | 148,480 | 174,080 |
+| Exact eager alphabet, 2,048 slots | 140,290 | 140,290 | 191,744 |
+| Fixed-capacity alphabet, 2,048 slots | 148,484 | 140,294 | 200,192 |
+| Exact eager alphabet, 16,384 slots | 140,650 | 140,650 | 170,240 |
+| Fixed-capacity alphabet, 16,384 slots | 148,484 | 140,654 | 178,176 |
+
+Values are medians from the two captured routes. The additional
+four bytes are the in-buffer header. The 16,384-slot format left
+7,830 bytes unused in its fixed-capacity route.
+
+Use `prepare_alphabet_cutoffs(..., separate_residues=True,
+bounded=True)` to capture and replay preparation. Run
+`check_alphabet_builder` for the changing-input graph checks.
+Add `--bounded` to the `bench_cutoff_alphabet --cuda --online`
+comparison to include bounded preparation and the used-byte
+column. Add `--allocation-only` for the correctness and
+allocation run without timing. Hold the shared GPU lock.
+
+All 300 allocation-only rows reproduced both stable routing maps
+and the CPU-packed words. In the 60 fixed-capacity rows, 16 of
+24 Qwen variants, five of 24 synthetic variants, and zero of
+12 Granite variants fit a shorter payload. Across all 60 rows,
+the reserved capacity was ordinary EF16 plus four bytes, while
+used route bytes matched exact allocation plus four bytes.
+
+The GPU utilization checks did not sustain the quiet-run
+threshold for timing. This dataset records allocations and
+correctness. The benchmark's eager and graph timing modes remain
+available once the GPU is quiet.
+
+[Fixed-capacity allocation and lookup checks](cutoff-local-alphabet-bounded-allocation.csv)

@@ -50,5 +50,56 @@ def verify():
     print("Small alphabet, narrow tile alignment fallback, and ordinary tile shapes matched both maps")
 
 
+@torch.inference_mode()
+def verify_bounded_replay():
+    rng = np.random.default_rng(41)
+    scores = rng.random((1024 + 13, 256))
+    plain = np.argpartition(scores, -8, axis=1)[:, -8:].copy()
+    scores[256:512, 16:] -= 1
+    scores[512:1024, :16] += 0.75
+    mixed = np.argpartition(scores, -8, axis=1)[:, -8:].copy()
+    scores[:, :16] += 4
+    narrow = np.argpartition(scores, -8, axis=1)[:, -8:].copy()
+    ids = torch.as_tensor(plain, device="cuda", dtype=torch.int32)
+    source = torch.randn((ids.numel(), 128), device="cuda", dtype=torch.float16)
+    weights = torch.full_like(ids, 0.125, dtype=torch.float16)
+    replays = 0
+    for window in (2048, 16384):
+        for bits in (2, 3):
+            def build():
+                return prepare_alphabet_cutoffs(
+                    ids, 256, rank_bits=bits, window=window, separate_residues=True, bounded=True,
+                )
+
+            build()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                route = build()
+                select, rank = maps(ids, route)
+                selected = select().clone()
+                ranked = rank().clone()
+                output = combine_bitmap(source, None, weights, route, block=128, schedule="parallel_ranks")
+            assert route.words.numel() == (ids.numel() * (8 + bits) + 31) // 32 + 1
+            modes = set()
+            for values in (plain, mixed, narrow, plain):
+                ids.copy_(torch.as_tensor(values, device=ids.device, dtype=ids.dtype))
+                graph.replay()
+                words, directory, _ = check(values, 256, bits, window)
+                start = route.words[0].item()
+                modes.add(bool(start))
+                assert start == (1 + len(words) if len(directory) else 0)
+                torch.testing.assert_close(route.words[1:1 + len(words)].cpu(), torch.from_numpy(words), rtol=0, atol=0)
+                order = torch.argsort(ids.flatten(), stable=True)
+                inverse = torch.argsort(order).int()
+                torch.testing.assert_close(selected, (order // 8).int(), rtol=0, atol=0)
+                torch.testing.assert_close(ranked, inverse, rtol=0, atol=0)
+                expected = combine(source, inverse, weights, token_tiles=True)
+                torch.testing.assert_close(output, expected, rtol=0, atol=0)
+                replays += 1
+            assert modes == {False, True}
+    print(f"{replays} bounded graph replays switched between plain and recoded payloads with exact maps and combine")
+
+
 if __name__ == "__main__":
     verify()
+    verify_bounded_replay()
