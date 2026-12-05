@@ -13,6 +13,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
 from experiments.compact_moe_route.bench_model import ExpertPath, measure
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
+from experiments.compact_moe_route.decode_slots import decode_slots
 from moe_forward import combine, moe_forward, prepare_route
 
 
@@ -38,7 +39,9 @@ def cache_bytes(cache):
     return sum(layer.keys.nbytes + layer.values.nbytes for layer in cache.layers)
 
 
-def decode_expert(a, ids, probs, weights, block_m, layout, donate):
+def decode_expert(a, ids, probs, weights, block_m, layout, donate, slots=None):
+    if slots is not None:
+        return decode_slots(a, ids, probs, weights, block_m, method=slots, donate=donate)
     up, down = weights
     route = prepare_route(ids, down.shape[0], kernel_sort=True, index_layout=layout)
     config = {"BLOCK_M": block_m}
@@ -147,6 +150,7 @@ def main():
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--seed", type=int, default=401)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--compare-slot-dispatch", action="store_true")
     args = parser.parse_args()
     profiles = [tuple(map(int, profile.split(":"))) for profile in args.profiles]
     if args.steps < 1 or args.repeats < 1 or any(b < 1 or p < 1 or b * p > 4096 for b, p in profiles):
@@ -157,6 +161,16 @@ def main():
         parser.error("Prompt and decode steps exceed the checkpoint context")
     path = DecodeExperts(model)
     options = choices_for_decode()
+    families = ["int32", "preserve", "donate"]
+    slot_methods = ("direct_slots", "expert_scan", "first_slot") if args.compare_slot_dispatch else ()
+    if args.compare_slot_dispatch:
+        if any(batch > 8 for batch, _ in profiles):
+            parser.error("Slot dispatch supports at most eight decode tokens")
+        families.extend(slot_methods)
+        options.update({
+            f"{method}_m{block}": (block, "mixed", False, method)
+            for method in slot_methods for block in (16, 32, 64)
+        })
     rows = []
     rng = random.Random(args.seed)
     for batch, prompt in profiles:
@@ -175,10 +189,12 @@ def main():
                              "seed": args.seed, "repeat": len(samples[name])-1, "trial": "timing",
                              "name": name, "policy": name, "bitwise_equal": True, **stats})
         picked = {}
-        for family in ("int32", "preserve", "donate"):
+        for family in families:
             picked[family] = min((name for name in options if name.startswith(family)),
                                  key=lambda name: median(samples[name]))
         picked["donate_matched"] = "donate_" + picked["preserve"].split("_", 1)[1]
+        for family in slot_methods:
+            picked[f"{family}_matched"] = f"{family}_{picked['preserve'].split('_', 1)[1]}"
         del development
         for split in ("validation", "unseen"):
             offset = offsets[split]
