@@ -67,6 +67,7 @@ def main():
     parser.add_argument("--seed", type=int, default=701)
     parser.add_argument("--offsets", type=int, nargs=2, default=OFFSETS)
     parser.add_argument("--persistent-kv", action="store_true")
+    parser.add_argument("--windows", type=int, nargs="+")
     parser.add_argument("--catalog-reference", type=Path)
     parser.add_argument("--peak-cap-bytes", type=int)
     parser.add_argument("--modes", nargs="+")
@@ -81,9 +82,10 @@ def main():
     model, ids = load_inputs(args.model, args.corpus, max(args.offsets) + args.tokens)
     if capacity > model.config.max_position_embeddings:
         parser.error("Requested sequence exceeds the checkpoint context")
-    windows = tuple(window for window in (2048, 1024, 512) if window <= args.tokens)
-    if not windows:
-        parser.error("Use at least 512 prompt tokens for the large-window comparison")
+    windows = (tuple(sorted(set(args.windows), reverse=True)) if args.windows else
+               tuple(window for window in (2048, 1024, 512) if window <= args.tokens))
+    if not windows or windows[-1] < 1 or windows[0] > args.tokens:
+        parser.error("Large windows must be positive and fit the prompt")
     path = KVArenaExperts(model, args.block_m, args.tokens, int(args.low_mib * 2**20),
                           int(args.high_mib * 2**20), args.panel_width, windows)
     modes = list(MODES)
@@ -172,7 +174,9 @@ def main():
             rows.append({
                 "model": model.config.model_type, "offset": args.offsets[split_index], "input_order": order,
                 "mode": mode, "prompt_tokens": args.tokens, "decode_steps_verified": args.decode_steps,
-                "seed": args.seed, "persistent_kv": args.persistent_kv, "prefill_graph_us": micros, "bitwise_equal": True, **capture_metrics[mode],
+                "seed": args.seed, "block_m": args.block_m, "panel_width": args.panel_width,
+                "windows": "|".join(map(str, windows)), "persistent_kv": args.persistent_kv,
+                "prefill_graph_us": micros, "bitwise_equal": True, **capture_metrics[mode],
             })
         print(f"{model.config.model_type} graph prefill offset {args.offsets[split_index]} exact", flush=True)
     write_csv(args.output, rows)

@@ -1,0 +1,4 @@
+model,offset,input_order,mode,prompt_tokens,decode_steps_verified,seed,block_m,panel_width,windows,persistent_kv,prefill_graph_us,bitwise_equal,capture_order,capture_additional_peak_bytes,graph_pool_reserved_bytes,outside_kv_bytes,pool_and_outside_kv_bytes,prefill_kv_bytes
+olmoe,237568,0,arena_big_borrow,2048,8,751,16,1024,2048|1024|512,True,86228.58276367188,True,0,84951040,94371840,269484032,363855872,268435456
+olmoe,245760,1,arena_big_borrow,2048,8,751,16,1024,2048|1024|512,True,86353.71704101562,True,0,84951040,94371840,269484032,363855872,268435456
+olmoe,237568,2,arena_big_borrow,2048,8,751,16,1024,2048|1024|512,True,86670.3369140625,True,0,84951040,94371840,269484032,363855872,268435456

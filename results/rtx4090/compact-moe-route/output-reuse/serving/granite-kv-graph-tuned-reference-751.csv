@@ -1,0 +1,4 @@
+model,offset,input_order,mode,prompt_tokens,decode_steps_verified,seed,block_m,panel_width,windows,persistent_kv,prefill_graph_us,bitwise_equal,capture_order,capture_additional_peak_bytes,graph_pool_reserved_bytes,outside_kv_bytes,pool_and_outside_kv_bytes,prefill_kv_bytes
+granitemoe,237568,0,arena_big_borrow,2048,8,751,32,512,2048|1024|512,True,27079.06494140625,True,0,34095104,46137344,101056512,147193856,100663296
+granitemoe,245760,1,arena_big_borrow,2048,8,751,32,512,2048|1024|512,True,27981.82373046875,True,0,34095104,46137344,101056512,147193856,100663296
+granitemoe,237568,2,arena_big_borrow,2048,8,751,32,512,2048|1024|512,True,27527.783203125,True,0,34095104,46137344,101056512,147193856,100663296

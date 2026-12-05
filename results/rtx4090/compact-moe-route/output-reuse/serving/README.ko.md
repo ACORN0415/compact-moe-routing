@@ -291,6 +291,17 @@ Nsight로 한 입력에서 큰 묶음과 작은 고정 경로를 각 3회 비교
 
 독립 캡처 원본은 [Granite 외부](granite-kv-arena-graph-arena_big_same_schedule-727.csv) · [Granite KV 활용](granite-kv-arena-graph-arena_big_borrow-727.csv) · [OLMoE 외부](olmoe-kv-arena-graph-arena_big_same_schedule-727.csv) · [OLMoE KV 활용](olmoe-kv-arena-graph-arena_big_borrow-727.csv)이다. 초기 Graph 실험은 [Granite 701](granite-kv-arena-graph-701.csv) · [OLMoE 701](olmoe-kv-arena-graph-701.csv)에 있다.
 
+### 전용 풀 상한을 유지한 CUDA Graph 묶음 튜닝
+
+Granite 44 MiB, OLMoE 90 MiB의 전용 풀 목표를 그대로 두고 다섯 패널 폭과 두 가지 라우팅 묶음 목록을 개발 입력에서 비교했다. 두 모델 모두 폭 256을 선택했다. 검증의 다른 두 입력과 독립 프로세스 두 번에서 같은 KV 활용 경로의 기존 구성과 비교했다.
+
+| 모델 | 기존 → 튜닝 Graph 프리필 중앙값 | 쌍별 지연 감소 | 전용 풀 | 튜닝 균일 Graph |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 27.485 → 25.102 ms | 8.28% · 4/4쌍 | 44 MiB | 26.258 ms · 44 MiB |
+| OLMoE | 86.291 → 79.787 ms | 7.28% · 4/4쌍 | 90 MiB | 72.750 ms · 130 MiB |
+
+모든 모드는 같은 고정 목적지를 A→B→A로 재사용해 프리필 이후 8스텝까지 정확히 일치했다. 표의 시간은 두 고유 입력으로 계산했다. Granite는 기존 목록 2,048/1,024/512를, OLMoE는 2,048/1,536/1,024/768/512를 고정했다. [Granite 개발](granite-kv-graph-tuning-development-741.csv) · [743](granite-kv-graph-tuned-743.csv) · [751](granite-kv-graph-tuned-751.csv) · [OLMoE 개발](olmoe-kv-graph-tuning-development-741.csv) · [743](olmoe-kv-graph-tuned-743.csv) · [751](olmoe-kv-graph-tuned-751.csv)
+
 ### 실제 상한에서 유지할 수 있는 Graph 요청과 동시 프리필
 
 서로 다른 프롬프트를 처리하는 Graph들을 하나의 격리 프로세스에 띄웠다. 요청마다 별도 고정 주소의 KV 목적지를 두고 모든 프리필을 먼저 재생했다. 그 상태에서 각 요청의 첫 로짓·토큰·전체 KV를 비교하고 라운드 로빈으로 8토큰을 더 디코드했다. 넉넉한 별도 프로세스의 FP16 해시를 기준으로 모든 디코드 출력과 최종 KV를 검증했다. 각 상한은 native CUDA allocator에 모델 로드 전 적용했다.
@@ -379,3 +390,5 @@ KV 저장 방식 대조에는 같은 상한과 레이어 manifest로 `--compare-
 CUDA Graph 프리필은 `python -m experiments.compact_moe_route.bench_kv_arena_graph`에 모델·corpus·출력 및 같은 패널 인수를 준다. 튜닝 비교는 `--offsets 204800 212992 --decode-steps 8 --catalog-reference`에 개발 CSV를, `--peak-cap-bytes`에는 위 개발 상한을 지정한다. 시드 709와 719를 사용하며 719에는 `--persistent-kv`를 준다. 727은 `--modes`로 각 대조 하나만 넘긴 독립 프로세스다.
 
 동시 유지 실험은 `python -m experiments.compact_moe_route.bench_kv_graph_capacity`에서 `--oracle-mode --slots 5`로 기준 해시를 만든 뒤, 같은 시작 오프셋에서 `--oracle`로 읽고 `--slots` 및 `--cap-mib`를 고정해 독립 프로세스로 실행했다. 표의 새 입력 오프셋은 204800이다. 초기 Nsight 실험은 `--replay`와 `--capture-streams shared --profile-replay`를 주었고, Graph 노드 추적 SQLite를 `summarize_kv_graph_overlap`으로 집계했다.
+
+Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 각각 주고 `--panel-width`를 탐색했다. 검증은 오프셋 237568과 245760에서 선택한 목록을 고정하고 `--persistent-kv`로 재실행했다. 이전 구성의 별도 비교는 `--modes arena_big_borrow`를 사용했다.
