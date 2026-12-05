@@ -1024,3 +1024,34 @@ python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQ
   --sample-words 8 --batched-timing --inverse-only --packed-inverse \
   --windowed-inverse 8 --quotient-bits 3 4 5 --quotient-directory 0 2
 ```
+
+### Parallel comparisons near the end of a cutoff search
+
+The same bytes support either binary search down to one answer or
+a short binary search followed by simultaneous comparisons against
+2–16 adjacent cutoffs. An expert can appear at most once per token,
+so a token block of size `B` contains at most `ceil(B/2^r)` cutoff
+crossings for one expert. When the chosen parallel width reaches
+that bound, the search loop compiles away. This is a decoder
+ablation with no persistent storage difference.
+
+On six 12,288-row Qwen replays, four-way comparisons with the
+256-token directory and four low bits increase paired median
+FC1-map time by 9.4% and combine-map time by 18.1%. Eight-way
+comparisons increase them by 24.2% and 43.9%. On Granite, the
+64-token directory bounds the four-bit search to at most four
+cutoffs. The parallel decoder lowers paired median combine time
+by 0.3%, with no consistent full-layer improvement. Both map
+directions and the full-layer outputs continue to match exactly.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/quotient-vector-qwen36.csv --tokens 4096 \
+  --layers 0 19 39 --offsets 64 256 --combine-topics --bitmap-scan-block 256 \
+  --inverse-only --packed-inverse --windowed-inverse 8 --quotient-bits 4 5 \
+  --quotient-directory 0 1 --quotient-leaf 0 4 8
+python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/quotient-vector-granite.csv --sizes 2048 \
+  --sample-words 8 --batched-timing --inverse-only --packed-inverse \
+  --windowed-inverse 8 --quotient-bits 4 --quotient-directory 0 2 --quotient-leaf 0 2 4
+```

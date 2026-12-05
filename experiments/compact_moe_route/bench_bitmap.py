@@ -23,13 +23,13 @@ from experiments.compact_moe_route.plane_route import PlaneRoute, prepare_planes
 from experiments.compact_moe_route.quotient_route import QuotientRoute
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute
 from experiments.compact_moe_route.tile_ticket import TicketRoute, prepare_tickets, ticket_output_maps
-from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
+from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse, quotient_preparations
 from moe_forward import Route, combine, prepare_route
 
 
 def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=(), ticket_tiles=(),
             batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False, ticket_byte_ends=False,
-            plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,)):
+            plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,)):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -50,14 +50,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         preparations[f"windowed_inverse_{window}"] = (
             lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
         )
-    for rank_bits in quotient_bits:
-        for stride in quotient_directory:
-            suffix = f"_dir_{stride}" if stride else ""
-            preparations[f"quotient_{rank_bits}{suffix}"] = (
-                lambda rank_bits=rank_bits, stride=stride: prepare_windowed_inverse(
-                    ids, experts, tiles_per_window=8, rank_bits=rank_bits, directory_stride=stride,
-                )
-            )
+    preparations.update(quotient_preparations(ids, experts, quotient_bits, quotient_directory, quotient_leaf))
     if inverse_only:
         preparations["inverse_sort"] = lambda: prepare_route(
             ids, experts, index_layout="mixed", kernel_sort=True, inverse_only=True,
@@ -277,6 +270,7 @@ def main():
     parser.add_argument("--windowed-inverse", type=int, nargs="+", choices=(2, 4, 8), default=())
     parser.add_argument("--quotient-bits", type=int, choices=(3, 4, 5, 6, 7, 8), nargs="+", default=())
     parser.add_argument("--quotient-directory", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
+    parser.add_argument("--quotient-leaf", type=int, choices=(0, 2, 4, 8, 16), nargs="+", default=(0,))
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -294,7 +288,7 @@ def main():
                                         batched_timing=args.batched_timing, ticket_output=args.ticket_output,
                                         inverse_only=args.inverse_only, packed_inverse=args.packed_inverse,
                                         ticket_byte_ends=args.ticket_byte_ends, windowed_inverse=args.windowed_inverse,
-                                        quotient_bits=args.quotient_bits, quotient_directory=args.quotient_directory):
+                                        quotient_bits=args.quotient_bits, quotient_directory=args.quotient_directory, quotient_leaf=args.quotient_leaf):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

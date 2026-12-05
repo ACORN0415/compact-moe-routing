@@ -18,12 +18,13 @@ class QuotientRoute(NamedTuple):
     bits: int
     rank_bits: int
     group_tokens: int
+    leaf_width: int = 0
 
 
 @triton.jit
 def _quotient_row(words, ends, cutoffs, directory, index, valid, top_k: tl.constexpr,
                   bits: tl.constexpr, rank_bits: tl.constexpr, group_tokens: tl.constexpr,
-                  directory_stride: tl.constexpr):
+                  directory_stride: tl.constexpr, leaf_width: tl.constexpr, max_candidates: tl.constexpr):
     code = _unpack_row(words, index, valid, bits)
     expert = code >> rank_bits
     token = index // top_k
@@ -38,12 +39,20 @@ def _quotient_row(words, ends, cutoffs, directory, index, valid, top_k: tl.const
         hi = final_row >> rank_bits
     # Entry q stores the token of row (q + 1) << rank_bits.
     # Only boundaries strictly inside this expert's rows participate.
-    while tl.sum((lo < hi).to(tl.int32), 0) > 0:
-        mid = (lo + hi) // 2
-        split = tl.load(cutoffs + mid, lo < hi, 0).to(tl.int32)
-        right = (lo < hi) & (token >= split)
-        hi = tl.where((lo < hi) & ~right, mid, hi)
-        lo = tl.where(right, mid + 1, lo)
+    if max_candidates > leaf_width:
+        active = hi - lo > leaf_width
+        while tl.max(active.to(tl.int32), 0) > 0:
+            mid = (lo + hi) // 2
+            split = tl.load(cutoffs + mid, active, 0).to(tl.int32)
+            right = active & (token >= split)
+            hi = tl.where(active & ~right, mid, hi)
+            lo = tl.where(right, mid + 1, lo)
+            active = hi - lo > leaf_width
+    if leaf_width:
+        candidate = lo[:, None] + tl.arange(0, leaf_width)[None, :]
+        exists = candidate < hi[:, None]
+        cutoff = tl.load(cutoffs + candidate, exists, 0).to(tl.int32)
+        lo += tl.sum((exists & (token[:, None] >= cutoff)).to(tl.int32), 1)
     return (lo << rank_bits) | (code & ((1 << rank_bits) - 1))
 
 
@@ -51,11 +60,12 @@ def _quotient_row(words, ends, cutoffs, directory, index, valid, top_k: tl.const
 def _expand_quotients(words, ends, cutoffs, directory, destination, size: tl.constexpr,
                       top_k: tl.constexpr, bits: tl.constexpr, rank_bits: tl.constexpr,
                       block: tl.constexpr, expert_order: tl.constexpr,
-                      group_tokens: tl.constexpr, directory_stride: tl.constexpr):
+                      group_tokens: tl.constexpr, directory_stride: tl.constexpr, leaf_width: tl.constexpr):
+    max_candidates: tl.constexpr = tl.cdiv(group_tokens if group_tokens else size // top_k, 1 << rank_bits)
     index = tl.program_id(0) * block + tl.arange(0, block)
     valid = index < size
     row = _quotient_row(words, ends, cutoffs, directory, index, valid, top_k,
-                        bits, rank_bits, group_tokens, directory_stride)
+                        bits, rank_bits, group_tokens, directory_stride, leaf_width, max_candidates)
     if expert_order:
         tl.store(destination + row, index // top_k, valid)
     else:
@@ -69,6 +79,6 @@ def expand_quotients(route, destination, top_k, *, expert_order):
         _expand_quotients[(triton.cdiv(size, block),)](
             route.words, route.offsets, route.cutoffs, route.directory, destination, size, top_k,
             route.bits, route.rank_bits, block, expert_order, route.group_tokens,
-            route.directory.shape[1] if route.directory is not None else 0,
+            route.directory.shape[1] if route.directory is not None else 0, route.leaf_width,
         )
     return destination

@@ -157,3 +157,28 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         group_tokens = tile_tokens * tiles_per_window * directory_stride
         return QuotientRoute(None, ends, packed, cutoffs, directory, bits, rank_bits, group_tokens)
     return PackedInverseRoute(None, ends, packed, bits)
+
+
+def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_choices):
+    """Name configurations consistently across routing and layer benchmarks."""
+    if not rank_choices:
+        return
+    top_k = ids.shape[1]
+    tile_routes = top_k << ((256 // top_k).bit_length() - 1)
+    expert_bits = max(1, (experts - 1).bit_length())
+    for rank_bits in rank_choices:
+        if tile_routes * (expert_bits + rank_bits) % 32:
+            continue
+        for stride in directory_choices:
+            for leaf in leaf_choices:
+                directory_suffix = f"_dir_{stride}" if stride else ""
+                leaf_suffix = f"_leaf_{leaf}" if leaf else ""
+                name = f"quotient_{rank_bits}{directory_suffix}{leaf_suffix}"
+
+                def prepare(rank_bits=rank_bits, stride=stride, leaf=leaf):
+                    route = prepare_windowed_inverse(
+                        ids, experts, tiles_per_window=8, rank_bits=rank_bits, directory_stride=stride,
+                    )
+                    return route._replace(leaf_width=leaf)
+
+                yield name, prepare
