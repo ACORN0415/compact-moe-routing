@@ -4,6 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
+from experiments.compact_moe_route.ef_cutoffs import write_point, write_zero_samples
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
 from experiments.compact_moe_route.quotient_route import QuotientRoute
 
@@ -70,14 +71,15 @@ def _write_rank_forecasts(checkpoints, totals, descriptors, experts: tl.constexp
 
 
 @triton.jit
-def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, descriptors, size: tl.constexpr,
+def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutoff_highs, descriptors, size: tl.constexpr,
                           experts: tl.constexpr, expert_block: tl.constexpr,
                           tile_routes: tl.constexpr, tile_block: tl.constexpr,
                           tiles_per_window: tl.constexpr, windows: tl.constexpr,
                           window_block: tl.constexpr, bits: tl.constexpr, words: tl.constexpr,
                           output_block: tl.constexpr, candidates: tl.constexpr, top_k: tl.constexpr,
                           rank_bits: tl.constexpr, forecast_windows: tl.constexpr, groups: tl.constexpr,
-                          group_tokens: tl.constexpr, slot_certificate: tl.constexpr):
+                          group_tokens: tl.constexpr, slot_certificate: tl.constexpr,
+                          cutoff_bits: tl.constexpr, cutoff_bins: tl.constexpr):
     tile = tl.program_id(0)
     window = tile // tiles_per_window
     window_routes: tl.constexpr = tile_routes * tiles_per_window
@@ -108,7 +110,22 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, descr
         boundary = (expert < experts) & (row > 0) & ((row & ((1 << rank_bits) - 1)) == 0)
         cutoff_index = (row >> rank_bits) - 1
         token = (tile * tile_routes + slot) // top_k
-        tl.store(cutoffs + cutoff_index, token, boundary)
+        if cutoff_highs is not None:
+            key = expert * cutoff_bins + (token >> rank_bits)
+            write_point(cutoffs, cutoff_highs, cutoff_index, key, boundary, cutoff_bits)
+        elif cutoff_bits:
+            token_group = (token >> rank_bits).to(tl.uint32)
+            if cutoff_bits == 8 or cutoff_bits == 16:
+                tl.store(cutoffs + cutoff_index, token_group, boundary)
+            else:
+                position = cutoff_index * cutoff_bits
+                word_offset = position // 32
+                shift = position % 32
+                tl.atomic_or(cutoffs + word_offset, token_group << (shift & 31), boundary, sem="relaxed")
+                tl.atomic_or(cutoffs + word_offset + 1, token_group >> ((32 - shift) & 31),
+                             boundary & (shift + cutoff_bits > 32), sem="relaxed")
+        else:
+            tl.store(cutoffs + cutoff_index, token, boundary)
         code = (expert << rank_bits) | (row & ((1 << rank_bits) - 1))
         if forecast_windows:
             group = window // forecast_windows
@@ -149,18 +166,21 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, descr
 
 
 def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0,
-                             forecast_stride=0, slot_certificate=False, relative_forecast=False):
+                             forecast_stride=0, slot_certificate=False, relative_forecast=False,
+                             rounded_cutoffs=False, ef_cutoffs=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder."""
     tokens, top_k = ids.shape
     if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not 1 <= top_k <= min(32, experts) or not 1 <= experts <= 1024
             or not 1 <= tokens <= 16384 or tiles_per_window not in (2, 4, 8, 16)
-            or rank_bits not in (0, 3, 4, 5, 6, 7, 8) or directory_stride not in (0, 1, 2, 4)
+            or rank_bits not in range(9) or directory_stride not in (0, 1, 2, 4)
             or forecast_stride not in (0, 1, 2, 4, 8)
             or (directory_stride or forecast_stride) and not rank_bits
             or directory_stride and forecast_stride
             or slot_certificate and not forecast_stride
-            or relative_forecast and (not slot_certificate or forecast_stride != 1)):
+            or relative_forecast and (not slot_certificate or forecast_stride != 1)
+            or (rounded_cutoffs or ef_cutoffs) and not rank_bits
+            or ef_cutoffs and (forecast_stride or directory_stride or rounded_cutoffs or ids.numel() <= (1 << rank_bits))):
         raise ValueError("Unsupported packed inverse checkpoint shape")
     size = ids.numel()
     if rank_bits:
@@ -180,7 +200,27 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     totals = torch.empty(experts, dtype=torch.int32, device=ids.device)
     ends = torch.empty_like(totals)
     packed = torch.empty(words, dtype=torch.uint32, device=ids.device)
-    cutoffs = torch.empty((size - 1) >> rank_bits, dtype=torch.uint16, device=ids.device) if rank_bits else None
+    cutoff_count = (size - 1) >> rank_bits
+    cutoff_bits = max(1, ((tokens - 1) >> rank_bits).bit_length()) if rounded_cutoffs else 0
+    cutoff_highs, cutoff_samples, cutoff_bins = None, None, 0
+    if ef_cutoffs:
+        cutoff_bins = triton.cdiv(tokens, 1 << rank_bits)
+        universe = experts * cutoff_bins
+        cutoff_bits = (universe // cutoff_count).bit_length() - 1
+        buckets = triton.cdiv(universe, 1 << cutoff_bits)
+        high_bits = cutoff_count + buckets
+        cutoffs = torch.zeros(triton.cdiv(cutoff_count * cutoff_bits, 32), dtype=torch.uint32, device=ids.device)
+        cutoff_highs = torch.zeros(triton.cdiv(high_bits, 32), dtype=torch.uint32, device=ids.device)
+        sample_dtype = torch.uint16 if high_bits <= 65535 else torch.int32
+        cutoff_samples = torch.empty(triton.cdiv(buckets, 32), dtype=sample_dtype, device=ids.device)
+    elif not rank_bits:
+        cutoffs = None
+    elif cutoff_bits == 8:
+        cutoffs = torch.empty(cutoff_count, dtype=torch.uint8, device=ids.device)
+    elif cutoff_bits and cutoff_bits != 16:
+        cutoffs = torch.zeros(triton.cdiv(cutoff_count * cutoff_bits, 32), dtype=torch.uint32, device=ids.device)
+    else:
+        cutoffs = torch.empty(cutoff_count, dtype=torch.uint16, device=ids.device)
     group_stride = directory_stride or forecast_stride
     groups = triton.cdiv(windows, group_stride) if group_stride else 0
     group_tokens = tile_tokens * tiles_per_window * group_stride
@@ -204,12 +244,16 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             _write_rank_forecasts[(groups,)](checkpoints, totals, directory, experts, windows, groups,
                                              forecast_stride, row_bits, expert_block)
         _encode_inverse_tiles[(triton.cdiv(size, tile_routes),)](
-            ids, checkpoints, totals, ends, packed, cutoffs, directory, size, experts, expert_block, tile_routes,
+            ids, checkpoints, totals, ends, packed, cutoffs, cutoff_highs, directory, size, experts, expert_block, tile_routes,
             triton.next_power_of_2(tile_routes), tiles_per_window, windows, window_block, bits, words,
             triton.next_power_of_2(tile_routes * bits // 32),
             triton.next_power_of_2(triton.cdiv(32, bits) + 1), top_k, rank_bits,
-            forecast_stride, groups, group_tokens, slot_certificate,
+            forecast_stride, groups, group_tokens, slot_certificate, cutoff_bits, cutoff_bins,
         )
+        if ef_cutoffs:
+            high_words = cutoff_highs.numel()
+            write_zero_samples[(1,)](cutoff_highs, cutoff_samples, high_words, cutoff_samples.numel(),
+                                    triton.next_power_of_2(high_words), num_warps=8)
         if directory_stride:
             _quotient_directory[(experts,)](
                 checkpoints, ends, directory, windows, groups, directory_stride,
@@ -218,12 +262,15 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     if rank_bits:
         return QuotientRoute(None, ends, packed, cutoffs, directory, bits, rank_bits, group_tokens,
                              forecast_row_bits=row_bits if forecast_stride else 0,
-                             slot_certificate=slot_certificate, relative_forecast=relative_forecast)
+                             slot_certificate=slot_certificate, relative_forecast=relative_forecast,
+                             cutoff_bits=cutoff_bits, cutoff_highs=cutoff_highs, cutoff_samples=cutoff_samples,
+                             cutoff_bins=cutoff_bins)
     return PackedInverseRoute(None, ends, packed, bits)
 
 
 def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_choices,
-                          forecast_choices=(), slot_choices=(), relative_choices=()):
+                          forecast_choices=(), slot_choices=(), relative_choices=(),
+                          rounded_cutoffs=False, ef_cutoffs=False):
     """Name configurations consistently across routing and layer benchmarks."""
     if not rank_choices:
         return
@@ -248,13 +295,20 @@ def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_ch
                 else:
                     name = f"quotient_{rank_bits}{directory_suffix}{forecast_suffix}{slot_suffix}{leaf_suffix}"
 
-                def prepare(rank_bits=rank_bits, stride=stride, forecast=forecast, leaf=leaf,
-                            slot=slot, relative=relative):
-                    route = prepare_windowed_inverse(
-                        ids, experts, tiles_per_window=relative or 8,
-                        rank_bits=rank_bits, directory_stride=stride,
-                        forecast_stride=forecast, slot_certificate=slot, relative_forecast=bool(relative),
-                    )
-                    return route._replace(leaf_width=leaf)
+                for rounded in (False, True) if rounded_cutoffs else (False,):
+                    def prepare(rank_bits=rank_bits, stride=stride, forecast=forecast, leaf=leaf,
+                                slot=slot, relative=relative, rounded=rounded):
+                        route = prepare_windowed_inverse(
+                            ids, experts, tiles_per_window=relative or 8,
+                            rank_bits=rank_bits, directory_stride=stride, forecast_stride=forecast,
+                            slot_certificate=slot, relative_forecast=bool(relative), rounded_cutoffs=rounded,
+                        )
+                        return route._replace(leaf_width=leaf)
 
-                yield name, prepare
+                    yield name + ("_rounded" if rounded else ""), prepare
+        if ef_cutoffs and ids.numel() > (1 << rank_bits) and tile_routes * (expert_bits + rank_bits) % 32 == 0:
+            def prepare_ef(rank_bits=rank_bits):
+                return prepare_windowed_inverse(ids, experts, tiles_per_window=8,
+                                                rank_bits=rank_bits, ef_cutoffs=True)
+
+            yield f"quotient_{rank_bits}_ef", prepare_ef

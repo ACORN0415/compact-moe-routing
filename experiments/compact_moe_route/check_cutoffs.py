@@ -1,0 +1,171 @@
+"""Check cutoff decoding and resident bytes, optionally against CUDA routing maps."""
+
+import argparse
+import csv
+import json
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+
+def check(ids, experts, rank_bits):
+    tokens, top_k = ids.shape
+    ordered = np.sort(ids, axis=1)
+    assert np.all(ordered[:, 1:] > ordered[:, :-1])
+    assert ordered.min() >= 0 and ordered.max() < experts
+    expert = ids.ravel()
+    token = np.arange(expert.size) // top_k
+    permutation = np.argsort(expert, kind="stable")
+    row = np.argsort(permutation)
+
+    stride = 1 << rank_bits
+    bins = (tokens + stride - 1) // stride
+    cutoffs = permutation[stride::stride]
+    keys = expert[cutoffs] * bins + token[cutoffs] // stride
+    assert np.all(keys[1:] > keys[:-1])
+    residue = row % stride
+    query = expert * bins + (token - residue) // stride
+    assert np.array_equal(np.searchsorted(keys, query, side="right") * stride + residue, row)
+
+    # Elias–Fano sets one bit at (upper key + ordinal). Selecting consecutive
+    # zeros gives the slice of stored lows that share the query's upper key.
+    universe = experts * bins
+    count = len(keys)
+    low_bits = (universe // count).bit_length() - 1
+    bucket_count = (universe + (1 << low_bits) - 1) >> low_bits
+    highs = np.zeros(bucket_count + count, dtype=bool)
+    highs[(keys >> low_bits) + np.arange(count)] = True
+    zeros = np.flatnonzero(~highs)
+    lows = keys % (1 << low_bits)
+    bucket = np.maximum(query, 0) >> low_bits
+    start = np.r_[0, zeros[:-1] + 1 - np.arange(1, bucket_count)][bucket]
+    end = zeros[bucket] - bucket
+    lower = np.maximum(query, 0) % (1 << low_bits)
+    while np.any(start < end):
+        active = start < end
+        mid = (start[active] + end[active]) // 2
+        right = lows[mid] <= lower[active]
+        start[active] = np.where(right, mid + 1, start[active])
+        end[active] = np.where(right, end[active], mid)
+    decoded = np.where(query >= 0, start, 0) * stride + residue
+    assert np.array_equal(decoded, row)
+    assert np.array_equal(token[np.argsort(decoded)], token[permutation])
+
+    def packed(bits):
+        return 4 * ((bits + 31) // 32)
+
+    common = packed(expert.size * (max(1, (experts - 1).bit_length()) + rank_bits)) + 4 * experts
+    rounded_bits = max(1, (bins - 1).bit_length())
+    rounded = count * (rounded_bits // 8) if rounded_bits in (8, 16) else packed(count * rounded_bits)
+    sample_bytes = (2 if highs.size <= 65535 else 4) * ((bucket_count + 31) // 32)
+    ef = packed(count * low_bits) + packed(highs.size) + sample_bytes
+    return common + 2 * count, common + rounded, common + ef
+
+
+def qwen_cases(path):
+    topics = defaultdict(list)
+    layers = (0, 19, 39)
+    with path.open() as trace:
+        for line in trace:
+            sample = json.loads(line)
+            topics[sample["topic"]].append([sample["layers"][layer] for layer in layers])
+    topics = {topic: np.asarray(rows) for topic, rows in sorted(topics.items())}
+    for topic, rows in topics.items():
+        for length in (2048, 4096):
+            for i, layer in enumerate(layers):
+                yield "qwen", topic, 64, layer, rows[64:64 + length, i], 256
+    for offset in (64, 256):
+        rows = np.concatenate([rows[offset:offset + 4096] for rows in topics.values()])
+        for i, layer in enumerate(layers):
+            yield "qwen", "combined", offset, layer, rows[:, i], 256
+
+
+def granite_cases(model_path, corpus, device):
+    import pyarrow.parquet as pq
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path, dtype=torch.float16, local_files_only=True,
+        attn_implementation="sdpa", experts_implementation="eager",
+    ).eval().to(device)
+    layers = model.model.layers
+    captured = {}
+
+    def record(layer):
+        def hook(_module, args):
+            captured[layer] = args[1].detach().cpu().numpy()
+        return hook
+
+    hooks = [layers[i].block_sparse_moe.experts.register_forward_pre_hook(record(i))
+             for i in (0, len(layers) // 2, len(layers) - 1)]
+    text = "\n\n".join(pq.read_table(corpus, columns=["text"])["text"].to_pylist())
+    tokens = tokenizer(text, return_tensors="pt", truncation=True, max_length=6144).input_ids.to(device)
+    cases = []
+    with torch.inference_mode():
+        for split, offset in (("development", 0), ("validation", 3072)):
+            window = tokens[:, offset:offset + 2048]
+            assert window.shape[1] == 2048
+            model(window, use_cache=False, logits_to_keep=1)
+            cases.extend((f"granite_{device}", split, offset, layer, ids, model.config.num_local_experts)
+                         for layer, ids in captured.items())
+            captured.clear()
+    for hook in hooks:
+        hook.remove()
+    return cases
+
+
+def check_cuda(ids, experts, sizes_by_bits):
+    import torch
+
+    from experiments.compact_moe_route.bench import bytes_used
+    from experiments.compact_moe_route.bench_routing_storage import maps
+    from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
+
+    gpu_ids = torch.as_tensor(ids.copy(), dtype=torch.int32, device="cuda")
+    with torch.inference_mode():
+        order = torch.argsort(gpu_ids.flatten(), stable=True)
+        tokens = (order // gpu_ids.shape[1]).to(torch.int32)
+        inverse = torch.argsort(order).to(torch.int32)
+        ends = torch.bincount(gpu_ids.flatten(), minlength=experts).cumsum(0).to(torch.int32)
+        for bits, sizes in sizes_by_bits.items():
+            for expected, options in zip(sizes, ({}, {"rounded_cutoffs": True}, {"ef_cutoffs": True})):
+                route = prepare_windowed_inverse(gpu_ids, experts, rank_bits=bits, **options)
+                select, rank = maps(gpu_ids, route)
+                torch.testing.assert_close(route.offsets, ends, rtol=0, atol=0)
+                torch.testing.assert_close(select(), tokens, rtol=0, atol=0)
+                torch.testing.assert_close(rank(), inverse, rtol=0, atol=0)
+                assert bytes_used(route) == expected, (bits, options, bytes_used(route), expected)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("qwen_trace", type=Path)
+    parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
+    parser.add_argument("--cuda", action="store_true", help="Check CUDA maps without timing")
+    args = parser.parse_args()
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
+                     "plain_bytes", "rounded_bytes", "elias_fano_bytes", "cpu_maps_equal", "cuda_maps_equal"))
+
+    def write(model, sample, offset, layer, ids, experts):
+        sizes_by_bits = {bits: check(ids, experts, bits) for bits in range(1, 6)}
+        if args.cuda:
+            check_cuda(ids, experts, sizes_by_bits)
+        for bits, sizes in sizes_by_bits.items():
+            writer.writerow((model, sample, offset, layer, *ids.shape, experts, bits, *sizes, True,
+                             True if args.cuda else ""))
+        sys.stdout.flush()
+
+    if args.granite:
+        for case in granite_cases(*args.granite, device="cuda" if args.cuda else "cpu"):
+            write(*case)
+    for case in qwen_cases(args.qwen_trace):
+        write(*case)
+
+
+if __name__ == "__main__":
+    main()

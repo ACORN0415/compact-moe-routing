@@ -1,0 +1,99 @@
+"""GPU predecessor search for Elias–Fano-coded composite routing cutoffs."""
+
+import triton
+import triton.language as tl
+
+from experiments.compact_moe_route.packed_inverse import _unpack_row
+
+
+@triton.jit
+def _popcount(bits):
+    return tl.inline_asm_elementwise("popc.b32 $0, $1;", "=r,r", (bits,),
+                                     dtype=tl.int32, is_pure=True, pack=1)
+
+
+@triton.jit
+def _find_bit(bits, ordinal):
+    return tl.inline_asm_elementwise("fns.b32 $0, $1, 0, $2;", "=r,r,r", (bits, ordinal),
+                                     dtype=tl.int32, is_pure=True, pack=1)
+
+
+@triton.jit
+def write_point(lows, highs, index, key, valid, low_bits: tl.constexpr):
+    upper = key >> low_bits
+    high_bit = upper + index
+    tl.atomic_or(highs + high_bit // 32, 1 << (high_bit % 32), valid, sem="relaxed")
+    if low_bits:
+        low = (key & ((1 << low_bits) - 1)).to(tl.uint32)
+        position = index * low_bits
+        offset = position % 32
+        address = lows + position // 32
+        tl.atomic_or(address, low << (offset & 31), valid, sem="relaxed")
+        tl.atomic_or(address + 1, low >> ((32 - offset) & 31),
+                     valid & (offset + low_bits > 32), sem="relaxed")
+
+
+@triton.jit
+def write_zero_samples(highs, samples, words: tl.constexpr, sample_count: tl.constexpr,
+                       block: tl.constexpr):
+    index = tl.arange(0, block)
+    zeros = ~tl.load(highs + index, index < words, 0)
+    count = _popcount(zeros)
+    before = tl.cumsum(count) - count
+    target = tl.cdiv(before + 1, 32) * 32
+    sample = target // 32
+    position = 32 * index + _find_bit(zeros, target - before)
+    active = (index < words) & (target <= before + count) & (sample < sample_count)
+    tl.store(samples + sample, position + 1, active)
+    tl.store(samples, 0)
+
+
+@triton.jit
+def _bucket_bounds(highs, samples, bucket, active, high_words: tl.constexpr):
+    previous = tl.load(samples + bucket // 32, active, 0).to(tl.int32) - 1
+    cursor = previous + 1
+    word = cursor // 32
+    leading_mask = tl.full(word.shape, 0xffffffff, tl.uint32) << (cursor % 32)
+    zeros = (~tl.load(highs + word, active, 0)) & leading_mask
+    available = _popcount(zeros)
+    needed = (bucket % 32) + 1
+
+    advance = active & (needed > available)
+    while tl.max(advance.to(tl.int32), 0) > 0:
+        last_bit = 31 - tl.inline_asm_elementwise("clz.b32 $0, $1;", "=r,r", (zeros,),
+                                                   dtype=tl.int32, is_pure=True, pack=1)
+        previous = tl.where(advance & (available > 0), 32 * word + last_bit, previous)
+        needed -= tl.where(advance, available, 0)
+        word += advance.to(tl.int32)
+        next_zeros = ~tl.load(highs + word, advance & (word < high_words), 0)
+        zeros = tl.where(advance, next_zeros, zeros)
+        available = _popcount(zeros)
+        advance = active & (needed > available)
+
+    delimiter = 32 * word + _find_bit(zeros, needed)
+    preceding = tl.where(needed > 1, 32 * word + _find_bit(zeros, needed - 1), previous)
+    start = tl.where(active, preceding - bucket + 1, 0)
+    end = tl.where(active, delimiter - bucket, 0)
+    return start, end
+
+
+@triton.jit
+def cutoff_predecessor(lows, highs, samples, key, valid, low_bits: tl.constexpr, high_words: tl.constexpr):
+    active = valid & (key >= 0)
+    safe_key = tl.maximum(key, 0)
+    bucket = safe_key >> low_bits
+    start, end = _bucket_bounds(highs, samples, bucket, active, high_words)
+    if low_bits:
+        target = safe_key & ((1 << low_bits) - 1)
+        open_range = start < end
+        while tl.max(open_range.to(tl.int32), 0) > 0:
+            mid = (start + end) // 2
+            value = _unpack_row(lows, mid, open_range, low_bits)
+            right = open_range & (value <= target)
+            end = tl.where(open_range & ~right, mid, end)
+            start = tl.where(right, mid + 1, start)
+            open_range = start < end
+        result = start
+    else:
+        result = end
+    return result

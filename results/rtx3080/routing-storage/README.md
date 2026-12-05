@@ -1234,3 +1234,86 @@ python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
   --inverse-only --packed-inverse --windowed-inverse 8 --quotient-bits 4 5 \
   --quotient-directory 0 --quotient-relative 16 --vllm-scatter
 ```
+
+## 8. Discard the low bits of token cutoffs exactly
+
+Let `Q=2^r` and `s=R mod Q` for a queried stable row `R`
+at token `t`. A cutoff at stable row `jQ` has token `a_j`.
+For rows within one expert, every positive row difference is
+at most the token difference because each token contributes
+at most one assignment to that expert.
+
+For an earlier or current cutoff, `R >= jQ` implies
+`t-a_j >= R-jQ >= s`. Hence `t-s >= a_j`. For a later
+cutoff, `R < jQ` implies `a_j-t >= jQ-R >= Q-s`.
+Hence `a_j >= t-s+Q`. Comparing `floor(a_j/Q)` with
+`floor((t-s)/Q)` therefore gives the exact cutoff decision
+using the row residue already in the slot code. A negative
+query bin precedes every cutoff of the expert.
+
+The builder can discard the bottom `r` bits of every token
+cutoff with this rule. Each rounded cutoff needs only
+`max(1, ceil(log2(ceil(T/Q))))` bits. Eight-bit values go
+directly to bytes. Other widths use packed 32-bit words
+written by masked atomic OR. The decoder computes the
+adjusted query once before searching. This works with the
+same range directories and optional certificates.
+
+### Monotone cutoff encoding
+
+At every global row boundary store
+`expert * ceil(T / Q) + floor(token / Q)`. Within an expert,
+two stored boundaries are at least `Q` tokens apart. Across experts,
+the expert prefix puts every boundary in a distinct range. The
+composite keys are strictly increasing in global row order. A query
+uses the same expert prefix and replaces the token by `t - s`. If
+that adjustment crosses the start of the expert's range, the key
+lands at the last bin of the preceding range. It still counts every
+earlier expert's boundary and excludes every boundary of this expert.
+The number of keys at or below the query is the global row quotient.
+
+The Elias–Fano representation packs the low bits and stores the high
+bits in unary. It samples every 32nd zero to locate the bucket for
+the query, then searches the packed lows in that bucket. Resident
+bytes include those samples, the packed assignment codes, and
+expert ends. The existing fixed-width form uses the same assignment
+codes and ends at a given width.
+
+The earlier Qwen timing CSVs cover 24 routing cases and report exact
+FC1 and combine maps for every measured format. At 12,288 tokens,
+rounding the 3-bit-residue format cuts resident bytes from 160,766
+to 153,088. The earlier median isolated combine lookup changes from
+5.36 to 5.90 µs. The resident result is independent of GPU load.
+The timing series predates the shared GPU lock.
+
+| Routing input | Plain cutoffs, best bytes (residue bits) | Rounded cutoffs, best bytes (residue bits) | Elias–Fano, best bytes (residue bits) |
+|---|---:|---:|---:|
+| Qwen, 2,048 tokens | 27,646 (3 or 4) | 25,599 (3) | 25,344 (2) |
+| Qwen, 4,096 tokens | 54,270 (3 or 4) | 50,688 (3) | 49,664 (2) |
+| Qwen, 12,288 tokens | 160,766 (3 or 4) | 153,088 (3) | 146,944 (2) |
+| Granite, 2,048 tokens | 20,606 (3 or 4) | 18,559 (3) | 16,768 (2) |
+
+The comparison minimizes each representation over residue widths 1
+through 5. [CUDA map verification](cutoff-encoding-cuda-maps.csv)
+checks 24 Qwen trace windows and six Granite checkpoint cases on RTX
+3080. All three formats reproduce both maps and the expert ends at
+every tested width. The CPU byte accounting matches the CUDA tensor
+allocations in all 450 comparisons. On aggregated Qwen, Elias–Fano saves 4.0% against the
+best rounded format. The previously reported LeMonHash PGM index
+occupies 149,376 B on the same aggregate, 1.6% more. On Granite,
+Elias–Fano saves 9.7% against the best rounded format.
+
+Run the CPU reference and untimed CUDA map verification with the
+pinned Qwen trace and Granite checkpoint and corpus used above.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.check_cutoffs \
+  QWEN_JSONL --granite GRANITE_MODEL WIKITEXT_PARQUET --cuda
+```
+
+Omit `--cuda` for a CPU reference run. CPU inference and CUDA
+inference can produce different Granite expert selections. The
+reference checks each capture against the stable order of its own
+expert IDs. New preparation and lookup timings require a quiet
+GPU and use `--rounded-cutoffs --ef-cutoffs` on the benchmark
+entry points.

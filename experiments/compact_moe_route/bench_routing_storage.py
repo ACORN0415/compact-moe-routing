@@ -233,7 +233,7 @@ def coded_route_metrics(ids, route, *, forecast_metrics=False):
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
             materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=(), inverse_only=False, packed_inverse=False, ticket_byte_ends=False, windowed_inverse=(),
-            quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), vllm_scatter=False):
+            quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, vllm_scatter=False):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
     native_name = "vllm_warm_scatter"
     if vllm_scatter:
@@ -339,7 +339,7 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                 calls[f"windowed_inverse_{window}"] = (
                     lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
                 )
-    calls.update(quotient_preparations(ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast, quotient_slot, quotient_relative))
+    calls.update(quotient_preparations(ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast, quotient_slot, quotient_relative, rounded_cutoffs, ef_cutoffs))
     coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse or windowed_inverse or quotient_bits or vllm_scatter)
     captured = {name: capture(call) for name, call in calls.items()}
     if batched_timing:
@@ -422,13 +422,15 @@ def main():
     parser.add_argument("--packed-inverse", action="store_true")
     parser.add_argument("--ticket-byte-ends", action="store_true")
     parser.add_argument("--windowed-inverse", type=int, choices=(2, 4, 8), nargs="+", default=())
-    parser.add_argument("--quotient-bits", type=int, choices=(3, 4, 5, 6, 7, 8), nargs="+", default=())
+    parser.add_argument("--quotient-bits", type=int, choices=range(1, 9), nargs="+", default=())
     parser.add_argument("--quotient-directory", type=int, choices=(0, 1, 2, 4), nargs="+", default=(0,))
     parser.add_argument("--quotient-leaf", type=int, choices=(0, 2, 4, 8, 16), nargs="+", default=(0,))
     parser.add_argument("--quotient-forecast", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
     parser.add_argument("--quotient-slot", type=int, choices=(1, 2, 4, 8), nargs="+", default=())
     parser.add_argument("--quotient-relative", type=int, choices=(2, 4, 8, 16), nargs="+", default=())
     parser.add_argument("--vllm-scatter", action="store_true")
+    parser.add_argument("--rounded-cutoffs", action="store_true")
+    parser.add_argument("--ef-cutoffs", action="store_true")
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -459,7 +461,8 @@ def main():
                                                windowed_inverse=args.windowed_inverse, quotient_bits=args.quotient_bits,
                                                quotient_directory=args.quotient_directory, quotient_leaf=args.quotient_leaf,
                                                quotient_forecast=args.quotient_forecast, quotient_slot=args.quotient_slot,
-                                               quotient_relative=args.quotient_relative, vllm_scatter=args.vllm_scatter):
+                                               quotient_relative=args.quotient_relative, rounded_cutoffs=args.rounded_cutoffs, ef_cutoffs=args.ef_cutoffs,
+                                               vllm_scatter=args.vllm_scatter):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:

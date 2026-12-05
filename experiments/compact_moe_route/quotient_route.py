@@ -6,6 +6,7 @@ import torch
 import triton
 import triton.language as tl
 
+from experiments.compact_moe_route.ef_cutoffs import cutoff_predecessor
 from experiments.compact_moe_route.packed_inverse import _unpack_row
 
 
@@ -22,13 +23,27 @@ class QuotientRoute(NamedTuple):
     forecast_row_bits: int = 0
     slot_certificate: bool = False
     relative_forecast: bool = False
+    cutoff_bits: int = 0
+    cutoff_highs: torch.Tensor | None = None
+    cutoff_samples: torch.Tensor | None = None
+    cutoff_bins: int = 0
 
 
 @triton.jit
-def _quotient_row(words, ends, cutoffs, directory, index, valid, top_k: tl.constexpr,
+def _load_cutoff(cutoffs, position, active, cutoff_bits: tl.constexpr):
+    if cutoff_bits == 0 or cutoff_bits == 8 or cutoff_bits == 16:
+        value = tl.load(cutoffs + position, active, 0).to(tl.int32)
+    else:
+        value = _unpack_row(cutoffs, position, active, cutoff_bits)
+    return value
+
+
+@triton.jit
+def _binary_quotient_row(words, ends, cutoffs, directory, index, valid, top_k: tl.constexpr,
                   bits: tl.constexpr, rank_bits: tl.constexpr, group_tokens: tl.constexpr,
                   directory_stride: tl.constexpr, leaf_width: tl.constexpr, max_candidates: tl.constexpr,
-                  forecast_row_bits: tl.constexpr, slot_certificate: tl.constexpr, relative_forecast: tl.constexpr):
+                  forecast_row_bits: tl.constexpr, slot_certificate: tl.constexpr, relative_forecast: tl.constexpr,
+                  cutoff_bits: tl.constexpr):
     code = _unpack_row(words, index, valid, bits)
     if slot_certificate:
         slot_exact = (code >> (bits - 1)) == 0
@@ -69,22 +84,28 @@ def _quotient_row(words, ends, cutoffs, directory, index, valid, top_k: tl.const
         final_row = tl.load(ends + expert, valid, 1) - 1
         lo = first_row >> rank_bits
         hi = final_row >> rank_bits
-    # Entry q stores the token of row (q + 1) << rank_bits.
-    # Only boundaries strictly inside this expert's rows participate.
+    if cutoff_bits:
+        # Within a token group of size Q, a query at or after the cutoff has
+        # token residue >= its row residue. If it precedes the cutoff, the
+        # remaining tokens must fit Q minus the row residue before that cutoff.
+        key = (token >> rank_bits) - ((token & residue_mask) < (code & residue_mask)).to(tl.int32)
+    else:
+        key = token
+    # The slice holds boundaries strictly inside this expert's rows.
     if max_candidates > leaf_width:
         active = hi - lo > leaf_width
         while tl.max(active.to(tl.int32), 0) > 0:
             mid = (lo + hi) // 2
-            split = tl.load(cutoffs + mid, active, 0).to(tl.int32)
-            right = active & (token >= split)
+            split = _load_cutoff(cutoffs, mid, active, cutoff_bits)
+            right = active & (key >= split)
             hi = tl.where(active & ~right, mid, hi)
             lo = tl.where(right, mid + 1, lo)
             active = hi - lo > leaf_width
     if leaf_width:
         candidate = lo[:, None] + tl.arange(0, leaf_width)[None, :]
         exists = candidate < hi[:, None]
-        cutoff = tl.load(cutoffs + candidate, exists, 0).to(tl.int32)
-        lo += tl.sum((exists & (token[:, None] >= cutoff)).to(tl.int32), 1)
+        cutoff = _load_cutoff(cutoffs, candidate, exists, cutoff_bits)
+        lo += tl.sum((exists & (key[:, None] >= cutoff)).to(tl.int32), 1)
     row = (lo << rank_bits) | (code & residue_mask)
     if forecast_row_bits:
         row = tl.where(certified, predicted_row, row)
@@ -92,16 +113,40 @@ def _quotient_row(words, ends, cutoffs, directory, index, valid, top_k: tl.const
 
 
 @triton.jit
-def _expand_quotients(words, ends, cutoffs, directory, destination, size: tl.constexpr,
+def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid, top_k: tl.constexpr,
+                  bits: tl.constexpr, rank_bits: tl.constexpr, group_tokens: tl.constexpr,
+                  directory_stride: tl.constexpr, leaf_width: tl.constexpr, max_candidates: tl.constexpr,
+                  forecast_row_bits: tl.constexpr, slot_certificate: tl.constexpr, relative_forecast: tl.constexpr,
+                  cutoff_bits: tl.constexpr, cutoff_bins: tl.constexpr, cutoff_high_words: tl.constexpr):
+    if highs is None:
+        row = _binary_quotient_row(words, ends, cutoffs, directory, index, valid, top_k, bits, rank_bits,
+                                   group_tokens, directory_stride, leaf_width, max_candidates, forecast_row_bits,
+                                   slot_certificate, relative_forecast, cutoff_bits)
+    else:
+        code = _unpack_row(words, index, valid, bits)
+        residue = code & ((1 << rank_bits) - 1)
+        expert = code >> rank_bits
+        token = index // top_k
+        key = expert * cutoff_bins + ((token - residue) >> rank_bits)
+        quotient = cutoff_predecessor(cutoffs, highs, samples, key, valid, cutoff_bits, cutoff_high_words)
+        row = (quotient << rank_bits) | residue
+    return row
+
+
+@triton.jit
+def _expand_quotients(words, ends, cutoffs, directory, highs, samples, destination, size: tl.constexpr,
                       top_k: tl.constexpr, bits: tl.constexpr, rank_bits: tl.constexpr,
                       block: tl.constexpr, expert_order: tl.constexpr,
                       group_tokens: tl.constexpr, directory_stride: tl.constexpr, leaf_width: tl.constexpr,
-                      forecast_row_bits: tl.constexpr, slot_certificate: tl.constexpr, relative_forecast: tl.constexpr):
+                      forecast_row_bits: tl.constexpr, slot_certificate: tl.constexpr, relative_forecast: tl.constexpr,
+                      cutoff_bits: tl.constexpr, cutoff_bins: tl.constexpr, cutoff_high_words: tl.constexpr):
     max_candidates: tl.constexpr = tl.cdiv(group_tokens if group_tokens else size // top_k, 1 << rank_bits)
     index = tl.program_id(0) * block + tl.arange(0, block)
     valid = index < size
-    row = _quotient_row(words, ends, cutoffs, directory, index, valid, top_k,
-                        bits, rank_bits, group_tokens, directory_stride, leaf_width, max_candidates, forecast_row_bits, slot_certificate, relative_forecast)
+    row = _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid, top_k,
+                        bits, rank_bits, group_tokens, directory_stride, leaf_width, max_candidates,
+                        forecast_row_bits, slot_certificate, relative_forecast, cutoff_bits,
+                        cutoff_bins, cutoff_high_words)
     if expert_order:
         tl.store(destination + row, index // top_k, valid)
     else:
@@ -113,9 +158,11 @@ def expand_quotients(route, destination, top_k, *, expert_order):
     size = destination.numel()
     with torch.cuda.device(destination.device):
         _expand_quotients[(triton.cdiv(size, block),)](
-            route.words, route.offsets, route.cutoffs, route.directory, destination, size, top_k,
+            route.words, route.offsets, route.cutoffs, route.directory, route.cutoff_highs,
+            route.cutoff_samples, destination, size, top_k,
             route.bits, route.rank_bits, block, expert_order, route.group_tokens,
             route.directory.shape[1] if route.directory is not None else 0, route.leaf_width,
-            route.forecast_row_bits, route.slot_certificate, route.relative_forecast,
+            route.forecast_row_bits, route.slot_certificate, route.relative_forecast, route.cutoff_bits,
+            route.cutoff_bins, route.cutoff_highs.numel() if route.cutoff_highs is not None else 0,
         )
     return destination
