@@ -200,7 +200,8 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     residual=None, secondary_residual=None, RESIDUAL_SCALE: tl.constexpr = 1.0,
                     SECONDARY_RAW_SLOTS: tl.constexpr = False, RESIDUAL_STRIDE: tl.constexpr = 0,
                     SECONDARY_RESIDUAL_STRIDE: tl.constexpr = 0, DONATE_RESIDUAL: tl.constexpr = False,
-                    workspace_slot=None, workspace_slots=0, source_slot_stride=0):
+                    workspace_slot=None, workspace_slots=0, source_slot_stride=0,
+                    prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0):
     index = tl.program_id(0) * block + tl.arange(0, block)
     token, column = index // hidden, index % hidden
     live = index < total
@@ -215,6 +216,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
     else:
         probability_base = probabilities
         probability_start = token * top_k
+    first_rows: tl.constexpr = PRIMARY_ROWS * top_k
     acc = tl.full((block,), 0, tl.float32)
     for i in tl.static_range(top_k):
         assignment = token * top_k + i
@@ -226,7 +228,18 @@ def _combine_kernel(source, inverse, probabilities, output, total,
             row = tl.where(second, assignment, sorted_row.to(tl.int32))
         else:
             row = tl.load(inverse + assignment, live, 0)
-        value = tl.load(source + row.to(tl.int64) * source_stride + column, live, 0)
+        row64 = row.to(tl.int64)
+        if prefix_source is not None:
+            prefix = column < PREFIX_COLUMNS
+            decode_row = row64 >= first_rows
+            prefix_base = tl.where(decode_row, decode_source, prefix_source)
+            local_row = tl.where(decode_row, row64 - first_rows, row64)
+            left = prefix_base + local_row * PREFIX_COLUMNS + column
+            right = source + row64 * source_stride + column - PREFIX_COLUMNS
+            source_cell = tl.where(prefix, left, right)
+        else:
+            source_cell = source + row64 * source_stride + column
+        value = tl.load(source_cell, live, 0)
         weight = tl.load(probability_base + probability_start + i, live, 0)
         acc += value.to(tl.float32) * weight.to(tl.float32)
     if residual is not None:

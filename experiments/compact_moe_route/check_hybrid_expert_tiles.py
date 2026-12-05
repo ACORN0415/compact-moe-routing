@@ -121,6 +121,87 @@ def check_residual_pitches(primary, decode, weights, skips):
     print("Residual donation preserves separate singleton and batched row pitches", flush=True)
 
 
+def check_reclaimed_panels(stream):
+    rows, batch, hidden, intermediate, experts, top_k = 65, 4, 1024, 64, 16, 8
+    a = torch.randn((rows, hidden), device="cuda", dtype=torch.float16)
+    d = torch.randn((batch, hidden), device="cuda", dtype=torch.float16)
+    weights = (a.new_empty((experts, hidden, 2 * intermediate)).normal_(std=.125),
+               a.new_empty((experts, intermediate, hidden)).normal_(std=.125))
+    ids = torch.arange(top_k, device=a.device).expand(rows, -1).contiguous()
+    d_ids = (ids[:batch] + torch.arange(batch, device=a.device)[:, None]) % experts
+    probs = torch.softmax(torch.randn((rows, top_k), device=a.device), -1)
+    d_probs = torch.softmax(torch.randn((batch, top_k), device=a.device), -1)
+    residuals = torch.randn_like(a), torch.randn_like(d)
+    reference = expert_arms((a, ids, probs), (d, d_ids, d_probs), weights, 32)["separate_direct"]
+    scale = .21875
+    keys = a[:, :16][None, None, :, :]
+
+    def run(width, layers):
+        arena = KVArena(layers, rows)
+        layer_keys = a[:, :384][None, None, :, :] if layers > 1 else keys
+        outputs, plans = [], []
+        for index in range(layers):
+            for target in arena.layer_storage(index, layer_keys, layer_keys):
+                target.fill_(-17)
+            result, plan = budgeted_experts((a.clone(), ids, probs), (d.clone(), d_ids, d_probs),
+                                            tuple(skip.clone() for skip in residuals), weights, 32, width,
+                                            arena, index, 256 * 1024, "borrow", mapped=False, virtual=True, scale=scale,
+                                            epilogue=True, donate_residual=True, reuse_input_panel=True)
+            outputs.append(result)
+            plans.append(plan)
+        return outputs, plans, arena.storage
+
+    stream.wait_stream(torch.cuda.current_stream())
+    captures = []
+    for width, expected_window, layers in ((128, 65, 1), (768, 32, 1), (200, 65, 3)):
+        with torch.cuda.stream(stream):
+            run(width, layers)
+        stream.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            observed, plans, storage = run(width, layers)
+        assert plans == [(expected_window, width)] * layers
+        captures.append((graph, observed, storage))
+
+    for delta in (0, 5, -5):
+        with torch.cuda.stream(stream):
+            ids.copy_((ids + delta) % experts)
+            expected = tuple(skip + result * scale for skip, result in zip(residuals, reference(), strict=True))
+            for graph, outputs, storage in captures:
+                graph.replay()
+                for observed in outputs:
+                    check(observed, expected)
+                assert torch.all(storage == -17)
+    stream.synchronize()
+    try:
+        hybrid_experts((a, ids, probs), (d[:0], d_ids, d_probs), weights, 32, fill_tail=False,
+                       residuals=(residuals[0], residuals[1][:0]), panel_width=128,
+                       donate_residual=True, reuse_input_panel=True)
+    except ValueError as error:
+        assert "decode rows" in str(error)
+    else:
+        raise AssertionError("Empty decode activation admitted nonempty decode routing")
+    arena = KVArena(1, rows)
+    arena.layer_storage(0, keys, keys)
+    try:
+        budgeted_experts((a, ids, probs), (a[32:32 + batch], d_ids, d_probs), residuals, weights, 32,
+                         768, arena, 0, 256 * 1024, "borrow", mapped=False, virtual=True,
+                         scale=scale, epilogue=True, donate_residual=True, reuse_input_panel=True)
+    except ValueError as error:
+        assert "disjoint" in str(error)
+    else:
+        raise AssertionError("Reused decode activation overwrites unread prefill rows")
+    aliased_probs = a.view(-1)[:ids.numel()].view_as(ids)
+    try:
+        hybrid_experts((a, ids, aliased_probs), (d, d_ids, d_probs), weights, 32, compact_grid=True,
+                       residuals=residuals, panel_width=128, donate_residual=True, reuse_input_panel=True)
+    except ValueError as error:
+        assert "disjoint" in str(error)
+    else:
+        raise AssertionError("FC2 storage overlaps probabilities that are still live")
+    print("Consumed normalization buffers support full and split FC2 panels without touching live KV", flush=True)
+
+
 @torch.inference_mode()
 def main():
     torch.manual_seed(21)
@@ -186,6 +267,7 @@ def main():
     print("Separate-pointer joint routes match changed-input graph replays", flush=True)
     check_windowed(primary, decode, weights, skips, arms["separate_direct"], stream)
     check_residual_pitches(primary, decode, weights, skips)
+    check_reclaimed_panels(stream)
 
 
 if __name__ == "__main__":

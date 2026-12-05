@@ -41,9 +41,10 @@ def _hybrid_project(a, b, c, prefill_offsets, prefill_tokens, decode, decode_ids
                     stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm,
                     BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr, PREFILL_ROWS: tl.constexpr,
                     DECODE_ASSIGNMENTS: tl.constexpr, TOP_K: tl.constexpr, SWIGLU: tl.constexpr,
-                    FILL_TAIL: tl.constexpr, joint_offsets, decode_mask, tile_owners):
+                    FILL_TAIL: tl.constexpr, joint_offsets, decode_mask, tile_owners,
+                    prefix_c=None, decode_c=None, PREFIX_COLUMNS: tl.constexpr = 0):
     compact: tl.constexpr = joint_offsets is not None
-    slot_count = PREFIX_SLOTS if compact else PREFIX_SLOTS + E
+    slot_count = PREFIX_SLOTS if compact or DECODE_ASSIGNMENTS == 0 else PREFIX_SLOTS + E
     slot, col = _swizzle(tl.program_id(0), slot_count, N, 128, 8)
     ordinary = compact or slot < PREFIX_SLOTS
     if ordinary:
@@ -70,11 +71,12 @@ def _hybrid_project(a, b, c, prefill_offsets, prefill_tokens, decode, decode_ids
     if compact:
         j_start, j_end = _load_bounds(joint_offsets, expert, M + DECODE_ASSIGNMENTS)
         admitted = begin - start < j_end - j_start
-    if ordinary and (existing == BLOCK_M or not FILL_TAIL):
+    if DECODE_ASSIGNMENTS == 0 or (ordinary and (existing == BLOCK_M or not FILL_TAIL)):
         if existing > 0:
             _gemm_tile(a, b, c, expert, begin, end, col, N, K,
                        stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, 1,
-                       BLOCK_M, 128, 32, prefill_tokens, PREFILL_ROWS, SWIGLU)
+                       BLOCK_M, 128, 32, prefill_tokens, PREFILL_ROWS, SWIGLU,
+                       prefix_c=prefix_c, decode_c=decode_c, PREFIX_ASSIGNMENTS=M, PREFIX_COLUMNS=PREFIX_COLUMNS)
     elif admitted:
         rank = tl.arange(0, BLOCK_M)
         earlier = 0
@@ -101,36 +103,40 @@ def _hybrid_project(a, b, c, prefill_offsets, prefill_tokens, decode, decode_ids
             _gemm_tile(a, b, c, expert, 0, active, col, N, K,
                        stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, 1,
                        BLOCK_M, 128, 32, SWIGLU=SWIGLU, assignment_rows=position,
-                       secondary_a=decode, PRIMARY_ROWS=PREFILL_ROWS, input_assignment_rows=input_rows)
+                       secondary_a=decode, PRIMARY_ROWS=PREFILL_ROWS, input_assignment_rows=input_rows,
+                       prefix_c=prefix_c, decode_c=decode_c, PREFIX_ASSIGNMENTS=M, PREFIX_COLUMNS=PREFIX_COLUMNS)
 
 
 def _project(a, b, route, secondary, decode_ids, prefill_rows, block, joint, masks, owners, *,
-             swiglu, fill_tail, out=None):
+             swiglu, fill_tail, out=None, retired=None):
     reduction, columns = b.shape[1:]
     columns = columns // 2 if swiglu else columns
     experts = b.shape[0]
     prefix, suffix = route.tokens.numel(), decode_ids.numel()
     slots = num_row_slots(prefix + (suffix if joint is not None else 0), experts, block)
-    launched_slots = slots if joint is not None else slots + experts
+    launched_slots = slots if joint is not None or suffix == 0 else slots + experts
+    prefix_c, decode_c, recycled = (None, None, 0) if retired is None else retired
+    stored_columns = columns - recycled
     if out is None:
-        out = a.new_empty((prefix + suffix, columns))
-    elif (out.shape != (prefix + suffix, columns) or out.dtype != a.dtype or out.device != a.device
+        out = a.new_empty((prefix + suffix, stored_columns))
+    elif (out.shape != (prefix + suffix, stored_columns) or out.dtype != a.dtype or out.device != a.device
           or out.stride(1) != 1):
         raise ValueError("Expected workspace with contiguous FP16 projection columns")
     _hybrid_project[(launched_slots * triton.cdiv(columns, 128),)](
         a, b, out, route.offsets, route.tokens if swiglu else None, secondary, decode_ids,
         prefix, columns, reduction, experts, slots, *a.stride(), *b.stride(), out.stride(0),
         block, triton.next_power_of_2(experts), prefill_rows, suffix, decode_ids.shape[1], swiglu, fill_tail,
-        joint, masks, owners,
+        joint, masks, owners, prefix_c=prefix_c, decode_c=decode_c, PREFIX_COLUMNS=recycled,
         num_warps=4, num_stages=3,
     )
     return out
 
 
 def _ordered_outputs(projection, route, primary_probs, decode_probs, *, raw_decode, residuals, residual_scale,
-                     output=None, donate_residual=False):
+                     output=None, donate_residual=False, retired=None):
     primary, top_k = primary_probs.shape
-    rows, hidden = primary + decode_probs.shape[0], projection.shape[1]
+    prefix_source, decode_source, recycled = (None, None, 0) if retired is None else retired
+    rows, hidden = primary + decode_probs.shape[0], projection.shape[1] + recycled
     first, second = (None, None) if residuals is None else residuals
     if donate_residual:
         output = first
@@ -143,29 +149,45 @@ def _ordered_outputs(projection, route, primary_probs, decode_probs, *, raw_deco
         SECONDARY_RAW_SLOTS=raw_decode, residual=first, secondary_residual=second, RESIDUAL_SCALE=residual_scale,
         RESIDUAL_STRIDE=first.stride(0) if first is not None else 0,
         SECONDARY_RESIDUAL_STRIDE=second.stride(0) if second is not None else 0, DONATE_RESIDUAL=donate_residual,
+        prefix_source=prefix_source, decode_source=decode_source, PREFIX_COLUMNS=recycled,
     )
     return residuals if donate_residual else (output[:primary], output[primary:])
 
 
+def reusable_panel_columns(hidden, top_k, width):
+    # Each projected assignment gets one share of its token's former normalization result.
+    return min(width, hidden // top_k // 128 * 128)
+
+
 def _panel_outputs(activate, down, route, probs, d_probs, project, width, *, raw_decode, residuals, residual_scale,
-                   panel, donate_residual):
+                   panel, donate_residual, consumed_inputs=None):
     hidden = down.shape[-1]
     if width < 1:
         raise ValueError("FC2 panel width must be positive")
     width = min(width, hidden)
     output = None if donate_residual else activate.new_empty((probs.shape[0] + d_probs.shape[0], hidden))
+    top_k = probs.shape[1]
+    reusable = reusable_panel_columns(hidden, top_k, width) if consumed_inputs is not None else 0
+    shape = (activate.shape[0], width - reusable)
     if panel is None:
-        panel = activate.new_empty((activate.shape[0], width))
-    elif panel.shape != (activate.shape[0], width) or panel.device != activate.device or panel.dtype != activate.dtype:
+        panel = activate.new_empty(shape)
+    elif panel.shape != shape or panel.device != activate.device or panel.dtype != activate.dtype:
         raise ValueError("Expected an FC2 panel with the requested width and assignment positions")
     for start in range(0, hidden, width):
         stop = min(start + width, hidden)
-        source = panel[:, :stop - start]
-        project(down[..., start:stop], source)
+        recycled = min(reusable, stop - start)
+        source = panel[:, :stop - start - recycled]
+        retired = None
+        if recycled:
+            prefill, decode = consumed_inputs
+            first = prefill.view(-1)[:prefill.shape[0] * top_k * recycled]
+            second = decode.view(-1)[:decode.shape[0] * top_k * recycled]
+            retired = first, second, recycled
+        project(down[..., start:stop], source, retired)
         skips = None if residuals is None else tuple(residual[:, start:stop] for residual in residuals)
         _ordered_outputs(source, route, probs, d_probs, raw_decode=raw_decode, residuals=skips,
                          residual_scale=residual_scale, output=output[:, start:stop] if output is not None else None,
-                         donate_residual=donate_residual)
+                         donate_residual=donate_residual, retired=retired)
     return residuals if donate_residual else (output[:probs.shape[0]], output[probs.shape[0]:])
 
 
@@ -207,7 +229,7 @@ def joint_sorted_inputs(prefill, decode, weights, block, *, mapped=False, residu
         activation = grouped_gemm_direct(a, weights[0], route.offsets, config=config, swiglu=True,
                                          token_ids=route.tokens, secondary_a=d, tile_owners=owners, out=workspace[0])
         if panel_width is not None:
-            def project(weight, source):
+            def project(weight, source, retired):
                 grouped_gemm_direct(activation, weight, route.offsets, config=config, tile_owners=owners, out=source)
 
             return _panel_outputs(activation, weights[1], route, probs, d_probs, project, panel_width,
@@ -225,11 +247,13 @@ def _tile_owners(a, assignments, experts, block):
 
 @torch.no_grad()
 def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_grid=False, mapped=False,
-                   residuals=None, residual_scale=1.0, panel_width=None, workspace=(None, None), donate_residual=False):
+                   residuals=None, residual_scale=1.0, panel_width=None, workspace=(None, None), donate_residual=False,
+                   reuse_input_panel=False, _prefill_only=False):
     """Use two input pointers and unique, in-range top-k IDs per token."""
     a, ids, probs = prefill
     d, d_ids, d_probs = decode
-    if not (_valid_cohort(d, d_ids, d_probs) and _valid_projection(d, *weights, block)
+    own_prefill = _prefill_only and d.ndim == 2 and d.shape[0] == 0
+    if not (_valid_cohort(d, d_ids, d_probs, allow_empty=own_prefill) and _valid_projection(d, *weights, block)
             and a.ndim == ids.ndim == 2 and a.is_contiguous() and ids.is_contiguous()
             and a.device == ids.device == probs.device == d.device and a.dtype == d.dtype
             and a.shape[0] == ids.shape[0] and a.shape[1] == d.shape[1] and a.stride() == d.stride()
@@ -241,6 +265,12 @@ def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_g
         raise ValueError("Expected separate contiguous FP16 residual inputs for prefill and decode")
     if donate_residual:
         _check_donated_residuals(residuals, (a, d, ids, d_ids, probs, d_probs, *weights), workspace)
+    if reuse_input_panel:
+        if not donate_residual or panel_width is None:
+            raise ValueError("Reusing normalized input as an FC2 panel requires separate residual output")
+        _check_donated_residuals((a, d), (*residuals, ids, d_ids, probs, d_probs, *weights), workspace)
+    if _prefill_only and (not own_prefill or compact_grid or fill_tail):
+        raise ValueError("No decode rows may be added to a prefill-only panel")
     with torch.cuda.device(a.device):
         experts = weights[1].shape[0]
         joint = torch.empty(experts, device=a.device, dtype=torch.int32) if compact_grid else None
@@ -253,13 +283,14 @@ def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_g
         activation = _project(a, weights[0], route, d, d_ids, a.shape[0], block, joint, masks, owners,
                               swiglu=True, fill_tail=fill_tail, out=workspace[0])
         if panel_width is not None:
-            def project(weight, source):
+            def project(weight, source, retired):
                 _project(activation, weight, route, None, d_ids, a.shape[0], block, joint, masks, owners,
-                         swiglu=False, fill_tail=fill_tail, out=source)
+                         swiglu=False, fill_tail=fill_tail, out=source, retired=retired)
 
             return _panel_outputs(activation, weights[1], route, probs, d_probs, project, panel_width,
                                   raw_decode=True, residuals=residuals, residual_scale=residual_scale,
-                                  panel=workspace[1], donate_residual=donate_residual)
+                                  panel=workspace[1], donate_residual=donate_residual,
+                                  consumed_inputs=(a, d) if reuse_input_panel else None)
         projection = _project(activation, weights[1], route, None, d_ids, a.shape[0], block, joint, masks, owners,
                               swiglu=False, fill_tail=fill_tail)
         del activation

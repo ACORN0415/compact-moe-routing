@@ -43,6 +43,7 @@ def rejected(args, status, **metrics):
         "kv_arena": args.kv_arena, "fc2_panel": args.fc2_panel, "external_workspace_mib": args.external_mib,
         "panel_candidates": "|".join(map(str, args.fc2_panels or ())),
         "final_token_experts_only": args.final_token_experts_only, "donate_residual": args.donate_residual,
+        "reuse_input_panel": args.reuse_input_panel, "virtual_tail": args.virtual_tail,
         "status": status, **metrics,
     }])
 
@@ -74,6 +75,10 @@ def main():
                         help="Run final-layer experts only for the arrival row whose logits are returned")
     parser.add_argument("--donate-residual", action="store_true",
                         help="Use the final expert combine to overwrite the last-use residuals")
+    parser.add_argument("--reuse-input-panel", action="store_true",
+                        help="Use normalization buffers after FC1 as the first columns of the FC2 panel")
+    parser.add_argument("--virtual-tail", action="store_true",
+                        help="Use virtual experts and fused residual for prefill-only tail windows")
     args = parser.parse_args()
     stage = {"name": "load"}
     try:
@@ -99,6 +104,10 @@ def run(args, parser, stage):
     panel = tuple(args.fc2_panels) if args.fc2_panels else args.fc2_panel
     if args.donate_residual and any(mode not in EPILOGUE for mode in args.modes):
         parser.error("Residual donation requires a fused expert epilogue")
+    if (args.reuse_input_panel or args.virtual_tail) and (
+        not args.donate_residual or args.external_mib is None or any(not m.startswith("virtual") for m in args.modes)
+    ):
+        parser.error("FC2 input reuse and virtual tails require a budgeted virtual plan with donated residuals")
     borrow = args.kv_arena == "borrow"
     if borrow and (panel is None or any(not mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only"))
                                                 for mode in args.modes)):
@@ -176,7 +185,8 @@ def run(args, parser, stage):
             for _ in range(3):
                 joint_step(decoder, bind_inputs(inputs, backing, path, args.kv_arena), mode, None, False,
                            panel, args.kv_arena, limit, final_token_experts_only=args.final_token_experts_only,
-                           donate_residual=args.donate_residual)
+                           donate_residual=args.donate_residual, reuse_input_panel=args.reuse_input_panel,
+                           virtual_tail=args.virtual_tail)
         stream.synchronize()
         torch.cuda.empty_cache()
         resident = torch.cuda.memory_allocated()
@@ -188,7 +198,8 @@ def run(args, parser, stage):
             cohorts = bind_inputs(inputs, backing, path, args.kv_arena)
             logits = joint_step(decoder, cohorts, mode, None, False, panel, args.kv_arena, limit, windows,
                                 final_token_experts_only=args.final_token_experts_only,
-                                donate_residual=args.donate_residual)
+                                donate_residual=args.donate_residual, reuse_input_panel=args.reuse_input_panel,
+                                virtual_tail=args.virtual_tail)
         captured[mode] = graph, (cohorts, logits)
         peaks[mode] = (torch.cuda.max_memory_allocated() - resident, pool_reserved(graph),
                        torch.cuda.max_memory_reserved(), windows)
@@ -225,7 +236,8 @@ def run(args, parser, stage):
                              "panel_by_layer": "|".join(str(cols) for _, cols in windows),
                              "panel_candidates": "|".join(map(str, args.fc2_panels or ())),
                              "final_token_experts_only": args.final_token_experts_only,
-                             "donate_residual": args.donate_residual,
+                             "donate_residual": args.donate_residual, "reuse_input_panel": args.reuse_input_panel,
+                             "virtual_tail": args.virtual_tail,
                              "ingress_us": timing[mode], "capture_additional_peak_bytes": alloc,
                              "capture_process_reserved_bytes": process_reserved,
                              "graph_pool_reserved_bytes": reserved, "fixed_kv_bytes": sum(t.nbytes for t in backing),

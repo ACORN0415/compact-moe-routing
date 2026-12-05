@@ -19,7 +19,9 @@ from experiments.compact_moe_route.bench_prefill_decode_tile_capacity import exp
 from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
 from experiments.compact_moe_route.bench_serving_overlap import CapacityKVLayer
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
-from experiments.compact_moe_route.hybrid_expert_tiles import _check_donated_residuals, hybrid_experts, joint_sorted_inputs
+from experiments.compact_moe_route.hybrid_expert_tiles import (
+    _check_donated_residuals, hybrid_experts, joint_sorted_inputs, reusable_panel_columns,
+)
 from experiments.compact_moe_route.workspace_output import workspace_sizes
 
 
@@ -45,22 +47,22 @@ def workspace_parts(m, n, avail):
     return take_act, take_panel
 
 
-def select_hybrid_window(limit, avail, rows, incumbent_rows, top, intermediate, width):
+def select_hybrid_window(limit, avail, rows, incumbent_rows, top, intermediate, width, reusable=0):
     candidates = tuple(sorted({w for w in (rows, 2048, 1536, 1024, 768, 512, 256, 128, 64, 32) if w <= rows},
                               reverse=True))
     for window in candidates:
-        m, n = workspace_sizes(window + incumbent_rows, top, intermediate, width)
+        m, n = workspace_sizes(window + incumbent_rows, top, intermediate, max(0, width - reusable))
         use_act, use_panel = workspace_parts(m, n, avail)
         if (0 if use_act else m) + (0 if use_panel else n) <= limit:
             return window
     raise ValueError("The scratch budget cannot fit the smallest joint expert window")
 
 
-def select_hybrid_geometry(limit, avail, rows, incumbent_rows, top, intermediate, hidden, panels):
+def select_hybrid_geometry(limit, avail, rows, incumbent_rows, top, intermediate, hidden, panels, reusable=0):
     choices = []
     for panel in sorted({min(width, hidden) for width in panels}):
         try:
-            window = select_hybrid_window(limit, avail, rows, incumbent_rows, top, intermediate, panel)
+            window = select_hybrid_window(limit, avail, rows, incumbent_rows, top, intermediate, panel, reusable)
         except ValueError:
             continue
         windows = (rows + window - 1) // window
@@ -87,30 +89,38 @@ def borrow_panel_workspace(arena, layer, routed, weights, width):
 
 
 def budgeted_experts(primary, decode, residuals, weights, block, panel_width, arena, layer, limit, placement,
-                     *, mapped, virtual, scale, epilogue, donate_residual=False):
+                     *, mapped, virtual, scale, epilogue, donate_residual=False, reuse_input_panel=False,
+                     virtual_tail=False):
     a, ids, _ = primary
     intermediate, hidden = weights[1].shape[1:]
     rows, incumbent_rows, top = a.shape[0], decode[0].shape[0], ids.shape[1]
     adaptive = isinstance(panel_width, tuple)
     panel = min(max(panel_width) if adaptive else panel_width, hidden)
-    possible = sum(workspace_sizes(rows + incumbent_rows, top, intermediate, panel))
+    if (reuse_input_panel or virtual_tail) and (not virtual or not donate_residual):
+        raise ValueError("Reusing normalized input requires virtual experts and separate residual output")
+    reusable = reusable_panel_columns(hidden, top, panel) if reuse_input_panel else 0
+    possible = sum(workspace_sizes(rows + incumbent_rows, top, intermediate, panel - reusable))
     tail = arena.scratch_after(layer, possible)
+    shared = (tail,) if placement == "borrow" else ()
+    readonly = (*primary[1:], *decode[1:], *weights)
     if donate_residual:
-        live = (a, decode[0], *primary[1:], *decode[1:], *weights)
-        _check_donated_residuals(residuals, live, (tail,) if placement == "borrow" else ())
+        _check_donated_residuals(residuals, (a, decode[0], *readonly), shared)
+    if reuse_input_panel:
+        _check_donated_residuals((a, decode[0]), (*residuals, *readonly), shared)
     available = 0 if placement == "external_plan" else tail.numel()
     if adaptive:
         window, panel = select_hybrid_geometry(limit, available, rows, incumbent_rows, top, intermediate, hidden,
-                                               panel_width)
+                                               panel_width, reusable)
     else:
-        window = select_hybrid_window(limit, available, rows, incumbent_rows, top, intermediate, panel)
+        window = select_hybrid_window(limit, available, rows, incumbent_rows, top, intermediate, panel, reusable)
 
     first = tuple(value[:window] for value in primary)
-    parts = (borrow_panel_workspace(arena, layer, (first, decode), weights, panel)
+    external_width = max(0, panel - reusable)
+    parts = (borrow_panel_workspace(arena, layer, (first, decode), weights, external_width)
              if placement == "borrow" else (None, None))
     skips = (residuals[0][:window], residuals[1]) if epilogue else None
     project = hybrid_experts if virtual else joint_sorted_inputs
-    options = {"compact_grid": True} if virtual else {}
+    options = {"compact_grid": True, "reuse_input_panel": reuse_input_panel} if virtual else {}
     cropped, decoded = project(first, decode, weights, block, mapped=mapped, residuals=skips,
                                residual_scale=scale, panel_width=panel, workspace=parts,
                                donate_residual=donate_residual, **options)
@@ -123,6 +133,15 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
     for start in range(window, a.shape[0], window):
         stop = min(start + window, a.shape[0])
         chunk = tuple(value[start:stop] for value in primary)
+        if reuse_input_panel or virtual_tail:
+            empty_decode = tuple(x[:0] for x in decode)
+            parts = (borrow_panel_workspace(arena, layer, (chunk, empty_decode), weights, external_width)
+                     if placement == "borrow" else (None, None))
+            skip = residuals[0][start:stop], residuals[1][:0]
+            hybrid_experts(chunk, empty_decode, weights, block, fill_tail=False, residuals=skip, residual_scale=scale,
+                           panel_width=panel, workspace=parts, donate_residual=True,
+                           reuse_input_panel=reuse_input_panel, _prefill_only=True)
+            continue
         sizes = workspace_sizes(stop - start, ids.shape[1], intermediate, panel)
         layout = workspace_parts(*sizes, tail.numel()) if placement == "borrow" else (False, False)
         full_route_donor(*chunk, weights, panel, block, scratch=tail if any(layout) else None,
@@ -137,7 +156,8 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
 
 
 def joint_step(decoder, cohorts, mode, ready, incumbent_first, panel_width=None, placement=None, limit=None,
-               windows=None, *, final_token_experts_only=False, donate_residual=False):
+               windows=None, *, final_token_experts_only=False, donate_residual=False, reuse_input_panel=False,
+               virtual_tail=False):
     states = [decoder.inputs(cohort) for cohort in cohorts]
     epilogue = mode in EPILOGUE
     pointer_path = mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only"))
@@ -153,7 +173,8 @@ def joint_step(decoder, cohorts, mode, ready, incumbent_first, panel_width=None,
             outputs, geometry = budgeted_experts(*routed, skips, weights, decoder.block_m, panel_width,
                                                  cohorts[0].cache.layers[0].arena, index, limit, placement,
                                                  mapped="_mapped" in mode, virtual=mode.startswith("virtual"),
-                                                 scale=scale, epilogue=epilogue, donate_residual=donate_residual)
+                                                 scale=scale, epilogue=epilogue, donate_residual=donate_residual,
+                                                 reuse_input_panel=reuse_input_panel, virtual_tail=virtual_tail)
             if windows is not None:
                 windows.append(geometry)
             del skips

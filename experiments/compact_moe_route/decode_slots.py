@@ -107,10 +107,11 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
     return out
 
 
-def _valid_cohort(a, ids, probs):
+def _valid_cohort(a, ids, probs, *, allow_empty=False):
     return (a.ndim == ids.ndim == 2 and a.is_cuda and a.dtype == torch.float16
             and a.is_contiguous() and ids.is_contiguous() and ids.shape[0] == a.shape[0]
-            and 1 <= a.shape[0] <= 8 and 1 <= ids.shape[1] <= 8 and ids.shape == probs.shape
+            and (0 if allow_empty else 1) <= a.shape[0] <= 8 and 1 <= ids.shape[1] <= 8
+            and ids.shape == probs.shape
             and ids.dtype in (torch.int32, torch.int64)
             and probs.dtype in (torch.float16, torch.bfloat16, torch.float32)
             and ids.device == probs.device == a.device)

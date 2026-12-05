@@ -567,6 +567,24 @@ FC2 패널의 top-k 순서, FP16 반올림과 잔차 연산을 유지하면서 �
 
 두 모델에서 검증 입력 네 개를 각각 비교했고, KV 활용의 쌍별 전체 지연 중앙값이 Granite 2.63%, OLMoE 6.21% 감소했다. 새 요청의 마지막 로짓·토큰, 기존 요청 출력과 모든 유효 KV가 비트 단위로 일치했다. 병합 커널 시간은 조건별 Nsight 재생 한 번에서 얻었다. [시간·정확성](hybrid-final-token-experts.csv) · [Nsight](hybrid-final-token-experts-nsight.csv)
 
+#### FC1이 읽은 정규화 버퍼에 FC2 패널의 앞 열 배치
+
+FC1을 끝낸 토큰 묶음의 정규화 입력은 FC2에서 다시 읽지 않는다. 두 코호트 각각에서 토큰당 은닉 차원만큼 남은 공간을 top-k 배정에 나눠 FC2 패널의 앞 열을 저장한다. 128열 타일에 맞추면 배정당 Granite 128열, OLMoE 256열을 이 공간에 둘 수 있다. FC2의 나머지 열은 향후 KV나 외부 영역에 기록한다. 병합은 두 영역을 원래 배정 순서로 읽어 별도의 잔차 주소에 쓴다. 다른 묶음의 정규화 입력과 모든 유효 KV는 그대로 보존한다. 층별 계획의 패널 비용에는 정규화 버퍼에 들어가는 열을 빼고 나머지만 반영한다.
+
+| 모델 · 2,048토큰 묶음, 512열 패널 | 추가 할당 피크 | 전체 예약 피크 | Graph 풀 |
+| --- | ---: | ---: | ---: |
+| Granite | 47,001,600 → 42,799,104 B | 2,866 → 2,858 MiB | 80 → 72 MiB |
+| OLMoE | 76,943,360 → 76,580,352 B | 14,026 → 14,008 MiB | 142 → 124 MiB |
+
+표는 모델별 넓은 native 상한에서 묶음, 패널 폭과 잔차 배치를 고정하고 새 저장 위치만 바꾼 비교다. 별도 실험에서는 기존 2,830/13,974 MiB 상한 안에서 두 계획이 각자 묶음과 패널을 골랐다. 전체 Graph 지연은 Granite 26.12→26.15 ms, OLMoE 63.63→61.58 ms였다. 마지막 레이어의 전문가 행을 하나로 제한한 별도 입력에서는 각각 26.28→26.47, 57.94→59.50 ms였다. 두 모델에서 48개 재생의 마지막 로짓·토큰과 유효 KV가 일치했다.
+
+| 모델 · 층별 선택 | FC2·병합 호출, 각각 | 병합 커널 합 |
+| --- | ---: | ---: |
+| Granite | 67 → 42 | 371.73 → 660.24 µs |
+| OLMoE | 49 → 32 | 1,034.88 → 1,188.67 µs |
+
+Nsight는 각 조건의 첫 검증 입력을 한 번 계측했다. 두 모델에서 FC1 호출 수는 같았다. 더 넓은 패널을 고르면 병합 호출 수가 줄고 각 병합의 처리 열은 늘어난다. 가드 검사는 입력이 바뀌는 Graph 재생에서 끝의 짧은 패널, 한쪽 또는 두 작업 영역을 향후 KV에 둔 경우, 작업 공간과 라우팅 텐서의 겹침을 다뤘다. [원본](hybrid-reuse-normalized-panel-pilot.csv) · [Nsight](hybrid-reuse-normalized-panel-nsight.csv)
+
 ### 연속 레이어 묶음으로 디코드 간격 제어
 
 프롬프트 전체를 처리하는 프리필을 연속 레이어 묶음의 Graph로 캡처했다. 같은 프리필 스트림에서 캡처 순서대로 재생하는 묶음은 전용 풀 하나를 공유한다. 별도 스트림의 디코드 Graph는 512토큰 KV가 있는 기존 요청 네 개의 8스텝을 처리한다. 한 라운드의 두 작업이 모두 끝난 뒤 다음 라운드를 시작하는 조건에서, 프리필은 한 레이어 묶음씩 실행하고 기존 디코드 스텝을 묶음에 분배했다. 토큰 구간을 나누는 방법과 연속 레이어로 나누는 방법의 선행 사례가 있다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [MoE Layered Prefill](https://arxiv.org/abs/2510.08055) · [Bullet](https://arxiv.org/abs/2504.19516)
@@ -681,5 +699,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 동일한 패널·묶음 설정에서 `bench_serving_hybrid_graph`에 `--donate-residual`을 주어 잔차에 직접 기록했다. 잔차 배치 비교는 `--offsets 167936 217088 --seed 937`이다. 모든 행의 전문가 출력과 메모리 경계는 `python -m experiments.compact_moe_route.check_hybrid_expert_tiles`로 확인했다.
 
 슬롯별 작업 공간 재검증의 입력과 종료 슬롯은 `--offset 237568 --victim 0`, `--offset 262144 --victim 4`였다. 교체만 프로파일링할 때에는 `--nsight`를 추가하고, 같은 파일명의 정확성 CSV와 SQLite를 `summarize_indexed_scratch_trace`로 집계했다.
+
+정규화 버퍼의 FC2 재사용은 `--donate-residual --virtual-tail`을 공통으로 주고 `--reuse-input-panel` 유무를 비교했다. 같은 일정은 `--kv-arena external_plan --external-mib 96 --fc2-panel 512 --seed 957 --offsets 172032 229376`이다. 적응형 대조는 `--kv-arena borrow --fc2-panels 128 256 512 1024`에 OLMoE는 2048을 더했다. 외부 한도는 Granite 16 MiB, OLMoE 24 MiB다. 시드 947에서 시간, 시드 953에서 Nsight를 수집했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.

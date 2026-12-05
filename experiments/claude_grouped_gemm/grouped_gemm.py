@@ -82,7 +82,8 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
                output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0,
                assignment_rows=None, ASSIGNMENT_TOP_K: tl.constexpr = 1,
-               secondary_a=None, PRIMARY_ROWS: tl.constexpr = 0, input_assignment_rows=None):
+               secondary_a=None, PRIMARY_ROWS: tl.constexpr = 0, input_assignment_rows=None,
+               prefix_c=None, decode_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0, PREFIX_COLUMNS: tl.constexpr = 0):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
@@ -151,7 +152,14 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
         a_ptrs += BLOCK_K * stride_ak
         b_ptrs += (BLOCK_K // 2 if INT4_GROUP else BLOCK_K) * stride_bk
     out_rows = safe_assignments if assignment_rows is not None else rows.to(tl.int64)
-    c_ptrs = c_ptr + out_rows[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
+    if prefix_c is not None and pid_n * BLOCK_N < PREFIX_COLUMNS:
+        decode_row = out_rows >= PREFIX_ASSIGNMENTS
+        out_base = tl.where(decode_row, decode_c, prefix_c)
+        prefix_row = tl.where(decode_row, out_rows - PREFIX_ASSIGNMENTS, out_rows)
+        c_ptrs = out_base[:, None] + prefix_row[:, None] * PREFIX_COLUMNS + cols.to(tl.int64)[None, :]
+    else:
+        last_cols = cols.to(tl.int64) - PREFIX_COLUMNS
+        c_ptrs = c_ptr + out_rows[:, None] * stride_cm + last_cols[None, :] * stride_cn
     if weight_scales is not None and not INT4_GROUP:
         scale = weight_scales + expert.to(tl.int64) * scale_expert_stride + safe_cols
         acc = acc.to(tl.float32) * tl.load(scale)[None, :]
