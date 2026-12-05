@@ -176,7 +176,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              forecast_stride=0, slot_certificate=False, relative_forecast=False,
                              rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0,
                              sparse_bitmap_cutoffs=False, sparse_capacity_words=None,
-                             local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False):
+                             local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False, paired_local_directory=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
@@ -185,6 +185,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     Local bitmaps and key lists share a fixed capacity of one byte per cutoff.
     """
     tokens, top_k = ids.shape
+    if paired_local_directory and (not compact_local_directory or wide_local_groups):
+        raise ValueError("Paired local directories require compact 128-key groups")
     if wide_local_groups and not compact_local_directory:
         raise ValueError("256-key local groups require a compact directory")
     if compact_local_directory and not local_bitmap_cutoffs:
@@ -237,6 +239,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     packed = torch.empty(words, dtype=torch.uint32, device=ids.device)
     cutoff_count = (size - 1) >> rank_bits
     compact_local = compact_local_directory and cutoff_count <= 8191
+    paired_local = compact_local and paired_local_directory
     local_group_words = 8 if compact_local and wide_local_groups else 4
     local_bitmap_bytes = (5 * local_group_words - 1 if compact_local else 16) if local_bitmap_cutoffs else 0
     cutoff_bits = max(1, ((tokens - 1) >> rank_bits).bit_length()) if rounded_cutoffs else 0
@@ -314,10 +317,13 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                                               False, local_bitmap_bytes, local_group_words)
                     prefix = counts.cumsum(0)
                 directory_dtype = torch.uint32 if compact_local else torch.uint64
-                cutoff_samples = torch.empty(bitmap_groups, dtype=directory_dtype, device=ids.device)
+                directory_groups = triton.cdiv(bitmap_groups, 2) if paired_local else bitmap_groups
+                cutoff_samples = torch.empty(directory_groups, dtype=directory_dtype, device=ids.device)
                 if local_bitmap_cutoffs:
+                    if paired_local:
+                        directory = torch.empty(bitmap_groups // 2, dtype=torch.uint16, device=ids.device)
                     payload = torch.empty(4 * triton.cdiv(cutoff_count, 4), dtype=torch.uint8, device=ids.device)
-                    pack_local_cutoffs[grid](cutoff_highs, prefix, payload, cutoff_samples,
+                    pack_local_cutoffs[grid](cutoff_highs, prefix, payload, cutoff_samples, directory,
                                              high_words, bitmap_groups, 128, compact_local, local_group_words)
                 elif sparse_capacity_words is None:
                     payload_words = prefix[-1].item() >> 16

@@ -135,7 +135,7 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
         key = expert * cutoff_bins + ((token - residue) >> rank_bits)
         if cutoffs is None:
             if cutoff_interval == -2 or cutoff_interval == -3 or cutoff_interval == -4:
-                quotient = local_cutoff_predecessor(highs, samples, key, valid,
+                quotient = local_cutoff_predecessor(highs, samples, directory, key, valid,
                                                      cutoff_interval != -2, 8 if cutoff_interval == -4 else 4)
             elif cutoff_interval == -1:
                 fallback = (tl.load(samples) >> 63) != 0
@@ -190,7 +190,7 @@ def expand_quotients(route, destination, top_k, *, expert_order):
             route.words, route.offsets, route.cutoffs, route.directory, route.cutoff_highs,
             route.cutoff_samples, destination, size, top_k,
             route.bits, route.rank_bits, block, expert_order, route.group_tokens,
-            route.directory.shape[1] if route.directory is not None else 0, route.leaf_width,
+            route.directory.shape[-1] if route.directory is not None else 0, route.leaf_width,
             route.forecast_row_bits, route.slot_certificate, route.relative_forecast, route.cutoff_bits,
             route.cutoff_bins, route.cutoff_highs.numel() if route.cutoff_highs is not None else 0,
             route.cutoff_interval,

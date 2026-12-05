@@ -2257,3 +2257,55 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
 ```
 
 [Qwen combine timings](cutoff-local-tiles-qwen36.csv)
+
+### Pair adjacent 128-key directories
+
+An even-numbered compact group keeps the original 32-bit
+directory entry. Its odd neighbor uses a 16-bit entry for the
+even group's cutoff count and the odd group's own payload
+length. The odd query adds the even group's cutoff count to
+the pair's base rank and the even group's length to the pair's
+byte offset. The payload format and fixed capacity stay the
+same. A final unpaired group needs only the 32-bit entry.
+
+The representation uses six directory bytes per full pair
+instead of eight. Even-group queries still read a single
+entry; odd-group queries read both. The `--paired-local-directory`
+benchmark option uses this layout with compact 128-key groups.
+If the cutoff count exceeds the compact directory limit,
+the format uses the original 64-bit entries.
+
+An untimed graph replay checked that changing Qwen IDs
+preserved both maps and the exact fused weighted sum with
+synthetic expert rows. The edge checks included zero cutoffs,
+an unpaired group, and the wide-directory fallback.
+
+The shared-lock RTX 3080 run started after six consecutive
+samples at 3–5% utilization. Six cases per model and width
+reproduced both maps for every format. These are same-run
+medians, with Qwen traces at 12,288 tokens and Granite CUDA
+captures at 2,048 tokens.
+
+| Input | Residue bits | Unpaired bytes / combine µs | Paired bytes / combine µs |
+|---|---:|---:|---:|
+| Qwen | 4 | 160,768 / 7.09 | 159,232 / 6.70 |
+| Qwen | 5 | 166,912 / 6.21 | 166,144 / 6.56 |
+| Granite | 2 | 19,072 / 6.59 | 18,944 / 6.58 |
+| Granite | 3 | 18,816 / 6.11 | 18,752 / 6.40 |
+
+For Qwen at width 4, paired combine-map time was no higher in
+any case and fell by up to 7.3%. At width 5 it rose in every
+case, by 0.6–6.8%. At width 4 the sampled dense bitmap still
+looked up the combine map faster, at 4.18 µs, and Elias–Fano
+remained smaller, at 154,624 bytes. Pairing saves directory
+bytes at each width, with lookup cost depending on the input
+and decoder configuration.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_sparse_cutoffs \
+  QWEN_JSONL --granite GRANITE_MODEL WIKITEXT_PARQUET \
+  --qwen-rank-bits 4 5 --granite-rank-bits 2 3 \
+  --compact-local-directory --paired-local-directory --comparison-formats --timing
+```
+
+[Per-case paired directory timing](cutoff-local-paired-timing.csv)

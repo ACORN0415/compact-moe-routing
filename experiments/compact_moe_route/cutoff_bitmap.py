@@ -175,7 +175,7 @@ def sparse_bitmap_predecessor(payload, directory, key, valid):
 
 
 @triton.jit
-def pack_local_cutoffs(bitmap, prefixes, payload, directory, words: tl.constexpr,
+def pack_local_cutoffs(bitmap, prefixes, payload, directory, pair_directory, words: tl.constexpr,
                        groups: tl.constexpr, block: tl.constexpr, compact: tl.constexpr, group_words: tl.constexpr):
     group = tl.program_id(0) * block + tl.arange(0, block)
     lane = tl.arange(0, group_words)
@@ -199,7 +199,15 @@ def pack_local_cutoffs(bitmap, prefixes, payload, directory, words: tl.constexpr
         fields = tl.sum(relative.to(tl.uint64) << shift[None, :], 1)
         entry = base.to(tl.uint64) | (length.to(tl.uint64) << 32)
         entry |= tl.where(bitmap_group, fields, 0)
-    tl.store(directory + group, entry, valid)
+    if pair_directory is None:
+        tl.store(directory + group, entry, valid)
+    else:
+        odd = group % 2 != 0
+        tl.store(directory + group // 2, entry, valid & ~odd)
+        pair_base = tl.load(prefixes + group - 2, valid & odd & (group >= 2), 0).to(tl.uint32)
+        first_count = (base & 8191) - (pair_base & 8191)
+        second = first_count | (length.to(tl.uint32) << 8)
+        tl.store(pair_directory + group // 2, second.to(tl.uint16), valid & odd)
 
     # A bitmap group stores all of its words, even in a final partial group.
     byte = tl.arange(0, 4)
@@ -232,17 +240,28 @@ def _load_local_word(payload, byte_offset, length, active):
 
 
 @triton.jit
-def local_cutoff_predecessor(payload, directory, key, valid, compact: tl.constexpr, group_words: tl.constexpr):
+def local_cutoff_predecessor(payload, directory, pair_directory, key, valid,
+                             compact: tl.constexpr, group_words: tl.constexpr):
     active = valid & (key >= 0)
     safe_key = tl.maximum(key, 0)
     local_key = safe_key % (32 * group_words)
-    entry = tl.load(directory + safe_key // (32 * group_words), active, 0)
+    group = safe_key // (32 * group_words)
+    if pair_directory is None:
+        entry = tl.load(directory + group, active, 0)
+    else:
+        entry = tl.load(directory + group // 2, active, 0)
     word = local_key // 32
     lane = local_key % 32
     if compact:
         base = (entry & 8191).to(tl.int32)
         start = ((entry >> 13) & 8191).to(tl.int32)
         length = (entry >> 26).to(tl.int32)
+        if pair_directory is not None:
+            odd = group % 2 != 0
+            second = tl.load(pair_directory + group // 2, active & odd, 0).to(tl.int32)
+            base += second & 255
+            start += tl.where(odd, length, 0)
+            length = tl.where(odd, second >> 8, length)
         bitmap_group = length == 5 * group_words - 1
         before_word = tl.load(payload + start + 4 * group_words + word - 1, active & bitmap_group & (word > 0), 0)
     else:

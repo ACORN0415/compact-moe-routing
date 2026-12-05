@@ -380,7 +380,7 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
                 hidden, top_k, block, triton.next_power_of_2(top_k), schedule == "parallel_rows",
                 ends=route.offsets, packed_bits=route.bits, rank_bits=route.rank_bits,
                 quotient_directory=route.directory, quotient_group=route.group_tokens,
-                quotient_stride=route.directory.shape[1] if route.directory is not None else 0,
+                quotient_stride=route.directory.shape[-1] if route.directory is not None else 0,
                 quotient_leaf=route.leaf_width,
                 quotient_max=triton.cdiv(route.group_tokens or tokens, 1 << route.rank_bits),
                 forecast_row_bits=route.forecast_row_bits, slot_certificate=route.slot_certificate, relative_forecast=route.relative_forecast,
