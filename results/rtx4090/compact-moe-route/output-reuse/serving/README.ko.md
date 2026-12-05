@@ -112,6 +112,21 @@ Nsight에서는 타일 경로와 체크포인트의 스레드당 레지스터 �
 
 양수는 스텝당 CUDA 시간 감소를 뜻한다. OLMoE에서 같은 컴파일 상수로 비교해도 타일 배치가 빨랐다. gate·up 인접성의 추가 효과는 입력 길이에 따라 방향이 달랐다. 두 모델에서 체크포인트와의 48쌍이 16스텝 전체 로짓·토큰·KV 해시 및 예약 피크에서 일치했다. 2,048토큰의 별도 OLMoE Nsight에서 FC1 합계는 상수 체크포인트 42.97 ms, 분리 타일 18.80 ms, 인접 타일 18.20 ms였다. 두 타일 경로는 같은 CTA 격자와 72레지스터를 사용했다. 커널 메모리 접근의 원인을 직접 구분할 메모리 카운터는 이 프로파일에서 수집하지 않았다. [AB/BA 실행 원본](packed-decode/static-geometry.csv) · [FC1 단계 Nsight](packed-decode/static-geometry-nsight.csv)
 
+#### 한 레이어 반복과 같은 세 레이어 회전
+
+RTX 4090에서 두 체크포인트의 실제 단일 토큰 활성값과 top-k를 세 레이어에서 가져왔다. 같은 레이어만 세 번 실행한 Graph 세 개와 같은 세 레이어를 정순·역순으로 실행한 Graph를 비교했다. 모든 Graph는 FC1 커널을 세 번 실행한다. 11회씩 실행 순서를 섞었고 각 회에는 해당 Graph를 세 번 예열한 뒤 40번 재생했다. 비교값은 개별 Graph 반복 중앙값을 구한 뒤 같은 레이어 세 개 또는 두 회전 순서의 평균을 낸 것이다. 재생 출력을 독립적인 eager 체크포인트 FC1과 비트 비교한 80개 경로가 일치했다. [Granite 원본](packed-decode/granite-rotating-fc1.csv) · [OLMoE 원본](packed-decode/olmoe-rotating-fc1.csv)
+
+| 모델 · 입력 | 한 레이어 체크포인트 static µs | 한 레이어 split static µs | 회전 체크포인트 static µs | 회전 split static µs | 회전 packed static µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Granite · 개발 | 17.92 | 17.98 | 17.94 | 17.98 | 17.93 |
+| Granite · 검증 | 17.20 | 16.98 | 17.36 | 17.42 | 17.41 |
+| OLMoE · 개발 | 22.88 | 20.12 | 142.38 | 70.72 | 70.89 |
+| OLMoE · 검증 | 22.93 | 20.70 | 141.30 | 73.22 | 70.92 |
+
+OLMoE에서 split 배치는 컴파일 상수를 맞춘 체크포인트 배치 대비 한 레이어 반복을 9.7–12.1%, 세 레이어 회전을 48.2–50.3% 줄였다. 회전 FC1이 참조하는 가중치의 논리 크기는 Granite 48 MiB, OLMoE 192 MiB였으며, 한 레이어에서는 각각 16 MiB, 64 MiB였다. RTX 4090의 L2는 72 MiB다. 주소 접근 순서에 따른 결과이며 캐시 히트나 HBM 읽기량은 계측하지 않았다. [Ada GPU 사양](https://images.nvidia.com/aem-dam/Solutions/geforce/ada/nvidia-ada-gpu-architecture.pdf#page=31)
+
+새 두 오프셋에서 프리필 2개와 기존 요청의 디코드 8스텝을 섞고, 같은 단일 가중치 사본용 인접 배치의 앞뒤 순서를 뒤집어 각각 두 번 실행했다. OLMoE는 네 쌍 모두 전체 묶음이 9.0–13.9%, 기존 요청 최대 토큰 간격이 8.5–12.2% 줄었다. Granite는 네 쌍에서 새 요청 준비가 짧아졌고 전체 묶음은 −2.8%~+2.0%로 방향이 섞였다. 각 쌍에서 파라미터 바이트와 예약 피크가 같았고, 16회 각각에서 입장 역할 세 가지를 돌려 비트 정확성을 확인했다. 이 혼합 대조는 동적 인접 배치를 사용했다. [혼합 재실행 원본](packed-decode/mixed-burst-repeated.csv)
+
 ## 두 CUDA 스트림의 첫 토큰 실행
 
 앞 실험에서 고정한 레이어 일정으로 4개 기존 요청을 유지한 채 새 프리필과 기존 배치의 첫 디코드를 두 스트림에 제출했다. 기존 디코드를 먼저 제출하되 GPU 완료를 기다린 뒤 프리필을 시작하는 경로와, 그 이벤트 대기를 생략하는 경로를 비교했다. 단일 스트림에서 프리필을 먼저 하는 실행도 기록했다. 두 분기의 결과를 기다린 후 나머지 스텝은 모두 같은 순서로 실행했다. 장치 첫 토큰 지연은 공통 CUDA 이벤트부터 계산했으며, 요청 관측창 전체의 동기화 wall time도 수집했다. 새 입력 구간 두 개와 두 독립 실행에서 각 정책을 네 번 비교했다. 모든 logits와 토큰은 같은 캐시 및 단일 스트림 기준과 비트 단위로 일치했다.
@@ -1409,3 +1424,5 @@ FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --pre
 전문가 배치 FIFO 대조는 [요청 매니페스트](joint-queue-decode/manifest.csv)의 길이·쿼터·오프셋을 가변 레이어 페이지 실행에 넘겼다. 모델별 native 상한은 Granite 3,400 MiB, OLMoE 15,420 MiB이며 `--kv-overflow layer_pages --layer-page-runs 0 --extent-page-bytes 256 --slots 8 --long-slot-count 2 --survivor-decode overlap`을 공통으로 사용했다. `--queue-decode-plan`에는 원본 행의 경로를 지정했다. 시간 측정에는 `--timed-queue --queue-warmup --cpu-delivery`를, 정확성에는 해당 시간 측정 CSV와 `--queue-replay`를 넘겼다. 입력마다 시차 인수는 생략했다.
 
 도착 간격의 vLLM 대조는 위 Azure 입력의 상대 도착 시각에 0.25를 곱했다. 프로젝트에는 `--queue-arrival-ms`와 `--queue-warmup --cpu-delivery --phase-log`를 지정했다. `prepare_queue_workload --arrival-ms`로 같은 시각과 토큰을 넘겨 `bench_vllm_queue --replay-arrivals --bounded-graphs --gpu-blocks 492|615 --max-batched-tokens 512|1024|2048 --repeats 3`을 실행했다. 초기화 예산과 장치 배경 사용량은 vLLM 원본에 있다. 양쪽 NVML 샘플은 `monitor_gpu_process_tree`에서 수집했고, phase 파일과 같은 monotonic clock으로 구간 피크를 계산했다.
+
+레이어 회전은 `3b04158`에 위 혼합 패치, static geometry 패치와 [회전 벤치마크 패치](packed-decode/rotating-fc1.patch)를 적용한 뒤 `bench_rotating_fc1`에 모델·코퍼스·출력 CSV를 넘겼다. 혼합 재실행은 동적 혼합 패치와 오프셋 147456, 245760을 사용했다. 체크포인트→인접, 인접→체크포인트 순서에서 각각 새 프로세스로 같은 8스텝 버스트를 실행했다.

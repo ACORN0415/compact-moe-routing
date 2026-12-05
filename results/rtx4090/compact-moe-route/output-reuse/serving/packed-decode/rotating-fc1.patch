@@ -1,0 +1,114 @@
+diff --git a/experiments/compact_moe_route/bench_rotating_fc1.py b/experiments/compact_moe_route/bench_rotating_fc1.py
+new file mode 100644
+index 0000000..db876be
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_rotating_fc1.py
+@@ -0,0 +1,108 @@
++"""Compare FC1 layouts at fixed arithmetic with same-layer and rotating-layer replay."""
++
++import argparse
++import csv
++from pathlib import Path
++import random
++from statistics import median
++
++import torch
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_checkpoint import capture_checkpoint
++from experiments.compact_moe_route.bench_fc1_weight_layout import packed_copy
++from experiments.compact_moe_route.decode_slots import project
++
++
++LAYOUTS = ("checkpoint", "checkpoint-static", "split-static", "packed-static")
++
++
++def time_graphs(graphs, repeats, replays, seed):
++    rng = random.Random(seed)
++    samples = {key: [] for key in graphs}
++    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++    for _ in range(repeats):
++        order = list(graphs)
++        rng.shuffle(order)
++        for key in order:
++            graph, _ = graphs[key]
++            for _ in range(3):
++                graph.replay()
++            start.record()
++            for _ in range(replays):
++                graph.replay()
++            end.record()
++            end.synchronize()
++            samples[key].append(start.elapsed_time(end) * 1000 / (replays * 3))
++    return samples
++
++
++def fc1_calls(inputs, layers, source, tiled, block_m, name):
++    return tuple(project(inputs[layer][0], source[layer], inputs[layer][1], block_m,
++                         swiglu=True, method="direct_slots", _packed_gate_up=tiled.get(layer),
++                         _static_gate_up=name.endswith("-static"), _separate_gate_up=name == "split-static")
++                 for layer in layers)
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--repeats", type=int, default=11)
++    parser.add_argument("--replays", type=int, default=40)
++    parser.add_argument("--seed", type=int, default=20261206)
++    args = parser.parse_args()
++    if min(args.repeats, args.replays) < 1:
++        parser.error("Use positive measurement counts")
++    model, weights, batches = capture_checkpoint(args.model, args.corpus)
++    source = {layer: up for layer, (up, _) in weights.items()}
++    del weights
++    torch.cuda.synchronize()
++    torch.cuda.empty_cache()
++    packed = {
++        layout: {layer: packed_copy(up, separate=layout == "split-static") for layer, up in source.items()}
++        for layout in ("split-static", "packed-static")
++    }
++    layers = tuple(source)
++    assert len(layers) == 3
++    paths = tuple((f"same_layer_{layer}", (layer,) * len(layers)) for layer in layers)
++    paths += (("rotate_forward", layers), ("rotate_reverse", layers[::-1]))
++    block_m = 16 if model == "olmoe" else 32
++    rows = []
++    for split in ("development", "validation"):
++        inputs = batches[split, 1]
++        graphs = {}
++        for label, order in paths:
++            expected = fc1_calls(inputs, order, source, {}, block_m, "checkpoint")
++            for layout in LAYOUTS:
++                def call():
++                    return fc1_calls(inputs, order, source, packed.get(layout, {}), block_m, layout)
++                graph, result = capture(call)
++                graph.replay()
++                if any(not torch.equal(a.view(torch.int16), b.view(torch.int16))
++                       for a, b in zip(expected, result, strict=True)):
++                    raise AssertionError("The layout changed an FC1 projection")
++                graphs[label, layout] = graph, result
++            del expected, result, graph
++        samples = time_graphs(graphs, args.repeats, args.replays, args.seed)
++        for label, order in paths:
++            distinct = sorted(set(order))
++            weight_bytes = sum(source[layer].nbytes * inputs[layer][1].unique().numel() // source[layer].shape[0]
++                               for layer in distinct)
++            for layout in LAYOUTS:
++                values = samples[label, layout]
++                rows.append({"model": model, "split": split, "path": label, "layout": layout,
++                             "layers": "|".join(map(str, order)), "routed_weight_bytes": weight_bytes,
++                             "fc1_us_per_launch": median(values), "fc1_us_per_launch_each": "|".join(map(str, values)),
++                             "exact": True})
++        del graphs
++    with args.output.open("w", newline="") as file:
++        writer = csv.DictWriter(file, rows[0].keys())
++        writer.writeheader()
++        writer.writerows(rows)
++
++
++if __name__ == "__main__":
++    main()
