@@ -1,0 +1,5 @@
+capture,model,mode,offset,route_metadata_launches,route_metadata_kernel_ns,fc1_launches,fc1_kernel_ns,fc2_launches,fc2_kernel_ns,combine_launches,combine_kernel_ns,combine_max_kernel_ns,gpu_kernel_span_ns
+granite-profile-512-False,granitemoe,virtual_joint_tiles_epilogue,180224,28,103811,28,6939359,72,3853618,72,340774,7904,24199341
+granite-profile-512-True,granitemoe,virtual_joint_tiles_epilogue,180224,28,103935,28,6851447,56,3844495,56,647455,13824,24226236
+olmoe-profile-1024-False,olmoe,virtual_joint_tiles_epilogue,180224,18,86176,18,22481324,44,9970035,44,848150,32703,54195098
+olmoe-profile-1024-True,olmoe,virtual_joint_tiles_epilogue,180224,18,88575,18,24740921,38,12628741,38,975938,37984,63607640
