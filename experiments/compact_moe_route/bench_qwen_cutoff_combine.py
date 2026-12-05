@@ -21,14 +21,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--hidden", type=int, default=2048)
+    parser.add_argument("--rank-bits", type=int, choices=range(1, 9))
     parser.add_argument("--ef-bidirectional", action="store_true",
                         help="Compare forward and bidirectional EF16 against a dense cutoff bitmap")
     parser.add_argument("--ef-low-probes", type=int, choices=(4, 8), help="Add packed low probes to EF16")
+    parser.add_argument("--ef-count-samples", action="store_true", help="Add narrow count samples to bidirectional EF16")
     args = parser.parse_args()
     if args.hidden <= 0:
         parser.error("--hidden must be positive")
-    if args.ef_low_probes and not args.ef_bidirectional:
-        parser.error("--ef-low-probes requires --ef-bidirectional")
+    if (args.ef_low_probes or args.ef_count_samples) and not args.ef_bidirectional:
+        parser.error("--ef-low-probes and --ef-count-samples require --ef-bidirectional")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     if args.ef_bidirectional:
         layouts = {
@@ -40,7 +42,12 @@ def main():
             layouts[f"ef16_bidirectional_packed{args.ef_low_probes}"] = {
                 "ef_cutoffs": 16, "ef_bidirectional": True, "ef_low_probes": args.ef_low_probes,
             }
-        rank_bits = 3
+        if args.ef_count_samples:
+            layouts["ef16_bidirectional_counts"] = {
+                "ef_cutoffs": 16, "ef_bidirectional": True, "ef_low_probes": args.ef_low_probes or 0,
+                "ef_count_samples": True,
+            }
+        rank_bits = args.rank_bits or 3
         tiles = ((256, 1), (256, 4))
         layout_columns = ("method", "rank_bits", "resident_bytes")
     else:
@@ -49,7 +56,7 @@ def main():
                          "wide_local_groups": group_keys == 256}
             for group_keys in (128, 256)
         }
-        rank_bits = 4
+        rank_bits = args.rank_bits or 4
         tiles = ((256, 1), (512, 1), (1024, 1), (256, 2), (256, 4))
         layout_columns = ("group_keys",)
     writer.writerow(("sample", "offset", "layer", "tokens", "hidden", *layout_columns,

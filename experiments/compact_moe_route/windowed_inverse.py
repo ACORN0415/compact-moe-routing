@@ -177,7 +177,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0,
                              sparse_bitmap_cutoffs=False, sparse_capacity_words=None,
                              local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False, paired_local_directory=False,
-                             interleaved_local_directory=False, ef_bidirectional=False, ef_low_probes=0):
+                             interleaved_local_directory=False, ef_bidirectional=False, ef_low_probes=0,
+                             ef_count_samples=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
@@ -188,8 +189,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     tokens, top_k = ids.shape
     if ef_low_probes not in (0, 4, 8):
         raise ValueError("Elias–Fano packed probe count must be 0, 4, or 8")
-    if (ef_bidirectional or ef_low_probes) and not ef_cutoffs:
-        raise ValueError("Bidirectional scans and packed low probes require Elias–Fano cutoffs")
+    if (ef_bidirectional or ef_low_probes or ef_count_samples) and not ef_cutoffs:
+        raise ValueError("Bidirectional scans, packed low probes and count samples require Elias–Fano cutoffs")
     if interleaved_local_directory and not paired_local_directory:
         raise ValueError("Interleaving requires paired local directories")
     if paired_local_directory and (not compact_local_directory or wide_local_groups):
@@ -253,6 +254,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     cutoff_bits = max(1, ((tokens - 1) >> rank_bits).bit_length()) if rounded_cutoffs else 0
     cutoff_highs, cutoff_samples, cutoff_bins = None, None, 0
     cutoff_interval = 32 if isinstance(ef_cutoffs, bool) else ef_cutoffs
+    count_samples = False
     if bitmap_cutoffs:
         cutoff_interval = bitmap_cutoffs
         if cutoff_count > 65535:
@@ -272,6 +274,13 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         cutoffs = torch.zeros(triton.cdiv(cutoff_count * cutoff_bits, 32), dtype=torch.uint32, device=ids.device)
         cutoff_highs = torch.zeros(triton.cdiv(high_bits, 32), dtype=torch.uint32, device=ids.device)
         sample_dtype = torch.uint16 if high_bits <= 65535 else torch.int32
+        if ef_count_samples:
+            if cutoff_count <= 255:
+                sample_dtype = torch.uint8
+                count_samples = True
+            elif cutoff_count <= 65535 < high_bits:
+                sample_dtype = torch.uint16
+                count_samples = True
         cutoff_samples = torch.empty(triton.cdiv(buckets, cutoff_interval), dtype=sample_dtype, device=ids.device)
     elif not rank_bits:
         cutoffs = None
@@ -378,15 +387,14 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         elif ef_cutoffs:
             high_words = cutoff_highs.numel()
             write_zero_samples[(1,)](cutoff_highs, cutoff_samples, high_words, cutoff_samples.numel(),
-                                    triton.next_power_of_2(high_words), cutoff_interval, num_warps=8)
+                                    triton.next_power_of_2(high_words), cutoff_interval, count_samples, num_warps=8)
         if directory_stride:
             _quotient_directory[(experts,)](
                 checkpoints, ends, directory, windows, groups, directory_stride,
                 rank_bits, triton.next_power_of_2(groups + 1), num_warps=1,
             )
-    if ef_low_probes:
-        # Preserve the zero-sample interval in the low six bits.
-        cutoff_interval += 64 * (ef_low_probes // 4)
+    # Preserve the zero-sample interval in the low six bits.
+    cutoff_interval += (int(count_samples) << 8) + 64 * (ef_low_probes // 4)
     if ef_bidirectional:
         # The negative interval selects the bidirectional EF decoder.
         # EF has no quotient directory, so its group field holds the sample count.

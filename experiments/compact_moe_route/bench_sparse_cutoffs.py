@@ -38,7 +38,7 @@ def eager_times(calls):
 
 def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False,
             compact_local_directory=False, comparison_formats=False, wide_local_groups=False, paired_local_directory=False,
-            interleaved_local_directory=False, ef_bidirectional=False, ef_packed_head=False):
+            interleaved_local_directory=False, ef_bidirectional=False, ef_packed_head=False, ef_count_samples=False):
     gpu_ids = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     def build(**options):
         return prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits, **options)
@@ -79,6 +79,13 @@ def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False
             builders[f"ef16_bidirectional_{suffix}"] = lambda probes=probes: build(
                 ef_cutoffs=16, ef_bidirectional=True, ef_low_probes=probes,
             )
+    if ef_count_samples:
+        for interval in (8, 16, 32):
+            for counts in (False, True):
+                suffix = "counts" if counts else "positions"
+                builders[f"ef{interval}_bidir8_{suffix}"] = lambda interval=interval, counts=counts: build(
+                    ef_cutoffs=interval, ef_bidirectional=True, ef_low_probes=8, ef_count_samples=counts,
+                )
     routes = {name: call() for name, call in builders.items()}
     order = torch.argsort(gpu_ids.flatten(), stable=True)
     tokens = (order // ids.shape[1]).int()
@@ -103,6 +110,21 @@ def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False
                graph_prepare.get(name, ""), select.get(name, ""), rank.get(name, ""), fallback, True)
 
 
+def count_sample_density_cases():
+    import numpy as np
+
+    tokens, top_k = 12288, 8
+    for experts in (16, 32, 64, 128, 224, 256):
+        rng = np.random.default_rng(47)
+        scores = rng.random((tokens, experts), dtype=np.float32)
+        uniform = np.argpartition(scores, -top_k, axis=1)[:, -top_k:]
+        yield "synthetic", f"uniform_{experts}_experts", 47, 0, uniform, experts
+        favored = rng.random((tokens // 128, experts), dtype=np.float32)
+        scores += 2 * np.repeat(favored, 128, axis=0)
+        clustered = np.argpartition(scores, -top_k, axis=1)[:, -top_k:]
+        yield "synthetic", f"clustered_{experts}_experts", 47, 0, clustered, experts
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -120,20 +142,27 @@ def main():
     parser.add_argument("--interleaved-local-directory", action="store_true")
     parser.add_argument("--ef-bidirectional", action="store_true")
     parser.add_argument("--ef-packed-head", action="store_true", help="Compare packed four- and eight-key EF16 probes")
+    parser.add_argument("--ef-count-samples", action="store_true", help="Compare positions and counts at intervals 8, 16 and 32")
+    parser.add_argument("--count-density-sweep", action="store_true", help="Add a density sweep for count samples")
     args = parser.parse_args()
+    if args.count_density_sweep and not args.ef_count_samples:
+        parser.error("--count-density-sweep requires --ef-count-samples")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("model", "sample", "offset", "layer", "tokens", "rank_bits", "method",
                      "resident_bytes", "prepare_peak_bytes", "prepare_eager_us", "prepare_graph_us", "select_us",
                      "rank_us", "fallback_used", "maps_equal"))
     cases = [case for case in qwen_cases(args.qwen_trace) if len(case[-2]) == 12288]
+    if args.count_density_sweep:
+        cases.extend(count_sample_density_cases())
     if args.granite:
         cases.extend(granite_cases(*args.granite, device="cuda"))
     for model, sample, offset, layer, ids, experts in cases:
-        for bits in (args.qwen_rank_bits if model == "qwen" else args.granite_rank_bits):
+        rank_widths = args.qwen_rank_bits if model in ("qwen", "synthetic") else args.granite_rank_bits
+        for bits in rank_widths:
             for result in compare(ids, experts, bits, args.timing, args.capacity_words, args.local_cutoffs,
                                   args.compact_local_directory, args.comparison_formats, args.local_256,
                                   args.paired_local_directory, args.interleaved_local_directory,
-                                  args.ef_bidirectional, args.ef_packed_head):
+                                  args.ef_bidirectional, args.ef_packed_head, args.ef_count_samples):
                 writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 

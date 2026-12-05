@@ -2867,3 +2867,74 @@ Use `bench_qwen_cutoff_combine QWEN_TRACE --ef-bidirectional
 
 [RTX 3080 lookup runs](cutoff-ef-packed-low-cuda.csv) ·
 [Qwen fused combine timings](cutoff-ef-packed-low-qwen-combine.csv)
+
+### Narrow samples storing preceding cutoff counts
+
+A sample at one past the j-th zero has position j plus the
+number of ones before that zero. Since every one represents
+a stored cutoff, subtracting the known zero ordinal bounds each
+sample by the cutoff count. Lookup adds the ordinal back to
+recover the same bit position, including when scanning backwards
+from the next sample. The zero sentinel still encodes position zero.
+
+The GPU builder uses 16-bit counts when positions need 32 bits
+and the cutoff count fits in 16. It uses 8-bit counts for at most
+255 cutoffs. With this option, routes that fit neither narrower
+width use their existing positions. The high and low streams and
+sample spacing are identical to the corresponding position format.
+Folly's Elias–Fano skip pointers also store preceding one counts
+for regularly sampled zeros. The GPU adaptation uses the smaller
+field only when the route shape guarantees it, and resumes the
+existing forward or bidirectional scan from the reconstructed position.
+[Folly Elias–Fano encoder](https://github.com/facebook/folly/blob/main/folly/compression/elias_fano/EliasFanoCoding.h)
+
+The RTX 3080 benchmark held the shared lock after six 4% utilization
+samples. All 216 rows reproduced both stable maps and expert ends.
+Another 42 CUDA checks verified the reconstructed sample positions
+and both maps at cutoff counts around 255 and 65,535, at intervals
+8, 16 and 32 in both directions.
+
+| Qwen, 12,288 tokens, residue 1 | Sample interval | Resident bytes, position → count | Preparation peak bytes, position → count | Combine map µs, position → count |
+|---|---:|---:|---:|---:|
+| Bidirectional EF with eight packed probes | 8 | 179,200 → 166,912 | 204,800 → 192,512 | 6.944 → 7.264 |
+| | 16 | 166,912 → 160,768 | 192,512 → 186,368 | 7.264 → 7.408 |
+| | 32 | 160,768 → 157,696 | 186,368 → 183,296 | 8.480 → 8.592 |
+
+The table reports medians of six cases. At equal resident and
+peak bytes, the interval-16 count directory beat the interval-32
+position directory in all six Qwen residue-1 combine-map comparisons.
+For the tested Qwen residue widths 2–3 and Granite residue 2,
+the positions already fit in 16 bits, so both options select
+the position path.
+
+A second locked run added uniform and clustered synthetic routing
+at top-8 and 16, 32, 64, 128, 224 and 256 experts. Preflight was
+3–4% and all 324 rows matched both maps. It repeated the equal-byte
+Qwen comparison, with the interval-16 counts again faster in all
+six cases. The two runs of those six Qwen cases had median combine
+map times of 8.480 → 7.408 µs and 7.648 → 6.944 µs at 160,768 bytes.
+In the synthetic residue-2 sweep, the 224-expert shape alone
+needed 32-bit positions because its Elias–Fano bucket count crosses
+the threshold. At interval 16, counts there dropped the route
+from 155,264 to 149,888 bytes, with combine-map time moving from
+5.280 to 5.341 µs (median of the two cases).
+
+The fused combine runs used Qwen routing, width-2,048 synthetic
+expert rows and equal weights. All 120 results matched exactly.
+At residue 1 and interval 16, the four-column-tile median was
+649.216 µs with positions and 648.768 µs with counts. The storage
+saving carried through, while per-case fused timings showed no
+consistent improvement.
+
+Use `ef_count_samples=True` with `prepare_windowed_inverse`.
+Reproduce the lookup comparison with
+`bench_sparse_cutoffs QWEN_TRACE --qwen-rank-bits 1 2 3 --granite
+MODEL CORPUS --granite-rank-bits 2 --ef-count-samples --timing`.
+Add `--count-density-sweep` and use Qwen widths 1 and 2 for the
+density run. For fused combine, use `bench_qwen_cutoff_combine
+QWEN_TRACE --rank-bits 1 --ef-bidirectional --ef-low-probes 8
+--ef-count-samples`. Hold the shared GPU lock during measurements.
+
+[Actual route lookup results](cutoff-ef-count-samples-cuda.csv) ·
+[Density sweep](cutoff-ef-count-samples-density.csv) ·
+[Qwen fused combine](cutoff-ef-count-samples-combine.csv)
