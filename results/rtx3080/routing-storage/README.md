@@ -1432,3 +1432,37 @@ maps, expert ends, and resident bytes matched the reference at
 every interval. Four representative CUDA graphs covering both
 models also reproduced fused combine after changing the IDs,
 with synthetic expert outputs and equal routing weights.
+
+### Expert-local choice of cutoff encoding
+
+Each expert can store rounded keys in a fixed-width array, a
+local Elias–Fano stream with a 32-zero directory, or a local
+bitmap with a four-word prefix directory. The prototype chooses
+the smallest word-aligned payload per expert. A tagged offset
+charges two mode bits and a word offset per expert, using
+16-bit entries below 16,384 payload words and 32-bit entries
+above that. The existing expert ends give the number of
+cutoffs in each expert and the count before the expert. Adding
+the local inclusive rank reconstructs the global quotient.
+A query below zero within the expert uses only the preceding
+experts' count.
+
+| Input | Global Elias–Fano (B) | Expert-local choice, median (B) | Expert-local range (B) |
+|---|---:|---:|---:|
+| Qwen, 2,048 tokens | 25,344 | 26,148 | 25,176–26,716 |
+| Qwen, 4,096 tokens | 49,664 | 50,404 | 48,580–51,144 |
+| Qwen, 12,288 tokens | 146,944 | 147,196 | 146,896–148,664 |
+| Granite, 2,048 tokens | 16,768 | 16,284 | 16,112–16,608 |
+
+All 24 Qwen trace cases and six Granite CPU captures reconstructed
+both maps at widths 1–5. The table selects one width per workload
+by the median resident size and includes the common assignment
+codes and expert ends. The best expert-local width was 2 in Qwen
+and 1 in Granite. Relative to the best global bitmap, Granite
+saved a median 356 bytes (2.1%). The Qwen median stayed above
+global Elias–Fano despite savings on individual cases. The
+prototype models word-aligned payloads and validates CPU decoding
+after choosing formats. It does not measure GPU lookup latency.
+
+Run the CPU verification with `--partitioned-stats`.
+[Per-case expert-local results](cutoff-expert-partition-cpu.csv)

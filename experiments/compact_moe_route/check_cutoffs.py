@@ -207,6 +207,70 @@ def bitmap_stats(ids, experts, rank_bits):
     return tuple(stats)
 
 
+def partitioned_stats(ids, experts, rank_bits):
+    """Model an expert-local choice of fixed-width keys, Elias–Fano, or bitmap."""
+    keys, query, universe, residue, row, permutation = cutoff_inputs(ids, experts, rank_bits)
+    bins = universe // experts
+    expert = ids.ravel()
+    ends = np.bincount(expert, minlength=experts).cumsum()
+    directory = np.r_[0, np.maximum(ends - 1, 0) >> rank_bits]
+    assert np.array_equal(directory, np.searchsorted(keys, np.arange(experts + 1) * bins))
+    local_query = query - expert * bins
+    decoded = np.empty_like(row)
+    modes = {"empty": 0, "fixed": 0, "ef": 0, "bitmap": 0}
+    payload = 0
+
+    def packed(bits):
+        return ((bits + 31) // 32) * 4
+
+    for e, (start, end) in enumerate(zip(directory[:-1], directory[1:], strict=True)):
+        local = keys[start:end] - e * bins
+        count = len(local)
+        mask = expert == e
+        target = local_query[mask]
+        if count == 0:
+            modes["empty"] += 1
+            decoded[mask] = start
+            continue
+        low_bits = (bins // count).bit_length() - 1
+        buckets = (bins + (1 << low_bits) - 1) >> low_bits
+        high_size = count + buckets
+        sample_width = 2 if high_size <= 65535 else 4
+        bitmap_words = (bins + 31) // 32
+        fixed_bits = max(1, (bins - 1).bit_length())
+        sizes = {
+            "fixed": packed(count * fixed_bits),
+            "ef": packed(count * low_bits) + packed(high_size) + packed(
+                sample_width * 8 * ((buckets + 31) // 32)),
+            "bitmap": 4 * bitmap_words + packed((2 if count <= 65535 else 4) * 8
+                                               * ((bitmap_words + 3) // 4)),
+        }
+        mode = min(sizes, key=sizes.get)
+        modes[mode] += 1
+        payload += sizes[mode]
+        if mode == "ef":
+            highs = np.zeros(high_size, dtype=bool)
+            highs[(local >> low_bits) + np.arange(count)] = True
+            upper = np.flatnonzero(highs) - np.arange(count)
+            local = (upper << low_bits) | (local & ((1 << low_bits) - 1))
+        if mode == "bitmap":
+            positions = np.zeros(bins, dtype=bool)
+            positions[local] = True
+            prefix = np.cumsum(positions)
+            rank = np.where(target >= 0, prefix[np.maximum(target, 0)], 0)
+        else:
+            rank = np.searchsorted(local, target, side="right")
+        decoded[mask] = start + rank
+
+    decoded = (decoded << rank_bits) + residue
+    assert np.array_equal(decoded, row)
+    assert np.array_equal(np.argsort(decoded), permutation)
+    # A tagged byte offset locates each word-aligned payload. Expert ends
+    # already present in the common representation imply the local count.
+    tag_bytes = 2 if payload // 4 < (1 << 14) else 4
+    return (payload + tag_bytes * experts, *modes.values())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
@@ -215,6 +279,7 @@ def main():
     parser.add_argument("--bucket-stats", action="store_true", help="Report Elias–Fano lookup work")
     parser.add_argument("--ef-intervals", type=int, choices=(8, 16, 32), nargs="+", default=(32,))
     parser.add_argument("--bitmap-stats", action="store_true", help="Verify and model a sampled cutoff bitmap")
+    parser.add_argument("--partitioned-stats", action="store_true", help="Model expert-local cutoff formats")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
@@ -226,6 +291,8 @@ def main():
     if args.bitmap_stats:
         fields += tuple(f"{metric}_{interval}" for interval in (1, 2, 4, 8)
                         for metric in ("bitmap_metadata_bytes", "bitmap_mean_word_reads"))
+    if args.partitioned_stats:
+        fields += ("partitioned_metadata_bytes", "empty_experts", "fixed_experts", "ef_experts", "bitmap_experts")
     writer.writerow(fields)
 
     def write(model, sample, offset, layer, ids, experts):
@@ -239,6 +306,8 @@ def main():
                 result += bucket_stats(ids, experts, bits)
             if args.bitmap_stats:
                 result += bitmap_stats(ids, experts, bits)
+            if args.partitioned_stats:
+                result += partitioned_stats(ids, experts, bits)
             writer.writerow(result)
         sys.stdout.flush()
 
