@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from itertools import chain
 import json
 from pathlib import Path
+from statistics import median
 from time import perf_counter
 
 import torch
@@ -157,14 +158,19 @@ def main():
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--cut", type=int, default=4)
-    parser.add_argument("--victim", type=int, default=0)
+    retire = parser.add_mutually_exclusive_group()
+    retire.add_argument("--victim", type=int, default=0)
+    retire.add_argument("--retire-sequence", type=int, nargs="+",
+                        help="Replace the listed slots in order after each group of decode steps")
+    parser.add_argument("--offset", type=int, default=237568)
     parser.add_argument("--offset", type=int, default=237568)
     trace = parser.add_mutually_exclusive_group()
     trace.add_argument("--nsight", action="store_true", help="Profile only the replacement prefill")
     trace.add_argument("--profile-prefills", action="store_true", help="Profile the initial prefill group")
     args = parser.parse_args()
+    victims = args.retire_sequence if args.retire_sequence else (args.victim,)
     if (min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0
-            or not 0 < args.cut < args.steps or not 0 <= args.victim < args.slots):
+            or not 0 < args.cut * len(victims) < args.steps or any(not 0 <= slot < args.slots for slot in victims)):
         parser.error("Use positive workload lengths, capacity, and a valid offset")
     if args.lanes > args.slots or (args.overlap_prefills and args.lanes == 1):
         parser.error("Overlap needs two occupied prefill lanes")
@@ -178,7 +184,8 @@ def main():
     free, total = torch.cuda.mem_get_info()
     row = {"checkpoint": args.model.name, "mode": args.mode, "offset": args.offset, "cap_mib": args.cap_mib,
            "device_free_at_admission": free, "requested_slots": args.slots, "tokens": args.tokens,
-           "steps": args.steps, "retired_slot": args.victim, "retired_after_steps": args.cut,
+           "steps": args.steps, "retired_slot": victims[0], "retired_after_steps": args.cut,
+           "replacements": len(victims), "retire_sequence": "|".join(map(str, victims)),
            "prefill_policy": args.prefill_policy, "packed_slots": True,
            "lanes": args.lanes, "overlap_prefills": args.overlap_prefills,
            "first_prefill_alone": args.first_prefill_alone,
@@ -195,7 +202,7 @@ def main():
     stage = "load"
     try:
         length, cap_tokens = args.tokens, args.tokens + args.steps
-        count = args.slots + 1
+        count = args.slots + len(victims)
         model, ids = load_inputs(args.model, args.corpus, args.offset + count * length)
         row["model"] = model.config.model_type
         config = model.config
@@ -327,45 +334,67 @@ def main():
         row["before_decode_reserved_bytes"] = torch.cuda.memory_reserved()
         row["before_decode_allocated_bytes"] = torch.cuda.memory_allocated()
         row["first_decode_completed_calls"] = 0
-        initial = [[] for _ in retained]
-        with torch.cuda.stream(decode_stream):
-            for _ in range(args.cut):
-                for log, (_, state) in zip(initial, retained, strict=True):
-                    log.append(decode_step(model, state))
-                    row["first_decode_completed_calls"] += 1
-        decode_stream.synchronize()
-        row["initial_decode_exact"] = sum(log == expected[i][1][:args.cut] for i, log in enumerate(initial))
-        stage = "replacement"
-        survivors = tuple((first, state) for i, (first, state) in enumerate(retained) if i != args.victim)
-        survivor_digests = tuple(prefix_digest(state, first) for first, state in survivors)
-        target, local_slot = slot_owner(args.victim)
-        target.stream.wait_stream(decode_stream)
-        with torch.cuda.stream(target.stream):
-            storage[args.victim].fill_(float("nan"))
-        target.stream.synchronize()
-        label = f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}"
-        with capture_range(args.nsight), torch.cuda.nvtx.range(label) if args.nsight else nullcontext():
-            t0 = perf_counter()
-            retained[args.victim] = target.replay(local_slot, prompts[-1], length)
+        requests = list(range(args.slots))
+        history = [[] for _ in range(count)]
+        replacement_times = []
+        replacement_matches = 0
+        prefix_matches = 0
+        unchanged = True
+        for wave, victim in enumerate(victims):
+            stage = "first_decode" if wave == 0 else "decode_between_replacements"
+            with torch.cuda.stream(decode_stream):
+                for _ in range(args.cut):
+                    for logical, (_, state) in zip(requests, retained, strict=True):
+                        history[logical].append(decode_step(model, state))
+                        if wave == 0:
+                            row["first_decode_completed_calls"] += 1
+            decode_stream.synchronize()
+            matches = sum(history[index] == expected[index][1][:len(history[index])] for index in requests)
+            prefix_matches += matches
+            if wave == 0:
+                row["initial_decode_exact"] = matches
+
+            stage = "replacement"
+            survivors = tuple((first, state) for i, (first, state) in enumerate(retained) if i != victim)
+            survivor_digests = tuple(prefix_digest(state, first) for first, state in survivors)
+            target, local_slot = slot_owner(victim)
+            target.stream.wait_stream(decode_stream)
+            with torch.cuda.stream(target.stream):
+                storage[victim].fill_(float("nan"))
             target.stream.synchronize()
-            row["replacement_wall_ms"] = 1000 * (perf_counter() - t0)
-        stage = "replacement_verification"
-        row["live_kv_unchanged"] = survivor_digests == tuple(prefix_digest(s, logit) for logit, s in survivors)
-        out, state = retained[args.victim]
-        row["replacement_prefix_exact"] = prefix_digest(state, out) == expected[-1][0]
+            label = f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}"
+            profile = args.nsight and wave == 0
+            arriving = args.slots + wave
+            with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
+                tick = perf_counter()
+                retained[victim] = target.replay(local_slot, prompts[arriving], length)
+                target.stream.synchronize()
+                replacement_times.append(1000 * (perf_counter() - tick))
+            requests[victim] = arriving
+            stage = "replacement_verification"
+            unchanged &= survivor_digests == tuple(prefix_digest(state, logit) for logit, state in survivors)
+            out, state = retained[victim]
+            replacement_matches += prefix_digest(state, out) == expected[arriving][0]
+
+        row["replacement_wall_ms"] = median(replacement_times)
+        row["replacement_wall_each_ms"] = "|".join(map(str, replacement_times))
+        row["decode_round_prefix_matches"] = prefix_matches
+        row["live_kv_unchanged"] = unchanged
+        row["replacement_prefix_exact"] = replacement_matches == len(victims)
+        row["replacement_prefix_matches"] = replacement_matches
         stage = "continuations"
         exact = 0
         with torch.cuda.stream(decode_stream):
-            for slot_index, (out, state) in enumerate(retained):
-                replaced = slot_index == args.victim
-                target = expected[-1] if replaced else expected[slot_index]
-                generated = [] if replaced else initial[slot_index]
+            for index, (out, state) in zip(requests, retained, strict=True):
+                generated = history[index]
+                target = expected[index]
                 generated.extend(decode_step(model, state) for _ in range(args.steps - len(generated)))
                 exact += generated == target[1] and prefix_digest(state, out) == target[2]
         decode_stream.synchronize()
         row["continuations_exact"] = exact
-        row["status"] = ("ok" if row["prefixes_exact"] == row["initial_decode_exact"] == exact == args.slots
-                         and row["replacement_prefix_exact"] and row["live_kv_unchanged"] else "mismatch")
+        row["status"] = ("ok" if row["prefixes_exact"] == exact == args.slots
+                         and prefix_matches == args.slots * len(victims)
+                         and row["replacement_prefix_exact"] and unchanged else "mismatch")
     except torch.OutOfMemoryError as error:
         row["status"] = f"oom_{stage}"
         row["oom_allocation_detail"] = str(error).split(". GPU", 1)[0]
