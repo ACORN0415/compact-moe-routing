@@ -1,7 +1,7 @@
 """Page-aligned variable-size KV extents with stable addresses for CUDA Graphs."""
 
 from itertools import accumulate
-from math import prod
+from math import lcm, prod
 from operator import mul
 
 import torch
@@ -15,6 +15,15 @@ def ceil_pages(elements, page_elements):
 
 def contiguous_strides(shape):
     return tuple(reversed(tuple(accumulate(reversed(shape[1:]), mul, initial=1))))
+
+
+def extent_budget(slots, short_shape, long_shape, reference_longs, page_elements):
+    home_elements = prod(short_shape)
+    home_pages = ceil_pages(slots * home_elements, page_elements)
+    layer_elements = prod(long_shape[1:])
+    long_home_layers = home_elements // layer_elements
+    max_tail_pages = ceil_pages((long_shape[0] - long_home_layers) * layer_elements, page_elements)
+    return home_pages, home_pages + reference_longs * max_tail_pages
 
 
 def coalesce(extents):
@@ -89,10 +98,7 @@ class VariableKVStorage:
         self.page_elements = page_bytes // element_bytes
         self.placement = placement
         home_elements = prod(short_shape)
-        home_pages = ceil_pages(slots * home_elements, self.page_elements)
-        long_home_layers = home_elements // prod(long_shape[1:])
-        max_tail_pages = ceil_pages((long_shape[0] - long_home_layers) * prod(long_shape[1:]), self.page_elements)
-        total_pages = home_pages + reference_longs * max_tail_pages
+        home_pages, total_pages = extent_budget(slots, short_shape, long_shape, reference_longs, self.page_elements)
         self.backing = torch.empty(total_pages * self.page_elements, device=device, dtype=dtype)
         pool_offset = home_pages if layout == "split_extents" else 0
         self.tail_backing = self.backing[pool_offset * self.page_elements:]
@@ -235,3 +241,95 @@ class VariableKVStorage:
         home[self.home_index(slot)].fill_(float("nan"))
         if tail is not None:
             tail[overflow].fill_(float("nan"))
+
+
+class LayerPageStorage:
+    """Allocate only complete KV layers. Every leased page can also store prefill scratch."""
+
+    def __init__(self, slots, short, short_shape, long_shape, lengths, steps, reference_longs,
+                 dtype, device, *, intermediate, panel, max_runs, page_bytes):
+        self.short = short
+        self.page_bytes = page_bytes
+        self.stride = page_bytes // dtype.itemsize
+        self.layers = long_shape[0]
+        self.max_runs = max_runs or self.layers
+        alignment = lcm(self.stride, intermediate, panel)
+        _, budget = extent_budget(slots, short_shape, long_shape, reference_longs, self.stride)
+        self.pool = ExtentPool(budget)
+        self.backing = torch.empty(budget * self.stride, device=device, dtype=dtype)
+        self.layer_quanta = {}
+        self.extent_pages = {}
+        self.extents = [()] * slots
+        self.sizes = [None] * slots
+        self.views = {}
+        self.admission_runs = []
+        for size in set(lengths):
+            shape = (*long_shape[1:-2], size + steps, long_shape[-1])
+            page_elements = ceil_pages(prod(shape), alignment) * alignment
+            quanta = page_elements // self.stride
+            self.layer_quanta[size] = quanta
+            self.extent_pages[size] = self.layers * quanta
+            if self.extent_pages[size] > budget:
+                raise OverflowCapacityError("The layer-aligned pool cannot hold a single request")
+            starts = budget - quanta + 1
+            bank = self.backing.as_strided((starts, page_elements), (self.stride, 1))
+            destinations = bank[:, :prod(shape)].unflatten(1, shape)
+            self.views[size] = bank, destinations
+
+    @property
+    def nbytes(self):
+        return self.backing.nbytes
+
+    def plan(self, size):
+        layer_quanta = self.layer_quanta[size]
+        full = self.extent_pages[size]
+        for start, length in self.pool.free:
+            if length >= full:
+                return ((start, full),)
+        if self.max_runs == 1:
+            return ()
+        holes = sorted(((start, length // layer_quanta) for start, length in self.pool.free
+                        if length >= layer_quanta), key=lambda item: (-item[1], item[0]))
+        remaining = self.layers
+        leases = []
+        for start, capacity in holes[:self.max_runs]:
+            count = min(capacity, remaining)
+            leases.append((start, count * layer_quanta))
+            remaining -= count
+            if remaining == 0:
+                return tuple(leases)
+        return ()
+
+    def can_admit(self, size):
+        return bool(self.plan(size))
+
+    def capacity(self, size):
+        return sum(length // self.layer_quanta[size] for _, length in self.pool.free)
+
+    def reserve_relocation(self, size):
+        return None
+
+    def assign(self, slot, size):
+        if self.sizes[slot] is not None:
+            raise ValueError("The slot already has layer pages")
+        leases = self.plan(size)
+        if not leases:
+            raise OverflowCapacityError("No layer-page placement fits the request")
+        for start, count in leases:
+            self.pool.reserve(start, count)
+        self.extents[slot] = leases
+        self.sizes[slot] = size
+        self.admission_runs.append(len(leases))
+        return tuple(page for start, count in leases for page in range(start, start + count, self.layer_quanta[size]))
+
+    def release(self, slot):
+        for start, count in self.extents[slot]:
+            self.pool.release(start, count)
+        self.extents[slot], self.sizes[slot] = (), None
+
+    def poison(self, slot, size, pages):
+        if self.sizes[slot] != size or len(pages) != self.layers:
+            raise ValueError("The poison must use a live owner and its original page count")
+        destinations = self.views[size][1]
+        for page in pages:
+            destinations[page].fill_(float("nan"))

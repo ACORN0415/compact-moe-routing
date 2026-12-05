@@ -18,7 +18,7 @@ from moe_forward import _combine_kernel, prepare_route
 
 def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0, swiglu=False,
          input_pages=None, output_pages=None, page_elements=0, output_stride=None, block_m=32,
-         input_slot=None, output_slot=None):
+         input_slot=None, output_slot=None, page_stride=None):
     config = {**DEFAULT_CONFIG, "BLOCK_M": block_m}
     experts = b.shape[0]
     row_slots = num_row_slots(rows, experts, block_m)
@@ -27,6 +27,7 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
         output_stride = cols
     workspace_slot = input_slot if input_slot is not None else output_slot
     workspace_slots = a.shape[0] if input_slot is not None else out.shape[0]
+    stride = page_elements if page_stride is None else page_stride
     grouped_gemm_direct_kernel[grid](
         a, b, out, offsets, rows, cols, inner, experts, row_slots,
         inner, 1, *b.stride(), output_stride, 1,
@@ -35,19 +36,21 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
         token_ids=token_ids, input_rows=input_rows, SWIGLU=swiglu,
         input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=page_elements,
         workspace_slot=workspace_slot, workspace_slots=workspace_slots, workspace_output_slot=output_slot,
-        input_slot_stride=page_elements if input_slot is not None else 0,
-        output_slot_stride=page_elements if output_slot is not None else 0,
+        input_slot_stride=stride if input_slot is not None else 0,
+        output_slot_stride=stride if output_slot is not None else 0,
+        PAGE_STRIDE=stride,
         num_warps=config["num_warps"], num_stages=config["num_stages"],
     )
 
 
 def planned_route(activation, ids, probabilities, weights, out, activated, panel, panel_cols, block_m,
                   *, page_elements, activation_pages=None, panel_pages=None, route=None,
-                  activation_slot=None, panel_slot=None, specialize_page_tables=False):
+                  activation_slot=None, panel_slot=None, specialize_page_tables=False, page_stride=None):
     gate_up, down = weights
     tokens, hidden = activation.shape
     experts, intermediate, _ = down.shape
     assignments, top_k = ids.numel(), ids.shape[1]
+    stride = page_elements if page_stride is None else page_stride
     if specialize_page_tables:
         if activation_pages is not None and activation_pages.numel() == 1:
             activation_slot, activation_pages = activation_pages[0], None
@@ -58,18 +61,19 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
         route = prepare_route(ids, experts, kernel_sort=True, index_layout="mixed")
     gemm(activation, gate_up, activated, route.offsets, assignments, intermediate, hidden,
          token_ids=route.tokens, input_rows=tokens, swiglu=True, output_pages=activation_pages,
-         page_elements=page_elements, block_m=block_m, output_slot=activation_slot)
+         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, page_stride=page_stride)
     for begin in range(0, hidden, panel_cols):
         width = min(hidden - begin, panel_cols)
         total = tokens * width
         gemm(activated, down[..., begin:begin + width], panel, route.offsets, assignments, width, intermediate,
              input_pages=activation_pages, output_pages=panel_pages, page_elements=page_elements,
-             output_stride=panel_cols, block_m=block_m, input_slot=activation_slot, output_slot=panel_slot)
+             output_stride=panel_cols, block_m=block_m, input_slot=activation_slot, output_slot=panel_slot,
+             page_stride=page_stride)
         _combine_kernel[(triton.cdiv(total, 256),)](
             panel, route.inverse, probabilities, out[:, begin:begin + width], total, panel_cols, out.stride(0),
             width, top_k, 256, source_pages=panel_pages, PAGE_ELEMENTS=page_elements,
-            workspace_slot=panel_slot, workspace_slots=panel.shape[0], source_slot_stride=page_elements,
-            SOURCE_PAGE_PAIR=page_pair,
+            workspace_slot=panel_slot, workspace_slots=panel.shape[0], source_slot_stride=stride,
+            SOURCE_PAGE_PAIR=page_pair, PAGE_STRIDE=stride,
         )
     return out
 

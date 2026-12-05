@@ -24,12 +24,12 @@ from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_hard_cap import cuda_memory, digest
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
-from experiments.compact_moe_route.indexed_kv_extents import VariableKVStorage
+from experiments.compact_moe_route.indexed_kv_extents import LayerPageStorage, VariableKVStorage
 from experiments.compact_moe_route.indexed_kv_storage import OverflowCapacityError, SplitKVStorage, WholeKVStorage
 
 
 EXTENT_LAYOUTS = ("split_extents", "whole_extents_matched", "whole_extents",
-                  "whole_extents_compact", "split_on_fragmentation")
+                  "whole_extents_compact", "split_on_fragmentation", "layer_pages")
 
 
 @triton.jit
@@ -282,6 +282,7 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     decode_calls = 0
     long_capacity_blocked_rounds = 0
     fragmentation_blocked_rounds = 0
+    run_limit_blocked_rounds = 0
     relocation_bytes = []
     relocation_times = []
     short_capacity_blocked_rounds = 0
@@ -290,7 +291,11 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     scheduled_rounds = args.queue_replay
     decode_stream = streams[0]
     whole = isinstance(kv, WholeKVStorage)
-    extents = isinstance(kv, VariableKVStorage)
+    page_layers = isinstance(kv, LayerPageStorage)
+    extents = page_layers or isinstance(kv, VariableKVStorage)
+    previous_admission_runs = len(kv.admission_runs) if page_layers else 0
+    if page_layers:
+        kv.pool.peak_used = kv.pool.used
     if args.steps < 1:
         raise ValueError("At least one token after prefill is needed for this queue workload")
     torch.cuda.synchronize()
@@ -311,8 +316,11 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 continue
             if extents:
                 capacity = kv.can_admit(size)
-                fragmentation_blocked_rounds += (now >= due and not capacity
-                                                and kv.pool.pages - kv.pool.used >= kv.extent_pages[size])
+                fragmented = (now >= due and not capacity
+                              and kv.pool.pages - kv.pool.used >= kv.extent_pages[size])
+                fragmentation_blocked_rounds += fragmented
+                if page_layers and fragmented and kv.capacity(size) >= kv.layers:
+                    run_limit_blocked_rounds += 1
             elif args.queue_whole_spill:
                 capacity = kv.active_longs < len(kv.wide) if long else any(kv.free.values())
             elif whole:
@@ -443,7 +451,16 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
            "queue_short_capacity_blocked_rounds": short_capacity_blocked_rounds, "queue_rounds": "".join(rounds),
            "kv_relocation_bytes": sum(relocation_bytes), "queue_kv_relocations": len(relocation_bytes),
            "queue_kv_relocation_ms": sum(relocation_times)}
-    if extents:
+    if page_layers:
+        runs = kv.admission_runs[previous_admission_runs:]
+        row.update({"queue_fragmentation_blocked_rounds": fragmentation_blocked_rounds,
+                    "queue_run_limit_blocked_rounds": run_limit_blocked_rounds,
+                    "queue_layer_fit_blocked_rounds": fragmentation_blocked_rounds - run_limit_blocked_rounds,
+                    "queue_two_extent_admissions": runs.count(2),
+                    "queue_largest_admission_run_count": max(runs),
+                    "queue_admission_run_counts": "|".join(map(str, runs)),
+                    "queue_peak_extent_bytes": kv.pool.peak_used * kv.page_bytes})
+    elif extents:
         row.update({"queue_fragmentation_blocked_rounds": fragmentation_blocked_rounds,
                     "queue_two_extent_admissions": kv.two_extent_admissions,
                     "queue_peak_extent_bytes": kv.pool.peak_used * kv.page_bytes})
@@ -512,6 +529,8 @@ def main():
                         help="Reserve a short KV class up to this prompt length")
     parser.add_argument("--extent-page-bytes", type=int, choices=(256, 4096, 65536))
     parser.add_argument("--extent-placement", choices=("first_fit", "best_fit", "two_ended", "alternating", "slot_ends"))
+    parser.add_argument("--layer-page-runs", type=int, choices=(0, 1, 2),
+                        help="Bound layer-page runs per request. Zero permits any number of runs.")
     parser.add_argument("--copy-whole-kv", action="store_true",
                         help="Relocate the contiguous short slab including its unused decode tail")
     parser.add_argument("--tokens", type=int, default=2048)
@@ -556,6 +575,7 @@ def main():
     whole_kv = args.kv_overflow == "whole"
     split_kv = args.kv_overflow in ("dense", "shared")
     extent_kv = args.kv_overflow in EXTENT_LAYOUTS
+    page_layers = args.kv_overflow == "layer_pages"
     if min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0:
         parser.error("Use positive workload lengths, capacity, and a valid offset")
     if not args.complete_queue:
@@ -601,6 +621,8 @@ def main():
                 or str(args.short_limit or min(lengths)) != timed["short_limit"]
                 or timed["survivor_decode"] != args.survivor_decode
                 or timed["queue_whole_spill"] != str(args.queue_whole_spill)
+                or (page_layers and (timed.get("kv_layer_page_runs") != str(args.layer_page_runs)
+                                    or timed.get("kv_extent_page_bytes") != str(args.extent_page_bytes or 256)))
                 or timed["prompt_lengths"] != "|".join(map(str, lengths))
                 or timed.get("queue_output_lengths", "") != "|".join(map(str, args.queue_output_lengths or []))
                 or args.queue_replay.count("A") != count or set(args.queue_replay) - {"A", "D"}):
@@ -615,6 +637,11 @@ def main():
         parser.error("Whole-slab copy applies to the relocating baseline")
     if extent_kv and not args.complete_queue:
         parser.error("Variable KV extents require the complete queue")
+    if page_layers != (args.layer_page_runs is not None):
+        parser.error("Specify the run limit only with layer-page storage")
+    if page_layers and (args.prefill_policy != "arena_big_borrow" or args.extent_placement is not None
+                        or args.prefill_fc1_block_n != 128 or args.prefill_route_store != "sorted"):
+        parser.error("The layer-page controls share the paged FC1/FC2 plan and placement")
     if not extent_kv and (args.extent_page_bytes is not None or args.extent_placement is not None):
         parser.error("Extent alignment and placement require variable KV storage")
     if split_kv or whole_kv or extent_kv:
@@ -706,10 +733,15 @@ def main():
                    for size in set(lengths)}
         if args.prefill_policy != "arena_uniform" and not all(windows.values()):
             raise ValueError("The large expert policy requires at least 512 prefill tokens")
-        path = KVArenaExperts(model, args.block_m, max_length, int(args.low_mib * 2**20),
-                              int(args.high_mib * 2**20), 256, windows[max_length],
-                              prefill_fc1_block_n=args.prefill_fc1_block_n,
-                              prefill_route_store=args.prefill_route_store)
+        path_args = (model, args.block_m, max_length, int(args.low_mib * 2**20),
+                     int(args.high_mib * 2**20), 256, windows[max_length])
+        if page_layers:
+            from experiments.compact_moe_route.bench_layer_pages import LayerPageExperts, PooledPrefill
+
+            path = LayerPageExperts(*path_args, policy="paged", page_elements=0)
+        else:
+            path = KVArenaExperts(*path_args, prefill_fc1_block_n=args.prefill_fc1_block_n,
+                                  prefill_route_store=args.prefill_route_store)
         prompts = [prompt_batch(ids, offset, size, 1) for offset, size in zip(offsets, lengths, strict=True)]
         ref = json.loads(args.oracle.read_text())
         fingerprint = {"model": row["model"], "offset": args.offset, "tokens": max_length,
@@ -732,6 +764,16 @@ def main():
             if whole_kv:
                 kv = WholeKVStorage(args.slots, short, short_shape, arena_shape, args.long_slot_count,
                                     model.dtype, model.device)
+            elif page_layers:
+                kv = LayerPageStorage(args.slots, short, short_shape, arena_shape, lengths, args.steps,
+                                      args.long_slot_count, model.dtype, model.device,
+                                      intermediate=path.expert_shape[1], panel=path.panel,
+                                      max_runs=args.layer_page_runs, page_bytes=args.extent_page_bytes or 256)
+                row["kv_extent_page_bytes"] = kv.page_bytes
+                row["kv_layer_page_runs"] = args.layer_page_runs
+                row["kv_layer_quanta_by_length"] = "|".join(
+                    f"{size}:{pages}" for size, pages in sorted(kv.layer_quanta.items())
+                )
             elif extent_kv:
                 kv = VariableKVStorage(args.slots, short, short_shape, arena_shape, lengths, args.steps,
                                        args.long_slot_count, model.dtype, model.device, layout=args.kv_overflow,
@@ -796,6 +838,14 @@ def main():
                 key = owner_index, size, bank
                 if key in by_shape:
                     continue
+                if page_layers:
+                    page_bank, destinations = kv.views[size]
+                    table = torch.arange(kv.layers, device=model.device, dtype=torch.int32) * kv.layer_quanta[size]
+                    host_table = torch.empty(kv.layers, dtype=torch.int32, pin_memory=True)
+                    owner = PooledPrefill(page_bank, destinations, table, (), (), prompt.clone(), streams[lane_index],
+                                          host_table=host_table)
+                    by_shape[key] = owner, shared_pools[lane_index]
+                    continue
                 overflow, overflow_selector = None, None
                 if whole_kv:
                     destinations = kv.graph_storage(size, bank)
@@ -810,6 +860,8 @@ def main():
                                     overflow_slot=overflow_selector, extent_workspace=extent_kv)
                 by_shape[key] = owner, shared_pools[lane_index]
         captures = sorted(by_shape.values(), key=lambda entry: -entry[0].prompt.shape[-1])
+        if page_layers:
+            row["kv_layer_index_table_bytes"] = sum(lane.table.nbytes for lane, _ in captures)
 
         def slot_owner(index, size, *, admission=False):
             owner = index if args.per_slot_graphs else index % args.lanes
@@ -819,6 +871,8 @@ def main():
             if whole_kv:
                 location = kv.locations[index]
                 bank, local = location.wide, location.index
+            elif page_layers:
+                local = index
             elif extent_kv:
                 local = kv.home_index(index)
             elif split_kv:

@@ -218,7 +218,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     workspace_slot=None, workspace_slots=0, source_slot_stride=0,
                     prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0,
                     COLUMN_MAJOR_ROWS: tl.constexpr = 0, source_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
-                    SOURCE_PAGE_PAIR: tl.constexpr = False):
+                    SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0):
     pid, lanes = tl.program_id(0), tl.arange(0, block)
     if COLUMN_MAJOR_ROWS:
         token = tl.full((block,), 0, tl.int32) + pid % COLUMN_MAJOR_ROWS
@@ -242,8 +242,9 @@ def _combine_kernel(source, inverse, probabilities, output, total,
         probability_start = token * top_k
     first_rows: tl.constexpr = PRIMARY_ROWS * top_k
     if SOURCE_PAGE_PAIR:
-        first_page = tl.load(source_pages).to(tl.int64) * PAGE_ELEMENTS
-        second_page = tl.load(source_pages + 1).to(tl.int64) * PAGE_ELEMENTS
+        page_stride: tl.constexpr = PAGE_STRIDE if PAGE_STRIDE else PAGE_ELEMENTS
+        first_page = tl.load(source_pages).to(tl.int64) * page_stride
+        second_page = tl.load(source_pages + 1).to(tl.int64) * page_stride
     acc = tl.full((block,), 0, tl.float32)
     for i in tl.static_range(top_k):
         assignment = token * top_k + i
@@ -261,7 +262,8 @@ def _combine_kernel(source, inverse, probabilities, output, total,
             base = tl.where(logical < PAGE_ELEMENTS, first_page, second_page - PAGE_ELEMENTS)
             source_cell = source + base + logical + column
         elif source_pages is not None:
-            source_cell = _page_row_address(source, source_pages, row64, source_stride, live, PAGE_ELEMENTS) + column
+            source_cell = _page_row_address(source, source_pages, row64, source_stride, live,
+                                            PAGE_ELEMENTS, PAGE_STRIDE) + column
         elif prefix_source is not None:
             prefix = column < PREFIX_COLUMNS
             decode_row = row64 >= first_rows

@@ -61,6 +61,7 @@ class LayerPageExperts(KVArenaExperts):
             if not self.use_prefill:
                 return fallback(a, ids, probs)
             arena, page_elements = self.arena, self.page_elements
+            page_stride = arena.storage.stride(0)
             pages = arena.table[arena.visible:]
             window, act, panel, placement = self.choose(pages.numel())
             self.plans[index] = f"{window}:{placement}"
@@ -76,18 +77,19 @@ class LayerPageExperts(KVArenaExperts):
                     planned_route(x, routes, weights_per_token, weights, x, arena.storage, arena.storage,
                                   self.panel, self.block_m, page_elements=page_elements,
                                   activation_pages=pages[:n_act], panel_pages=pages[n_act:n_act + n_panel],
-                                  specialize_page_tables=self.specialize_page_tables)
+                                  specialize_page_tables=self.specialize_page_tables, page_stride=page_stride)
                 elif placement == "separate":
                     planned_route(x, routes, weights_per_token, weights, x, arena.storage, arena.storage,
                                   self.panel, self.block_m, page_elements=page_elements,
-                                  activation_slot=pages[0], panel_slot=pages[1])
+                                  activation_slot=pages[0], panel_slot=pages[1], page_stride=page_stride)
                 else:
                     external = placement == "external"
                     scratch = self.shared_workspace if external else arena.storage[0]
-                    indexed = None if external else (pages[0], arena.storage.shape[0], page_elements)
+                    indexed = None if external else (pages[0], arena.storage.shape[0], page_stride)
+                    lease = None if external or page_stride == page_elements else (scratch.storage_offset(), page_elements)
                     full_route_donor(x, routes, weights_per_token, weights, self.panel, self.block_m,
                                      scratch=scratch, indexed_scratch=indexed,
-                                     pack_workspace=external and scratch is None)
+                                     pack_workspace=external and scratch is None, indexed_scratch_lease=lease)
             return a
 
         return layer
@@ -122,14 +124,40 @@ class PagedPrefill:
     def replay(self, index, prompt, length, overflow_index=None):
         if prompt.shape != self.prompt.shape or length != self.prompt.shape[-1] or overflow_index is not None:
             raise ValueError("Use the captured prompt length and a preassigned KV page lease")
+        return self.replay_lease(self.indices[index], self.memberships[index], prompt, length)
+
+    def replay_lease(self, indices, pages, prompt, length):
         with torch.cuda.stream(self.stream):
-            self.table.copy_(self.indices[index])
+            self.table.copy_(indices, non_blocking=True)
             self.prompt.copy_(prompt)
             self.graph.replay()
-            first_page, *rest = self.memberships[index]
+            first_page, *rest = pages
             cache = bind_cache(self.destinations[first_page:first_page + 1], length,
                                (self.destinations[page] for page in rest))
             return self.first.clone(), Cohort(self.token.clone(), cache)
+
+
+@dataclass
+class PooledPrefill(PagedPrefill):
+    host_table: torch.Tensor | None = None
+
+    def prefill(self, model, path, _policy):
+        path.page_elements = self.bank.shape[1]
+        return self.compute(model, path)
+
+    def replay(self, index, prompt, length, overflow_index=None):
+        pages = overflow_index
+        if (prompt.shape != self.prompt.shape or length != self.prompt.shape[-1]
+                or pages is None or len(pages) != self.table.numel()
+                or min(pages) < 0 or max(pages) >= self.bank.shape[0]):
+            raise ValueError("Use the captured prompt shape and its active layer-page lease")
+        ordered = sorted(pages)
+        quanta = self.bank.shape[1] // self.bank.stride(0)
+        if any(following - current < quanta for current, following in zip(ordered, ordered[1:])):
+            raise ValueError("Distinct KV layers must own disjoint extents")
+        # The queue joins this lane before reusing its pinned page selector.
+        self.host_table.numpy()[:] = pages
+        return self.replay_lease(self.host_table, pages, prompt, length)
 
 
 def capture(model, path, lane):

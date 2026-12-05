@@ -70,10 +70,11 @@ def _bitmap_token_select(words, bases, expert, rows, valid, WORDS: tl.constexpr)
 
 
 @triton.jit
-def _page_row_address(base, pages, rows, stride, live, page_elements: tl.constexpr):
+def _page_row_address(base, pages, rows, stride, live, page_elements: tl.constexpr,
+                      page_stride: tl.constexpr = 0):
     offset = rows.to(tl.int64) * stride
     physical = tl.load(pages + offset // page_elements, live, 0).to(tl.int64)
-    return base + physical * page_elements + offset % page_elements
+    return base + physical * (page_stride if page_stride else page_elements) + offset % page_elements
 
 
 @triton.jit
@@ -92,7 +93,8 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
                secondary_a=None, PRIMARY_ROWS: tl.constexpr = 0, input_assignment_rows=None,
                prefix_c=None, decode_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0, PREFIX_COLUMNS: tl.constexpr = 0,
                output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
-               input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0):
+               input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
+               PAGE_STRIDE: tl.constexpr = 0):
     rows = row_start + tl.arange(0, BLOCK_M)
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     rk = tl.arange(0, BLOCK_K)
@@ -120,7 +122,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
         safe_rows = tl.where(mask_m, input_assignment_rows, 0).to(tl.int64)
     safe_cols = tl.where(mask_n, cols, 0).to(tl.int64)
     if input_pages is not None:
-        row_base = _page_row_address(a_ptr, input_pages, safe_rows, stride_am, mask_m, PAGE_ELEMENTS)
+        row_base = _page_row_address(a_ptr, input_pages, safe_rows, stride_am, mask_m, PAGE_ELEMENTS, PAGE_STRIDE)
         a_ptrs = row_base[:, None] + rk[None, :] * stride_ak
     elif secondary_a is not None:
         second = safe_rows >= PRIMARY_ROWS
@@ -172,7 +174,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
         mask_m &= (out_rows >= 0) & (out_rows < input_rows)
         out_rows = tl.where(mask_m, out_rows, 0)
     if output_pages is not None:
-        row_base = _page_row_address(c_ptr, output_pages, out_rows, stride_cm, mask_m, PAGE_ELEMENTS)
+        row_base = _page_row_address(c_ptr, output_pages, out_rows, stride_cm, mask_m, PAGE_ELEMENTS, PAGE_STRIDE)
         c_ptrs = row_base[:, None] + cols[None, :] * stride_cn
     elif prefix_c is not None and pid_n * BLOCK_N < PREFIX_COLUMNS:
         decode_row = out_rows >= PREFIX_ASSIGNMENTS
@@ -275,7 +277,8 @@ def grouped_gemm_direct_kernel(
         secondary_a=None, PRIMARY_ROWS: tl.constexpr = 0, tile_owners=None,
         workspace_slot=None, workspace_slots=0, input_slot_stride=0, output_slot_stride=0,
         output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
-        input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None):
+        input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None,
+        PAGE_STRIDE: tl.constexpr = 0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     if tile_owners is None:
         e_idx = tl.arange(0, BLOCK_E)
@@ -314,7 +317,8 @@ def grouped_gemm_direct_kernel(
                    output_route_ids=output_route_ids, OUTPUT_SLOT_MAJOR=OUTPUT_SLOT_MAJOR,
                    output_tokens=output_tokens, secondary_a=secondary_a, PRIMARY_ROWS=PRIMARY_ROWS,
                    output_assignment_rows=output_assignment_rows, TOKEN_ASSIGNMENT_TOP_K=TOKEN_ASSIGNMENT_TOP_K,
-                   input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=PAGE_ELEMENTS)
+                   input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=PAGE_ELEMENTS,
+                   PAGE_STRIDE=PAGE_STRIDE)
 
 
 @triton.jit
