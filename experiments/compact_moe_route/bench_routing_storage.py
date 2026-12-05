@@ -186,11 +186,11 @@ def coded_route_metrics(ids, route):
 
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
-            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=()):
+            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=(), bitmap_scan_block=0, ticket_narrow_scans=(), ticket_cutoff_scans=()):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
     word_count = triton.cdiv(ids.shape[0], 32)
     entries = word_count * experts
-    bitmap_supported = word_count <= 256 and entries <= (131072 if bitmap_scan_block else 16384)
+    bitmap_supported = word_count <= 512 and entries <= (131072 if bitmap_scan_block else 16384)
     if bitmap_supported:
         for scan in (0, bitmap_scan_block) if bitmap_scan_block and (entries <= 16384 or bitmap_scan_block != 512) else (0,):
             suffix = f"_scan_{scan}" if scan else ""
@@ -207,7 +207,7 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                 )
         for tile in payload_tiles:
             calls[f"rank_payload_{tile}"] = lambda tile=tile: prepare_rank_payload(ids, experts, tile_tokens=tile)
-    if experts <= 128:
+    if experts <= 128 and ids.shape[0] <= 8192:
         for tile, rows in bucket_lists:
             for code in ("", *rank_codes):
                 name = f"bucket_list_{tile}_{rows}" + (f"_{code}" if code else "")
@@ -245,6 +245,13 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                         lambda tile=tile, scan_block=scan_block: prepare_tickets(
                             ids, experts, tile_tokens=tile, direct=True, scan_block=scan_block,
                             compact_scan=True, narrow_deltas=True,
+                        )
+                    )
+                for scan_block in ticket_cutoff_scans:
+                    calls[f"ticket_{tile}_cutoff_{scan_block}"] = (
+                        lambda tile=tile, scan_block=scan_block: prepare_tickets(
+                            ids, experts, tile_tokens=tile, direct=True, scan_block=scan_block,
+                            compact_scan=True, narrow_deltas=True, ticket_cutoff=True,
                         )
                     )
     coded_bench = bool(rank_codes or ticket_tiles)
@@ -312,13 +319,14 @@ def main():
     parser.add_argument("--ticket-compact-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
     parser.add_argument("--bitmap-scan-block", type=int, choices=(128, 256, 512), default=0)
     parser.add_argument("--ticket-narrow-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
+    parser.add_argument("--ticket-cutoff-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
         for tokens in args.tokens:
             for experts in args.experts:
                 bitmap_limit = 131072 if args.bitmap_scan_block else 16384
-                ticket_limit = 131072 if args.ticket_scan_blocks or args.ticket_compact_scans or args.ticket_narrow_scans else 16384
+                ticket_limit = 131072 if args.ticket_scan_blocks or args.ticket_compact_scans or args.ticket_narrow_scans or args.ticket_cutoff_scans else 16384
                 bitmap_supported = triton.cdiv(tokens, 32) * experts <= bitmap_limit
                 for top_k in args.top_k:
                     ticket_supported = any(
@@ -336,7 +344,8 @@ def main():
                                                ticket_tiles=args.ticket_tiles, ticket_scan_blocks=args.ticket_scan_blocks,
                                                ticket_compact_scans=args.ticket_compact_scans,
                                                bitmap_scan_block=args.bitmap_scan_block,
-                                               ticket_narrow_scans=args.ticket_narrow_scans):
+                                               ticket_narrow_scans=args.ticket_narrow_scans,
+                                               ticket_cutoff_scans=args.ticket_cutoff_scans):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:

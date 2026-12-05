@@ -24,6 +24,9 @@ def main():
     parser.add_argument("--ticket-scan-blocks", type=int, choices=(128, 256, 512), nargs="+", default=())
     parser.add_argument("--ticket-compact-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
     parser.add_argument("--bitmap-scan-block", type=int, choices=(128, 256, 512), default=0)
+    parser.add_argument("--ticket-narrow-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
+    parser.add_argument("--ticket-cutoff-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
+    parser.add_argument("--combine-topics", action="store_true", help="Concatenate an equal window from each topic")
     args = parser.parse_args()
     if any(i < 0 or i >= 40 for i in args.layers):
         parser.error("Expected Qwen layers in [0, 39]")
@@ -38,14 +41,21 @@ def main():
             row = json.loads(line)
             samples[row["topic"]].append([row["layers"][layer] for layer in args.layers])
     sha = digest.hexdigest()
+    topic_sets = [("combined", tuple(sorted(samples)))] if args.combine_topics else [
+        (topic, (topic,)) for topic in sorted(samples)
+    ]
     with args.output.open("w", newline="") as output:
         writer = None
-        for topic, rows in sorted(samples.items()):
+        for label, topics in topic_sets:
             for offset in args.offsets:
-                for tokens in args.tokens:
-                    segment = torch.tensor(rows[offset:offset + tokens], dtype=torch.int32)
+                for length in args.tokens:
+                    windows = [samples[topic][offset:offset + length] for topic in topics]
+                    if any(len(window) != length for window in windows):
+                        raise ValueError(f"{label} has insufficient tokens at {offset}")
+                    segment = torch.tensor([row for window in windows for row in window], dtype=torch.int32)
+                    tokens = len(topics) * length
                     if segment.shape != (tokens, len(args.layers), 8):
-                        raise ValueError(f"{topic} has insufficient tokens at {offset}")
+                        raise ValueError("Unexpected number of Qwen layers or routing slots")
                     ordered = segment.sort(dim=-1).values
                     if (ordered[..., 0] < 0).any() or (ordered[..., -1] >= 256).any():
                         raise ValueError("Expert ID outside Qwen's 256 routed experts")
@@ -57,8 +67,10 @@ def main():
                                            materialized_bitmap=True, ticket_tiles=(32,),
                                            ticket_scan_blocks=args.ticket_scan_blocks,
                                            ticket_compact_scans=args.ticket_compact_scans,
-                                           bitmap_scan_block=args.bitmap_scan_block):
-                            result = dict(trace_sha256=sha, topic=topic, offset=offset, tokens=tokens, layer=layer,
+                                           bitmap_scan_block=args.bitmap_scan_block,
+                                           ticket_narrow_scans=args.ticket_narrow_scans,
+                                           ticket_cutoff_scans=args.ticket_cutoff_scans):
+                            result = dict(trace_sha256=sha, topic=label, offset=offset, tokens=tokens, layer=layer,
                                           experts=256, top_k=8, seed=args.seed, **row)
                             if writer is None:
                                 writer = csv.DictWriter(output, fieldnames=result, lineterminator="\n")

@@ -675,3 +675,51 @@ python -m experiments.compact_moe_route.bench_routing_storage \
   --bitmap-scan-block 256 --ticket-compact-scans 256 --ticket-narrow-scans 256 \
   --batched-timing --materialized-bitmap
 ```
+
+### Real route batches above the 16-bit row boundary
+
+Equal windows from the three Qwen topics are concatenated into a synthetic
+batch of recorded decode rows. This preserves the recorded decisions
+inside each window and supplies 9,216 or 12,288 rows from one layer.
+It does not replay a full model batch.
+
+A second way to construct high-bit cutoffs uses the first expert that owns a
+global row in each high band. Within a tile, the experts before that
+expert contribute an initial contiguous span of local tickets. A
+temporary expert-presence directory identifies the span, and the low
+bits of the owner's displacement plus its global expert start recover
+the remaining portion. This produces one UInt16 **ticket** cutoff per
+band and tile without atomic updates. An exact decoder compares the
+ticket against those cutoffs. The changing-input graph check includes
+a 256-active-run tile where a threshold expert is absent and a 262,144-
+assignment case with three cutoffs.
+
+| Qwen trace, 12,288 rows | Resident bytes | Prep peak (B) | Prepare (µs) | Gather map (µs) | Rank (µs) |
+|---|---:|---:|---:|---:|---:|
+| Mixed arrays from parallel bitmap | 590,848 | 1,378,816 | 14.61 | 3.70 | 1.65 |
+| Parallel sampled bitmap | 541,696 | 444,928 | 9.26 | 37.50 | 5.87 |
+| Full-width displacements | 509,440 | 527,872 | 19.18 | 4.21 | 2.62 |
+| Narrow displacements, atomic run cutoffs | 314,368 | 332,800 | 19.94 | 4.19 | 2.67 |
+| Narrow displacements, derived ticket cutoffs | 313,600 | 332,288 | 23.09 | 4.40 | 2.70 |
+
+The derived cutoff saves 768 additional bytes and takes 15.3% longer
+to prepare than the atomic variant on paired medians. The synthetic
+three-band cases retain the same ranking, so the atomic construction
+remains the faster option. The main result is the common low-width
+layout. On this real trace, the atomic variant uses 42.0% fewer
+resident bytes and 25.2% less preparation peak than the parallel
+sampled bitmap, with faster gather and rank passes and slower
+construction. All actual and synthetic mapping comparisons matched.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/ticket-qwen36-aggregated.csv --tokens 3072 4096 \
+  --layers 0 19 39 --offsets 64 256 --combine-topics --bitmap-scan-block 256 \
+  --ticket-scan-blocks 256 --ticket-compact-scans 256 \
+  --ticket-narrow-scans 256 --ticket-cutoff-scans 256
+python -m experiments.compact_moe_route.bench_routing_storage \
+  results/rtx3080/routing-storage/ticket-cutoff-synthetic.csv --tokens 8192 \
+  --experts 64 128 256 --top-k 16 32 --seeds 47 53 --sample-words 8 --ticket-tiles 8 16 \
+  --bitmap-scan-block 256 --ticket-compact-scans 256 --ticket-narrow-scans 256 \
+  --ticket-cutoff-scans 256 --batched-timing --materialized-bitmap
+```
