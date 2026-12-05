@@ -103,6 +103,17 @@ OLMoE의 재할당 캐시에서 원래 스트림을 유지하면 활성 블록 �
 
 별도 진단은 첫 두 분기의 완료를 기다린 직후 PyTorch가 해제 대기로 기록한 블록을 읽었다. 레이어별 계획의 이 시점에서는 네 경우 모두 0 B였다. 이 스냅샷은 그 전에 기록된 활성 피크의 개별 블록을 식별하지 않는다. 스트림 소유권과 KV 저장 방식의 교차 대조가 위 피크 차이를 보여준다. [Granite 재할당 진단](granite-pending-dynamic-619.csv) · [Granite append 진단](granite-pending-append-619.csv) · [OLMoE 재할당 진단](olmoe-pending-dynamic-619.csv) · [OLMoE append 진단](olmoe-pending-append-619.csv)
 
+### 실제 native allocator 상한의 요청 실행
+
+독립 프로세스마다 CUDA 모델 로드 전에 PyTorch native allocator 상한을 설정했다. 같은 레이어별 MoE 계획과 재할당 KV로, 기존 4요청과 신규 1요청을 처리했다. 상한의 범위는 PyTorch native가 확보하는 CUDA 세그먼트다. GPU의 가용 메모리를 읽고 다른 작업을 위한 512 MiB 여유를 두었다. 별도 넉넉한 프로세스에서 기준 로짓·토큰 해시를 만들고, 각 상한 실행 뒤 같은 상한으로 한 번 더 계산해 확인했다. [PyTorch allocator 상한](https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.set_per_process_memory_fraction.html)
+
+| 모델 | 개발에서 시험한 상한 | 새 입력의 고정 상한 | 새 입력의 예약 피크, 이동 → 유지 | 프로세스 누적 할당 재시도, 이동 → 유지 |
+| --- | --- | ---: | ---: | ---: |
+| Granite | 2,896, 2,976, 3,072 MiB | 2,976 MiB | 2,972 → 2,906 MiB | 2 → 0 |
+| OLMoE | 14,224, 14,464, 14,720 MiB | 14,464 MiB | 14,454 → 14,174 MiB | 1 → 0 |
+
+개발과 검증의 상한 실행 20회 모두 완료했고 기준과 비트 단위로 일치했다. 표의 피크와 재시도 횟수는 새 입력 두 개에서 동일했다. 실행별 상태·입력 해시·메모리·로짓 해시를 공개했다. [격리 프로세스 원본 CSV](hard-cap-cases.csv)
+
 ## 정렬 없는 FP16 소배치 전문가 디스패치
 
 작은 디코드 배치에서 라우터의 top-k ID를 양쪽 투영이 직접 읽는다. FC1은 토큰 행을 읽고 원래 배정 슬롯에 활성값을 쓴다. FC2도 같은 슬롯 순서로 읽고 쓴다. 병합은 기존 FP16 경계, 원래 top-k 합산 순서와 FP32 누적을 유지하고 역위치 조회 없이 슬롯을 읽는다. 실험은 유효하고 토큰별로 서로 다른 최대 8개 전문가 ID, 최대 8개 토큰을 지원한다.
@@ -298,3 +309,5 @@ KV 길이가 다른 요청은 `python -m experiments.compact_moe_route.bench_ser
 KV 저장 방식 대조에는 같은 상한과 레이어 manifest로 `--compare-cache-ownership --offsets 188416 196608 --kv-storage dynamic` 또는 `append`를 지정했다. 시드는 617이다. 완료 후 블록 스냅샷은 시드 619에 `--snapshot-pending --repeats 1`을 더했다.
 
 잔차 융합 전체 실험은 `bench_serving_joint_experts --fused-residual --offsets 237568 245760`에 시드 641과 643을 주었다. 레이어 Graph는 `bench_joint_expert_kernels --fused-residual --seed 631`이고, Nsight는 같은 명령에 `--nsight`를 추가했다.
+
+실제 할당 상한의 독립 실행은 `bench_serving_hard_cap`으로 수행했다. 같은 체크포인트·corpus와 419 레이어 manifest를 주고 먼저 `--oracle-mode --execution prefill_first`로 기준을 만든다. 이후 동일 오프셋에서 `--cap-mib`와 해당 CSV의 `--oracle`을 주고 각각 `--execution streams_overlap` 또는 `streams_overlap_local`을 지정했다. 개발 오프셋은 102400, 검증은 188416과 196608이다.
