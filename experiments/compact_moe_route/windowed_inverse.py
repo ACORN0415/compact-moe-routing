@@ -4,7 +4,9 @@ import torch
 import triton
 import triton.language as tl
 
-from experiments.compact_moe_route.cutoff_bitmap import bitmap_group_counts, pack_bitmap_prefixes, write_bitmap_point
+from experiments.compact_moe_route.cutoff_bitmap import (
+    bitmap_group_counts, compact_bitmap_words, pack_bitmap_prefixes, sparse_group_counts, write_bitmap_point,
+)
 from experiments.compact_moe_route.ef_cutoffs import write_point, write_zero_samples
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
 from experiments.compact_moe_route.quotient_route import QuotientRoute
@@ -171,9 +173,16 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
 
 def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0,
                              forecast_stride=0, slot_certificate=False, relative_forecast=False,
-                             rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0):
-    """Pack stable rows directly, optionally splitting their quotient and remainder."""
+                             rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0, sparse_bitmap_cutoffs=False):
+    """Pack stable rows directly, optionally splitting their quotient and remainder.
+
+    Sparse cutoffs use an eager device-to-host length read to size the payload.
+    """
     tokens, top_k = ids.shape
+    if sparse_bitmap_cutoffs:
+        if bitmap_cutoffs or not 1 <= rank_bits <= 8 or ((ids.numel() - 1) >> rank_bits) > 65535:
+            raise ValueError("Sparse cutoff bitmaps require at most 65,535 cutoffs")
+        bitmap_cutoffs = 4
     if (not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not 1 <= top_k <= min(32, experts) or not 1 <= experts <= 1024
             or not 1 <= tokens <= 16384 or tiles_per_window not in (2, 4, 8, 16)
@@ -270,7 +279,19 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         if bitmap_cutoffs:
             bitmap_groups = triton.cdiv(high_words, cutoff_interval)
             prefix_dtype = torch.uint16 if cutoff_count <= 65535 else torch.int32
-            if bitmap_cutoffs in (7, 9):
+            if sparse_bitmap_cutoffs:
+                counts = torch.empty(bitmap_groups, dtype=torch.int64, device=ids.device)
+                grid = (triton.cdiv(bitmap_groups, 128),)
+                sparse_group_counts[grid](cutoff_highs, counts, high_words, bitmap_groups, 128)
+                prefix = counts.cumsum(0)
+                # The exact payload length is data-dependent, so this path is eager.
+                payload_words = prefix[-1].item() >> 16
+                payload = torch.empty(payload_words, dtype=torch.uint32, device=ids.device)
+                cutoff_samples = torch.empty(bitmap_groups, dtype=torch.uint64, device=ids.device)
+                compact_bitmap_words[grid](cutoff_highs, prefix, payload, cutoff_samples,
+                                           high_words, bitmap_groups, 128)
+                cutoff_highs = payload
+            elif bitmap_cutoffs in (7, 9):
                 cutoff_samples = torch.empty(bitmap_groups, dtype=torch.uint64, device=ids.device)
                 absolute = None
                 block = triton.next_power_of_2(bitmap_groups)
@@ -312,7 +333,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              forecast_row_bits=row_bits if forecast_stride else 0,
                              slot_certificate=slot_certificate, relative_forecast=relative_forecast,
                              cutoff_bits=cutoff_bits, cutoff_highs=cutoff_highs, cutoff_samples=cutoff_samples,
-                             cutoff_bins=cutoff_bins, cutoff_interval=cutoff_interval or 32)
+                             cutoff_bins=cutoff_bins, cutoff_interval=0 if sparse_bitmap_cutoffs else (cutoff_interval or 32))
     return PackedInverseRoute(None, ends, packed, bits)
 
 

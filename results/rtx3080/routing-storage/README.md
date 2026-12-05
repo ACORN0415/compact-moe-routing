@@ -1723,3 +1723,47 @@ modeled savings. CUDA construction and latency are unmeasured.
 Use `--sparse-bitmap-stats --bitmap-stats` to repeat the CPU check.
 
 [Per-case sparse bitmap results](cutoff-sparse-bitmap-cpu.csv)
+
+### Eager CUDA construction of sparse cutoff bitmaps
+
+The CUDA builder first sets bits in a dense temporary bitmap,
+scans packed group counts, reads the resulting exact payload
+length on the host, and scatters only the nonzero words. The
+returned route retains the exact-length payload and four-word
+directory. Its 16-bit fields support at most 65,535 cutoffs, which
+also bounds the number of nonzero words. Preparation is eager and
+requires the host read. The already-built route supports CUDA graph
+lookup replay.
+
+Both reference maps and the expected resident byte counts matched
+on six aggregated Qwen cases at each of residue widths 4 and 5,
+and six real Granite CUDA captures at width 2. Synthetic checks
+included a zero-length payload, partial groups, and fused combine.
+Both timed runs held the shared lock after six low-utilization
+samples. Preparation was measured as synchronized wall time for
+both dense and sparse variants, including allocation and Python
+launch overhead. The lookup timings use randomized graph replay.
+
+| Qwen repeat, residue width 4 | Resident (B) | Prepare peak (B) | Eager prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---:|---:|---:|---:|---:|
+| Dense, four-word sample | 176,128 | 214,016 | 257.80 | 5.60 | 3.49 |
+| Dense, eight-word sample | 174,592 | 200,192 | 200.71 | 5.63 | 4.37 |
+| Sparse, four-word packed | 172,814 | 247,808 | 337.67 | 5.31 | 3.26 |
+
+In the first run the corresponding combine medians were 17.34,
+27.06, and 14.02 µs, respectively. The repeat preserved the
+ordering but changed the magnitude, so compare within each run.
+The best dense resident size across both widths was 173,824 B
+at width 5, 1,010 B above the sparse option. On Granite, the
+sparse format used 17,520 B versus 16,640 B for the dense
+eight-word sample. The eager sparse builder's higher peak and
+latency remain costs even when the resulting representation
+improves lookup or resident bytes.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_sparse_cutoffs \
+  QWEN_JSONL --granite GRANITE_MODEL WIKITEXT_PARQUET --timing
+```
+
+[Qwen and Granite](cutoff-sparse-bitmap-cuda.csv) ·
+[Qwen repeat](cutoff-sparse-bitmap-cuda-repeat.csv)

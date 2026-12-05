@@ -96,3 +96,54 @@ def packed_bitmap_predecessor(bitmap, prefixes, key, valid, interval: tl.constex
     value = tl.load(bitmap + word, active, 0)
     last_mask = tl.full(key.shape, 0xffffffff, tl.uint32) >> (31 - safe_key % 32)
     return base + relative + _popcount(value & last_mask)
+
+
+@triton.jit
+def sparse_group_counts(bitmap, counts, words: tl.constexpr, groups: tl.constexpr, block: tl.constexpr):
+    group = tl.program_id(0) * block + tl.arange(0, block)
+    word = group[:, None] * 4 + tl.arange(0, 4)[None, :]
+    values = tl.load(bitmap + word, word < words, 0)
+    population = tl.sum(_popcount(values), 1)
+    occupied = tl.sum((values != 0).to(tl.int32), 1)
+    # Neither cumulative field can overflow its 16 bits when the route
+    # has at most 65,535 cutoffs.
+    count = population.to(tl.int64) | (occupied.to(tl.int64) << 16)
+    tl.store(counts + group, count, group < groups)
+
+
+@triton.jit
+def compact_bitmap_words(bitmap, prefixes, payload, directory, words: tl.constexpr,
+                         groups: tl.constexpr, block: tl.constexpr):
+    group = tl.program_id(0) * block + tl.arange(0, block)
+    lane = tl.arange(0, 4)
+    word = group[:, None] * 4 + lane[None, :]
+    values = tl.load(bitmap + word, word < words, 0)
+    occupied = (values != 0).to(tl.int32)
+    counts = _popcount(values)
+    base = tl.load(prefixes + group - 1, (group > 0) & (group < groups), 0)
+    index = (base[:, None] >> 16).to(tl.int32) + tl.cumsum(occupied, 1) - occupied
+    tl.store(payload + index, values, occupied != 0)
+
+    relative = tl.cumsum(counts, 1) - counts
+    occupancy = occupied.to(tl.uint64) << (32 + lane[None, :])
+    rank_fields = relative.to(tl.uint64) << (36 + 8 * tl.maximum(lane[None, :] - 1, 0))
+    entry = base.to(tl.uint64) | tl.sum(occupancy | rank_fields, 1)
+    tl.store(directory + group, entry, group < groups)
+
+
+@triton.jit
+def sparse_bitmap_predecessor(payload, directory, key, valid):
+    active = valid & (key >= 0)
+    safe_key = tl.maximum(key, 0)
+    word = safe_key // 32
+    lane = word % 4
+    entry = tl.load(directory + word // 4, active, 0)
+    base = (entry & 65535).to(tl.int32)
+    start = ((entry >> 16) & 65535).to(tl.int32)
+    occupancy = ((entry >> 32) & 15).to(tl.uint32)
+    relative = tl.where(lane > 0, (entry >> (36 + 8 * tl.maximum(lane - 1, 0))) & 255, 0).to(tl.int32)
+    before = _popcount(occupancy & ((1 << lane) - 1))
+    exists = ((occupancy >> lane) & 1) != 0
+    value = tl.load(payload + start + before, active & exists, 0)
+    last_mask = tl.full(key.shape, 0xffffffff, tl.uint32) >> (31 - safe_key % 32)
+    return base + relative + _popcount(value & last_mask)
