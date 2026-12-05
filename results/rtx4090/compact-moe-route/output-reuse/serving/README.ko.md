@@ -400,6 +400,19 @@ FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9�
 
 첫 프리필 묶음과 첫 디코드 스텝에서, 두 입력의 처음·중간·마지막 레이어 전문가를 재생한 개발 측정이다. 표에는 요청 전체 지연이 포함되지 않는다. 모델마다 252개 행에서 독립 전문가 실행과 동일한 FP16 결과를 확인했다. OLMoE의 256토큰 묶음에서도 공동 정렬이 더 빨랐다. 2,048토큰의 통합 오프셋 경로는 ID만 연결한 대조보다 추가 할당 피크를 두 모델에서 131,584 B 줄였다. [Granite 전문가 단계](granite-mixed-expert-tiles-827.csv) · [OLMoE 전문가 단계](olmoe-mixed-expert-tiles-827.csv)
 
+### 연속 레이어 묶음으로 디코드 간격 제어
+
+프롬프트 전체를 처리하는 프리필을 연속 레이어 묶음의 Graph로 캡처했다. 같은 프리필 스트림에서 캡처 순서대로 재생하는 묶음은 전용 풀 하나를 공유한다. 별도 스트림의 디코드 Graph는 512토큰 KV가 있는 기존 요청 네 개의 8스텝을 처리한다. 한 라운드의 두 작업이 모두 끝난 뒤 다음 라운드를 시작하는 조건에서, 프리필은 한 레이어 묶음씩 실행하고 기존 디코드 스텝을 묶음에 분배했다. 토큰 구간을 나누는 방법과 연속 레이어로 나누는 방법의 선행 사례가 있다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [MoE Layered Prefill](https://arxiv.org/abs/2510.08055) · [Bullet](https://arxiv.org/abs/2504.19516)
+
+| 모델 | 전체 프리필 Graph 동시 재생 → 4레이어 단위 라운드 | 기존 요청 최대 토큰 간격 | 새 요청 TTFT |
+| --- | ---: | ---: | ---: |
+| Granite | 63.46 → 63.74 ms | 14.61 → 9.04 ms | 28.78 → 60.16 ms |
+| OLMoE | 175.99 → 178.03 ms | 43.24 → 35.34 ms | 109.42 → 160.77 ms |
+
+16쌍의 구간 중앙값에서 기존 요청의 최대 간격이 Granite 33.99%, OLMoE 17.17% 줄었으며 양쪽 모두 16/16쌍이었다. 전체 시간 변화의 쌍별 중앙값은 Granite 0.41% 증가, OLMoE 0.03% 감소였다. 최대 간격에는 시작부터 첫 디코드 토큰까지가 포함된다. 마지막 디코드 토큰 이후 프리필이 남아 있던 시간은 별도 필드에 기록했다. 전체 할당 제어는 각각 3,200 MiB와 14,832 MiB의 native 상한에서 수행했다.
+
+동일 묶음에서 외부 대신 향후 KV에 작업 공간을 두면 두 모델의 전체 예약 피크가 각각 24 MiB, 40 MiB 줄었다. 1,200개 실행에서 새 요청의 프리필·후속 토큰과 모든 기존 요청의 로짓·토큰·KV를 확인했다. Nsight의 측정 구간은 검증용 복사와 Graph 커널을 분리했다. 직렬 Graph 간 교차는 0이었으며, 4레이어 라운드에서는 Granite 15.95–16.06 ms, OLMoE 40.27–41.14 ms가 겹쳤다. [Granite 833](granite-layered-service-833.csv) · [839](granite-layered-service-839.csv) · [OLMoE 833](olmoe-layered-service-833.csv) · [839](olmoe-layered-service-839.csv) · [Nsight](kv-layered-nsight.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -485,3 +498,5 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 타일 여유 행 분석은 `bench_prefill_decode_tile_capacity`에 두 모델의 작업 공간 인수와 `--offsets 270336 278528`을 준다. 전문가 Graph 대조는 `--decode-steps 1 --window 256 1024 2048 --expert-output <출력 CSV>`를 더했다.
 
 스트림별 풀은 `bench_kv_graph_capacity --mode lane_pool --lanes 2 --replay overlap_streams --fast-slots 0 --offset 204800`으로 실행했다. 고정 묶음은 `--fast-slots`에 적용할 요청 수, `--catalog-reference`에 개발 파일, `--catalog-cap-bytes`에 그 파일의 Eager 할당 상한을 넣었다. 모델별 패널은 256이고 묶음 목록은 위의 Graph 튜닝과 같다. 재매핑 비교는 같은 패널·목록과 `--replay single_stream --staging-borrow`를 쓰고 `--mode staging_copy`, `staging_copy_last`, `staging_vmm`으로 실행했다. 마지막 모드는 `cuda-python`의 드라이버 바인딩을 사용한다.
+
+레이어 묶음은 `bench_kv_layered_service`에 `--layers-per-graph 4 8 32 --placements arena_split_borrow arena_split_same_schedule --offsets 266240 282624 --repeats 4`와 모델별 native 상한을 주었다. Nsight는 `--layers-per-graph 4 --repeats 1 --nsight --seed 841`의 노드 추적을 `summarize_kv_layered_trace`로 분석했다.
