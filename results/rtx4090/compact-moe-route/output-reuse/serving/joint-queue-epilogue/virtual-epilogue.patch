@@ -1,0 +1,172 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e181ca8..66db27b 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -79,0 +80,8 @@ def _page_row_address(base, pages, rows, stride, live, page_elements: tl.constex
++@triton.jit
++def _row_pointer(pointers, rows):
++    base = pointers[0]
++    for index in tl.static_range(1, len(pointers)):
++        base = tl.where(rows == index, pointers[index], base)
++    return base
++
++
+@@ -97 +105 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, activation_rows=None):
+@@ -126,0 +135,3 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++    elif activation_rows is not None:
++        row_base = _row_pointer(activation_rows, safe_rows)
++        a_ptrs = row_base[:, None] + rk[None, :] * stride_ak
+diff --git a/experiments/compact_moe_route/bench_kv_graph_indexed.py b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+index 3c20816..a2cc978 100644
+--- a/experiments/compact_moe_route/bench_kv_graph_indexed.py
++++ b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+@@ -577 +577,3 @@ def main():
+-                                 "grouped", "expert_scan"),
++                                 "grouped", "expert_scan",
++                                 "packed_epilogue_direct_slots", "virtual_epilogue_direct_slots",
++                                 "packed_epilogue_first_slot", "virtual_epilogue_first_slot"),
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 3232465..f577c26 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -20 +20 @@ from experiments.compact_moe_route.bench_serving_workspace import compare_output
+-from experiments.compact_moe_route.decode_slots import decode_slot_pair, decode_slots
++from experiments.compact_moe_route.decode_slots import decode_slot_pair, decode_slot_rows, decode_slots
+@@ -188,0 +189,4 @@ class LayerwiseDecoder:
++        use_epilogue = method.startswith(("virtual_epilogue_", "packed_epilogue_"))
++        epilogue_packed = method.startswith("packed_epilogue_")
++        if use_epilogue:
++            _, _, method = method.split("_", 2)
+@@ -193,0 +198,8 @@ class LayerwiseDecoder:
++            if use_epilogue:
++                scale = layer.residual_multiplier if self.granite else 1.0
++                output = decode_slot_rows(routed, weights, self.block_m, method=method, residuals=residuals,
++                                          residual_scale=scale, packed=epilogue_packed)
++                for state, residual, result in zip(states, residuals, output.split(1), strict=True):
++                    state.hidden = result.view_as(residual)
++                del output, residuals, routed, residual, result
++                continue
+diff --git a/experiments/compact_moe_route/decode_slots.py b/experiments/compact_moe_route/decode_slots.py
+index 22e3b80..a1e9662 100644
+--- a/experiments/compact_moe_route/decode_slots.py
++++ b/experiments/compact_moe_route/decode_slots.py
+@@ -8 +8 @@ from triton.language.extra.cuda import libdevice
+-from experiments.claude_grouped_gemm.grouped_gemm import _gemm_tile
++from experiments.claude_grouped_gemm.grouped_gemm import _gemm_tile, _row_pointer
+@@ -22 +22,5 @@ def _select_bit(word, rank):
+-def _load_ids(ids, secondary, slots, valid, PRIMARY_ASSIGNMENTS: tl.constexpr):
++def _load_ids(ids, secondary, slots, valid, PRIMARY_ASSIGNMENTS: tl.constexpr,
++              TOP_K: tl.constexpr, id_rows):
++    if id_rows is not None:
++        base = _row_pointer(id_rows, slots // TOP_K)
++        return tl.load(base + slots % TOP_K, valid, -1)
+@@ -34 +38,2 @@ def _slot_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-                  SWIGLU: tl.constexpr, secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr):
++                  SWIGLU: tl.constexpr, secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr,
++                  activation_rows, id_rows):
+@@ -36 +41 @@ def _slot_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-    expert = _load_ids(ids, secondary_ids, assignment, True, PRIMARY_ROWS * TOP_K).to(tl.int32)
++    expert = _load_ids(ids, secondary_ids, assignment, True, PRIMARY_ROWS * TOP_K, TOP_K, id_rows).to(tl.int32)
+@@ -41 +46,4 @@ def _slot_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-        if secondary_a is not None:
++        if activation_rows is not None:
++            a = _row_pointer(activation_rows, token)
++            token = 0
++        elif secondary_a is not None:
+@@ -57 +65 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-                    secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr):
++                    secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr, activation_rows, id_rows):
+@@ -59 +67,3 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-    expert = _load_ids(ids, secondary_ids, owner, True, PRIMARY_ROWS * TOP_K).to(tl.int32) if SLOT_OWNER else owner
++    expert = owner
++    if SLOT_OWNER:
++        expert = _load_ids(ids, secondary_ids, owner, True, PRIMARY_ROWS * TOP_K, TOP_K, id_rows).to(tl.int32)
+@@ -61 +71 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-    selected = _load_ids(ids, secondary_ids, slots, slots < ASSIGNMENTS, PRIMARY_ROWS * TOP_K) == expert
++    selected = _load_ids(ids, secondary_ids, slots, slots < ASSIGNMENTS, PRIMARY_ROWS * TOP_K, TOP_K, id_rows) == expert
+@@ -84 +94 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-                   ASSIGNMENT_TOP_K=TOP_K, secondary_a=secondary_a, PRIMARY_ROWS=PRIMARY_ROWS)
++                   ASSIGNMENT_TOP_K=TOP_K, secondary_a=secondary_a, PRIMARY_ROWS=PRIMARY_ROWS, activation_rows=activation_rows)
+@@ -87 +97,2 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secondary_a=None, secondary_ids=None):
++def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secondary_a=None, secondary_ids=None,
++            activation_rows=None, id_rows=None):
+@@ -90,0 +102,2 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
++    if id_rows is not None:
++        assignments = ids.numel() * len(id_rows)
+@@ -100 +113 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
+-            secondary_a, secondary_ids, primary_rows, num_warps=4, num_stages=3,
++            secondary_a, secondary_ids, primary_rows, activation_rows, id_rows, num_warps=4, num_stages=3,
+@@ -104 +117 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
+-            *kernel_args, ids.shape[1], block_m, swiglu, secondary_a, secondary_ids, primary_rows,
++            *kernel_args, ids.shape[1], block_m, swiglu, secondary_a, secondary_ids, primary_rows, activation_rows, id_rows,
+@@ -147 +160,2 @@ def _combine_slots(projected, probs, *, secondary_probs=None, residual=None,
+-                   secondary_residual=None, residual_scale=1.0):
++                   secondary_residual=None, residual_scale=1.0,
++                   probability_rows=None, residual_rows=None):
+@@ -149,0 +164,2 @@ def _combine_slots(projected, probs, *, secondary_probs=None, residual=None,
++    if probability_rows is not None:
++        rows = len(probability_rows)
+@@ -155,0 +172 @@ def _combine_slots(projected, probs, *, secondary_probs=None, residual=None,
++        probability_rows=probability_rows, residual_rows=residual_rows,
+@@ -214,0 +232,35 @@ def decode_slot_pair(first, second, weights, block_m, *, method, residuals=None,
++
++
++@torch.no_grad()
++def decode_slot_rows(routed, weights, block_m, *, method, residuals, residual_scale=1.0, packed=False):
++    """Project independent one-token rows and fold their residuals into ordered combine.
++
++    Each row uses unique expert IDs from the same top-k router and weight table.
++    IDs must be in range, as for decode_slots.
++    """
++    if not 2 <= len(routed) <= 8 or len(residuals) != len(routed):
++        raise ValueError("Expected two to eight compatible one-token expert inputs")
++    up, down = weights
++    a, ids, probs = routed[0]
++    first, second = _dispatch_pair(method)
++    if not _valid_projection(a, up, down, block_m):
++        raise ValueError("Expected compatible FP16 expert weights")
++    activations, id_rows, probabilities = zip(*routed, strict=True)
++    for activation, experts, scores, residual in zip(activations, id_rows, probabilities, residuals, strict=True):
++        if (not _valid_cohort(activation, experts, scores)
++                or residual.numel() != activation.numel() or not residual.is_contiguous()
++                or not _valid_residual(residual.view_as(activation), activation)
++                or activation.shape != a.shape or activation.shape[0] != 1 or activation.device != a.device
++                or experts.shape != ids.shape or experts.dtype != ids.dtype
++                or scores.dtype != probs.dtype or not scores.is_contiguous()):
++            raise ValueError("Expected matched single-token FP16 activations, routes, and residuals")
++    with torch.cuda.device(a.device):
++        if packed:
++            a, ids, probs = (torch.cat(rows, dim=0) for rows in (activations, id_rows, probabilities))
++            activations = id_rows = probabilities = None
++        activation = project(a, up, ids, block_m, swiglu=True, method=first,
++                             activation_rows=activations, id_rows=id_rows)
++        projected = project(activation, down, ids, block_m, swiglu=False, method=second, id_rows=id_rows)
++        del activation
++        return _combine_slots(projected, probs, residual=residuals[0], residual_scale=residual_scale,
++                              probability_rows=probabilities, residual_rows=residuals)
+diff --git a/moe_forward.py b/moe_forward.py
+index cd2b3ed..232aff0 100644
+--- a/moe_forward.py
++++ b/moe_forward.py
+@@ -11 +11 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
+-    _check_indexed_workspace, _page_row_address, grouped_gemm_direct, grouped_gemm_mapped,
++    _check_indexed_workspace, _page_row_address, _row_pointer, grouped_gemm_direct, grouped_gemm_mapped,
+@@ -221 +221,2 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+-                    SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0):
++                    SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0,
++                    probability_rows=None, residual_rows=None):
+@@ -236 +237,4 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+-    if secondary_probs is not None:
++    if probability_rows is not None:
++        probability_base = _row_pointer(probability_rows, token)
++        probability_start = 0
++    elif secondary_probs is not None:
+@@ -286 +290,4 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+-        if secondary_residual is not None:
++        if residual_rows is not None:
++            residual_base = _row_pointer(residual_rows, token)
++            residual_offset = column
++        elif secondary_residual is not None:

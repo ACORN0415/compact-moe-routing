@@ -1234,6 +1234,19 @@ Nsight는 8개 요청이 활성인 같은 0기준 라운드 8에서 새 입장 �
 | OLMoE | direct slots | 16 | 9.221 | 2.333 | 27.6 | 58.78 |
 | OLMoE | first slot | 16 | 8.760 | 2.363 | 26.8 | 58.83 |
 
+#### 입력 포인터와 병합 잔차를 함께 쓰는 디코드
+
+2~8개 요청의 활성값, expert ID와 확률이 원래 텐서에 있을 때 각 커널이 요청별 주소를 선택한다. FC1·FC2는 기존 top-k 슬롯 순서로 계산하고 병합 커널은 FP16 경계를 유지하면서 잔차까지 쓴다. 같은 병합과 잔차 연산에 입력만 연결하는 대조를 두었다. GPU 단위 검사는 폭 2~8, top-3·top-8과 서로 다른 storage offset에 대해 분리 실행의 FP16 출력과 비트 일치했다. FIFO 전체 모델에서도 각 입력의 여섯 경로가 같은 할당·예약 피크와 입장 이력으로 실행됐고, 24개의 정확성 재생마다 24개 요청의 토큰·로짓·최종 KV를 검증했다. [Granite 원본](joint-queue-epilogue/granite.csv) · [OLMoE 원본](joint-queue-epilogue/olmoe.csv)
+
+| 모델 · 입력 오프셋 | Direct slots 토큰/s | 입력 연결과 병합 잔차 토큰/s | 원래 주소와 병합 잔차 토큰/s | 연결 대비 원래 주소 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite · 131072 | 169.8 | 167.4 | 173.9 | +3.85% |
+| Granite · 204800 | 172.3 | 180.1 | 179.7 | −0.23% |
+| OLMoE · 131072 | 102.9 | 104.1 | 105.2 | +1.10% |
+| OLMoE · 204800 | 117.2 | 116.8 | 117.9 | +0.94% |
+
+각 조건을 워밍업 후 한 번 측정했다. First-slot 경로에서는 같은 잔차 병합에서 입력 연결을 없앴을 때 처리량 변화가 Granite −0.05%, +4.92%, OLMoE +0.35%, −1.81%였다. 대조군 같은 피크에서 정확성을 확인했고, 추가 개선은 입력과 디스패치에 따라 방향이 달랐다.
+
 ### Azure 도착 간격에서 vLLM과 CPU 첫 토큰 대조
 
 RTX 4090에서 vLLM 0.8.5 V1과 프로젝트의 요청별 디코드를 비교했다. Azure Code에서 가져온 상대 도착 시각 간격을 ¼로 줄이고 WikiText 토큰 ID, 프롬프트 길이, 요청별 생성 쿼터를 동일하게 넘겼다. 마지막 도착은 두 입력에서 3,376.8 ms, 2,019.8 ms였다. 엔진별로 스케줄을 독립 실행하고 실제 Python CPU에서 출력 ID를 받은 시각을 기록했다. 프로젝트의 가변 레이어 KV 경로는 8슬롯이고 밀집 대조는 5슬롯이다. 한 프로세스의 워밍업 후 프로젝트는 한 번, vLLM은 세 번 재생했다. [입력 매니페스트](azure-queue/manifest.csv)
@@ -1457,3 +1470,5 @@ FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --pre
 프리필 CTA 분할은 별도 작업 트리의 `73467f0`에 [실험 패치](fc1-cta-slicing/fc1-cta-slicing.patch)를 `git apply --unidiff-zero`로 적용한 뒤, 기존 32스텝 버스트에 `--fc1-cta-limit 512|1024|2048`를 교차했다. 기준에는 이 옵션을 생략했다. 검증 입력의 CUDA Graph 노드 기록을 `summarize_layer_page_burst`에 넘겼다.
 
 8요청 디코드 프로파일은 같은 FIFO 검증 설정에 `--profile-decode-width 8`을 추가하고 Nsight CUDA profiler API 범위에서 캡처했다. `summarize_queue_decode`는 SQLite와 실행 CSV의 모델·경로·오프셋을 대조하고, attention의 split-KV 감소 커널과 전문가 병합을 구분한다.
+
+포인터와 병합 잔차 대조는 별도 작업 트리의 `e52f72a`에 [실험 패치](joint-queue-epilogue/virtual-epilogue.patch)를 `git apply --unidiff-zero`로 적용했다. 같은 두 FIFO 입력에 `--queue-decode-plan`을 원본 행의 값으로 지정하고, 같은 시간 또는 정확성 플래그로 실행했다.
