@@ -141,23 +141,60 @@ def check_cuda(ids, experts, sizes_by_bits):
                 assert bytes_used(route) == expected, (bits, options, bytes_used(route), expected)
 
 
+def bucket_stats(ids, experts, rank_bits):
+    """Count lookup work on actual queries, including the zero sample index."""
+    tokens, top_k = ids.shape
+    flat = ids.ravel()
+    order = np.argsort(flat, kind="stable")
+    row = np.argsort(order)
+    stride = 1 << rank_bits
+    bins = (tokens + stride - 1) // stride
+    i = order[stride::stride]
+    keys = flat[i] * bins + (i // top_k) // stride
+    universe = experts * bins
+    low_bits = (universe // len(keys)).bit_length() - 1
+    bucket_count = (universe + (1 << low_bits) - 1) >> low_bits
+    occupancy = np.bincount(keys >> low_bits, minlength=bucket_count)
+    delimiter = np.cumsum(occupancy) + np.arange(bucket_count)
+    query = flat * bins + (np.arange(flat.size) // top_k - row % stride) // stride
+    bucket = query[query >= 0] >> low_bits
+    capacity = occupancy[bucket]
+    stats = [float(np.mean(capacity <= 2)), float(np.mean(capacity <= 4)), int(capacity.max())]
+    for interval in (32, 16, 8):
+        base = np.r_[0, delimiter[interval - 1::interval] + 1][bucket // interval]
+        word_reads = delimiter[bucket] // 32 - base // 32 + 1
+        sample_bytes = (2 if len(keys) + bucket_count <= 65535 else 4)
+        stats.extend((float(word_reads.mean()), int(word_reads.max()),
+                      sample_bytes * ((bucket_count + interval - 1) // interval)))
+    return tuple(stats)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
     parser.add_argument("--cuda", action="store_true", help="Check CUDA maps without timing")
+    parser.add_argument("--bucket-stats", action="store_true", help="Report Elias–Fano lookup work")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
-                     "plain_bytes", "rounded_bytes", "elias_fano_bytes", "cpu_maps_equal", "cuda_maps_equal"))
+    fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
+              "plain_bytes", "rounded_bytes", "elias_fano_bytes", "cpu_maps_equal", "cuda_maps_equal")
+    if args.bucket_stats:
+        fields += ("fraction_at_most_2_lows", "fraction_at_most_4_lows", "max_bucket_lows")
+        fields += tuple(f"{metric}_{interval}" for interval in (32, 16, 8)
+                        for metric in ("mean_high_word_reads", "max_high_word_reads", "sample_bytes"))
+    writer.writerow(fields)
 
     def write(model, sample, offset, layer, ids, experts):
         sizes_by_bits = {bits: check(ids, experts, bits) for bits in range(1, 6)}
         if args.cuda:
             check_cuda(ids, experts, sizes_by_bits)
         for bits, sizes in sizes_by_bits.items():
-            writer.writerow((model, sample, offset, layer, *ids.shape, experts, bits, *sizes, True,
-                             True if args.cuda else ""))
+            result = (model, sample, offset, layer, *ids.shape, experts, bits, *sizes, True,
+                      True if args.cuda else "")
+            if args.bucket_stats:
+                result += bucket_stats(ids, experts, bits)
+            writer.writerow(result)
         sys.stdout.flush()
 
     if args.granite:

@@ -1317,3 +1317,33 @@ reference checks each capture against the stable order of its own
 expert IDs. New preparation and lookup timings require a quiet
 GPU and use `--rounded-cutoffs --ef-cutoffs` on the benchmark
 entry points.
+
+### Elias–Fano directory sampling
+
+The CPU reference can count the 32-bit high-stream words a query
+would read before reaching its zero delimiter. These counts include
+the initial word and exclude the directory entry and the subsequent
+search of low bits. Add `--bucket-stats` to the reference command to
+recompute the sweeps. The following results use the two-bit residue
+and report the median of per-case mean reads and the maximum across
+all queries. Granite inputs were captured with CPU inference.
+
+| Input | Zero sample interval | Mean reads | Max reads | Directory bytes |
+|---|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | 32 | 2.99 | 22 | 1,536 |
+| | 16 | 2.08 | 12 | 3,072 |
+| | 8 | 1.58 | 7 | 6,144 |
+| Granite, 2,048 tokens | 32 | 2.21 | 6 | 256 |
+| | 16 | 1.59 | 4 | 512 |
+| | 8 | 1.30 | 3 | 1,024 |
+
+Sampling every 16 zeros would put Qwen at 148,480 resident bytes,
+still below its 153,088-byte rounded format. Sampling every 8
+would use 151,552 bytes. The Granite buckets reached by queries
+hold at most four lows. Aggregated Qwen reaches buckets with up
+to 29 lows, and in its most skewed case only 44.1% of queries have
+four or fewer lows. This supports evaluating directory density
+and the small-bucket search separately on GPU. The sweep models
+word reads and storage and contains no measured CUDA timings.
+
+[Per-case sampling sweep](cutoff-ef-sampling-cpu.csv)
