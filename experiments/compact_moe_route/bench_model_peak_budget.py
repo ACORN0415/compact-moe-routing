@@ -18,7 +18,11 @@ from experiments.compact_moe_route.workspace_output import plan_workspace, round
 from moe_forward import combine, moe_forward, prepare_route
 
 
-WINDOWS = {"development": 0, "validation": 3072, "unseen": 6144}
+WINDOWS = {
+    1024: {"development": 0, "validation": 22528, "unseen": 24576},
+    2048: {"development": 0, "validation": 3072, "unseen": 6144},
+    4096: {"development": 0, "validation": 8192, "unseen": 16384},
+}
 
 
 @dataclass(frozen=True)
@@ -137,13 +141,16 @@ def main():
     parser.add_argument("--audit", action="store_true", help="Separate expert and other peaks outside timed trials")
     parser.add_argument("--fastest-unrestricted", action="store_true",
                         help="Also test the fastest development uniform choice irrespective of its allocation")
+    parser.add_argument("--validation-oracle", action="store_true",
+                        help="Measure every development-feasible uniform policy on the held-out prompts")
     args = parser.parse_args()
     tokens = args.tokens
-    windows = dict(WINDOWS)
-    if tokens > windows["validation"]:
-        windows.update(validation=2 * tokens, unseen=4 * tokens)
+    windows = dict(WINDOWS[tokens])
     if args.unseen_offset is not None:
         windows["unseen"] = args.unseen_offset
+    offsets = sorted(windows.values())
+    if offsets[0] < 0 or any(later - earlier < tokens for earlier, later in zip(offsets, offsets[1:])):
+        parser.error("Development and validation prompts must be disjoint")
     torch.backends.cuda.matmul.allow_tf32 = False
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     model = AutoModelForCausalLM.from_pretrained(
@@ -293,6 +300,8 @@ def main():
         compared.append("layer_calibrated")
     if args.fastest_unrestricted:
         compared.append(fastest_unrestricted)
+    if args.validation_oracle:
+        compared.extend(feasible)
     policies = tuple(dict.fromkeys(compared))
     audit_rows = []
     for split in ("validation", "unseen"):
