@@ -75,6 +75,30 @@ DynamicCache와 StaticCache의 어텐션 실행 경로는 별도로 비교했다
 - Granite 체크포인트 [A→B](packed-decode/granite-checkpoint-counter0.json) · [B→A](packed-decode/granite-checkpoint-counter1.json), 타일 [A→B](packed-decode/granite-packed-counter0.json) · [B→A](packed-decode/granite-packed-counter1.json).
 - OLMoE 체크포인트 [A→B](packed-decode/olmoe-checkpoint-counter0.json) · [B→A](packed-decode/olmoe-checkpoint-counter1.json), 타일 [A→B](packed-decode/olmoe-packed-counter0.json) · [B→A](packed-decode/olmoe-packed-counter1.json).
 
+#### 한 가중치 사본을 공유하는 프리필·디코드
+
+CPU에서 체크포인트의 FC1 가중치를 변환한 뒤 층당 한 사본을 GPU로 올렸다. 프리필의 비연속 페이지·마지막 외부 작업 공간과 기존 요청의 디코드가 같은 배열을 읽도록 했다. 2,048토큰 프리필 두 개와 기존 요청의 디코드 8스텝을 중첩하고 기존 요청에는 높은 CUDA 우선순위를 줬다. 프리필과 디코드를 따로 실행한 기록도 같은 프로세스에서 남겼다. 오프셋 110592와 225280에서 실행 순서를 뒤집었다.
+
+| 모델 | 입력 오프셋 | 양쪽 예약 피크 (MiB) | 독립 프리필 (ms) | 기존 요청 최악 대기 (ms) | 그룹 완료 (ms) |
+|---|---:|---:|---:|---:|---:|
+| Granite | 110592 | 2,996 | 28.75 → 23.73 | 9.64 → 11.77 | 64.17 → 67.31 |
+| Granite | 225280 | 2,996 | 24.65 → 23.77 | 11.94 → 12.59 | 64.19 → 67.37 |
+| OLMoE | 110592 | 14,348 | 78.20 → 75.26 | 16.56 → 16.13 | 183.03 → 168.47 |
+| OLMoE | 225280 | 14,348 | 79.24 → 73.29 | 17.57 → 15.85 | 184.27 → 163.01 |
+
+OLMoE의 두 입력에서 완료 시간이 8.0–11.5% 줄었고 Granite에서는 약 5% 늘었다. 각 조건에서 상주 파라미터 바이트가 같았고, 8회 실행의 세 물리 배치마다 프리필, 모든 요청의 후속 8스텝과 최종 FP16 KV 해시가 일치했다. 독립 FC1 마이크로벤치, 전체 디코드 Graph, 혼합 서빙은 가중치 접근 순서와 동시에 실행되는 커널이 다르다. [혼합 버스트 원본](packed-decode/mixed-burst.csv)
+
+별도 전체 디코드의 Nsight에서는 16스텝 Graph에서 층별 FC1과 FC2를 호출 순서로 나눴다. 원래 가중치를 CPU로 내렸다가 같은 배치로 다시 올린 복사 대조를 추가해 주소 재할당 효과를 점검했다. 타일 경로의 FC1 커널 합계가 4개 프로파일 모두 두 체크포인트 대조보다 짧았다.
+
+| 모델 · 프롬프트 토큰 | 체크포인트 FC1 (ms) | 배치 그대로 복사 (ms) | 타일형 FC1 (ms) |
+|---|---:|---:|---:|
+| Granite · 512 | 11.40 | 11.96 | 9.22 |
+| Granite · 2,048 | 11.49 | 12.35 | 8.07 |
+| OLMoE · 512 | 38.04 | 35.90 | 18.16 |
+| OLMoE · 2,048 | 34.95 | 41.68 | 22.84 |
+
+Nsight에서는 타일 경로와 체크포인트의 스레드당 레지스터 수가 달랐다. 물리 배치와 컴파일된 주소 계산의 효과를 여기서 분리하지 않았다. 체크포인트 로딩 중 gate·up 가중치를 함께 재배치하는 방법은 NVIDIA의 MoE GLU와 SM100 FP4 디코드에 공개된 선례가 있다. 본 대조는 Ada FP16에서 같은 가중치 사본과 KV 작업 공간을 공유한 경우의 효과를 측정했다. [Nsight 단계](packed-decode/nsight-stages.csv) · [프로파일 실행과 정확성 해시](packed-decode/profile-runs.csv) · [NVIDIA MoE GLU](https://developer.nvidia.com/blog/boosting-moe-training-throughput-with-advanced-fusion-kernels) · [cuDNN FP4 디코드 배치](https://docs.nvidia.com/cudnn/latest/operations/Matmul/gemm_fusions/swiglu_fp4_decode)
+
 ## 두 CUDA 스트림의 첫 토큰 실행
 
 앞 실험에서 고정한 레이어 일정으로 4개 기존 요청을 유지한 채 새 프리필과 기존 배치의 첫 디코드를 두 스트림에 제출했다. 기존 디코드를 먼저 제출하되 GPU 완료를 기다린 뒤 프리필을 시작하는 경로와, 그 이벤트 대기를 생략하는 경로를 비교했다. 단일 스트림에서 프리필을 먼저 하는 실행도 기록했다. 두 분기의 결과를 기다린 후 나머지 스텝은 모두 같은 순서로 실행했다. 장치 첫 토큰 지연은 공통 CUDA 이벤트부터 계산했으며, 요청 관측창 전체의 동기화 wall time도 수집했다. 새 입력 구간 두 개와 두 독립 실행에서 각 정책을 네 번 비교했다. 모든 logits와 토큰은 같은 캐시 및 단일 스트림 기준과 비트 단위로 일치했다.
@@ -1240,6 +1264,8 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 FC1 가중치 배치는 별도 작업 트리의 `bb494e1`에서 [실험 코드 패치](fc1-gate-up-layout.patch)를 `git apply --unidiff-zero`로 적용하고 `python -m experiments.compact_moe_route.bench_fc1_weight_layout "$model" "$corpus" "$out/fc1-gate-up-layout.csv"`로 실행했다.
 
 전체 모델 디코드에서는 같은 작업 트리에 [추가 실험 코드](packed-decode/bench-packed-decode.patch)를 `git apply --unidiff-zero`로 적용했다. `python -m experiments.compact_moe_route.bench_packed_decode_model "$model" "$corpus" "$out/decode.json" --layout checkpoint|packed`를 새 프로세스에서 순서를 바꿔 실행했다.
+
+혼합 가중치 대조는 별도 작업 트리의 `3b04158`에서 [프리필·디코드 공유 실험 패치](packed-decode/packed-mixed-burst.patch)를 `git apply --unidiff-zero`로 적용했다. 8스텝 버스트에 `--policy paged --decode-priority --incumbent-steps 8 --isolate-prefill --weight-layout checkpoint|packed`를 지정했다. 별도 디코드 추적은 `bench_packed_decode_model --layout checkpoint|checkpoint-copy|packed --prefixes 512|2048 --offsets 53248|151552 --nsight`로 한 입력씩 수집했고, `summarize_packed_decode_model`로 같은 이름의 JSON·SQLite를 집계했다.
 
 FIFO 완주 대조는 오프셋 65536, 196608에서 `--steps 15 --complete-queue --long-slot-count 2`로 실행했다. 기준 해시에는 같은 `--prompt-lengths`로 요청 24개를 넘겼다. 대조의 상한과 슬롯 수는 표와 같고, 시간 측정에서만 `--timed-queue`를 추가했다.
 

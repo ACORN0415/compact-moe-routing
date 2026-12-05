@@ -1,0 +1,640 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index ba6b6fd..3ab0993 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -95 +95,2 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-               input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0):
++               input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
++               PACKED_GATE_UP: tl.constexpr = False):
+@@ -133,2 +134,12 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-    b_ptrs = (b_ptr + expert.to(tl.int64) * stride_be
+-              + weight_rows[:, None] * stride_bk + safe_cols[None, :] * stride_bn)
++    if PACKED_GATE_UP:
++        packed_tile = 2 * BLOCK_K * BLOCK_N
++        reductions = K // BLOCK_K
++        base = b_ptr + (expert.to(tl.int64) * (N // BLOCK_N) + pid_n) * reductions * packed_tile
++        b_ptrs = base + rk[:, None] + tl.arange(0, BLOCK_N)[None, :] * BLOCK_K
++        up_offset = BLOCK_K * BLOCK_N
++        weight_step = packed_tile
++    else:
++        b_ptrs = (b_ptr + expert.to(tl.int64) * stride_be
++                  + weight_rows[:, None] * stride_bk + safe_cols[None, :] * stride_bn)
++        up_offset = N * stride_bn
++        weight_step = (BLOCK_K // 2 if INT4_GROUP else BLOCK_K) * stride_bk
+@@ -165 +176 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-                up = tl.load(b_ptrs + N * stride_bn, mask=rk[:, None] < k_left, other=0.0).to(a.dtype)
++                up = tl.load(b_ptrs + up_offset, mask=rk[:, None] < k_left, other=0.0).to(a.dtype)
+@@ -168 +179 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-        b_ptrs += (BLOCK_K // 2 if INT4_GROUP else BLOCK_K) * stride_bk
++        b_ptrs += weight_step
+@@ -278 +289,2 @@ def grouped_gemm_direct_kernel(
+-        input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None):
++        input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None,
++        PACKED_GATE_UP: tl.constexpr = False):
+@@ -317 +329,2 @@ def grouped_gemm_direct_kernel(
+-                   input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=PAGE_ELEMENTS)
++                   input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=PAGE_ELEMENTS,
++                   PACKED_GATE_UP=PACKED_GATE_UP)
+@@ -445 +458 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-                        token_assignment_top_k=1, _indexed_lease=None):
++                        token_assignment_top_k=1, _indexed_lease=None, _packed_gate_up=None):
+@@ -519,0 +533,7 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
++    if _packed_gate_up is not None:
++        block_n, block_k = cfg["BLOCK_N"], cfg["BLOCK_K"]
++        if (not swiglu or weight_scales is not None or activation_scales is not None
++                or N % block_n or K % block_k or _packed_gate_up.device != a.device
++                or not _packed_gate_up.is_contiguous() or _packed_gate_up.dtype != a.dtype
++                or _packed_gate_up.shape != (E, N // block_n, K // block_k, 2, block_n, block_k)):
++            raise ValueError("Expected contiguous FP16/BF16 gate and up tiles matching the GEMM geometry")
+@@ -538 +558 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-            a, b, out, offs, M, N, K, E, slots, *_strides(a, b, out),
++            a, b if _packed_gate_up is None else _packed_gate_up, out, offs, M, N, K, E, slots, *_strides(a, b, out),
+@@ -553,0 +574 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
++            PACKED_GATE_UP=_packed_gate_up is not None,
+diff --git a/experiments/compact_moe_route/bench_decode_workspace.py b/experiments/compact_moe_route/bench_decode_workspace.py
+index 4fc9118..d56d07e 100644
+--- a/experiments/compact_moe_route/bench_decode_workspace.py
++++ b/experiments/compact_moe_route/bench_decode_workspace.py
+@@ -21 +21 @@ from moe_forward import combine, moe_forward, prepare_route
+-def load_inputs(model_path, corpus, max_tokens):
++def load_inputs(model_path, corpus, max_tokens, *, prepare_model=None):
+@@ -27 +27,4 @@ def load_inputs(model_path, corpus, max_tokens):
+-    ).eval().cuda()
++    ).eval()
++    if prepare_model is not None:
++        prepare_model(model)
++    model.cuda()
+diff --git a/experiments/compact_moe_route/bench_fc1_weight_layout.py b/experiments/compact_moe_route/bench_fc1_weight_layout.py
+new file mode 100644
+index 0000000..c5c5314
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_fc1_weight_layout.py
+@@ -0,0 +1,79 @@
++import csv
++from pathlib import Path
++import statistics
++import sys
++
++import torch
++
++from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
++from experiments.compact_moe_route.bench import capture, time_graphs
++from experiments.compact_moe_route.bench_checkpoint import capture_checkpoint
++from experiments.compact_moe_route.decode_slots import project
++from moe_forward import prepare_route
++
++
++def packed_copy(weights, bn=128, bk=32):
++    expert_count, hidden, doubled = weights.shape
++    intermediate = doubled // 2
++    cpu = weights.detach().transpose(1, 2).cpu()
++    packed = cpu.view(expert_count, 2, intermediate // bn, bn, hidden // bk, bk)
++    packed = packed.permute(0, 2, 4, 1, 3, 5).contiguous()
++    return packed.to(device=weights.device)
++
++
++@torch.inference_mode()
++def main():
++    model, corpus, output = map(Path, sys.argv[1:])
++    model_type, weights, batches = capture_checkpoint(model, corpus)
++    records = []
++    block_m = 16 if model_type == "olmoe" else 32
++    cfg = {"BLOCK_M": block_m, "BLOCK_N": 128, "BLOCK_K": 32}
++    for layer, (up, _) in weights.items():
++        normalized = up.contiguous()
++        packed = packed_copy(up)
++        assert up.nbytes == normalized.nbytes == packed.nbytes
++        for split in ("development", "validation"):
++            for tokens in (1, 2048):
++                a, ids, _, _ = batches[split, tokens][layer]
++                route = prepare_route(ids, up.shape[0], kernel_sort=True, index_layout="mixed")
++
++                def run(w, tiled=None):
++                    if tokens == 1:
++                        return project(a, w, ids, block_m, swiglu=True, method="direct_slots", _packed_gate_up=tiled)
++                    return grouped_gemm_direct(a, w, route.offsets, config=cfg, token_ids=route.tokens, swiglu=True,
++                                               _packed_gate_up=tiled)
++
++                paths = {"checkpoint": lambda: run(up), "column_contiguous": lambda: run(normalized),
++                         "gate_up_tiles": lambda: run(up, packed)}
++                graphs = {name: capture(call) for name, call in paths.items()}
++                times = time_graphs({name: pair[0] for name, pair in graphs.items()}, 1009 + layer + tokens)
++                base = graphs["checkpoint"][1].view(torch.int16)
++                for name, (_, value) in graphs.items():
++                    equal = torch.equal(base, value.view(torch.int16))
++                    records.append({"model": model_type, "layer": layer, "split": split, "tokens": tokens,
++                                    "layout": name, "fc1_us": times[name], "bitwise_equal": equal,
++                                    "fc1_weight_bytes": up.nbytes, "block_m": block_m})
++                print(model_type, split, layer, tokens, times, [r["bitwise_equal"] for r in records[-3:]], flush=True)
++        del packed, normalized, graphs, base, value
++    with output.open("w", newline="") as dest:
++        writer = csv.DictWriter(dest, records[0].keys())
++        writer.writeheader()
++        writer.writerows(records)
++
++    by_key = {}
++    for row in records:
++        key = row["layer"], row["split"], row["tokens"]
++        by_key.setdefault(key, {})[row["layout"]] = row
++    prefill, decode = [], []
++    for (_, _, tokens), rows in by_key.items():
++        baseline = min(rows["checkpoint"]["fc1_us"], rows["column_contiguous"]["fc1_us"])
++        speed = 1 - rows["gate_up_tiles"]["fc1_us"] / baseline
++        (prefill if tokens > 1 else decode).append(speed)
++    accepted = (all(r["bitwise_equal"] for r in records) and sum(p > 0 for p in prefill) >= 5
++                and statistics.median(prefill) >= 0.05 and statistics.median(decode) >= -0.02)
++    print("pilot", accepted, "prefill median fraction", statistics.median(prefill),
++          "decode median fraction", statistics.median(decode), flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_layer_page_burst.py b/experiments/compact_moe_route/bench_layer_page_burst.py
+index 63cf4f0..8200a8b 100644
+--- a/experiments/compact_moe_route/bench_layer_page_burst.py
++++ b/experiments/compact_moe_route/bench_layer_page_burst.py
+@@ -19,0 +20 @@ from experiments.compact_moe_route.bench_output_workspace_model import capture_r
++from experiments.compact_moe_route.bench_packed_decode_model import pack_model
+@@ -30,2 +31,2 @@ class Burst:
+-    older_logits: torch.Tensor
+-    older_first_ms: float
++    older_outputs: list | None
++    older_ms: tuple
+@@ -36 +37,9 @@ class Burst:
+-def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order):
++def submit_decode(model, incumbent, events, outputs):
++    for event in events:
++        logits = advance(model, incumbent)
++        event.record()
++        if outputs is not None:
++            outputs.append((incumbent.token, logits))
++
++
++def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order, *, steps, verify=False):
+@@ -39 +48 @@ def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order):
+-    decoded = torch.cuda.Event(enable_timing=True)
++    decoded = tuple(torch.cuda.Event(enable_timing=True) for _ in range(steps))
+@@ -40,0 +50 @@ def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order):
++    outputs = [] if verify else None
+@@ -47,2 +57 @@ def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order):
+-            older_logits = advance(model, incumbent)
+-            decoded.record()
++            submit_decode(model, incumbent, decoded[:1], outputs)
+@@ -51 +60 @@ def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order):
+-        lane.stream.wait_event(decoded if order == "lead" else start)
++        lane.stream.wait_event(decoded[0] if order == "lead" else start)
+@@ -54,5 +63,3 @@ def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order):
+-    if order == "overlap":
+-        with torch.cuda.stream(peer):
+-            older_logits = advance(model, incumbent)
+-            decoded.record()
+-    for ready in (*first_events, decoded):
++    with torch.cuda.stream(peer):
++        submit_decode(model, incumbent, decoded[1:] if order == "lead" else decoded, outputs)
++    for ready in (*first_events, decoded[-1]):
+@@ -60,0 +68 @@ def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order):
++    wall_ms = 1000 * (perf_counter() - begin)
+@@ -62,2 +70,23 @@ def replay_arrivals(lanes, memberships, prompts, incumbent, model, peer, order):
+-    return Burst(states, older_logits, start.elapsed_time(decoded),
+-                 tuple(start.elapsed_time(ready) for ready in first_events), 1000 * (perf_counter() - begin))
++    return Burst(states, outputs, tuple(start.elapsed_time(event) for event in decoded),
++                 tuple(start.elapsed_time(ready) for ready in first_events), wall_ms)
++
++def intervals(times):
++    return [next_time - previous for previous, next_time in zip(times, times[1:])]
++
++
++def replay_incumbent(lane, prompt, model, peer, tokens, steps):
++    _, incumbent = lane.replay(0, prompt, tokens)
++    lane.stream.synchronize()
++    return replay_arrivals((), (), (), incumbent, model, peer, "overlap", steps=steps).older_ms
++
++
++def replay_prefill_alone(lane, prompt, tokens):
++    start = torch.cuda.Event(enable_timing=True)
++    end = torch.cuda.Event(enable_timing=True)
++    with torch.cuda.stream(lane.stream):
++        start.record()
++        state = lane.replay(1, prompt, tokens)
++        end.record()
++    end.synchronize()
++    del state
++    return start.elapsed_time(end)
+@@ -76,0 +106,2 @@ def main():
++    parser.add_argument("--weight-layout", choices=("checkpoint", "packed"), default="checkpoint")
++    parser.add_argument("--isolate-prefill", action="store_true")
+@@ -83,0 +115,2 @@ def main():
++    parser.add_argument("--steps", type=int, default=8, help="Number of reference decode steps per request")
++    parser.add_argument("--incumbent-steps", type=int, default=1, help="Existing request steps in the timed burst")
+@@ -90 +123,3 @@ def main():
+-    tokens, steps, requests = 2048, 8, 3
++    if not 1 <= args.incumbent_steps <= args.steps:
++        parser.error("The timed decode must fit within the reference steps")
++    tokens, steps, requests = 2048, args.steps, 3
+@@ -98 +133,2 @@ def main():
+-           "steps": steps, "cap_mib": args.cap_mib, "window_limit": args.window_limit,
++           "steps": steps, "incumbent_steps": args.incumbent_steps,
++           "cap_mib": args.cap_mib, "window_limit": args.window_limit,
+@@ -100 +136 @@ def main():
+-           "decode_priority": args.decode_priority, "status": "starting"}
++           "decode_priority": args.decode_priority, "weight_layout": args.weight_layout, "status": "starting"}
+@@ -103 +139,3 @@ def main():
+-        model, token_ids = load_inputs(args.model, args.corpus, args.offset + requests * tokens)
++        packed = args.weight_layout == "packed"
++        model, token_ids = load_inputs(args.model, args.corpus, args.offset + requests * tokens,
++                                       prepare_model=pack_model if packed else None)
+@@ -105,0 +144 @@ def main():
++        row["parameter_bytes"] = sum(parameter.nbytes for parameter in model.parameters())
+@@ -131 +170 @@ def main():
+-                                256, windows, policy=policy, page_elements=page_elements)
++                                256, windows, policy=policy, page_elements=page_elements, packed_gate_up=packed)
+@@ -162 +201,2 @@ def main():
+-            burst = replay_arrivals(arrival_lanes, permutation[1:], prompts[1:], incumbent, model, peer, args.order)
++            burst = replay_arrivals(arrival_lanes, permutation[1:], prompts[1:], incumbent, model, peer, args.order,
++                                    steps=args.incumbent_steps, verify=True)
+@@ -167 +207 @@ def main():
+-                history = [digest((incumbent.token, burst.older_logits))]
++                history = [digest(output) for output in burst.older_outputs]
+@@ -180,0 +221,3 @@ def main():
++        decode_timelines = []
++        alone_timelines = []
++        prefill_alone_ms = []
+@@ -181,0 +225,5 @@ def main():
++            profile = args.nsight and index == 0
++            measure_alone = not profile and args.incumbent_steps > 1
++            alone_first = len(measured) % 2 == 0
++            if measure_alone and alone_first:
++                alone = replay_incumbent(lanes[0], prompts[0], model, peer, tokens, args.incumbent_steps)
+@@ -184 +231,0 @@ def main():
+-            profile = args.nsight and index == 0
+@@ -187 +234,2 @@ def main():
+-                burst = replay_arrivals(arrival_lanes, (1, 2), prompts[1:], incumbent, model, peer, args.order)
++                burst = replay_arrivals(arrival_lanes, (1, 2), prompts[1:], incumbent, model, peer, args.order,
++                                        steps=args.incumbent_steps)
+@@ -191 +239,2 @@ def main():
+-                measured.append((burst.wall_ms, burst.older_first_ms, *burst.arrival_ms))
++                measured.append((burst.wall_ms, burst.older_ms[0], *burst.arrival_ms))
++                decode_timelines.append(burst.older_ms)
+@@ -192,0 +242,6 @@ def main():
++            if measure_alone:
++                if not alone_first:
++                    alone = replay_incumbent(lanes[0], prompts[0], model, peer, tokens, args.incumbent_steps)
++                alone_timelines.append(alone)
++            if args.isolate_prefill and not profile:
++                prefill_alone_ms.append(replay_prefill_alone(lanes[0], prompts[1], tokens))
+@@ -195,0 +251,10 @@ def main():
++        if alone_timelines:
++            for label, timelines in (("incumbent", decode_timelines), ("alone", alone_timelines)):
++                row[f"{label}_timeline_ms"] = "|".join(" ".join(map(str, timeline)) for timeline in timelines)
++                row[f"{label}_last_ms"] = median(timeline[-1] for timeline in timelines)
++                row[f"{label}_median_itl_ms"] = median(median(intervals(timeline)) for timeline in timelines)
++                row[f"{label}_max_itl_ms"] = median(max(intervals(timeline)) for timeline in timelines)
++                row[f"{label}_worst_wait_ms"] = median(max(timeline[0], *intervals(timeline)) for timeline in timelines)
++        if prefill_alone_ms:
++            row["prefill_alone_ms"] = median(prefill_alone_ms)
++            row["prefill_alone_ms_each"] = "|".join(map(str, prefill_alone_ms))
+diff --git a/experiments/compact_moe_route/bench_layer_pages.py b/experiments/compact_moe_route/bench_layer_pages.py
+index 701c3c9..6cc13a3 100644
+--- a/experiments/compact_moe_route/bench_layer_pages.py
++++ b/experiments/compact_moe_route/bench_layer_pages.py
+@@ -25,0 +26 @@ from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefil
++from experiments.compact_moe_route.decode_slots import decode_slots
+@@ -34 +35 @@ class LayerPageExperts(KVArenaExperts):
+-    def __init__(self, *args, policy, page_elements, specialize_page_tables=False, **kwargs):
++    def __init__(self, *args, policy, page_elements, specialize_page_tables=False, packed_gate_up=False, **kwargs):
+@@ -37,0 +39 @@ class LayerPageExperts(KVArenaExperts):
++        self.packed_gate_up = packed_gate_up
+@@ -58,0 +61,4 @@ class LayerPageExperts(KVArenaExperts):
++        packed = None
++        if self.packed_gate_up:
++            expert_count, doubled, hidden = experts.gate_up_proj.shape
++            packed = experts.gate_up_proj.view(expert_count, doubled // 256, hidden // 32, 2, 128, 32)
+@@ -61,0 +68,3 @@ class LayerPageExperts(KVArenaExperts):
++                if packed is not None:
++                    return decode_slots(a, ids, probs, weights, self.block_m, method="direct_slots",
++                                        _packed_gate_up=packed)
+@@ -69 +78 @@ class LayerPageExperts(KVArenaExperts):
+-                                            external_scratch=self.shared_workspace)
++                                            external_scratch=self.shared_workspace, packed_gate_up=packed)
+@@ -79 +88 @@ class LayerPageExperts(KVArenaExperts):
+-                                  specialize_page_tables=self.specialize_page_tables)
++                                  specialize_page_tables=self.specialize_page_tables, packed_gate_up=packed)
+@@ -83 +92 @@ class LayerPageExperts(KVArenaExperts):
+-                                  activation_slot=pages[0], panel_slot=pages[1])
++                                  activation_slot=pages[0], panel_slot=pages[1], packed_gate_up=packed)
+@@ -90 +99 @@ class LayerPageExperts(KVArenaExperts):
+-                                     pack_workspace=external and scratch is None)
++                                     pack_workspace=external and scratch is None, packed_gate_up=packed)
+diff --git a/experiments/compact_moe_route/bench_model_peak_budget.py b/experiments/compact_moe_route/bench_model_peak_budget.py
+index 7060c3b..78baccb 100644
+--- a/experiments/compact_moe_route/bench_model_peak_budget.py
++++ b/experiments/compact_moe_route/bench_model_peak_budget.py
+@@ -40 +40 @@ def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pa
+-                     indexed_scratch_lease=None):
++                     indexed_scratch_lease=None, packed_gate_up=None):
+@@ -77 +77 @@ def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pa
+-                                    _indexed_lease=indexed_scratch_lease)
++                                    _indexed_lease=indexed_scratch_lease, _packed_gate_up=packed_gate_up)
+diff --git a/experiments/compact_moe_route/bench_packed_decode_model.py b/experiments/compact_moe_route/bench_packed_decode_model.py
+new file mode 100644
+index 0000000..abb492d
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_packed_decode_model.py
+@@ -0,0 +1,142 @@
++"""Measure whole-model FP16 decode with one gate/up representation resident."""
++
++import argparse
++import json
++from pathlib import Path
++from statistics import median
++from time import perf_counter
++
++import torch
++
++from experiments.compact_moe_route.bench_decode_graph import StaticStep, capture_step, static_loop
++from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prefill, prompt_batch
++from experiments.compact_moe_route.bench_fc1_weight_layout import packed_copy
++from experiments.compact_moe_route.bench_model import ExpertPath
++from experiments.compact_moe_route.bench_output_workspace_model import capture_range
++from experiments.compact_moe_route.bench_serving_hard_cap import cuda_memory, digest
++from experiments.compact_moe_route.decode_slots import decode_slots
++
++
++class DecodeLayout(ExpertPath):
++    def __init__(self, model, block_m, packed):
++        self.block_m = block_m
++        self.packed = packed
++        super().__init__(model, False)
++
++    def make_forward(self, experts):
++        up = experts.gate_up_proj.transpose(1, 2)
++        down = experts.down_proj.transpose(1, 2)
++        packed = self.packed.get(id(experts))
++
++        def decode(a, ids, probs):
++            return decode_slots(a, ids, probs, (up, down), self.block_m, method="direct_slots",
++                                _packed_gate_up=packed)
++
++        return decode
++
++
++def pack_model(model, *, copy_checkpoint=False):
++    block = {"granitemoe": "block_sparse_moe", "olmoe": "mlp"}[model.config.model_type]
++    packed = {}
++    for layer in model.model.layers:
++        experts = getattr(layer, block).experts
++        weight = experts.gate_up_proj
++        if copy_checkpoint:
++            new = weight.detach().cpu().clone(memory_format=torch.contiguous_format).to(weight.device)
++        else:
++            new = packed_copy(weight.transpose(1, 2))
++        # Keep a shape-compatible alias for dispatch metadata. Only the packed path reads these bytes.
++        experts.gate_up_proj = torch.nn.Parameter(new.view_as(weight), requires_grad=False)
++        if not copy_checkpoint:
++            packed[id(experts)] = new
++        del weight
++    return packed
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--layout", choices=("checkpoint", "checkpoint-copy", "packed"), required=True)
++    parser.add_argument("--prefixes", type=int, nargs="+", default=(512, 2048))
++    parser.add_argument("--offsets", type=int, nargs="+", default=(53248, 151552))
++    parser.add_argument("--steps", type=int, default=16)
++    parser.add_argument("--repeats", type=int, default=5)
++    parser.add_argument("--nsight", action="store_true")
++    args = parser.parse_args()
++    if min(args.steps, args.repeats, *args.prefixes) < 1 or min(args.offsets) < 0:
++        parser.error("Use positive prefixes and a valid corpus offset")
++    if args.nsight and (len(args.prefixes) != 1 or len(args.offsets) != 1):
++        parser.error("Profile one prefix and offset per process")
++    model, ids = load_inputs(args.model, args.corpus, max(args.offsets) + max(args.prefixes))
++    if max(args.prefixes) + args.steps > model.config.max_position_embeddings:
++        parser.error("The decode window must fit the checkpoint context")
++    snapshots = {}
++    for prefix in args.prefixes:
++        for offset in args.offsets:
++            uncached = prompt_batch(ids, offset, prefix, 1)
++            first, cache = prefill(model, uncached)
++            snapshots[prefix, offset] = (first.cpu(), tuple(
++                (layer.keys.cpu(), layer.values.cpu()) for layer in cache.layers
++            ))
++            del first, cache, uncached
++    torch.cuda.synchronize()
++    torch.cuda.empty_cache()
++    torch.cuda.reset_peak_memory_stats()
++    begin = perf_counter()
++    packed = pack_model(model, copy_checkpoint=args.layout == "checkpoint-copy") if args.layout != "checkpoint" else {}
++    torch.cuda.synchronize()
++    conversion_ms = (perf_counter() - begin) * 1000
++    conversion = cuda_memory()
++    block_m = 16 if model.config.model_type == "olmoe" else 32
++    path = DecodeLayout(model, block_m, packed)
++    del ids
++    torch.cuda.empty_cache()
++    weight_backing_bytes = sum(p.nbytes for p in model.parameters())
++    rows = []
++    for prefix in args.prefixes:
++        first_snapshot = snapshots[prefix, args.offsets[0]]
++        state = StaticStep(model, first_snapshot, args.steps)
++        graph, capture_stats = capture_step(state, first_snapshot)
++        for offset in args.offsets:
++            snapshot = snapshots[prefix, offset]
++            state.restore(snapshot)
++            tokens, logits = static_loop(state, graph, args.steps, verify=True)
++            state.check_length(args.steps)
++            trace = digest((tokens, logits, *(tensor for layer in state.cache.layers
++                                           for tensor in (layer.keys, layer.values))))
++            if args.nsight:
++                state.restore(snapshot)
++                torch.cuda.synchronize()
++                label = f"packed-model-decode/{model.config.model_type}/{args.layout}/{prefix}/{offset}"
++                with capture_range(True), torch.cuda.nvtx.range(label):
++                    static_loop(state, graph, args.steps)
++                    torch.cuda.synchronize()
++            wall_ms, cuda_ms = [], []
++            for _ in range(args.repeats):
++                state.restore(snapshot)
++                torch.cuda.synchronize()
++                start = torch.cuda.Event(enable_timing=True)
++                finish = torch.cuda.Event(enable_timing=True)
++                begin = perf_counter()
++                start.record()
++                tokens, logits = static_loop(state, graph, args.steps)
++                finish.record()
++                finish.synchronize()
++                wall_ms.append(1000 * (perf_counter() - begin) / args.steps)
++                cuda_ms.append(start.elapsed_time(finish) / args.steps)
++            rows.append({"model": model.config.model_type, "layout": args.layout, "prefix": prefix, "offset": offset,
++                         "steps": args.steps, "wall_ms_per_token": median(wall_ms), "cuda_ms_per_token": median(cuda_ms),
++                         "trace": trace, "resident_parameter_bytes": weight_backing_bytes, **capture_stats,
++                         **cuda_memory()})
++        del graph, state
++    args.output.write_text(json.dumps({
++        "rows": rows, "conversion_ms": conversion_ms, "conversion_memory": conversion,
++    }, indent=2) + "\n")
++    del path
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_paged_expert_scratch.py b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+index 411da96..de754f7 100644
+--- a/experiments/compact_moe_route/bench_paged_expert_scratch.py
++++ b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+@@ -21 +21 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-         input_slot=None, output_slot=None):
++         input_slot=None, output_slot=None, packed_gate_up=None):
+@@ -31 +31 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-        a, b, out, offsets, rows, cols, inner, experts, row_slots,
++        a, b if packed_gate_up is None else packed_gate_up, out, offsets, rows, cols, inner, experts, row_slots,
+@@ -40 +40 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-        num_warps=config["num_warps"], num_stages=config["num_stages"],
++        num_warps=config["num_warps"], num_stages=config["num_stages"], PACKED_GATE_UP=packed_gate_up is not None,
+@@ -46 +46 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-                  activation_slot=None, panel_slot=None, specialize_page_tables=False):
++                  activation_slot=None, panel_slot=None, specialize_page_tables=False, packed_gate_up=None):
+@@ -61 +61 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-         page_elements=page_elements, block_m=block_m, output_slot=activation_slot)
++         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, packed_gate_up=packed_gate_up)
+diff --git a/experiments/compact_moe_route/decode_slots.py b/experiments/compact_moe_route/decode_slots.py
+index 22e3b80..4ed81db 100644
+--- a/experiments/compact_moe_route/decode_slots.py
++++ b/experiments/compact_moe_route/decode_slots.py
+@@ -34 +34,2 @@ def _slot_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-                  SWIGLU: tl.constexpr, secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr):
++                  SWIGLU: tl.constexpr, secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr,
++                  PACKED_GATE_UP: tl.constexpr = False):
+@@ -49 +50 @@ def _slot_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-               BLOCK_M, 128, 32, SWIGLU=SWIGLU)
++               BLOCK_M, 128, 32, SWIGLU=SWIGLU, PACKED_GATE_UP=PACKED_GATE_UP)
+@@ -87 +88,2 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secondary_a=None, secondary_ids=None):
++def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secondary_a=None, secondary_ids=None,
++            _packed_gate_up=None):
+@@ -90,0 +93,7 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
++    if _packed_gate_up is not None and (
++        not swiglu or method != "direct_slots" or columns % 128 or reduction % 32
++        or _packed_gate_up.shape != (weights.shape[0], columns // 128, reduction // 32, 2, 128, 32)
++        or _packed_gate_up.device != a.device or _packed_gate_up.dtype != a.dtype
++        or not _packed_gate_up.is_contiguous()
++    ):
++        raise ValueError("Expected contiguous gate and up tiles for direct-slot FC1")
+@@ -93 +102,2 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
+-    kernel_args = (a, weights, out, ids, columns, reduction, *a.stride(), *weights.stride())
++    backing = weights if _packed_gate_up is None else _packed_gate_up
++    kernel_args = (a, backing, out, ids, columns, reduction, *a.stride(), *weights.stride())
+@@ -105 +115 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
+-            num_warps=4, num_stages=3,
++            num_warps=4, num_stages=3, PACKED_GATE_UP=_packed_gate_up is not None,
+@@ -162 +172 @@ def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohor
+-                 residual=None, residual_scale=1.0):
++                 residual=None, residual_scale=1.0, _packed_gate_up=None):
+@@ -183 +193,2 @@ def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohor
+-        activation = project(a, up, ids, block_m, swiglu=True, method=first, cohort_rows=cohort_rows)
++        activation = project(a, up, ids, block_m, swiglu=True, method=first, cohort_rows=cohort_rows,
++                             _packed_gate_up=_packed_gate_up)
+diff --git a/experiments/compact_moe_route/summarize_packed_decode_model.py b/experiments/compact_moe_route/summarize_packed_decode_model.py
+new file mode 100644
+index 0000000..5db2166
+--- /dev/null
++++ b/experiments/compact_moe_route/summarize_packed_decode_model.py
+@@ -0,0 +1,82 @@
++"""Attribute fixed-Graph decode Nsight captures to FC1, FC2, combine and attention."""
++
++import argparse
++from collections import defaultdict
++import json
++from pathlib import Path
++import sqlite3
++
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++
++
++LAYER_COUNTS = {"granitemoe": 24, "olmoe": 16}
++
++
++def summarize(path):
++    reference, = json.loads(path.with_suffix(".json").read_text())["rows"]
++    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
++        ranges = db.execute("""
++            SELECT n.start, n.end, COALESCE(n.text, s.value)
++            FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId = s.id
++            WHERE n.end IS NOT NULL AND COALESCE(n.text, s.value) LIKE 'packed-model-decode/%'
++        """).fetchall()
++        if len(ranges) != 1:
++            raise ValueError(f"Expected one packed decode replay in {path.name}")
++        start, stop, label = ranges[0]
++        events = db.execute("""
++            SELECT k.start, k.end, k.correlationId, s.value, k.gridX, k.gridY, k.gridZ, k.registersPerThread
++            FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.shortName
++            WHERE k.start >= ? AND k.end <= ? ORDER BY k.start
++        """, (start, stop)).fetchall()
++
++    _, model, layout, prefix, offset = label.split("/")
++    expected = (reference["model"], reference["layout"], reference["prefix"], reference["offset"])
++    if (model, layout, int(prefix), int(offset)) != expected:
++        raise ValueError(f"Trace and its benchmark result disagree in {path.name}")
++    by_step = defaultdict(list)
++    for event in events:
++        by_step[event[2]].append(event)
++    layers = LAYER_COUNTS[model]
++    if len(by_step) != reference["steps"]:
++        raise ValueError(f"Expected one Graph launch per decode step in {path.name}")
++
++    stages = defaultdict(list)
++    for step in by_step.values():
++        expert = [event for event in step if event[3] == "_slot_project"]
++        combine = [event for event in step if event[3] == "_combine_kernel"]
++        attention = [event for event in step if event[3].startswith(("fmha", "flash_fwd", "_flash_fwd"))]
++        if len(expert) != 2 * layers or len(combine) != layers or len(attention) != layers:
++            raise ValueError(f"Missing per-layer projections, combine or attention in {path.name}")
++        for fc1, fc2, reduced in zip(expert[::2], expert[1::2], combine, strict=True):
++            if not fc1[0] < fc2[0] < reduced[0]:
++                raise ValueError(f"Unexpected per-layer kernel order in {path.name}")
++        for name, selected in (("fc1", expert[::2]), ("fc2", expert[1::2]), ("combine", combine),
++                               ("attention", attention)):
++            stages[name].extend(selected)
++
++    row = {"capture": path.stem, "model": model, "layout": layout, "prefix": int(prefix),
++           "offset": int(offset), "steps": len(by_step), "kernels": len(events),
++           "gpu_span_ns": events[-1][1] - events[0][0],
++           "total_kernel_ns": sum(event[1] - event[0] for event in events),
++           "reference_hash": reference["trace"], "unprofiled_cuda_ms_per_token": reference["cuda_ms_per_token"]}
++    for name, selected in stages.items():
++        launch_fields = {(event[4:7], event[7]) for event in selected}
++        row[f"{name}_launches"] = len(selected)
++        row[f"{name}_ns"] = sum(event[1] - event[0] for event in selected)
++        row[f"{name}_geometry_registers"] = "|".join(
++            f"{x}x{y}x{z}:{registers}" for (x, y, z), registers in sorted(launch_fields)
++        )
++    row["other_kernel_ns"] = row["total_kernel_ns"] - sum(row[f"{name}_ns"] for name in stages)
++    return row
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("databases", type=Path, nargs="+")
++    args = parser.parse_args()
++    write_csv(args.output, [summarize(path) for path in args.databases])
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/workspace_output.py b/experiments/compact_moe_route/workspace_output.py
+index 794fb67..301de8e 100644
+--- a/experiments/compact_moe_route/workspace_output.py
++++ b/experiments/compact_moe_route/workspace_output.py
+@@ -155 +155 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+-                         external_scratch=None, fc1_block_n=None, route_store="sorted"):
++                         external_scratch=None, fc1_block_n=None, route_store="sorted", packed_gate_up=None):
+@@ -218 +218,2 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+-                                token_assignment_top_k=top_k if single_map else 1, config=up_config)
++                                token_assignment_top_k=top_k if single_map else 1, config=up_config,
++                                _packed_gate_up=packed_gate_up)
