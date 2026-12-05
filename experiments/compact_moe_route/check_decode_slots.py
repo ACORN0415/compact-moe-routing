@@ -5,7 +5,7 @@ import torch
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
-from experiments.compact_moe_route.decode_slots import decode_slots, project
+from experiments.compact_moe_route.decode_slots import decode_slot_pair, decode_slots, project
 from moe_forward import combine, prepare_route
 
 
@@ -13,7 +13,8 @@ from moe_forward import combine, prepare_route
 def main():
     torch.manual_seed(479)
     for batch, top_k in ((1, 8), (4, 8), (7, 5), (8, 8)):
-        experts, hidden, intermediate, block_m = 72, 80, 96, 16
+        experts, block_m = 72, 16
+        hidden, intermediate = (81, 95) if top_k == 5 else (80, 96)
         opts = {"device": "cuda", "dtype": torch.float16}
         a = torch.randn(batch, hidden, **opts) * 0.1
         weights = (torch.randn(experts, hidden, 2 * intermediate, **opts) * 0.1,
@@ -33,22 +34,40 @@ def main():
             return fc1.index_select(0, order), fc2.index_select(0, order), combine(fc2, route.inverse, probs)
 
         graph_modes = {}
-        for method in ("direct_slots", "expert_scan", "first_slot"):
-            old_up, old_down, expected = reference()
-            activation = project(a, weights[0], ids, block_m, swiglu=True, method=method)
-            projected = project(activation, weights[1], ids, block_m, swiglu=False, method=method)
+        methods = [("direct_slots", None), ("expert_scan", None), ("first_slot", None)]
+        if batch > 1:
+            methods.extend((("first_slot", batch // 2), ("first_slot", batch)))
+        old_up, old_down, expected = reference()
+        for method, cohort_rows in methods:
+            slot_options = {"method": method, "cohort_rows": cohort_rows}
+            activation = project(a, weights[0], ids, block_m, swiglu=True, **slot_options)
+            projected = project(activation, weights[1], ids, block_m, swiglu=False, **slot_options)
             assert_bitwise_equal(activation, old_up)
             assert_bitwise_equal(projected, old_down)
 
             def compute():
-                return decode_slots(a, ids, probs, weights, block_m, method=method)
+                return decode_slots(a, ids, probs, weights, block_m, **slot_options)
 
             assert_bitwise_equal(compute(), expected)
-            graph_modes[method] = capture(compute)
+            graph_modes[method, cohort_rows] = capture(compute)
+        if batch > 1:
+            cut = batch // 2
+            first = tuple(t[:cut].clone() for t in (a, ids, probs))
+            second = tuple(t[cut:].clone() for t in (a, ids, probs))
+            for method in ("direct_slots", "expert_scan", "first_slot"):
+                def compute_pair():
+                    return decode_slot_pair(first, second, weights, block_m, method=method)
+
+                assert_bitwise_equal(compute_pair(), expected)
+                graph_modes[method, "pair"] = capture(compute_pair)
         # Change to disjoint experts with empty experts between occupied ones.
         ids.copy_((torch.arange(batch * top_k, device="cuda").reshape(batch, top_k) * 5 + 1) % 71)
         a.neg_()
         probs.copy_(torch.rand_like(probs))
+        if batch > 1:
+            for original, left, right in zip((a, ids, probs), first, second, strict=True):
+                left.copy_(original[:cut])
+                right.copy_(original[cut:])
         _, _, expected = reference()
         for graph, output in graph_modes.values():
             graph.replay()

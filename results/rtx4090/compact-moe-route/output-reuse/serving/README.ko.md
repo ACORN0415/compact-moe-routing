@@ -86,6 +86,8 @@ DynamicCache와 StaticCache의 어텐션 실행 경로는 별도로 비교했다
 
 OLMoE 활성 상한은 14,521,564,672 B, Granite 활성 상한은 2,927,077,376 B였다. PyTorch 활성 블록에는 프로그램이 해제했으나 다른 스트림의 사용 완료를 기다리는 할당도 포함된다. 모델별 예약 피크는 두 대조에서 같았다. 스트림 기록에 따른 지연과 스트림별 재사용 풀을 함께 바꾸므로 이 비교의 단위는 KV 소유권 정책 전체다. 두 제출 순서 및 소유권 실험에서 검증 입력의 전체 logits와 토큰이 기준과 비트 단위로 일치했다. [Granite 551](granite-overlap-locality-551.csv) · [OLMoE 551](olmoe-overlap-locality-551.csv)
 
+독립 실행은 같은 할당·활성 상한을 고정하고 오프셋 143,360과 151,552를 사용했다. OLMoE에서 이동 경로의 활성 상한 준수는 5/10개, 원래 스트림 유지 경로는 10/10개였다. 두 실행을 합하면 각각 8/20개와 20/20개다. Granite의 재검증은 양쪽 10/10개였다. 모델별·프로세스별로 이동과 유지의 최대 할당 및 예약 피크는 같았다. [Granite 569](granite-overlap-locality-569.csv) · [OLMoE 569](olmoe-overlap-locality-569.csv)
+
 ## 정렬 없는 FP16 소배치 전문가 디스패치
 
 작은 디코드 배치에서 라우터의 top-k ID를 양쪽 투영이 직접 읽는다. FC1은 토큰 행을 읽고 원래 배정 슬롯에 활성값을 쓴다. FC2도 같은 슬롯 순서로 읽고 쓴다. 병합은 기존 FP16 경계, 원래 top-k 합산 순서와 FP32 누적을 유지하고 역위치 조회 없이 슬롯을 읽는다. 실험은 유효하고 토큰별로 서로 다른 최대 8개 전문가 ID, 최대 8개 토큰을 지원한다.
@@ -164,6 +166,49 @@ Granite 배치 1의 expert scan은 8쌍 중 6쌍에서 빨랐다. Eager의 direc
 
 같은 타일을 기준으로 패널을 없애면 네 조건에서 1.06–2.01 µs가 줄었다. 네 조건 모두 기존의 최속 FC2·병합보다 느렸다. 일곱 타일·워프·파이프라인 구성 전체에서 FP16 FC2 패널과 병합 출력이 각각 기존 경로와 비트 단위로 일치했다. [FC2 및 병합 원본 CSV](fc2-combine-fusion-529.csv)
 
+## KV 길이가 다른 요청의 전문가 배치
+
+512토큰까지 읽은 기존 요청 4개와 2,048토큰까지 읽은 새 요청 1개의 decode를 16라운드씩 비교했다. 두 코호트의 KV, attention, RoPE, top-k 게이트 및 출력 헤드는 각각 원래 호출과 같은 형태로 실행했다. 전문가 단계에서만 결과를 모아 하나의 FP16 전문가 호출을 사용한 뒤 원래 코호트로 돌려줬다. HF 모델을 코호트별로 처음부터 끝까지 실행한 기준과 동일 모델 셸에서 두 코호트의 전문가 호출만 분리한 기준을 사용했다. ORCA는 attention을 요청별로 처리하고 다른 연산을 배치하는 선례다. ELDR는 서로 같은 전문가를 사용할 가능성이 높은 요청을 분산 디코더에 배치하는 선례다. [ORCA §3.3](https://www.usenix.org/conference/osdi22/presentation/yu) · [ELDR](https://arxiv.org/abs/2607.00466)
+
+| 모델 | 같은 셸의 분리 direct 대비 joint direct 전체 지연 감소 | HF 순차 direct 대비 전체 지연 감소 | HF 순차 direct 대비 기존 토큰 준비 증가 |
+| --- | ---: | ---: | ---: |
+| Granite | 6.74% · 16/16쌍 | 9.77% · 16/16쌍 | 75.90% |
+| OLMoE | 6.15% · 16/16쌍 | 8.20% · 16/16쌍 | 39.57% |
+
+토큰 준비는 각 라운드 시작부터 기존 요청의 greedy 토큰이 GPU에서 만들어질 때까지다. 같은 셸에서 두 direct 경로의 모델별 할당 피크는 동일했다. 두 검증 입력의 첫 라운드 전체 레이어에서 새 요청의 8개 전문가 중 기존 요청과 겹치는 전문가 수 중앙값은 Granite 5개, OLMoE 4개였다. [Granite 557](granite-joint-557.csv) · [563](granite-joint-563.csv) · [공통 전문가](granite-joint-557.routes.csv) · [OLMoE 557](olmoe-joint-557.csv) · [563](olmoe-joint-563.csv) · [공통 전문가](olmoe-joint-557.routes.csv)
+
+별도 실행에서 하나의 행 복사 커널로 세 번의 텐서 연결을 대체했다. 세 목적지 텐서의 크기는 같다. 기존 텐서 연결 대비 expert scan의 전체 지연 감소는 Granite −2.60%, OLMoE +1.30%였다. 같은 첫 슬롯 커널에서는 코호트 경계를 런타임에만 바꿔 동일 전문가가 두 코호트에 나타날 때 하나의 GEMM 타일을 공유할지 결정했다. 가중치, CTA 그리드, 텐서 연결 및 컴파일 코드는 동일하다. 공유로 인한 전체 지연 감소는 Granite +0.56%, OLMoE −0.71%였다. 이 대조만으로 전체 배치의 이득을 코호트 간 가중치 공유에 귀속할 수 없다. 이 비교와 앞선 실행의 모든 단계 로짓과 greedy 출력은 HF 순차 기준과 비트 단위로 일치했다. [Granite 571](granite-joint-extended-571.csv) · [OLMoE 571](olmoe-joint-extended-571.csv)
+
+### 원래 코호트의 입력을 직접 읽는 슬롯 디스패치
+
+FC1은 각 배정의 코호트에서 정규화 입력과 전문가 ID를 읽고, FC2는 같은 코호트의 ID와 전체 배정 순서의 FC1 활성값을 읽는다. 병합은 원래 코호트의 top-k 확률을 읽는다. 세 텐서를 연결하지 않고, FC1·FC2 타일과 원래 FP16 반올림·병합 순서는 유지한다. 원래 코호트가 서로 다른 메모리에 있는 조건, 타일 끝을 채우지 않는 홀수 폭, 바뀐 입력으로 재실행하는 같은 CUDA Graph를 경계 검사에 포함했다.
+
+| 모델 | 슬롯 직접, 레이어 GPU 시간 감소 | 슬롯 직접, 전체 디코드 지연 감소 | 레이어 추가 할당 피크 감소 |
+| --- | ---: | ---: | ---: |
+| Granite | 8.35% · 6/6쌍 | 2.36% · 8/8쌍 | 11,264 B |
+| OLMoE | 5.81% · 4/6쌍 | 1.21% · 6/8쌍 | 21,504 B |
+
+레이어 비교는 두 프롬프트의 처음·중간·마지막 레이어에서 실제 입력, 경로 및 가중치를 추출해 같은 데이터를 반복하는 CUDA Graph 실험이다. 같은 슬롯 직접 경로에서 텐서를 연결한 대조를 기준으로 한다. 전체 비교는 다른 두 입력에서 16라운드를 실행했다. 모든 레이어의 병합 출력과 전체 디코드의 FP16 로짓·greedy 토큰이 각 비교의 기준과 비트 단위로 일치했다. 전체 모델의 슬롯 직접 할당 피크는 Granite에서 동일했고 OLMoE에서 868,352 B 줄었다. 전문가 스캔은 레이어 재실행에서 두 모델 모두 느려졌고 전체 디코드에서 이득은 작았다. [Granite 레이어](granite-joint-kernels-599.csv) · [OLMoE 레이어](olmoe-joint-kernels-599.csv) · [Granite 전체 디코드](granite-joint-virtual-601.csv) · [OLMoE 전체 디코드](olmoe-joint-virtual-601.csv)
+
+또 다른 입력 두 개와 독립 프로세스에서 재현했다. 합친 16쌍에서 슬롯 직접 경로의 전체 지연 감소 중앙값은 Granite 2.36%·16/16쌍, OLMoE 0.94%·11/16쌍이었다. 전체 로짓과 토큰은 새 실행에서도 기준과 비트 단위로 일치했다. [Granite 607](granite-joint-virtual-607.csv) · [OLMoE 607](olmoe-joint-virtual-607.csv)
+
+Nsight Systems는 모델당 첫 레이어의 한 입력을 독립 캡처했다. 텐서 연결 경로의 세 복사 커널(슬롯 직접 기준 Granite 5.024 µs 합계, OLMoE 5.120 µs 합계)이 사라졌고, FC1·FC2·병합 커널 각각 한 번이 남았다. 개별 커널 시간은 이 한 캡처의 값이며 위 표의 반복 계측과 구분한다. [Nsight 단계별 CSV](joint-expert-nsight.csv)
+
+### 일부 레이어의 전문가 배치와 기존 요청의 준비 시간
+
+앞쪽 L개 레이어만 전문가를 함께 실행한 뒤, 기존 요청의 남은 레이어와 출력 헤드를 끝내고 새 요청의 나머지를 실행했다. 경계 L=0은 같은 모델 셸의 기존 요청 우선 순차 실행이다. Granite는 모든 경계에서 direct slots를 사용했다. OLMoE는 함께 실행하는 레이어에서 expert scan을, 나머지 레이어에서는 direct slots를 사용했다. Laser는 서로 다른 서비스 목표를 위한 레이어 단위 스케줄링 선례다. [Laser](https://doi.org/10.1145/3774934.3786413)
+
+두 개발 입력에서 HF 순차 direct의 기존 요청 준비 p95 중앙값에 1.25를 곱해 상한을 정했다. 16라운드의 최근접 순위 p95는 해당 반복에서 가장 느린 값이다. 반복별 p95의 중앙값이 상한 이내인 경계 중 전체 지연이 가장 짧은 경계를 고정했다. 0과 전체 깊이에서 얻은 준비 시간을 선형으로 보간한 대조도 두 모델에서 같은 경계를 골랐다. 두 새 입력과 독립 실행 두 번으로 검증했다. 표의 지연 감소는 같은 셸의 L=0 대비며, 토큰 사이 간격은 서로 연속한 실제 장치 준비 이벤트 사이의 p95다.
+
+| 모델 | 선택 경계 L | 동결한 기존 요청 준비 상한 | 상한 준수, L=0 → 선택 → 전체 | 선택의 전체 지연 감소 | 토큰 사이 간격 p95 감소 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Granite | 12/24 | 12.721 ms | 16/16 → 8/16 → 0/16 | 2.64% | 7.34% |
+| OLMoE | 8/16 | 20.267 ms | 16/16 → 15/16 → 0/16 | 4.47% | 3.93% |
+
+같은 셸의 순차 실행 대비 최대 할당 피크는 Granite 591,360 B, OLMoE 640,512 B 늘었다. 기존 요청은 한 라운드에서 더 오래 기다려도, 라운드 전체가 빨라지면서 연속 토큰 간격은 줄 수 있다. 표는 GPU 실행 구간을 측정하며 클라이언트 서비스 수준 목표를 검증하지 않는다. 모든 검증의 FP16 로짓과 생성 토큰은 기준과 비트 단위로 일치했다. [Granite 개발](granite-prefix-development-577.csv) · [587](granite-prefix-validated-587.csv) · [593](granite-prefix-validated-593.csv) · [OLMoE 개발](olmoe-prefix-development-577.csv) · [587](olmoe-prefix-validated-587.csv) · [593](olmoe-prefix-validated-593.csv)
+
+개발 입력의 모든 반복별 p95가 상한 이내여야 한다고 제한하면 두 모델 모두 6개 레이어를 골랐다. 세 번째 입력군에서 같은 셸의 순차 실행 대비 지연은 Granite 2.30%, OLMoE 3.42% 줄었다. 상한 준수는 Granite 7/8회, OLMoE 8/8회였다. 중앙값으로 고른 기존 경계는 동일 입력군에서 각각 4/8회와 8/8회였다. 이 측정에서 Granite의 위반은 한 번 남았고, OLMoE의 추가 보수성은 통과 횟수를 바꾸지 않았다. [Granite 613](granite-prefix-guarded-613.csv) · [OLMoE 613](olmoe-prefix-guarded-613.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -213,3 +258,13 @@ python -m experiments.compact_moe_route.bench_decode_workspace \
 첫 CUDA 스트림을 바꾸려면 `bench_serving_overlap`에 `--arrival-first-submit --limit-from-overlap --seed 541`을 지정한다. Nsight 교차 집계의 시드는 547이다. KV 스트림 소유권 비교는 `--compare-cache-ownership --limit-from-overlap --seed 551`을 지정한다.
 
 FC2와 병합의 합성 입력 대조는 `python -m experiments.compact_moe_route.bench_decode_fused_combine "$out/fc2-combine-fusion-529.csv"`로 실행했다.
+
+KV 소유권의 새 입력 검증에는 저장된 상한을 `--limit-bytes`와 `--active-limit-bytes`로 주고 `--compare-cache-ownership --offsets 143360 151552 --seed 569`를 사용했다. 두 상한은 Granite 2927077376/2927077376, OLMoE 14470937088/14521564672 B다.
+
+KV 길이가 다른 요청은 `python -m experiments.compact_moe_route.bench_serving_joint_experts "$model" "$corpus" "$out/granite-joint-557.csv" --seed 557`로 실행했다. 독립 비교는 시드 563, 단일 복사와 전문가 코호트 경계 대조는 `--fused-packing --cohort-coalescing --seed 571`을 사용했다.
+
+부분 배치는 `bench_serving_joint_experts`에 `--offsets 155648 163840 --prefix-cuts 0 2 4 6 8 12 18 24 --seed 577`을 추가해 개발 입력에서 비교했다. OLMoE는 `--prefix-method expert_scan --prefix-cuts 0 1 2 4 6 8 12 16`을 사용했다. 검증은 같은 경계 목록에 `--calibration`으로 해당 모델의 개발 CSV를 넘기고 `--offsets 172032 180224`와 시드 587, 593을 주었다.
+
+두 코호트의 입력을 연결하지 않는 전체 모델 실험은 `--virtual-cohorts --offsets 188416 196608 --seed 601`이다. 레이어 실험은 `python -m experiments.compact_moe_route.bench_joint_expert_kernels "$model" "$corpus" "$out/granite-joint-kernels-599.csv"`로 재현한다. 같은 명령에 `--nsight`를 주어 CUDA Profiler API 범위를 캡처하고 `summarize_joint_expert_kernels`에 SQLite를 전달한다.
+
+연결 제거 재현의 독립 시드는 607이며 오프셋은 204800과 212992다. 부분 배치의 엄격한 개발 기준은 기존 개발 CSV를 그대로 사용하고 `--guard-trial-p95 --offsets 221184 229376 --seed 613`을 추가했다.
