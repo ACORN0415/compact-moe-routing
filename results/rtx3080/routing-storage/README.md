@@ -182,7 +182,11 @@ With `M = T*k`, bucket size `B`, prefix width `w` bytes and positive
 sample stride `A`, the allocated route size is
 `M + w*E*ceil(T/B) + 4*E + 2*ceil(M/A)` bytes. The final term is zero
 when samples are disabled. This is a tiled CSR-like list representation.
-Compressed CSR and sampled select have precedents in
+Kwon et al. already use 256-element chunks, byte positions, and cumulative
+counts for [sparse CNN activations](https://ietresearch.onlinelibrary.wiley.com/doi/10.1049/cdt2.12038).
+Aliaga et al. use [8-bit within-block offsets in CSRC](https://onlinelibrary.wiley.com/doi/full/10.1002/cpe.7871)
+to support direct and transposed sparse products on GPUs. Compressed CSR and
+sampled select have additional precedents in
 [parallel compressed column indices](https://www.cs.uaf.edu/~olawlor/papers/2013/compression/lawlor_compression_2013.pdf)
 and [SPIDER](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.SEA.2024.21).
 [ScatterMoE](https://openreview.net/pdf/cdd88bbc0d93c091465d35a876515b4b02729e41)
@@ -222,4 +226,25 @@ The CSV records the exact comparison and error magnitude for each stage.
 python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
   results/rtx3080/routing-storage/bucket-list-switch-layer.csv \
   --full-layer --tokens 513 2048 --seeds 47 53 --bucket-list 128/0 128/8 256/8
+```
+
+### Dense control using Granite MoE
+
+Granite's top-8 of 32 experts exercises the dense side of the storage
+crossover. At 2,048 tokens the existing bidirectional bitmap uses 12,416 B,
+versus 17,024 B for the 256-token rank-addressed payload and 21,632 B for
+sampled 128-token lists. The corresponding full expert-layer times are
+1,083, 1,108, and 1,091 µs. The listed variants ran with the same projection
+shape. The 128-token list reduced preparation peak relative to the
+rank-addressed payload while the bitmap had the lowest peak. All FC1 and
+combine indices matched the reference, and the combine stage using the same
+FC2 tensor was bitwise identical in all 108 measurements. The complete
+payload/list pipelines agreed with maximum relative L2 error below
+`7.4e-5` across 128 and 2,048 tokens. The dense comparison supports keeping a
+bitmap treatment available when many experts are selected per token.
+
+```sh
+python -m experiments.compact_moe_route.bench_bitmap MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/rank-payload-granite.csv \
+  --sizes 128 2048 --rank-payload 64 256 --bucket-list 128/8 256/8
 ```
