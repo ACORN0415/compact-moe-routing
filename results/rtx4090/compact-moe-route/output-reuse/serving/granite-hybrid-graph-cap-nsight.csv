@@ -1,0 +1,4 @@
+capture,model,mode,offset,route_metadata_launches,route_metadata_kernel_ns,fc1_launches,fc1_kernel_ns,fc2_launches,fc2_kernel_ns,combine_launches,combine_kernel_ns,gpu_kernel_span_ns
+granite-nsight-881-2830-borrow-256-16-virtual_joint_tiles_epilogue,granitemoe,virtual_joint_tiles_epilogue,188416,29,109088,29,12046083,116,4416011,116,392960,30866915
+granite-nsight-881-2830-external_plan-512-16.0625-virtual_joint_tiles_epilogue,granitemoe,virtual_joint_tiles_epilogue,188416,48,168319,48,7929304,96,4315821,96,342689,27658770
+granite-nsight-placement-881-3200-external-256-16-virtual_joint_tiles_epilogue,granitemoe,virtual_joint_tiles_epilogue,188416,29,112798,29,7177925,116,4209443,116,384990,24938653
