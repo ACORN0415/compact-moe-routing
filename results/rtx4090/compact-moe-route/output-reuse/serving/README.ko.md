@@ -88,6 +88,21 @@ OLMoE 활성 상한은 14,521,564,672 B, Granite 활성 상한은 2,927,077,376 
 
 독립 실행은 같은 할당·활성 상한을 고정하고 오프셋 143,360과 151,552를 사용했다. OLMoE에서 이동 경로의 활성 상한 준수는 5/10개, 원래 스트림 유지 경로는 10/10개였다. 두 실행을 합하면 각각 8/20개와 20/20개다. Granite의 재검증은 양쪽 10/10개였다. 모델별·프로세스별로 이동과 유지의 최대 할당 및 예약 피크는 같았다. [Granite 569](granite-overlap-locality-569.csv) · [OLMoE 569](olmoe-overlap-locality-569.csv)
 
+### 제자리 KV append에서 스트림 소유권을 다시 비교
+
+같은 고정 레이어 계획을 유지하고 캐시 구현과 스트림 소유권을 교차 실행했다. 제자리 append는 요청의 고정 용량을 확보하지만 attention에는 현재까지 채운 prefix 뷰만 제공한다. 첫 요청의 토큰 수, 후속 디코드 수, 동기화 및 상한은 유지했다. 두 입력의 logits와 토큰은 모델별·캐시별 단일 스트림 기준과 비트 단위로 일치했고, 두 캐시 기준끼리도 일치했다. 표는 레이어별 계획이 두 스트림을 기다리지 않고 올린 실행의 최대치다.
+
+| 모델 | KV 저장 | 활성 블록 피크, 이동 → 원래 스트림 유지 | 양쪽 예약 피크 | 활성 상한 이내, 이동 → 유지 |
+| --- | --- | ---: | ---: | ---: |
+| Granite | 재할당 | 2,927,077,376 → 2,927,077,376 B | 3,388,997,632 B | 10/10 → 10/10 |
+| Granite | 제자리 append | 2,928,846,848 → 2,928,846,848 B | 3,586,129,920 B | 0/10 → 0/10 |
+| OLMoE | 재할당 | 14,572,617,216 → 14,470,937,088 B | 15,877,537,792 B | 1/10 → 10/10 |
+| OLMoE | 제자리 append | 14,475,590,656 → 14,475,590,144 B | 16,154,361,856 B | 10/10 → 10/10 |
+
+OLMoE의 재할당 캐시에서 원래 스트림을 유지하면 활성 블록 피크가 약 97 MiB 낮았다. append로 바꿨을 때 소유권 차이는 512 B였으며 예약 피크는 두 소유권에서 재할당 캐시보다 264 MiB 높았다. Granite append는 기존 활성 상한을 1,769,472 B 넘겼다. 같은 캐시 안의 소유권 변경으로 발생한 전체 지연 증감은 네 조건 모두 0.41% 이내였다. 요청 관측창 시작 이전의 실제 KV 용량도 메모리 계측에 포함했다. [Granite 재할당](granite-kv-dynamic-617.csv) · [Granite append](granite-kv-append-617.csv) · [OLMoE 재할당](olmoe-kv-dynamic-617.csv) · [OLMoE append](olmoe-kv-append-617.csv)
+
+별도 진단은 첫 두 분기의 완료를 기다린 직후 PyTorch가 해제 대기로 기록한 블록을 읽었다. 레이어별 계획의 이 시점에서는 네 경우 모두 0 B였다. 이 스냅샷은 그 전에 기록된 활성 피크의 개별 블록을 식별하지 않는다. 스트림 소유권과 KV 저장 방식의 교차 대조가 위 피크 차이를 보여준다. [Granite 재할당 진단](granite-pending-dynamic-619.csv) · [Granite append 진단](granite-pending-append-619.csv) · [OLMoE 재할당 진단](olmoe-pending-dynamic-619.csv) · [OLMoE append 진단](olmoe-pending-append-619.csv)
+
 ## 정렬 없는 FP16 소배치 전문가 디스패치
 
 작은 디코드 배치에서 라우터의 top-k ID를 양쪽 투영이 직접 읽는다. FC1은 토큰 행을 읽고 원래 배정 슬롯에 활성값을 쓴다. FC2도 같은 슬롯 순서로 읽고 쓴다. 병합은 기존 FP16 경계, 원래 top-k 합산 순서와 FP32 누적을 유지하고 역위치 조회 없이 슬롯을 읽는다. 실험은 유효하고 토큰별로 서로 다른 최대 8개 전문가 ID, 최대 8개 토큰을 지원한다.
@@ -268,3 +283,5 @@ KV 길이가 다른 요청은 `python -m experiments.compact_moe_route.bench_ser
 두 코호트의 입력을 연결하지 않는 전체 모델 실험은 `--virtual-cohorts --offsets 188416 196608 --seed 601`이다. 레이어 실험은 `python -m experiments.compact_moe_route.bench_joint_expert_kernels "$model" "$corpus" "$out/granite-joint-kernels-599.csv"`로 재현한다. 같은 명령에 `--nsight`를 주어 CUDA Profiler API 범위를 캡처하고 `summarize_joint_expert_kernels`에 SQLite를 전달한다.
 
 연결 제거 재현의 독립 시드는 607이며 오프셋은 204800과 212992다. 부분 배치의 엄격한 개발 기준은 기존 개발 CSV를 그대로 사용하고 `--guard-trial-p95 --offsets 221184 229376 --seed 613`을 추가했다.
+
+KV 저장 방식 대조에는 같은 상한과 레이어 manifest로 `--compare-cache-ownership --offsets 188416 196608 --kv-storage dynamic` 또는 `append`를 지정했다. 시드는 617이다. 완료 후 블록 스냅샷은 시드 619에 `--snapshot-pending --repeats 1`을 더했다.

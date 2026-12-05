@@ -8,6 +8,7 @@ import random
 import re
 
 import torch
+from transformers.cache_utils import Cache, DynamicLayer
 
 from experiments.compact_moe_route.bench_decode_workspace import cache_bytes, load_inputs, prompt_batch
 from experiments.compact_moe_route.bench_model import measure
@@ -24,6 +25,58 @@ CALIBRATION_OFFSET = 102400
 INCUMBENTS = 4
 
 
+class CapacityKVLayer(DynamicLayer):
+    """Keep exact live KV lengths while appending into fixed backing tensors."""
+
+    is_croppable = False
+
+    def __init__(self, capacity):
+        super().__init__()
+        self.capacity = capacity
+
+    def lazy_initialization(self, key_states, value_states):
+        self.dtype, self.device = key_states.dtype, key_states.device
+        self.key_storage = key_states.new_empty((*key_states.shape[:-2], self.capacity, key_states.shape[-1]))
+        self.value_storage = value_states.new_empty(
+            (*value_states.shape[:-2], self.capacity, value_states.shape[-1]),
+        )
+        self.keys = self.key_storage[..., :0, :]
+        self.values = self.value_storage[..., :0, :]
+        self.is_initialized = True
+
+    def update(self, key_states, value_states, *args, **kwargs):
+        start = self.get_seq_length()
+        end = start + key_states.shape[-2]
+        if end > self.capacity:
+            raise ValueError("KV append exceeds the workload's fixed capacity")
+        if not self.is_initialized:
+            self.lazy_initialization(key_states, value_states)
+        self.key_storage[..., start:end, :].copy_(key_states)
+        self.value_storage[..., start:end, :].copy_(value_states)
+        self.keys = self.key_storage[..., :end, :]
+        self.values = self.value_storage[..., :end, :]
+        return self.keys, self.values
+
+    def reset(self):
+        if self.is_initialized:
+            self.keys = self.key_storage[..., :0, :]
+            self.values = self.value_storage[..., :0, :]
+
+
+def cache_capacity_bytes(cache):
+    if isinstance(cache.layers[0], CapacityKVLayer):
+        return sum(layer.key_storage.nbytes + layer.value_storage.nbytes for layer in cache.layers)
+    return cache_bytes(cache)
+
+
+def pending_free_metrics():
+    device = torch.cuda.current_device()
+    segments = torch.cuda.memory_snapshot(include_traces=False)
+    blocks = [block for segment in segments if segment["device"] == device
+              for block in segment["blocks"] if block["state"] == "active_awaiting_free"]
+    return {"ingress_pending_blocks": len(blocks), "ingress_pending_bytes": sum(b["size"] for b in blocks)}
+
+
 def record_cohort(cohort, stream):
     cohort.token.record_stream(stream)
     for layer in cohort.cache.layers:
@@ -31,14 +84,15 @@ def record_cohort(cohort, stream):
         layer.values.record_stream(stream)
 
 
-def first_round(model, path, prompt, incumbents, streams, execution, trace, arrival_first, stream_local):
+def first_round(model, path, prompt, incumbents, streams, execution, trace, arrival_first, stream_local,
+                arrival_cache, snapshot_pending):
     """Submit the same operations and time their corresponding device completions."""
     main = torch.cuda.current_stream()
     epoch, arrival_ready, incumbent_ready = (torch.cuda.Event(enable_timing=True) for _ in range(3))
     epoch.record(main)
     if execution == "prefill_first":
         path.decoding = False
-        arrival, arrival_logits = prefill(model, prompt)
+        arrival, arrival_logits = prefill(model, prompt, cache=arrival_cache)
         arrival_ready.record(main)
         path.decoding = True
         incumbent_logits = advance(model, incumbents)
@@ -69,7 +123,7 @@ def first_round(model, path, prompt, incumbents, streams, execution, trace, arri
                     prefill_stream.wait_event(incumbent_ready)
                 prompt.record_stream(prefill_stream)
                 path.decoding = False
-                state, logits = prefill(model, prompt)
+                state, logits = prefill(model, prompt, cache=arrival_cache)
                 arrival_ready.record(prefill_stream)
                 return state, logits
 
@@ -93,13 +147,16 @@ def first_round(model, path, prompt, incumbents, streams, execution, trace, arri
         "incumbent_first_cuda_ms": epoch.elapsed_time(incumbent_ready),
         "ingress_peak_allocated_bytes": ingress["allocated_bytes.all.peak"],
         "ingress_peak_active_bytes": ingress["active_bytes.all.peak"],
+        **(pending_free_metrics() if snapshot_pending else {}),
     }
 
 
 def request(model, path, prompt, incumbents, streams, execution, steps, *, verify=False, trace=False,
-            arrival_first=False, stream_local=False):
+            arrival_first=False, stream_local=False, arrival_cache=None, snapshot_pending=False):
+    start_incumbent_length = incumbents.cache.get_seq_length() if verify else None
     arrival, incoming, background, metrics = first_round(
         model, path, prompt, incumbents, streams, execution, trace, arrival_first, stream_local,
+        arrival_cache, snapshot_pending,
     )
     incoming_trace = [incoming.cpu()] if verify else []
     background_trace = [background.cpu()] if verify else []
@@ -135,7 +192,14 @@ def request(model, path, prompt, incumbents, streams, execution, steps, *, verif
         tokens = foreground, background
     else:
         tokens = torch.cat(incoming_tokens, dim=1), torch.cat(background_tokens, dim=1)
-    trace = (torch.cat(incoming_trace, dim=1), torch.cat(background_trace, dim=1)) if verify else None
+    trace = None
+    if verify:
+        trace = torch.cat(incoming_trace, dim=1), torch.cat(background_trace, dim=1)
+        for cache, expected in ((arrival.cache, prompt.shape[-1] + steps),
+                                (incumbents.cache, start_incumbent_length + steps)):
+            assert all(layer.get_seq_length() == expected for layer in cache.layers)
+    metrics["end_kv_bytes"] = cache_bytes(arrival.cache) + cache_bytes(incumbents.cache)
+    metrics["end_kv_capacity_bytes"] = cache_capacity_bytes(arrival.cache) + cache_capacity_bytes(incumbents.cache)
     return tokens, trace, metrics
 
 
@@ -151,6 +215,24 @@ def read_plans(path):
         "layer_plan": tuple(row["policy"] for row in layers),
         "fallback": ("donate",) * len(layers),
     }
+
+
+def frozen_serving_path(model, manifest, fallback_mib, width, block_m):
+    name = {"granitemoe": "block_sparse_moe", "olmoe": "mlp"}[model.config.model_type]
+    experts, hidden, intermediate = getattr(model.model.layers[0], name).experts.down_proj.shape
+    top_k = model.config.num_experts_per_tok
+    fallback = plan_workspace(PROMPT, hidden, intermediate, experts, top_k, width,
+                              int(fallback_mib * 2**20), reuse=False, donate_input=True)
+    plans = read_plans(manifest)
+    options = {}
+    for choice in sorted({key for plan in plans.values() for key in plan} - {"uncapped", "donate"}):
+        size, width, block_m = map(int, re.fullmatch(r"tokens(\d+)_cols(\d+)_m(\d+)", choice).groups())
+        options[choice] = RouteOption(size, width, block_m,
+                                      peak_estimate(size, hidden, intermediate, experts, top_k, width))
+    path = ServingExperts(model, fallback, block_m, options, 16)
+    if any(len(plan) != path.num_layers for plan in plans.values()):
+        raise ValueError("Layer manifest does not match the checkpoint")
+    return path, plans
 
 
 @torch.inference_mode()
@@ -174,9 +256,13 @@ def main():
     parser.add_argument("--nsight", action="store_true")
     parser.add_argument("--arrival-first-submit", action="store_true")
     parser.add_argument("--compare-cache-ownership", action="store_true")
+    parser.add_argument("--kv-storage", choices=("dynamic", "append"), default="dynamic")
+    parser.add_argument("--snapshot-pending", action="store_true")
     args = parser.parse_args()
     if args.steps < 1 or args.repeats < 1:
         parser.error("Steps and repetitions must be positive")
+    if args.snapshot_pending and args.nsight:
+        parser.error("Use separate runs for allocator diagnostics and Nsight")
     if len(set(args.offsets)) != 2 or min(args.offsets) < 0:
         parser.error("Use two distinct nonnegative evaluation offsets")
     if args.active_limit_bytes is not None and (args.limit_from_overlap or args.active_limit_bytes <= 0):
@@ -185,20 +271,15 @@ def main():
     final_offset = max(*offsets.values(), CALIBRATION_OFFSET) if args.limit_from_overlap else max(offsets.values())
     model, ids = load_inputs(args.model, args.corpus, final_offset + PROMPT + INCUMBENTS * BACKGROUND_PROMPT)
     model_type = model.config.model_type
-    name = {"granitemoe": "block_sparse_moe", "olmoe": "mlp"}[model_type]
-    experts, hidden, intermediate = getattr(model.model.layers[0], name).experts.down_proj.shape
-    top_k = model.config.num_experts_per_tok
-    fallback = plan_workspace(PROMPT, hidden, intermediate, experts, top_k, args.fallback_width,
-                              int(args.fallback_mib * 2**20), reuse=False, donate_input=True)
-    plans = read_plans(args.manifest)
-    options = {}
-    for choice in sorted({key for plan in plans.values() for key in plan} - {"uncapped", "donate"}):
-        size, width, block_m = map(int, re.fullmatch(r"tokens(\d+)_cols(\d+)_m(\d+)", choice).groups())
-        options[choice] = RouteOption(size, width, block_m,
-                                      peak_estimate(size, hidden, intermediate, experts, top_k, width))
-    path = ServingExperts(model, fallback, args.block_m, options, 16)
-    if any(len(plan) != path.num_layers for plan in plans.values()):
-        raise ValueError("Layer manifest does not match the checkpoint")
+    path, plans = frozen_serving_path(model, args.manifest, args.fallback_mib, args.fallback_width, args.block_m)
+    if PROMPT + args.steps > model.config.max_position_embeddings:
+        parser.error("Requested decode exceeds the checkpoint context")
+
+    def make_cache(capacity, storage):
+        if storage == "append":
+            return Cache(layers=[CapacityKVLayer(capacity) for _ in range(path.num_layers)])
+        return None
+
     streams = (torch.cuda.Stream(), torch.cuda.Stream())
     rng = random.Random(args.seed)
     work = 1 + (1 + INCUMBENTS) * args.steps
@@ -207,19 +288,22 @@ def main():
         return (prompt_batch(ids, offset, PROMPT, 1),
                 prompt_batch(ids, offset + PROMPT, BACKGROUND_PROMPT, INCUMBENTS))
 
-    def run(prompts, policy, execution, label, *, memory=False, verify=False):
+    def run(prompts, policy, execution, label, *, memory=False, verify=False, storage=None):
         prompt, incumbent_prompt = prompts
         stream_local = execution.endswith("_local")
         execution = execution.removesuffix("_local")
+        storage = args.kv_storage if storage is None else storage
+        incumbent_cache = make_cache(BACKGROUND_PROMPT + 2 + args.steps, storage)
         if stream_local:
             decode_stream = streams[0]
             decode_stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(decode_stream):
                 incumbent_prompt.record_stream(decode_stream)
-                incumbents = start_incumbents(model, path, incumbent_prompt, 2)
+                incumbents = start_incumbents(model, path, incumbent_prompt, 2, cache=incumbent_cache)
         else:
-            incumbents = start_incumbents(model, path, incumbent_prompt, 2)
+            incumbents = start_incumbents(model, path, incumbent_prompt, 2, cache=incumbent_cache)
         prior_cache = cache_bytes(incumbents.cache)
+        prior_capacity = cache_capacity_bytes(incumbents.cache)
         path.policy = ("uncapped",) * path.num_layers if policy == "reference" else plans[policy]
         torch.cuda.synchronize()
         if memory:
@@ -228,13 +312,14 @@ def main():
         output, stats = measure(
             lambda: request(model, path, prompt, incumbents, streams, execution, args.steps,
                             verify=verify, trace=args.nsight and not verify, arrival_first=args.arrival_first_submit,
-                            stream_local=stream_local),
+                            stream_local=stream_local, arrival_cache=make_cache(PROMPT + args.steps, storage),
+                            snapshot_pending=args.snapshot_pending and not verify),
             label, args.nsight and not verify, False,
         )
         tokens, trace, timing = output
         end = torch.cuda.memory_stats()
         return tuple(t.cpu() for t in tokens), trace, {
-            **stats, **timing, "incumbent_kv_bytes": prior_cache,
+            **stats, **timing, "incumbent_kv_bytes": prior_cache, "incumbent_kv_capacity_bytes": prior_capacity,
             "resident_active_bytes": baseline["active_bytes.all.current"],
             "resident_reserved_bytes": baseline["reserved_bytes.all.current"],
             "peak_active_bytes": end["active_bytes.all.peak"],
@@ -242,6 +327,7 @@ def main():
         }
 
     references = {}
+    dynamic_reference = {}
     executions = ("prefill_first", "streams_serial", "streams_overlap")
     if args.compare_cache_ownership:
         executions += ("streams_serial_local", "streams_overlap_local")
@@ -260,10 +346,13 @@ def main():
         for i, stats in enumerate(calibration):
             records.append({"model": model_type, "split": "development", "offset": CALIBRATION_OFFSET,
                             "seed": args.seed, "repeat": i, "policy": "fallback", "execution": "streams_overlap",
+                            "kv_storage": args.kv_storage,
                             "submission": "arrival_first" if args.arrival_first_submit else "incumbent_first",
                             "trace_label": None, "trial": "calibration", "steps": args.steps,
                             "limit_bytes": args.limit_bytes, "active_limit_bytes": active_limit,
-                            "bitwise_equal": None, **stats, "fits_limit": True, "fits_active_limit": True,
+                            "bitwise_equal": None, "dynamic_reference_tokens_equal": None,
+                            "dynamic_reference_bitwise": None, "dynamic_reference_max_abs": None,
+                            **stats, "fits_limit": True, "fits_active_limit": True,
                             "tokens_per_s": work * 1000 / stats["wall_ms"]})
         del prompts
 
@@ -271,6 +360,17 @@ def main():
         prompts = device_prompts(offset)
         reference_tokens, reference_trace, _ = run(prompts, "reference", "prefill_first", "", verify=True)
         references[split] = reference_tokens
+        if args.kv_storage == "append":
+            dynamic_tokens, dynamic_logits, _ = run(prompts, "reference", "prefill_first", "", verify=True,
+                                                    storage="dynamic")
+            pairs = tuple(zip(reference_trace, dynamic_logits, strict=True))
+            dynamic_reference[split] = {
+                "dynamic_reference_tokens_equal": all(
+                    torch.equal(a, b) for a, b in zip(reference_tokens, dynamic_tokens, strict=True)),
+                "dynamic_reference_bitwise": all(torch.equal(a.view(torch.int16), b.view(torch.int16))
+                                                 for a, b in pairs),
+                "dynamic_reference_max_abs": max((a.float() - b.float()).abs().max().item() for a, b in pairs),
+            }
         for policy, execution in keys:
             tokens, trace, _ = run(prompts, policy, execution, "", verify=True)
             compare_outputs(tokens, reference_tokens)
@@ -294,12 +394,17 @@ def main():
                     stats, label = seen[key]
                     records.append({"model": model_type, "split": split, "offset": offset,
                                     "seed": args.seed, "repeat": repeat, "policy": policy, "execution": execution,
-                                    "submission": "arrival_first" if execution == "prefill_first"
+                                    "kv_storage": args.kv_storage, "submission": "arrival_first" if execution == "prefill_first"
                                     or args.arrival_first_submit else "incumbent_first",
                                     "trace_label": label, "trial": "nsight" if args.nsight else
-                                    ("memory" if memory else "timing"), "steps": args.steps,
+                                    ("diagnostic" if args.snapshot_pending else ("memory" if memory else "timing")),
+                                    "steps": args.steps,
                                     "limit_bytes": args.limit_bytes, "active_limit_bytes": active_limit,
-                                    "bitwise_equal": True, **stats,
+                                    "bitwise_equal": True,
+                                    **dynamic_reference.get(split, {
+                                        "dynamic_reference_tokens_equal": True, "dynamic_reference_bitwise": True,
+                                        "dynamic_reference_max_abs": 0.0,
+                                    }), **stats,
                                     "fits_limit": stats["peak_allocated_bytes"] <= args.limit_bytes,
                                     "fits_active_limit": (stats["peak_active_bytes"] <= active_limit
                                                           if active_limit is not None else None),

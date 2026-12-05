@@ -49,8 +49,8 @@ class Cohort:
     cache: object
 
 
-def prefill(model, prompt):
-    output = model(prompt, use_cache=True, logits_to_keep=1)
+def prefill(model, prompt, *, cache=None):
+    output = model(prompt, past_key_values=cache, use_cache=True, logits_to_keep=1)
     return Cohort(output.logits.argmax(dim=-1), output.past_key_values), output.logits
 
 
@@ -61,13 +61,13 @@ def advance(model, cohort):
     return output.logits
 
 
-def start_incumbents(model, path, prompt, warm_steps):
+def start_incumbents(model, path, prompt, warm_steps, *, cache=None):
     if prompt is None:
         return None
     path.decoding = path.decode_donation = False
     path.decode_slots = None
     path.policy = ("uncapped",) * path.num_layers
-    state, logits = prefill(model, prompt)
+    state, logits = prefill(model, prompt, cache=cache)
     del logits
     path.decoding = True
     for _ in range(warm_steps):
