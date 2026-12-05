@@ -455,6 +455,28 @@ FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9�
 
 1,024토큰 Nsight 구간에서 독립 실행 대비 병합 호출은 Granite 48→24, OLMoE 32→16회였고 병합 커널 합은 각각 162.91→133.89 µs, 513.38→495.33 µs였다. ID만 연결한 공동 정렬의 병합 합은 132.58 µs와 494.46 µs였다. 이 대조에서 병합 커널 자체의 시간은 유사했고, Granite의 주된 감소는 FC1·FC2 및 입력 연결에서 나왔다. Nsight는 첫 입력의 계측 구간에서 각 경로를 한 번씩 관찰했다. [Nsight 단계 원본](hybrid-tile-service-nsight.csv) · [Granite 계측 정확성](granite-hybrid-tile-profile-841.csv) · [OLMoE 계측 정확성](olmoe-hybrid-tile-profile-841.csv)
 
+같은 1,024토큰 입력을 시드 851로 반복했을 때 ID만 연결한 정렬 대비 Granite는 2.66% 느렸고 OLMoE는 2.40% 빨랐다. 두 모델에서 각 112개 결과의 로짓·토큰·KV가 일치했다. [Granite 반복](granite-hybrid-tile-service-1024-851.csv) · [OLMoE 반복](olmoe-hybrid-tile-service-1024-851.csv)
+
+### 혼합 프리필·디코드의 FC2 패널과 전문가 묶음 크기
+
+FC1을 한 번 실행하고 FC2는 출력 열 패널을 재사용하면서 계산한다. 패널이 준비될 때마다 원래 top-k 순서로 병합하고 FP16으로 반올림한다. 잔차 스케일이 필요한 경로는 곱셈 결과를 반올림한 뒤 잔차를 더한다. 새 요청의 전문가 작업 공간은 아직 쓰지 않은 뒤쪽 레이어의 KV에 둘 수 있다. 각 레이어에서 그 공간의 크기와 외부 FC1·FC2 작업 공간의 한도를 계산해 가능한 가장 큰 프리필 묶음을 고른다. 기존 요청의 디코드는 각 레이어에서 첫 프리필 묶음과 함께 실행한다. 후속 묶음은 그 프리필의 나머지 토큰만 처리한다.
+
+| 모델 · 외부 작업 공간 한도 | 외부 전용 계획 | 향후 KV 활용 | 외부 전용 → KV 활용 Graph 풀 | 같은 묶음·외부 배치 지연 / Graph 풀 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite · 12 MiB | 37.276 ms | 28.012 ms | 44 → 44 MiB | 27.932 ms / 82 MiB |
+| Granite · 16 MiB | 33.833 ms | 27.011 ms | 44 → 44 MiB | 27.681 ms / 82 MiB |
+| OLMoE · 16 MiB | 128.401 ms | 67.574 ms | 90 → 90 MiB | 68.462 ms / 142 MiB |
+| OLMoE · 24 MiB | 105.751 ms | 62.574 ms | 108 → 90 MiB | 62.682 ms / 142 MiB |
+
+2,048토큰의 새 프리필과 512토큰 KV를 가진 기존 요청 네 개의 1스텝 디코드를 같은 Graph로 캡처했다. 표의 512열 패널과 M32 타일은 고정했고, 두 고유 입력에 대해 A→B→A의 로짓·토큰·KV가 모두 일치했다. Granite 12 MiB와 OLMoE 16 MiB에서 두 계획의 캡처 구간 전체 예약 피크는 각각 2,830 MiB, 13,974 MiB였다. 같은 묶음·외부 배치는 KV 활용 경로와 묶음 크기를 동일하게 두고 작업 공간만 바꿨다. 그래서 표의 38 MiB·52 MiB 풀 차이는 같은 기하의 배치 효과를 보여준다. 외부 한도는 FC1·FC2 작업 공간에 적용하며, 다른 텐서와 할당기 큐를 포함한 과정 전체 상한은 별도로 건다. 표의 비교는 패널 하나에서의 개발 실험이다. [원본](hybrid-graph-budget-pilot.csv)
+
+| 모델 · 외부 한도 | 외부 전용 → KV 활용 FC1 호출 | FC2 / 병합 호출 | 병합 커널 합 | 같은 묶음·외부 배치의 병합 합 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite · 12 MiB | 96 → 38 | 192 → 76 | 468.71 → 334.85 µs | 332.86 µs |
+| OLMoE · 16 MiB | 64 → 23 | 256 → 92 | 659.16 → 609.01 µs | 609.08 µs |
+
+Nsight에서 Graph 노드를 조건별로 한 번 계측했고, 각 구간의 FC1·FC2·병합 호출 수를 실제 캡처한 레이어별 묶음 계획과 대조했다. 같은 묶음에서는 배치 위치를 바꿔도 병합 호출 수와 커널 시간 합이 비슷했다. 위 병합 감소는 더 큰 묶음으로 호출 수를 줄인 결과다. [Nsight 노드 집계](hybrid-graph-budget-pilot-nsight.csv) · [계측 정확성과 묶음 계획](hybrid-graph-budget-profile-873.csv)
+
 ### 연속 레이어 묶음으로 디코드 간격 제어
 
 프롬프트 전체를 처리하는 프리필을 연속 레이어 묶음의 Graph로 캡처했다. 같은 프리필 스트림에서 캡처 순서대로 재생하는 묶음은 전용 풀 하나를 공유한다. 별도 스트림의 디코드 Graph는 512토큰 KV가 있는 기존 요청 네 개의 8스텝을 처리한다. 한 라운드의 두 작업이 모두 끝난 뒤 다음 라운드를 시작하는 조건에서, 프리필은 한 레이어 묶음씩 실행하고 기존 디코드 스텝을 묶음에 분배했다. 토큰 구간을 나누는 방법과 연속 레이어로 나누는 방법의 선행 사례가 있다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [MoE Layered Prefill](https://arxiv.org/abs/2510.08055) · [Bullet](https://arxiv.org/abs/2504.19516)
@@ -561,3 +583,5 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 요청 교체는 `bench_kv_graph_recycle --slots 5 --cut 4 --steps 8 --offset 237568`에서 `--victim 0`과 `--victim 4`, `--mode copy_last`와 `--mode remap`을 비교했다. 기준 해시는 같은 오프셋에서 `bench_kv_graph_capacity --oracle-mode --slots 6`으로 생성했다.
 
 GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 --cut 4 --steps 8 --victim 0 --offset 237568`의 `--mode direct`와 `--mode one_layer_staging`을 비교했다.
+
+FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.

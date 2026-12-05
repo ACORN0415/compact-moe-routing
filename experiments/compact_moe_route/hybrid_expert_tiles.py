@@ -8,7 +8,7 @@ from triton.language.extra.cuda import libdevice
 from experiments.claude_grouped_gemm.grouped_gemm import (
     _gemm_tile, _load_bounds, _swizzle, grouped_gemm_direct, num_row_slots,
 )
-from experiments.compact_moe_route.decode_slots import _select_bit, _valid_cohort, _valid_projection
+from experiments.compact_moe_route.decode_slots import _select_bit, _valid_cohort, _valid_projection, _valid_residual
 from moe_forward import _combine_kernel, prepare_route
 
 
@@ -38,22 +38,27 @@ def _decode_rows(decode_ids, expert, ranks, ASSIGNMENTS: tl.constexpr):
 
 @triton.jit
 def _hybrid_project(a, b, c, prefill_offsets, prefill_tokens, decode, decode_ids, M, N, K, E, PREFIX_SLOTS,
-                    stride_am, stride_ak, stride_be, stride_bk, stride_bn,
+                    stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm,
                     BLOCK_M: tl.constexpr, BLOCK_E: tl.constexpr, PREFILL_ROWS: tl.constexpr,
                     DECODE_ASSIGNMENTS: tl.constexpr, TOP_K: tl.constexpr, SWIGLU: tl.constexpr,
-                    FILL_TAIL: tl.constexpr, joint_offsets, decode_mask):
+                    FILL_TAIL: tl.constexpr, joint_offsets, decode_mask, tile_owners):
     compact: tl.constexpr = joint_offsets is not None
     slot_count = PREFIX_SLOTS if compact else PREFIX_SLOTS + E
     slot, col = _swizzle(tl.program_id(0), slot_count, N, 128, 8)
     ordinary = compact or slot < PREFIX_SLOTS
     if ordinary:
-        e_idx = tl.arange(0, BLOCK_E)
-        live = e_idx < E
         lattice = joint_offsets if compact else prefill_offsets
-        starts = tl.load(lattice + e_idx - 1, mask=live & (e_idx > 0), other=0)
-        first = starts // BLOCK_M + e_idx
-        expert = tl.sum((live & (first <= slot)).to(tl.int32), axis=0) - 1
-        own_first = tl.sum(tl.where(e_idx == expert, first, 0), axis=0)
+        if tile_owners is None:
+            e_idx = tl.arange(0, BLOCK_E)
+            live = e_idx < E
+            starts = tl.load(lattice + e_idx - 1, mask=live & (e_idx > 0), other=0)
+            first = starts // BLOCK_M + e_idx
+            expert = tl.sum((live & (first <= slot)).to(tl.int32), axis=0) - 1
+            own_first = tl.sum(tl.where(e_idx == expert, first, 0), axis=0)
+        else:
+            expert = tl.load(tile_owners + slot)
+            own_start = tl.load(lattice + expert - 1, mask=expert > 0, other=0)
+            own_first = own_start // BLOCK_M + expert
         start, end = _load_bounds(prefill_offsets, expert, M)
         begin = start + (slot - own_first) * BLOCK_M
     else:
@@ -68,7 +73,7 @@ def _hybrid_project(a, b, c, prefill_offsets, prefill_tokens, decode, decode_ids
     if ordinary and (existing == BLOCK_M or not FILL_TAIL):
         if existing > 0:
             _gemm_tile(a, b, c, expert, begin, end, col, N, K,
-                       stride_am, stride_ak, stride_be, stride_bk, stride_bn, N, 1,
+                       stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, 1,
                        BLOCK_M, 128, 32, prefill_tokens, PREFILL_ROWS, SWIGLU)
     elif admitted:
         rank = tl.arange(0, BLOCK_M)
@@ -94,56 +99,106 @@ def _hybrid_project(a, b, c, prefill_offsets, prefill_tokens, decode, decode_ids
             else:
                 input_rows = position
             _gemm_tile(a, b, c, expert, 0, active, col, N, K,
-                       stride_am, stride_ak, stride_be, stride_bk, stride_bn, N, 1,
+                       stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, 1,
                        BLOCK_M, 128, 32, SWIGLU=SWIGLU, assignment_rows=position,
                        secondary_a=decode, PRIMARY_ROWS=PREFILL_ROWS, input_assignment_rows=input_rows)
 
 
-def _project(a, b, route, secondary, decode_ids, prefill_rows, block, joint, masks, *, swiglu, fill_tail):
+def _project(a, b, route, secondary, decode_ids, prefill_rows, block, joint, masks, owners, *,
+             swiglu, fill_tail, out=None):
     reduction, columns = b.shape[1:]
     columns = columns // 2 if swiglu else columns
     experts = b.shape[0]
     prefix, suffix = route.tokens.numel(), decode_ids.numel()
     slots = num_row_slots(prefix + (suffix if joint is not None else 0), experts, block)
     launched_slots = slots if joint is not None else slots + experts
-    out = a.new_empty((prefix + suffix, columns))
+    if out is None:
+        out = a.new_empty((prefix + suffix, columns))
+    elif (out.shape != (prefix + suffix, columns) or out.dtype != a.dtype or out.device != a.device
+          or out.stride(1) != 1):
+        raise ValueError("Expected workspace with contiguous FP16 projection columns")
     _hybrid_project[(launched_slots * triton.cdiv(columns, 128),)](
         a, b, out, route.offsets, route.tokens if swiglu else None, secondary, decode_ids,
-        prefix, columns, reduction, experts, slots, *a.stride(), *b.stride(),
+        prefix, columns, reduction, experts, slots, *a.stride(), *b.stride(), out.stride(0),
         block, triton.next_power_of_2(experts), prefill_rows, suffix, decode_ids.shape[1], swiglu, fill_tail,
-        joint, masks,
+        joint, masks, owners,
         num_warps=4, num_stages=3,
     )
     return out
 
 
-def _ordered_outputs(projection, route, primary_probs, decode_probs, *, raw_decode):
+def _ordered_outputs(projection, route, primary_probs, decode_probs, *, raw_decode, residuals, residual_scale,
+                     output=None):
     primary, top_k = primary_probs.shape
-    output = projection.new_empty((primary + decode_probs.shape[0], projection.shape[1]))
+    if output is None:
+        output = projection.new_empty((primary + decode_probs.shape[0], projection.shape[1]))
+    first, second = (None, None) if residuals is None else residuals
     _combine_kernel[(triton.cdiv(output.numel(), 256),)](
         projection, route.inverse, primary_probs, output, output.numel(), projection.stride(0), output.stride(0),
         output.shape[1], top_k, 256, secondary_probs=decode_probs, PRIMARY_ROWS=primary,
-        SECONDARY_RAW_SLOTS=raw_decode,
+        SECONDARY_RAW_SLOTS=raw_decode, residual=first, secondary_residual=second, RESIDUAL_SCALE=residual_scale,
+        RESIDUAL_STRIDE=first.stride(0) if first is not None else 0,
     )
     return output[:primary], output[primary:]
 
 
-def joint_sorted_inputs(prefill, decode, weights, block):
-    a, ids, probs = prefill
-    d, d_ids, d_probs = decode
-    with torch.cuda.device(a.device):
-        combined_ids = torch.cat((ids, d_ids))
-        route = prepare_route(combined_ids, weights[1].shape[0], kernel_sort=True, index_layout="mixed")
-        config = {"BLOCK_M": block}
-        activation = grouped_gemm_direct(a, weights[0], route.offsets, config=config, swiglu=True,
-                                         token_ids=route.tokens, secondary_a=d)
-        projection = grouped_gemm_direct(activation, weights[1], route.offsets, config=config)
-        del activation
-        return _ordered_outputs(projection, route, probs, d_probs, raw_decode=False)
+def _panel_outputs(activate, down, route, probs, d_probs, project, width, *, raw_decode, residuals, residual_scale,
+                   panel):
+    hidden = down.shape[-1]
+    if width < 1:
+        raise ValueError("FC2 panel width must be positive")
+    width = min(width, hidden)
+    output = activate.new_empty((probs.shape[0] + d_probs.shape[0], hidden))
+    if panel is None:
+        panel = activate.new_empty((activate.shape[0], width))
+    elif panel.shape != (activate.shape[0], width) or panel.device != activate.device or panel.dtype != activate.dtype:
+        raise ValueError("Expected an FC2 panel with the requested width and assignment positions")
+    for start in range(0, hidden, width):
+        stop = min(start + width, hidden)
+        source = panel[:, :stop - start]
+        project(down[..., start:stop], source)
+        skips = None if residuals is None else tuple(residual[:, start:stop] for residual in residuals)
+        _ordered_outputs(source, route, probs, d_probs, raw_decode=raw_decode, residuals=skips,
+                         residual_scale=residual_scale, output=output[:, start:stop])
+    return output[:probs.shape[0]], output[probs.shape[0]:]
 
 
 @torch.no_grad()
-def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_grid=False):
+def joint_sorted_inputs(prefill, decode, weights, block, *, mapped=False, residuals=None, residual_scale=1.0,
+                        panel_width=None, workspace=(None, None)):
+    a, ids, probs = prefill
+    d, d_ids, d_probs = decode
+    if residuals is not None and not all(_valid_residual(r, x) for r, x in zip(residuals, (a, d), strict=True)):
+        raise ValueError("Expected separate contiguous FP16 residual inputs for prefill and decode")
+    with torch.cuda.device(a.device):
+        combined_ids = torch.cat((ids, d_ids))
+        experts = weights[1].shape[0]
+        owners = _tile_owners(a, combined_ids.numel(), experts, block) if mapped else None
+        meta = (owners, block) if mapped else None
+        route = prepare_route(combined_ids, experts, kernel_sort=True, index_layout="mixed", _tile_metadata=meta)
+        config = {"BLOCK_M": block}
+        activation = grouped_gemm_direct(a, weights[0], route.offsets, config=config, swiglu=True,
+                                         token_ids=route.tokens, secondary_a=d, tile_owners=owners, out=workspace[0])
+        if panel_width is not None:
+            def project(weight, source):
+                grouped_gemm_direct(activation, weight, route.offsets, config=config, tile_owners=owners, out=source)
+
+            return _panel_outputs(activation, weights[1], route, probs, d_probs, project, panel_width,
+                                  raw_decode=False, residuals=residuals, residual_scale=residual_scale,
+                                  panel=workspace[1])
+        projection = grouped_gemm_direct(activation, weights[1], route.offsets, config=config, tile_owners=owners)
+        del activation
+        return _ordered_outputs(projection, route, probs, d_probs, raw_decode=False, residuals=residuals,
+                                residual_scale=residual_scale)
+
+
+def _tile_owners(a, assignments, experts, block):
+    return torch.empty(num_row_slots(assignments, experts, block), device=a.device, dtype=torch.int32)
+
+
+@torch.no_grad()
+def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_grid=False, mapped=False,
+                   residuals=None, residual_scale=1.0, panel_width=None, workspace=(None, None)):
     """Use two input pointers and unique, in-range top-k IDs per token."""
     a, ids, probs = prefill
     d, d_ids, d_probs = decode
@@ -153,17 +208,31 @@ def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_g
             and a.shape[0] == ids.shape[0] and a.shape[1] == d.shape[1] and a.stride() == d.stride()
             and ids.shape == probs.shape and ids.shape[1] == d_ids.shape[1]
             and probs.is_contiguous() and d_probs.is_contiguous() and block in (16, 32)
-            and (fill_tail or not compact_grid)):
+            and (fill_tail or not compact_grid) and (compact_grid or not mapped)):
         raise ValueError("Expected FP16 prefill and up to eight decode rows with matching experts and top-k")
+    if residuals is not None and not all(_valid_residual(r, x) for r, x in zip(residuals, (a, d), strict=True)):
+        raise ValueError("Expected separate contiguous FP16 residual inputs for prefill and decode")
     with torch.cuda.device(a.device):
         experts = weights[1].shape[0]
         joint = torch.empty(experts, device=a.device, dtype=torch.int32) if compact_grid else None
         masks = torch.empty((2, experts), device=a.device, dtype=torch.uint32) if compact_grid else None
         metadata = (d_ids, masks, joint) if compact_grid else None
-        route = prepare_route(ids, experts, kernel_sort=True, index_layout="mixed", _decode_metadata=metadata)
-        activation = _project(a, weights[0], route, d, d_ids, a.shape[0], block, joint, masks,
-                              swiglu=True, fill_tail=fill_tail)
-        projection = _project(activation, weights[1], route, None, d_ids, a.shape[0], block, joint, masks,
+        owners = _tile_owners(a, ids.numel() + d_ids.numel(), experts, block) if mapped else None
+        tile_meta = (owners, block) if mapped else None
+        route = prepare_route(ids, experts, kernel_sort=True, index_layout="mixed", _decode_metadata=metadata,
+                              _tile_metadata=tile_meta)
+        activation = _project(a, weights[0], route, d, d_ids, a.shape[0], block, joint, masks, owners,
+                              swiglu=True, fill_tail=fill_tail, out=workspace[0])
+        if panel_width is not None:
+            def project(weight, source):
+                _project(activation, weight, route, None, d_ids, a.shape[0], block, joint, masks, owners,
+                         swiglu=False, fill_tail=fill_tail, out=source)
+
+            return _panel_outputs(activation, weights[1], route, probs, d_probs, project, panel_width,
+                                  raw_decode=True, residuals=residuals, residual_scale=residual_scale,
+                                  panel=workspace[1])
+        projection = _project(activation, weights[1], route, None, d_ids, a.shape[0], block, joint, masks, owners,
                               swiglu=False, fill_tail=fill_tail)
         del activation
-        return _ordered_outputs(projection, route, probs, d_probs, raw_decode=True)
+        return _ordered_outputs(projection, route, probs, d_probs, raw_decode=True, residuals=residuals,
+                                residual_scale=residual_scale)

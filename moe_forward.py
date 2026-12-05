@@ -35,13 +35,27 @@ def _decode_tail_metadata(ids, mask, joint_offsets, bounds, experts: tl.constexp
     hits_per_expert = tl.sum(hits.to(tl.int32), axis=1)
     joint = bounds + tl.cumsum(hits_per_expert)
     tl.store(joint_offsets + expert, joint, expert < experts)
+    return joint
+
+
+@triton.jit
+def _tile_owner_metadata(owners, bounds, experts: tl.constexpr, expert_block: tl.constexpr,
+                         tile_rows: tl.constexpr, slots: tl.constexpr):
+    expert = tl.arange(0, expert_block)
+    previous = tl.gather(bounds, tl.maximum(expert - 1, 0), axis=0)
+    first = tl.where(expert == 0, 0, previous) // tile_rows + expert
+    owner_block: tl.constexpr = triton.next_power_of_2(slots)
+    hits = tl.histogram(first, owner_block, mask=expert < experts)
+    owner = tl.cumsum(hits) - 1
+    i = tl.arange(0, owner_block)
+    tl.store(owners + i, owner, i < slots)
 
 
 @triton.jit
 def _route_small(ids, tokens, offsets, inverse, assignments, count,
                  experts: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr,
                  expert_block: tl.constexpr, decode_ids=None, decode_mask=None, joint_offsets=None,
-                 suffix: tl.constexpr = 0):
+                 suffix: tl.constexpr = 0, tile_owners=None, tile_rows: tl.constexpr = 0, slots: tl.constexpr = 0):
     row = tl.arange(0, block)
     expert = tl.load(ids + row, row < count, other=experts).to(tl.int32)
     valid_expert = (expert >= 0) & (expert < experts)
@@ -58,14 +72,16 @@ def _route_small(ids, tokens, offsets, inverse, assignments, count,
     e = tl.arange(0, expert_block)
     tl.store(offsets + e, bounds, e < experts)
     if decode_ids is not None:
-        _decode_tail_metadata(decode_ids, decode_mask, joint_offsets, bounds, experts, expert_block, suffix)
+        bounds = _decode_tail_metadata(decode_ids, decode_mask, joint_offsets, bounds, experts, expert_block, suffix)
+    if tile_owners is not None:
+        _tile_owner_metadata(tile_owners, bounds, experts, expert_block, tile_rows, slots)
 
 
 @triton.jit
 def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, assignments, count,
                     experts: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr,
                     expert_block: tl.constexpr, decode_ids=None, decode_mask=None, joint_offsets=None,
-                    suffix: tl.constexpr = 0):
+                    suffix: tl.constexpr = 0, tile_owners=None, tile_rows: tl.constexpr = 0, slots: tl.constexpr = 0):
     pid = tl.program_id(0)
     i = pid * block + tl.arange(0, block)
     assignment = tl.load(permutation + i, i < count, 0)
@@ -86,7 +102,9 @@ def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, assignmen
             hi = tl.where(active & ~advance, mid, hi)
         tl.store(offsets + expert, lo, expert < experts)
         if decode_ids is not None:
-            _decode_tail_metadata(decode_ids, decode_mask, joint_offsets, lo, experts, expert_block, suffix)
+            lo = _decode_tail_metadata(decode_ids, decode_mask, joint_offsets, lo, experts, expert_block, suffix)
+        if tile_owners is not None:
+            _tile_owner_metadata(tile_owners, lo, experts, expert_block, tile_rows, slots)
 
 
 def _route_index_dtype(size, index_layout):
@@ -98,7 +116,7 @@ def _route_index_dtype(size, index_layout):
 
 
 def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, kernel_sort=False,
-                  index_layout="int32", _decode_metadata=None):
+                  index_layout="int32", _decode_metadata=None, _tile_metadata=None):
     """Sort assignments by expert and retain the inverse for token-order output.
 
     Compact layouts choose index widths from tensor shape without reading GPU data.
@@ -117,12 +135,15 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     token_layout = "uint16" if index_layout == "mixed" else index_layout
     token_dtype = _route_index_dtype(expert_ids.shape[0], token_layout)
     position_dtype = _route_index_dtype(count, index_layout)
-    meta_args = ()
+    meta_args = (None, None, None, 0)
     if _decode_metadata is not None:
         decode_ids, mask, joint = _decode_metadata
-        if not fused:
-            raise ValueError("Virtual decode tail metadata requires the fused routing kernel")
         meta_args = (decode_ids, mask, joint, decode_ids.numel())
+    if _tile_metadata is not None:
+        tile_owners, tile_rows = _tile_metadata
+        meta_args += (tile_owners, tile_rows, tile_owners.numel())
+    if (_decode_metadata is not None or _tile_metadata is not None) and not fused:
+        raise ValueError("Additional device metadata requires fused routing")
     if kernel_sort and count <= 512:
         tokens = torch.empty(count, device=expert_ids.device, dtype=token_dtype)
         offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
@@ -177,7 +198,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     top_k: tl.constexpr, block: tl.constexpr,
                     secondary_probs=None, PRIMARY_ROWS: tl.constexpr = 0,
                     residual=None, secondary_residual=None, RESIDUAL_SCALE: tl.constexpr = 1.0,
-                    SECONDARY_RAW_SLOTS: tl.constexpr = False):
+                    SECONDARY_RAW_SLOTS: tl.constexpr = False, RESIDUAL_STRIDE: tl.constexpr = 0):
     index = tl.program_id(0) * block + tl.arange(0, block)
     token, column = index // hidden, index % hidden
     if secondary_probs is not None:
@@ -209,7 +230,8 @@ def _combine_kernel(source, inverse, probabilities, output, total,
             acc = libdevice.mul_rn(acc, RESIDUAL_SCALE).to(output.dtype.element_ty).to(tl.float32)
         if secondary_residual is not None:
             residual_base = tl.where(second, secondary_residual, residual)
-            residual_offset = tl.where(second, token - PRIMARY_ROWS, token) * hidden + column
+            stride: tl.constexpr = RESIDUAL_STRIDE if RESIDUAL_STRIDE else hidden
+            residual_offset = tl.where(second, token - PRIMARY_ROWS, token) * stride + column
         else:
             residual_base = residual
             residual_offset = index

@@ -241,18 +241,22 @@ def grouped_gemm_direct_kernel(
         ordered_carry=None, FIRST_SLOT: tl.constexpr = False,
         bitmap_words=None, bitmap_bases=None, BITMAP_WORDS: tl.constexpr = 0,
         output_route_ids=None, OUTPUT_SLOT_MAJOR: tl.constexpr = False, output_tokens=0,
-        secondary_a=None, PRIMARY_ROWS: tl.constexpr = 0):
+        secondary_a=None, PRIMARY_ROWS: tl.constexpr = 0, tile_owners=None):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
-    e_idx = tl.arange(0, BLOCK_E)
-    live = e_idx < E
-    starts = tl.load(offs_ptr + e_idx - 1, mask=live & (e_idx > 0), other=0)
-    starts = tl.minimum(tl.maximum(starts, 0), M)
-    first_slot = starts // BLOCK_M + e_idx
-    # first_slot is strictly increasing for non-decreasing offsets and
-    # first_slot[0] == 0, so this is the largest e with first_slot[e] <= slot.
-    expert = tl.sum((live & (first_slot <= slot)).to(tl.int32), axis=0) - 1
-    own_first = tl.sum(tl.where(e_idx == expert, first_slot, 0), axis=0)
+    if tile_owners is None:
+        e_idx = tl.arange(0, BLOCK_E)
+        live = e_idx < E
+        starts = tl.load(offs_ptr + e_idx - 1, mask=live & (e_idx > 0), other=0)
+        starts = tl.minimum(tl.maximum(starts, 0), M)
+        first_slot = starts // BLOCK_M + e_idx
+        # Find the last expert that has reached its first slot.
+        expert = tl.sum((live & (first_slot <= slot)).to(tl.int32), axis=0) - 1
+        own_first = tl.sum(tl.where(e_idx == expert, first_slot, 0), axis=0)
+    else:
+        expert = tl.load(tile_owners + slot)
     start, end = _load_bounds(offs_ptr, expert, M)
+    if tile_owners is not None:
+        own_first = start // BLOCK_M + expert
     row_start = start + (slot - own_first) * BLOCK_M
     if row_start < end:
         _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, end, pid_n, N, K,
@@ -367,7 +371,8 @@ def _strides(a, b, out):
 
 def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, swiglu=False,
                         combine_assignments=None, combine_weights=None, weight_scales=None, int4_group=0,
-                        activation_scales=None, activation_dtype=None, int4_scale_after_dot=False, secondary_a=None):
+                        activation_scales=None, activation_dtype=None, int4_scale_after_dot=False,
+                        secondary_a=None, tile_owners=None):
     """Return grouped outputs, optionally gathering token rows inside GEMM.
 
     With token_ids, offs splits the assignments rather than the input rows.
@@ -433,6 +438,11 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
     if input_rows == 0:
         raise ValueError("Cannot gather from an empty input")
     slots = num_row_slots(M, E, cfg["BLOCK_M"])
+    if tile_owners is not None and (
+        tile_owners.shape != (slots,) or tile_owners.device != a.device
+        or tile_owners.dtype != torch.int32 or not tile_owners.is_contiguous()
+    ):
+        raise ValueError("Expected a device int32 owner for each row tile slot")
     grid = (slots * triton.cdiv(N, cfg["BLOCK_N"]),)
     with _on(a.device):
         grouped_gemm_direct_kernel[grid](
@@ -448,6 +458,7 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
             scale_group_stride=weight_scales.stride(1) if int4_group else 0,
             activation_scales=activation_scales, INT4_SCALE_AFTER_DOT=int4_scale_after_dot,
             secondary_a=secondary_a, PRIMARY_ROWS=primary_rows if secondary_a is not None else 0,
+            tile_owners=tile_owners,
             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
     return out
 

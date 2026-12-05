@@ -56,7 +56,7 @@ def count_tiles(prefill, decode, tile):
     }
 
 
-def expert_arms(prefill, decode, weights, block):
+def expert_arms(prefill, decode, weights, block, include_mapped=False):
     def sorted_prefill():
         return decode_expert(*prefill, weights, block, "mixed", False)
 
@@ -71,7 +71,7 @@ def expert_arms(prefill, decode, weights, block):
         out = decode_expert(*combined, weights, block, "mixed", False)
         return out[:prefill[0].shape[0]], out[prefill[0].shape[0]:]
 
-    return {
+    choices = {
         "separate_direct": separate,
         "separate_first_slot": separate_first_slot,
         "joint_sorted": joint,
@@ -80,12 +80,19 @@ def expert_arms(prefill, decode, weights, block):
         "no_cat_fill_tail": lambda: hybrid_experts(prefill, decode, weights, block),
         "virtual_joint_tiles": lambda: hybrid_experts(prefill, decode, weights, block, compact_grid=True),
     }
+    if include_mapped:
+        choices.update({
+            "joint_sorted_ids_only_mapped": lambda: joint_sorted_inputs(prefill, decode, weights, block, mapped=True),
+            "virtual_joint_tiles_mapped": lambda: hybrid_experts(prefill, decode, weights, block,
+                                                                 compact_grid=True, mapped=True),
+        })
+    return choices
 
 
-def time_expert_arms(prefill, decode, weights, block, seed):
+def time_expert_arms(prefill, decode, weights, block, seed, include_mapped=False):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    arms = expert_arms(prefill, decode, weights, block)
+    arms = expert_arms(prefill, decode, weights, block, include_mapped)
     graphs, additional = {}, {}
     with torch.cuda.stream(stream):
         reference = arms["separate_direct"]()
@@ -130,6 +137,7 @@ def main():
     parser.add_argument("--offsets", type=int, nargs="+", default=(270336, 278528))
     parser.add_argument("--window", type=int, nargs="+", default=(128, 256, 512, 1024, 2048))
     parser.add_argument("--expert-output", type=Path)
+    parser.add_argument("--tile-owner-ablation", action="store_true")
     parser.add_argument("--seed", type=int, default=827)
     args = parser.parse_args()
     if min(args.prefill_tokens, args.incumbents, args.incumbent_context, args.decode_steps, *args.window) < 1:
@@ -181,7 +189,8 @@ def main():
                     for window in args.window:
                         args_in = tuple(value[:window] for value in prefill_inputs)
                         for block in (16, 32):
-                            timings = time_expert_arms(args_in, decode_inputs, weights, block, args.seed)
+                            timings = time_expert_arms(args_in, decode_inputs, weights, block, args.seed,
+                                                       args.tile_owner_ablation)
                             for mode, (gpu_us, allocated) in timings.items():
                                 expert_rows.append({"model": model.config.model_type, "offset": offset,
                                                     "layer": layer, "prefill_tokens": window, "block_m": block,
