@@ -10,7 +10,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench import bytes_used, capture, check_equal
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, error, peak_bytes
 from experiments.compact_moe_route.bench_workspace import time_calls
-from experiments.compact_moe_route.bench_routing_storage import bucket_list_config, coded_route_metrics, maps
+from experiments.compact_moe_route.bench_routing_storage import bucket_list_config, coded_route_metrics, maps, time_batched
 from experiments.compact_moe_route.bucket_list import BucketListRoute, prepare_bucket_list
 from experiments.compact_moe_route.bitmap_route import (
     BitmapRoute, bitmap_down_slot_order, bitmap_up, combine_bitmap, combine_slot_order, prepare_bitmap,
@@ -22,7 +22,8 @@ from experiments.compact_moe_route.tile_ticket import TicketRoute, prepare_ticke
 from moe_forward import combine, prepare_route
 
 
-def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=(), ticket_tiles=()):
+def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False, sample_words=(), payload_tiles=(), bucket_lists=(), *, activation="swiglu", staged_select=False, rank_codes=(), ticket_tiles=(),
+            batched_timing=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -182,7 +183,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
                 results[name][f"{stage}_max_abs_over_peak"] = normalized_max
             graphs[name] = graph
             results[name][f"{stage}_peak_bytes"] = peak_bytes(call)
-        for name, elapsed in time_calls(graphs, seed).items():
+        elapsed_by_method = time_batched(calls, seed, repeats=8) if batched_timing else time_calls(graphs, seed)
+        for name, elapsed in elapsed_by_method.items():
             results[name][f"{stage}_us"] = elapsed
     return results.values()
 
@@ -205,6 +207,7 @@ def main():
     parser.add_argument("--staged-select", action="store_true", help="Time temporary FC1 token indices for bucket lists")
     parser.add_argument("--rank-codes", choices=("escape", "modulo", "exact"), nargs="+", default=())
     parser.add_argument("--ticket-tiles", choices=(32, 64, 128, 256), type=int, nargs="+", default=())
+    parser.add_argument("--batched-timing", action="store_true")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -218,7 +221,8 @@ def main():
                 for measured in compare(tensors, weights[layer], args.seed, args.upstream,
                                         args.combine_blocks, args.slot_output, args.slot_sweep, args.sample_words,
                                         args.rank_payload, args.bucket_list, staged_select=args.staged_select,
-                                        rank_codes=args.rank_codes, ticket_tiles=args.ticket_tiles):
+                                        rank_codes=args.rank_codes, ticket_tiles=args.ticket_tiles,
+                                        batched_timing=args.batched_timing):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

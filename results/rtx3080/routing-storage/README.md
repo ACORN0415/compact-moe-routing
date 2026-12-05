@@ -471,3 +471,33 @@ python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEX
   results/rtx3080/routing-storage/ticket-direct-switch.csv --full-layer --tokens 2048 \
   --seeds 47 53 --bucket-list 128/0 --rank-codes modulo --ticket-tiles 128 256 --staged-select
 ```
+
+### Match full-layer timing with in-graph events
+
+An independent replay records the timing events and eight layer
+invocations inside each graph. The Switch replay uses two text windows
+and three timing seeds. The Granite replay uses two windows and three
+loaded layers at each size. Codes, route sizes and output checks are
+identical in scope to the earlier layer tests.
+
+| Workload | Variant | Resident bytes | Prep peak | Paired total vs bitmap-built mixed arrays | Paired total vs same-schedule bitmap |
+|---|---|---:|---:|---:|---:|
+| Switch at 2,048 tokens, top-1 | Direct, 256-token tiles | 3,040 | 3,584 | +1.42% | +1.28% |
+| Granite at 512 tokens, top-8 | Direct, 32-token tiles | 5,952 | 6,656 | +0.38% | −0.41% |
+| Granite at 2,048 tokens, top-8 | Direct, 32-token tiles | 23,424 | 24,064 | +0.65% | +1.45% |
+
+All full-layer ticket outputs in this repeat were bitwise exact. The
+dense Granite comparison includes a genuine UInt8 expert-ID tensor for
+the bitmap. At 2,048 tokens the 8-word sampled bitmap plus IDs uses
+25,216 resident bytes and has a 9,216 B preparation peak. The small
+persistent-byte gain for the direct ticket format in this dense case
+comes with higher preparation peak and similar end-to-end time.
+
+```sh
+python -m experiments.compact_moe_route.bench_switch_routes SWITCH_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/ticket-switch-batched.csv --full-layer --tokens 2048 \
+  --seeds 47 53 71 --ticket-tiles 128 256 --batched-timing
+python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL WIKITEXT_PARQUET \
+  results/rtx3080/routing-storage/ticket-granite-batched.csv --sizes 512 2048 \
+  --sample-words 8 --ticket-tiles 32 --batched-timing
+```
