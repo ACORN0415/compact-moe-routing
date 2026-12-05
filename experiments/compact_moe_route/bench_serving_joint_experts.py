@@ -118,7 +118,7 @@ class LayerwiseDecoder:
 
     def inputs(self, cohort):
         embedded = self.body.embed_tokens(cohort.token)
-        position = (torch.arange(1, device=embedded.device) + cohort.cache.get_seq_length()).unsqueeze(0)
+        position = (torch.arange(embedded.shape[1], device=embedded.device) + cohort.cache.get_seq_length()).unsqueeze(0)
         mask = create_causal_mask(self.model.config, embedded, None, cohort.cache, position_ids=position)
         if self.granite:
             embedded = embedded * self.body.embedding_multiplier
@@ -143,8 +143,9 @@ class LayerwiseDecoder:
         result = expert_output.view_as(residual)
         state.hidden = residual + (result * layer.residual_multiplier if self.granite else result)
 
-    def output(self, state, cohort):
-        logits = self.model.lm_head(self.body.norm(state.hidden))
+    def output(self, state, cohort, *, last_only=False):
+        normalized = self.body.norm(state.hidden)
+        logits = self.model.lm_head(normalized[:, -1:, :] if last_only else normalized)
         if self.granite:
             logits = logits / self.model.config.logits_scaling
         cohort.token = logits.argmax(dim=-1)

@@ -402,6 +402,22 @@ FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9�
 
 첫 프리필 묶음과 첫 디코드 스텝에서, 두 입력의 처음·중간·마지막 레이어 전문가를 재생한 개발 측정이다. 표에는 요청 전체 지연이 포함되지 않는다. 모델마다 252개 행에서 독립 전문가 실행과 동일한 FP16 결과를 확인했다. OLMoE의 256토큰 묶음에서도 공동 정렬이 더 빨랐다. 2,048토큰의 통합 오프셋 경로는 ID만 연결한 대조보다 추가 할당 피크를 두 모델에서 131,584 B 줄였다. [Granite 전문가 단계](granite-mixed-expert-tiles-827.csv) · [OLMoE 전문가 단계](olmoe-mixed-expert-tiles-827.csv)
 
+새 입력 266240과 282624의 전문가 Graph에서도 같은 결과를 비교했다. M=32에서 통합 오프셋 방식은 ID만 연결한 공동 정렬 대비 Granite 1,024토큰에서 5.59% 감소(6/6), OLMoE 2,048토큰에서 5.32% 감소(5/6)였다. OLMoE 1,024토큰에서는 4.98% 느렸다. 여섯 쌍은 두 개의 입력과 모델당 세 레이어에서 나왔다. [Granite 전문가 검증](granite-mixed-expert-tiles-839.csv) · [OLMoE 전문가 검증](olmoe-mixed-expert-tiles-839.csv)
+
+### 타일 공유를 적용한 전체 혼합 모델 실행
+
+512토큰의 KV를 가진 기존 요청 네 개의 다음 디코드와 새 프롬프트의 프리필을 함께 수행했다. 두 요청 집합의 어텐션·라우터·KV 입력을 독립적으로 처리한 뒤 같은 레이어의 전문가 계산을 비교했다. 타이밍은 eager 실행이며, 같은 레이어 실행 순서에서 전문가 구현만 바꾼 세 대조에 대해 10쌍을 계산했다. 새 요청의 로짓 헤드를 기존 요청보다 먼저 완료하므로 두 집합의 준비 시간은 그 출력 순서를 포함한다.
+
+| 모델 · 프롬프트 | 독립 전문가 대비 전체 지연 감소 | ID만 연결한 공동 정렬 대비 | 모든 입력을 연결한 공동 정렬 대비 | ID만 연결 대비 할당 피크 감소 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite · 2,048 | 9.37% | 1.32% | 0.91% | 131,584 B |
+| OLMoE · 1,024 | 16.91% | 0.05% | 5.83% | 66,048 B |
+| OLMoE · 2,048 | 17.41% | 6.93% | −1.45% | 131,584 B |
+
+값은 통합 오프셋 방식의 쌍별 지연 변화 중앙값이다. OLMoE 2,048토큰의 음수는 지연 증가를 뜻한다. 336개 출력에서 두 요청 집합의 로짓·토큰·KV가 모두 일치했다. [Granite 2,048](granite-hybrid-tile-service-2048-829.csv) · [OLMoE 1,024](olmoe-hybrid-tile-service-1024-829.csv) · [OLMoE 2,048](olmoe-hybrid-tile-service-2048-829.csv)
+
+1,024토큰 Nsight 구간에서 독립 실행 대비 병합 호출은 Granite 48→24, OLMoE 32→16회였고 병합 커널 합은 각각 162.91→133.89 µs, 513.38→495.33 µs였다. ID만 연결한 공동 정렬의 병합 합은 132.58 µs와 494.46 µs였다. 이 대조에서 병합 커널 자체의 시간은 유사했고, Granite의 주된 감소는 FC1·FC2 및 입력 연결에서 나왔다. Nsight는 첫 입력의 계측 구간에서 각 경로를 한 번씩 관찰했다. [Nsight 단계 원본](hybrid-tile-service-nsight.csv) · [Granite 계측 정확성](granite-hybrid-tile-profile-841.csv) · [OLMoE 계측 정확성](olmoe-hybrid-tile-profile-841.csv)
+
 ### 연속 레이어 묶음으로 디코드 간격 제어
 
 프롬프트 전체를 처리하는 프리필을 연속 레이어 묶음의 Graph로 캡처했다. 같은 프리필 스트림에서 캡처 순서대로 재생하는 묶음은 전용 풀 하나를 공유한다. 별도 스트림의 디코드 Graph는 512토큰 KV가 있는 기존 요청 네 개의 8스텝을 처리한다. 한 라운드의 두 작업이 모두 끝난 뒤 다음 라운드를 시작하는 조건에서, 프리필은 한 레이어 묶음씩 실행하고 기존 디코드 스텝을 묶음에 분배했다. 토큰 구간을 나누는 방법과 연속 레이어로 나누는 방법의 선행 사례가 있다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [MoE Layered Prefill](https://arxiv.org/abs/2510.08055) · [Bullet](https://arxiv.org/abs/2504.19516)
@@ -502,3 +518,5 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 스트림별 풀은 `bench_kv_graph_capacity --mode lane_pool --lanes 2 --replay overlap_streams --fast-slots 0 --offset 204800`으로 실행했다. 고정 묶음은 `--fast-slots`에 적용할 요청 수, `--catalog-reference`에 개발 파일, `--catalog-cap-bytes`에 그 파일의 Eager 할당 상한을 넣었다. 모델별 패널은 256이고 묶음 목록은 위의 Graph 튜닝과 같다. 재매핑 비교는 같은 패널·목록과 `--replay single_stream --staging-borrow`를 쓰고 `--mode staging_copy`, `staging_copy_last`, `staging_vmm`으로 실행했다. 마지막 모드는 `cuda-python`의 드라이버 바인딩을 사용한다.
 
 레이어 묶음은 `bench_kv_layered_service`에 `--layers-per-graph 4 8 32 --placements arena_split_borrow arena_split_same_schedule --offsets 266240 282624 --repeats 4`와 모델별 native 상한을 주었다. Nsight는 `--layers-per-graph 4 --repeats 1 --nsight --seed 841`의 노드 추적을 `summarize_kv_layered_trace`로 분석했다.
+
+전체 타일 공유는 `bench_serving_hybrid_tiles --block-m 32 --prefill-tokens 2048 --offsets 266240 282624 --seed 829 --repeats 5`를 실행했다. 1,024토큰 Nsight는 `--prefill-tokens 1024 --seed 841 --repeats 1 --nsight`로 실행하고 `summarize_hybrid_moe_trace`로 분석했다.
