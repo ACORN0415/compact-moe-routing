@@ -431,7 +431,7 @@ def main():
     parser.add_argument("--vllm-scatter", action="store_true")
     parser.add_argument("--rounded-cutoffs", action="store_true")
     parser.add_argument("--ef-cutoffs", nargs="?", type=int, choices=(8, 16, 32), const=32, default=False)
-    parser.add_argument("--bitmap-cutoffs", type=int, choices=(1, 2, 4, 7, 8), nargs="+", default=())
+    parser.add_argument("--bitmap-cutoffs", type=int, choices=(1, 2, 4, 7, 8, 9), nargs="+", default=())
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None

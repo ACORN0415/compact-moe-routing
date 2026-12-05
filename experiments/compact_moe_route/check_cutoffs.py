@@ -151,9 +151,10 @@ def check_cuda(ids, experts, sizes_by_bits, *, intervals=(32,), bitmap=False):
                                                               strict=True))
                 bins = (ids.shape[0] + (1 << bits) - 1) >> bits
                 words = (experts * bins + 31) // 32
-                packed_interval = 7 if ((ids.size - 1) >> bits) <= 65535 else 5
-                packed_groups = (words + packed_interval - 1) // packed_interval
-                variants.append((common + 4 * words + 8 * packed_groups, {"bitmap_cutoffs": 7}))
+                packed_intervals = ((7, 7), (9, 9)) if ((ids.size - 1) >> bits) <= 65535 else ((7, 5), (9, 6))
+                for option, packed_interval in packed_intervals:
+                    packed_groups = (words + packed_interval - 1) // packed_interval
+                    variants.append((common + 4 * words + 8 * packed_groups, {"bitmap_cutoffs": option}))
             for expected, options in variants:
                 route = prepare_windowed_inverse(gpu_ids, experts, rank_bits=bits, **options)
                 select, rank = maps(gpu_ids, route)

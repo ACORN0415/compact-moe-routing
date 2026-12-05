@@ -52,11 +52,15 @@ def pack_bitmap_prefixes(bitmap, absolute, directory, words: tl.constexpr,
     word = group[:, None] * interval + lane[None, :]
     values = tl.load(bitmap + word, (word < words) & (lane[None, :] < interval), 0)
     count = _popcount(values)
-    relative = tl.cumsum(count, 1) - count
-    base_bits: tl.constexpr = 16 if interval == 7 else 32
-    shift = base_bits + 8 * tl.maximum(lane - 1, 0)
-    packed = tl.where((lane > 0) & (lane < interval),
-                      relative.to(tl.uint64) << (shift[None, :] & 63), 0)
+    base_bits: tl.constexpr = 16 if interval == 7 or interval == 9 else 32
+    if interval == 6 or interval == 9:
+        shift = base_bits + 6 * lane
+        packed = tl.where(lane < interval - 1, count.to(tl.uint64) << (shift[None, :] & 63), 0)
+    else:
+        relative = tl.cumsum(count, 1) - count
+        shift = base_bits + 8 * tl.maximum(lane - 1, 0)
+        packed = tl.where((lane > 0) & (lane < interval),
+                          relative.to(tl.uint64) << (shift[None, :] & 63), 0)
     if absolute is None:
         total = tl.sum(count, 1)
         base = tl.cumsum(total) - total
@@ -73,10 +77,19 @@ def packed_bitmap_predecessor(bitmap, prefixes, key, valid, interval: tl.constex
     word = safe_key // 32
     lane = word % interval
     entry = tl.load(prefixes + word // interval, active, 0)
-    base_bits: tl.constexpr = 16 if interval == 7 else 32
+    base_bits: tl.constexpr = 16 if interval == 7 or interval == 9 else 32
     base = (entry & ((1 << base_bits) - 1)).to(tl.int32)
-    shift = base_bits + 8 * tl.maximum(lane - 1, 0)
-    relative = tl.where(lane > 0, (entry >> shift) & 255, 0).to(tl.int32)
+    if interval == 6 or interval == 9:
+        # Keep only words before the query. Split alternating six-bit
+        # counts into twelve-bit lanes so their sum cannot carry.
+        one = tl.full(key.shape, 1, tl.uint64)
+        before = (entry >> base_bits) & ((one << (6 * lane)) - 1)
+        even_lanes: tl.constexpr = 0x03F03F03F03F
+        pairs = (before & even_lanes) + ((before >> 6) & even_lanes)
+        relative = (((pairs * 0x001001001001) >> 36) & 4095).to(tl.int32)
+    else:
+        shift = base_bits + 8 * tl.maximum(lane - 1, 0)
+        relative = tl.where(lane > 0, (entry >> shift) & 255, 0).to(tl.int32)
     value = tl.load(bitmap + word, active, 0)
     last_mask = tl.full(key.shape, 0xffffffff, tl.uint32) >> (31 - safe_key % 32)
     return base + relative + _popcount(value & last_mask)

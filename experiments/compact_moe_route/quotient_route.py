@@ -132,7 +132,7 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
         token = index // top_k
         key = expert * cutoff_bins + ((token - residue) >> rank_bits)
         if cutoffs is None:
-            if cutoff_interval == 5 or cutoff_interval == 7:
+            if cutoff_interval == 5 or cutoff_interval == 6 or cutoff_interval == 7 or cutoff_interval == 9:
                 quotient = packed_bitmap_predecessor(highs, samples, key, valid, cutoff_interval)
             else:
                 quotient = bitmap_predecessor(highs, samples, key, valid, cutoff_interval)

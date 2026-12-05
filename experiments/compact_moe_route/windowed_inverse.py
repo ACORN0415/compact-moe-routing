@@ -184,7 +184,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             or slot_certificate and not forecast_stride
             or relative_forecast and (not slot_certificate or forecast_stride != 1)
             or (rounded_cutoffs or ef_cutoffs or bitmap_cutoffs) and not rank_bits
-            or bitmap_cutoffs and (bitmap_cutoffs not in (1, 2, 4, 7, 8) or ef_cutoffs or rounded_cutoffs
+            or bitmap_cutoffs and (bitmap_cutoffs not in (1, 2, 4, 7, 8, 9) or ef_cutoffs or rounded_cutoffs
                                    or directory_stride or forecast_stride)
             or ef_cutoffs and (forecast_stride or directory_stride or rounded_cutoffs or ids.numel() <= (1 << rank_bits))):
         raise ValueError("Unsupported packed inverse checkpoint shape")
@@ -211,7 +211,9 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     cutoff_highs, cutoff_samples, cutoff_bins = None, None, 0
     cutoff_interval = 32 if isinstance(ef_cutoffs, bool) else ef_cutoffs
     if bitmap_cutoffs:
-        cutoff_interval = 5 if bitmap_cutoffs == 7 and cutoff_count > 65535 else bitmap_cutoffs
+        cutoff_interval = bitmap_cutoffs
+        if cutoff_count > 65535:
+            cutoff_interval = {7: 5, 9: 6}.get(bitmap_cutoffs, bitmap_cutoffs)
         cutoff_bins = triton.cdiv(tokens, 1 << rank_bits)
         high_words = triton.cdiv(experts * cutoff_bins, 32)
         cutoffs = None
@@ -268,7 +270,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         if bitmap_cutoffs:
             bitmap_groups = triton.cdiv(high_words, cutoff_interval)
             prefix_dtype = torch.uint16 if cutoff_count <= 65535 else torch.int32
-            if bitmap_cutoffs == 7:
+            if bitmap_cutoffs in (7, 9):
                 cutoff_samples = torch.empty(bitmap_groups, dtype=torch.uint64, device=ids.device)
                 absolute = None
                 block = triton.next_power_of_2(bitmap_groups)

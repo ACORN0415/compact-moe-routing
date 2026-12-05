@@ -1421,8 +1421,8 @@ that writes the final prefix width directly. Larger directories
 use parallel group counts and a CUDA cumulative sum. Both
 routing lookup paths perform the group's popcounts in parallel.
 Pass `--bitmap-cutoffs 1 2 4 8` to the routing or Granite
-layer benchmark. The verification command checks all four
-intervals when given both `--cuda` and `--bitmap-stats`.
+layer benchmark. The verification command checks the sampled
+intervals and packed variants when given both `--cuda` and `--bitmap-stats`.
 
 [Per-case bitmap sweep](cutoff-bitmap-cpu.csv)
 
@@ -1598,3 +1598,54 @@ combine-map time was 28.8–32.1% lower across the paired cases.
 The windowed packed inverse remains faster at a median of 1.62 µs.
 
 [Per-case Qwen timing](cutoff-packed-qwen36-timing.csv)
+
+Granite was also measured end to end on the RTX 3080 at 2,048
+tokens, using the two Wikitext windows and three layers per
+window. The run held the shared lock and began after six
+one-second samples at 2–3% GPU utilization. All cutoff variants
+produced bitwise-identical layer outputs.
+
+| Granite, residue width 2 | Resident (B) | Prepare (µs) | FC1 (µs) | Combine (µs) | Whole layer (µs) |
+|---|---:|---:|---:|---:|---:|
+| Per-word absolute | 17,536 | 10.50 | 656.45 | 58.05 | 1,027.52 |
+| Four-word sample | 16,768 | 10.30 | 638.52 | 57.98 | 1,037.44 |
+| Seven-word packed | 17,104 | 10.88 | 635.58 | 57.92 | 1,055.42 |
+| Eight-word sample | 16,640 | 10.37 | 645.12 | 58.18 | 1,052.47 |
+| Elias–Fano, interval 16 | 17,024 | 11.65 | 637.31 | 59.97 | 1,051.33 |
+
+[Per-case Granite timing](cutoff-packed-granite-timing.csv)
+
+### Packed bitmap directory using per-word counts
+
+An alternative directory stores the popcount of each preceding
+word instead of its relative prefix. A count fits in six bits
+because a word contains 32 keys. An entry therefore covers nine
+words with a 16-bit absolute prefix, or six words with a 32-bit
+absolute prefix. The query masks off later counts and sums the
+remaining packed counts using twelve-bit lanes. It reads one
+bitmap word and applies one popcount to that word. Use
+`--bitmap-cutoffs 9` to include the count-based directory.
+
+On RTX 3080 the two maps matched on six aggregated Qwen and six
+CPU-captured Granite cases. Checks also covered zero cutoffs,
+the 32-bit absolute-prefix path, and fused combine CUDA graph
+replay after changing the expert IDs for one case per model.
+
+On six aggregated Qwen cases, the shared-lock run started after
+six one-second GPU samples at 2–4% utilization. Both maps
+matched on every case. The five-bit residue results were:
+
+| Directory | Resident (B) | Prepare peak (B) | Prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---:|---:|---:|---:|---:|
+| Four-word sample | 174,592 | 200,192 | 18.01 | 4.56 | 2.78 |
+| Seven-word packed prefixes | 176,568 | 202,240 | 20.00 | 4.66 | 2.78 |
+| Eight-word sample | 173,824 | 199,680 | 17.97 | 5.26 | 4.05 |
+| Nine-word packed counts | 175,792 | 201,728 | 22.99 | 4.66 | 2.82 |
+
+Relative to seven-word packed prefixes, nine-word packed counts
+save 776 bytes and cost 14.7–15.2% more preparation time across
+the paired cases. Combine-map timing varied from 3.1% faster to
+1.3% slower between those two variants. The four-word sample
+remains smaller than either packed variant in this workload.
+
+[Per-case Qwen timing](cutoff-packed-count-qwen36-timing.csv)
