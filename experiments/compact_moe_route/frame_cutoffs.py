@@ -5,7 +5,7 @@ import triton.language as tl
 
 
 @triton.jit
-def frame_predecessor(payload, headers, spans, ends, expert, query, valid,
+def frame_predecessor(payload, headers, spans, maxima, ends, expert, query, valid,
                       rank_bits: tl.constexpr, bins: tl.constexpr,
                       raw_width: tl.constexpr, total: tl.constexpr):
     first = tl.load(ends + expert - 1, valid & (expert > 0), 0)
@@ -16,12 +16,38 @@ def frame_predecessor(payload, headers, spans, ends, expert, query, valid,
         count = hi - (tl.maximum(first - 1, 0) >> rank_bits)
         denominator = tl.maximum(count, 1)
 
+    if maxima is not None:
+        # A complete block's last key is in this expert whenever the
+        # block intersects its range and ends before the expert's end.
+        has_range = lo < hi
+        lower_block = lo // 32
+        # Leave the last (possibly partial) block to the local search,
+        # which can also return the end of the expert's range.
+        upper_block = tl.maximum(hi - 1, 0) // 32
+        searching = has_range & (lower_block < upper_block)
+        while tl.max(searching.to(tl.int32), 0) > 0:
+            mid_block = (lower_block + upper_block) // 2
+            largest = tl.load(maxima + mid_block, searching, 0).to(tl.int32)
+            right = searching & (query >= largest)
+            upper_block = tl.where(searching & ~right, mid_block, upper_block)
+            lower_block = tl.where(right, mid_block + 1, lower_block)
+            searching = has_range & (lower_block < upper_block)
+        lo = tl.where(has_range, tl.maximum(lo, 32 * lower_block), lo)
+        hi = tl.where(has_range, tl.minimum(hi, 32 * (lower_block + 1)), hi)
+        selected = lo < hi
+        fixed_header = tl.load(headers + lower_block, selected, 0)
+        if spans is not None:
+            fixed_span = tl.load(spans + lower_block, selected, 0).to(tl.int32)
+
     active = lo < hi
     while tl.max(active.to(tl.int32), 0) > 0:
         mid = (lo + hi) // 2
         block = mid // 32
         local = mid % 32
-        entry = tl.load(headers + block, active, 0)
+        if maxima is None:
+            entry = tl.load(headers + block, active, 0)
+        else:
+            entry = fixed_header
         mode = ((entry >> 14) & 15).to(tl.int32)
         width = tl.where(mode == 15, raw_width, mode)
         base = (entry & 16383).to(tl.int32)
@@ -39,7 +65,10 @@ def frame_predecessor(payload, headers, spans, ends, expert, query, valid,
         if spans is None:
             step = local * bins // denominator
         else:
-            span = tl.load(spans + block, active & (mode != 15), 0).to(tl.int32)
+            if maxima is None:
+                span = tl.load(spans + block, active & (mode != 15), 0).to(tl.int32)
+            else:
+                span = fixed_span
             length = tl.minimum(total - 32 * block, 32)
             step = local * span // tl.maximum(length - 1, 1)
         value = residual + tl.where(mode == 15, 0, base + step)

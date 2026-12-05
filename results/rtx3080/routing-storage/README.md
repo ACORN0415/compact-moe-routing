@@ -2475,3 +2475,41 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
 Additional untimed CUDA checks covered empty and partial
 frames, 64-bit headers, and exact fused combine on synthetic
 expert outputs.
+
+### Narrow affine lookup with complete block maxima
+
+An optional table stores the last rounded token bin of each
+complete 32-cutoff block in two bytes. Binary search first
+locates the candidate block within the selected expert's
+range, then clips the search bounds to that block. A searched
+block's last cutoff belongs to the selected expert. The last
+potentially partial block is left to the local search, which
+can return the end of the expert range. The selected header
+and optional span are loaded once for that local search.
+
+The shared-lock RTX 3080 run started after six consecutive
+GPU samples at 2–4%. All 72 rows matched both stable maps.
+Each model has six cases. These are direct lookup measurements
+against the same offline payloads, with and without the
+additional maxima table.
+
+| Input | Predictor | Resident B before / after | FC1 map µs before / after | Combine map µs before / after |
+|---|---|---:|---:|---:|
+| Qwen, 12,288 tokens, residue 3 | Expert slope | 152,344 / 153,110 | 13.20 / 10.32 | 12.29 / 9.54 |
+| | Endpoint slope | 151,840 / 152,606 | 14.06 / 10.72 | 13.34 / 9.97 |
+| Granite, 2,048 tokens, residue 2 | Expert slope | 17,630 / 17,884 | 11.31 / 10.67 | 11.18 / 10.54 |
+| | Endpoint slope | 17,736 / 17,990 | 12.06 / 11.34 | 11.95 / 11.20 |
+
+Both Qwen predictors improved combine-map latency in all six
+cases. For endpoints the paired reduction ranged from 23.3%
+to 27.9%. Elias–Fano remains smaller and faster in this run
+(Qwen 148,480 B and 8.35 µs for the combine map). These
+measurements exclude online encoding.
+
+Run the affine benchmark with `--block-maxima` to include both
+indexed variants.
+[Per-case block maxima timings](cutoff-affine-block-maxima-cuda.csv)
+
+Additional CUDA checks covered zero cutoffs, 31/32/33 cutoffs
+around the block boundary, and wide headers. Fused synthetic
+combine matched the reference on the small cases.

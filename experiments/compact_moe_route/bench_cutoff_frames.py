@@ -14,22 +14,24 @@ from experiments.compact_moe_route.check_cutoffs import cutoff_inputs, encode_cu
 from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
 
 
-def affine_route(ids, experts, bits, route, slope):
+def affine_route(ids, experts, bits, route, slope, *, block_maxima=False):
     keys, _, universe, _, _, _ = cutoff_inputs(ids, experts, bits)
     bins = universe // experts
     expert, local = np.divmod(keys, bins)
     payload, headers, spans, _ = encode_cutoff_frame(local, expert, bins, 32, slope=slope)
     device = route.words.device
+    maxima = local[np.arange(31, len(local), 32)].astype(np.uint16) if block_maxima else None
     return route._replace(
         cutoffs=torch.as_tensor(payload, device=device),
         cutoff_highs=torch.as_tensor(headers, device=device),
+        directory=torch.as_tensor(maxima, device=device) if maxima is not None else None,
         cutoff_samples=torch.as_tensor(spans, device=device) if spans is not None else None,
         cutoff_bits=max(1, (bins - 1).bit_length()), cutoff_bins=bins,
         cutoff_interval=-6, group_tokens=len(keys),
     )
 
 
-def compare(ids, experts, bits):
+def compare(ids, experts, bits, block_maxima=False):
     x = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     rounded = prepare_windowed_inverse(x, experts, rank_bits=bits, tiles_per_window=8, rounded_cutoffs=True)
     routes = {
@@ -38,6 +40,9 @@ def compare(ids, experts, bits):
         "expert": affine_route(ids, experts, bits, rounded, "expert"),
         "endpoints": affine_route(ids, experts, bits, rounded, "endpoints"),
     }
+    if block_maxima:
+        for slope in ("expert", "endpoints"):
+            routes[f"{slope}_maxima"] = affine_route(ids, experts, bits, rounded, slope, block_maxima=True)
     order = torch.argsort(x.flatten(), stable=True)
     expected_tokens = (order // x.shape[1]).int()
     expected_rows = torch.argsort(order).int()
@@ -56,6 +61,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
+    parser.add_argument("--block-maxima", action="store_true")
     args = parser.parse_args()
     cases = [case for case in qwen_cases(args.qwen_trace) if len(case[-2]) == 12288]
     if args.granite:
@@ -65,7 +71,7 @@ def main():
                      "resident_bytes", "select_us", "rank_us", "maps_equal"))
     for model, sample, offset, layer, ids, experts in cases:
         bits = 3 if model == "qwen" else 2
-        for result in compare(ids, experts, bits):
+        for result in compare(ids, experts, bits, args.block_maxima):
             writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 

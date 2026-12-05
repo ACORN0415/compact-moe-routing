@@ -157,7 +157,7 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
             else:
                 quotient = bitmap_predecessor(highs, samples, key, valid, cutoff_interval)
         elif cutoff_interval == -6:
-            quotient = frame_predecessor(cutoffs, highs, samples, ends, expert,
+            quotient = frame_predecessor(cutoffs, highs, samples, directory, ends, expert,
                                          (token - residue) >> rank_bits, valid, rank_bits,
                                          cutoff_bins, cutoff_bits, group_tokens)
         else:
