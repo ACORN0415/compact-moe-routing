@@ -1370,6 +1370,21 @@ RTX 4090에서 실제 Granite·OLMoE FP16 가중치로 WikiText 접두부를 먼
 
 각 실행에서 두 입력의 모든 추가 위치 로짓을 eager 기준과 비트 비교했다. 같은 Graph를 A→B→A로 재생해 기존 접두부와 디코드 예비 영역의 canary를 확인하고 마지막 위치 로짓, 전체 KV와 이후 8개 디코드 스텝을 비트 비교했다. Graph 기준은 같은 마지막 위치 투영 형상과 일반 고정 KV 바인딩을 사용했다. 이 실행의 외부 scratch 한도와 관측된 피크는 각각 기록했다.
 
+#### 정렬되지 않은 구간과 실제 CUDA 할당 상한
+
+헤드별 KV 페이지는 FC1과 FC2의 행 폭을 모두 만족하는 원소 수까지만 빌린다. 접두부와 새 구간 길이가 둘 다 정렬되지 않은 두 형태에서, 같은 외부 scratch를 둔 재사용과 작은 외부 묶음의 실측 추가 할당·Graph 예약 피크가 각각 같았다. 같은 큰 묶음을 외부에서 실행한 별도 대조는 네 입력 모두 추가 할당 피크가 컸다. [불규칙 구간 12개 실행](kv-suffix-reuse/ragged-suffix.csv)
+
+| 모델 · 기존 + 추가 토큰 | 작은 외부 묶음 → 재사용 ms | 같은 큰 묶음의 외부 공간 ms |
+| --- | ---: | ---: |
+| Granite · 1,023 + 513 | 27.86 → 14.92 | 14.93 |
+| Granite · 2,047 + 769 | 44.24 → 19.56 | 20.20 |
+| OLMoE · 1,023 + 513 | 81.88 → 44.48 | 39.80 |
+| OLMoE · 2,047 + 769 | 114.95 → 52.41 | 51.24 |
+
+2,048+1,024 대조에서는 앞서 관측한 두 Graph 예약 피크의 중간값으로 native CUDA 상한을 정했다. 모델과 접두부가 이미 GPU에 있는 상태에서 eager append, Graph 캡처와 재생에 각각 상한을 적용했다. Granite 2,794 MiB에서 작은 외부 묶음과 재사용은 모두 예약 피크 2,786 MiB로 완료했고, 재생 지연은 53.47→22.74 ms였다. OLMoE 13,810 MiB에서는 둘 다 13,800 MiB로 완료했고, 지연은 158.26→59.26 ms였다. 같은 큰 묶음의 외부 경로는 두 모델 모두 Graph 캡처 중 20 MiB 추가 할당에 실패했다. [할당 상한 실행 6개](kv-suffix-reuse/native-append-cap.csv)
+
+정확성 검증은 같은 Graph의 A→B→A 재생과 eager의 전체 새 구간 로짓을 포함한다. 검증용 CPU KV 복원과 접두부 생성은 서비스 요청의 메모리 측정 구간 밖에서 수행했다. 상한 값은 같은 입력에서 관측한 피크로 정했으며, 표의 외부 경로는 고정된 256열 패널과 기존 2/4 MiB scratch를 썼다.
+
 #### 새 프롬프트 구간의 Nsight 병합 대조
 
 접두부 2,048토큰에 1,024토큰을 덧붙이는 두 번째 입력에서 Graph 재생을 한 번씩 추적했다. 작은 외부 묶음에서 재사용 묶음으로 바뀌면서 라우팅·FC1 호출 수는 Granite 192→44, OLMoE 96→24로 줄었다. FC2와 병합의 호출 수는 각각 Granite 768→176, OLMoE 768→192였다. [Nsight 집계](kv-suffix-reuse/nsight.csv) · [커널 이벤트](kv-suffix-reuse/nsight-kernels.csv.gz) · [정확성 및 시간 원본](kv-suffix-reuse/nsight-runs.csv)
@@ -1589,4 +1604,4 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 
 비트맵 재사용은 별도 작업 트리의 `c0753ec`에 [패치](joint-queue-bitmap/reuse-first-slot.patch)를 `git apply --unidiff-zero`로 적용했다. `check_decode_bitmap_reuse --gpu`로 마스크와 Graph 입력 변경을 확인하고, 같은 FIFO 설정의 세 경로 `direct_slots|first_slot|reuse_first_slot`을 실행했다. Nsight는 204800의 `--profile-decode-width 8`을 사용했다.
 
-기존 접두부에 덧붙이는 대조는 `bench_kv_suffix_reuse`에 원본 행의 두 오프셋, 접두부·추가 길이, M 타일과 외부 scratch 한도를 넘겼다. `--policy`는 `borrow|external_same_scratch|external_same_chunks|external_same_paged_chunks` 중 하나다. 모델별 외부 한도는 Granite 2 MiB, OLMoE 4 MiB였고, 정확성 재생에 사용한 디코드 예비 구간은 8토큰이다. Nsight는 `--nsight`를 추가하고 CUDA profiler API 범위에서 Graph 노드 추적과 SQLite 내보내기를 켰다. `summarize_kv_suffix_reuse`에 각각 같은 이름의 실행 CSV와 SQLite를 넘기면 커널 합계를 재현할 수 있다.
+기존 접두부에 덧붙이는 대조는 `bench_kv_suffix_reuse`에 원본 행의 두 오프셋, 접두부·추가 길이, M 타일과 외부 scratch 한도를 넘겼다. `--policy`는 `borrow|external_same_scratch|external_same_chunks|external_same_paged_chunks` 중 하나다. 모델별 외부 한도는 Granite 2 MiB, OLMoE 4 MiB였고, 정확성 재생에 사용한 디코드 예비 구간은 8토큰이다. Nsight는 `--nsight`를 추가하고 CUDA profiler API 범위에서 Graph 노드 추적과 SQLite 내보내기를 켰다. `summarize_kv_suffix_reuse`에 각각 같은 이름의 실행 CSV와 SQLite를 넘기면 커널 합계를 재현할 수 있다. 실제 append 한도 대조는 원본의 바이트 상한을 MiB로 환산해 `--native-cap-mib`에 지정했다. `--panel-cols` 기본값은 256이다.

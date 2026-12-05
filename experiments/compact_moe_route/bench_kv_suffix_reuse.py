@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
+from math import lcm
 from pathlib import Path
 from statistics import median
 
@@ -39,15 +40,16 @@ class Window:
 
 
 def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, external_elements):
-    page_elements = suffix * width
-    if page_elements % intermediate or page_elements % panel:
-        raise ValueError("Each head suffix must hold whole FC1 and FC2 rows")
+    row_alignment = lcm(intermediate, panel)
+    page_elements = suffix * width // row_alignment * row_alignment
     candidates = tuple(sorted({min(suffix, window) for window in WINDOWS}, reverse=True))
     partitions = [(window, *workspace_sizes(window, top_k, intermediate, panel))
                   for window in candidates]
     fallback = next((Window(window) for window, a, b in partitions if a + b <= external_elements), None)
     if fallback is None:
         raise ValueError("The external scratch limit must fit one fallback window")
+    if page_elements == 0:
+        return [fallback] * layers, fallback, page_elements
     plan = []
     for layer in range(layers):
         available = (layers - layer - 1) * 2 * heads
@@ -55,13 +57,14 @@ def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, extern
                    for window, a, b in partitions)
         plan.append(next((choice for choice in choices
                           if choice.tokens > fallback.tokens and choice.pages <= available), fallback))
-    return plan, fallback
+    return plan, fallback, page_elements
 
 
 class SuffixBank:
-    def __init__(self, backing, prefix, suffix):
+    def __init__(self, backing, prefix, suffix, page_elements):
         if (backing.ndim != 6 or backing.shape[1:3] != (2, 1) or not backing.is_contiguous()
-                or min(prefix, suffix) < 1 or prefix + suffix > backing.shape[-2]):
+                or min(prefix, suffix) < 1 or prefix + suffix > backing.shape[-2]
+                or not 0 <= page_elements <= suffix * backing.shape[-1]):
             raise ValueError("Expected one fixed contiguous K/V bank with a reserved prefix and suffix")
         self.backing = backing
         self.prefix = prefix
@@ -70,8 +73,10 @@ class SuffixBank:
         self.cap = backing.shape[-2]
         self.head_dim = backing.shape[-1]
         stride = self.cap * self.head_dim
-        self.pages = backing.view(-1, stride)[:, prefix * self.head_dim:(prefix + suffix) * self.head_dim]
-        self.ids = torch.arange(self.pages.shape[0], device=backing.device, dtype=torch.int32)
+        start = prefix * self.head_dim
+        self.pages = backing.view(-1, stride)[:, start:start + page_elements]
+        count = self.pages.shape[0] if page_elements else 0
+        self.ids = torch.arange(count, device=backing.device, dtype=torch.int32)
         self.visible = 0
         self.stream = None
 
@@ -90,7 +95,7 @@ class SuffixBank:
             raise ValueError("Borrow only future head suffixes on the owning stream")
         begin = self.visible * self.head_pages
         end = begin + count
-        if end > self.pages.shape[0]:
+        if end > self.ids.numel():
             raise ValueError("The workspace would extend beyond the planned suffixes")
         return self.ids[begin:end]
 
@@ -201,7 +206,10 @@ def main():
     parser.add_argument("--prefix", type=int, required=True)
     parser.add_argument("--suffix", type=int, required=True)
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
+    parser.add_argument("--panel-cols", type=int, choices=(128, 256, 512, 1024, 2048), default=256)
     parser.add_argument("--scratch-mib", type=float, required=True)
+    parser.add_argument("--native-cap-mib", type=int,
+                        help="Cap native CUDA reservations during append and Graph construction")
     parser.add_argument("--policy", choices=POLICIES, required=True)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--nsight", action="store_true", help="Capture one verified suffix prefill Graph")
@@ -217,11 +225,11 @@ def main():
     mem = int(args.scratch_mib * 2**19)
     layers, heads = config.num_hidden_layers, config.num_key_value_heads
     dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
-    panel = min(256, config.hidden_size)
-    plan, fallback = plan_suffix(suffix, layers, heads, dim, config.intermediate_size,
-                                 config.num_experts_per_tok, panel, mem)
+    panel = min(args.panel_cols, config.hidden_size)
+    plan, fallback, page_elements = plan_suffix(suffix, layers, heads, dim, config.intermediate_size,
+                                                config.num_experts_per_tok, panel, mem)
     backing = torch.empty((layers, 2, 1, heads, capacity, dim), dtype=model.dtype, device=model.device)
-    bank = SuffixBank(backing, prefix, suffix)
+    bank = SuffixBank(backing, prefix, suffix, page_elements)
     path = SuffixExperts(model, bank, plan, fallback, args.block_m, panel, mem)
     fixtures = [snapshot_prefix(model, prompt_batch(tokens, offset, prefix, 1)) for offset in args.offsets]
     prompts = [prompt_batch(tokens, offset + prefix, suffix, 1) for offset in args.offsets]
@@ -257,13 +265,38 @@ def main():
     def call():
         return prefill(model, input_buffer, cache=bank.start())[1]
 
+    native_cap = None if args.native_cap_mib is None else args.native_cap_mib * 2**20
+    def apply_cap(phase):
+        print(f"append_cap_stage {phase}", flush=True)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+        if torch.cuda.memory_reserved() > native_cap:
+            raise torch.OutOfMemoryError("Existing append state exceeds the configured native CUDA cap")
+        torch.cuda.set_per_process_memory_fraction(native_cap / total)
+
+    if native_cap is not None:
+        if torch.cuda.get_allocator_backend() != "native":
+            raise ValueError("The append cap requires the native CUDA allocator")
+        _, total = torch.cuda.mem_get_info()
+        if not 0 < native_cap <= total:
+            raise ValueError("Choose a positive native CUDA cap within the device capacity")
+        apply_cap("eager_measurement")
     _, memory = measure(call, None, False, True)
     torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats()
+    if native_cap is not None:
+        print("append_cap_stage graph_construction", flush=True)
     graph, output = capture(call)
     graph_peak_allocated = torch.cuda.max_memory_allocated()
     graph_peak_reserved = torch.cuda.max_memory_reserved()
+    if native_cap is not None and max(graph_peak_reserved, memory["peak_reserved_bytes"]) > native_cap:
+        raise RuntimeError("Native allocation exceeded the append cap")
+    if native_cap is not None:
+        # Accuracy checks and CPU fixture transfers have their own allocation footprint.
+        torch.cuda.set_per_process_memory_fraction(1.0)
+        print("append_cap_stage verification_outside_cap", flush=True)
     elapsed = ([], [])
+    replay_peak_reserved = replay_peak_allocated = 0
     for address in (0, 1, 0):
         input_buffer.copy_(prompts[address])
         restore_prefix(bank, fixtures[address])
@@ -280,6 +313,9 @@ def main():
             raise AssertionError(f"Graph round {address} differs from the reference at verification stages {differences}")
         path.policy = active_policy
         restore_prefix(bank, fixtures[address])
+        if native_cap is not None:
+            apply_cap("append_graph_replay")
+        torch.cuda.reset_peak_memory_stats()
         for _ in range(args.repeats):
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
             start.record()
@@ -287,6 +323,13 @@ def main():
             end.record()
             end.synchronize()
             elapsed[address].append(start.elapsed_time(end))
+        replay_peak_reserved = max(replay_peak_reserved, torch.cuda.max_memory_reserved())
+        replay_peak_allocated = max(replay_peak_allocated, torch.cuda.max_memory_allocated())
+        if native_cap is not None:
+            if replay_peak_reserved > native_cap:
+                raise RuntimeError("Graph replay exceeded the append cap")
+            torch.cuda.set_per_process_memory_fraction(1.0)
+            print("append_cap_stage verification_outside_cap", flush=True)
     if args.nsight:
         address = 1
         input_buffer.copy_(prompts[address])
@@ -298,8 +341,10 @@ def main():
     chosen = [fallback] * layers if args.policy == "external_same_scratch" else plan
     write_csv(args.output, [{"policy": args.policy, "model": config.model_type, "offsets": "|".join(map(str, args.offsets)),
                              "prefix": prefix, "suffix": suffix, "steps": steps, "block_m": args.block_m,
-                             "profiled": args.nsight,
-                             "kv_backing_bytes": backing.nbytes, "head_page_bytes": bank.pages.shape[1] * backing.element_size(),
+                             "panel_cols": panel,
+                             "profiled": args.nsight, "native_cap_bytes": native_cap,
+                             "kv_backing_bytes": backing.nbytes, "head_page_bytes": page_elements * backing.element_size(),
+                             "head_suffix_unused_bytes": (suffix * dim - page_elements) * backing.element_size(),
                              "external_scratch_bytes": path.external.nbytes, "reference_allocated_bytes": common,
                              "absolute_additional_peak_bytes": memory["peak_allocated_bytes"] - common,
                              "graph_cuda_ms": (median(elapsed[0]) + median(elapsed[1])) / 2,
@@ -307,6 +352,8 @@ def main():
                              "graph_cuda_b_each_ms": "|".join(map(str, elapsed[1])),
                              "graph_peak_allocated_bytes": graph_peak_allocated,
                              "graph_peak_reserved_bytes": graph_peak_reserved,
+                             "replay_peak_allocated_bytes": replay_peak_allocated,
+                             "replay_peak_reserved_bytes": replay_peak_reserved,
                              "captured_final_suffix_and_decode_exact": 3, "eager_all_suffix_logits_exact": 2,
                              "never_lend_decode_tail_bytes": backing[..., prefix + suffix:, :].nbytes,
                              "maximum_loan_bytes": (max(chunk.pages for chunk in chosen) * bank.pages.shape[1]
