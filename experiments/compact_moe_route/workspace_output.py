@@ -1,0 +1,158 @@
+"""Reuse unwritten output storage for ordered FP16 expert temporaries."""
+
+from dataclasses import dataclass
+
+import torch
+import triton
+
+from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
+from moe_forward import _route_small, combine
+
+
+@dataclass(frozen=True)
+class Chunk:
+    start: int
+    stop: int
+    activation_in_output: bool
+    panel_in_output: bool
+
+
+@dataclass(frozen=True)
+class Schedule:
+    shape: tuple[int, int, int, int, int]
+    chunks: tuple[Chunk, ...]
+    panel_cols: int
+    external_elements: int
+    allocated_bytes: int
+
+
+def round_allocation(size):
+    # Measured native allocator accounting, in bytes, for these CUDA tensors.
+    return (size + 511) // 512 * 512
+
+
+def align(elements):
+    # Keep every FP16 view 16-byte aligned for GEMM loads and stores.
+    return (elements + 7) // 8 * 8
+
+
+def workspace_sizes(count, top_k, intermediate, panel_cols):
+    assignments = count * top_k
+    return align(assignments * intermediate), assignments * panel_cols
+
+
+def placements(start, count, tokens, hidden, intermediate, top_k, panel_cols, reuse):
+    activation, panel = workspace_sizes(count, top_k, intermediate, panel_cols)
+    tail = (tokens - start - count) * hidden
+    choices = [(activation + panel, False, False)]
+    if reuse:
+        if activation <= tail:
+            choices.append((panel, True, False))
+        if panel <= tail:
+            choices.append((activation, False, True))
+        if activation + panel <= tail:
+            choices.append((0, True, True))
+    return min(choices)
+
+
+def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, budget, *, reuse,
+                   fixed_schedule=None):
+    """Select the largest feasible next chunk and its two placements.
+
+    The budget counts the returned output, the dedicated reusable routing
+    buffers and the external arena. The planner estimates native CUDA tensor
+    allocation sizes; the benchmark independently measures actual allocator peaks.
+    A fixed_schedule replay disables aliasing while preserving every boundary.
+    """
+    if not (tokens > 0 and hidden > 0 and hidden % 8 == 0 and intermediate > 0
+            and 1 <= experts <= 1024 and 1 <= top_k <= 16 and panel_cols > 0):
+        raise ValueError("Expected supported nonempty FP16 shapes and an aligned hidden size")
+    max_chunk = min(tokens, 4096 // top_k)
+    panel_cols = min(panel_cols, hidden)
+    shape = (tokens, hidden, intermediate, experts, top_k)
+    route_bytes = 2 * round_allocation(max_chunk * top_k * 2) + round_allocation(experts * 4)
+    fixed_bytes = round_allocation(tokens * hidden * 2) + route_bytes
+
+    if fixed_schedule is not None:
+        if fixed_schedule.shape != shape or fixed_schedule.panel_cols != panel_cols:
+            raise ValueError("The placement ablation preserves the original shape and panel width")
+        chunks = tuple(Chunk(c.start, c.stop, False, False) for c in fixed_schedule.chunks)
+        external = max(sum(workspace_sizes(c.stop - c.start, top_k, intermediate, panel_cols)) for c in chunks)
+        return Schedule(shape, chunks, panel_cols, external, fixed_bytes + round_allocation(2 * external))
+
+    external_limit = (budget - fixed_bytes) // 512 * 256
+    if external_limit < sum(workspace_sizes(1, top_k, intermediate, panel_cols)):
+        raise ValueError("Budget cannot hold the output, routing buffers and the final one-token chunk")
+
+    chunks = []
+    start = 0
+    external = 0
+    while start < tokens:
+        lo, hi = 1, min(max_chunk, tokens - start)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            need, _, _ = placements(start, mid, tokens, hidden, intermediate, top_k, panel_cols, reuse)
+            if need <= external_limit:
+                lo = mid
+            else:
+                hi = mid - 1
+        need, activation_in_output, panel_in_output = placements(
+            start, lo, tokens, hidden, intermediate, top_k, panel_cols, reuse,
+        )
+        external = max(external, need)
+        chunks.append(Chunk(start, start + lo, activation_in_output, panel_in_output))
+        start += lo
+    allocated = fixed_bytes + round_allocation(2 * external)
+    assert allocated <= budget
+    return Schedule(shape, tuple(chunks), panel_cols, external, allocated)
+
+
+@torch.no_grad()
+def run_output_workspace(a, ids, probs, weights, schedule, block_m):
+    """Run on one CUDA stream with fixed-order combine and valid in-range IDs."""
+    up, down = weights
+    tokens, hidden = a.shape
+    experts, intermediate, _ = down.shape
+    top_k = ids.shape[1]
+    if (a.dtype != torch.float16 or not a.is_cuda or not a.is_contiguous()
+            or not ids.is_contiguous() or not probs.is_contiguous()
+            or ids.dtype not in (torch.int32, torch.int64)
+            or probs.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+            or ids.shape != probs.shape or ids.shape[0] != tokens
+            or any(t.device != a.device for t in (ids, probs, up, down))
+            or schedule.shape != (tokens, hidden, intermediate, experts, top_k)):
+        raise ValueError("Expected contiguous CUDA FP16 activations and top-k inputs")
+    out = a.new_empty((tokens, hidden))
+    external = a.new_empty(schedule.external_elements)
+    route_capacity = min(tokens, 4096 // top_k) * top_k
+    token_ids = torch.empty(route_capacity, device=a.device, dtype=torch.uint16)
+    inverse = torch.empty_like(token_ids)
+    offsets = torch.empty(experts, device=a.device, dtype=torch.int32)
+    config = {"BLOCK_M": block_m}
+
+    with torch.cuda.device(a.device):
+        for chunk in schedule.chunks:
+            start, stop = chunk.start, chunk.stop
+            count = (stop - start) * top_k
+            # The current combine destination and every completed row are outside the scratch views.
+            tail = out.view(-1)[stop * hidden:]
+            act_storage = tail if chunk.activation_in_output else external
+            panel_storage = tail if chunk.panel_in_output else external
+            activation = act_storage[:count * intermediate].view(count, intermediate)
+            panel_offset = align(count * intermediate) if act_storage is panel_storage else 0
+            panel = panel_storage[panel_offset:panel_offset + count * schedule.panel_cols].view(
+                count, schedule.panel_cols,
+            )
+            _route_small[(1,)](
+                ids[start:stop], token_ids, offsets, inverse, None, count,
+                experts, top_k, max(16, triton.next_power_of_2(count)),
+                max(2, triton.next_power_of_2(experts)),
+            )
+            grouped_gemm_direct(a[start:stop], up, offsets, out=activation,
+                                token_ids=token_ids[:count], swiglu=True, config=config)
+            for col in range(0, hidden, schedule.panel_cols):
+                end = min(col + schedule.panel_cols, hidden)
+                source = panel[:, :end - col]
+                grouped_gemm_direct(activation, down[..., col:end], offsets, out=source, config=config)
+                combine(source, inverse[:count], probs[start:stop], out=out[start:stop, col:end])
+    return out

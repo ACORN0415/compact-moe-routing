@@ -1,0 +1,108 @@
+# 미기록 출력을 작업 공간으로 재사용하는 MoE 프리필
+
+토큰 순서대로 최종 출력을 완성하면서, 현재 묶음 뒤의 미기록 출력에 FC1·SwiGLU 활성값과 FC2 열 패널을 임시로 배치한다. 각 묶음에서 두 버퍼의 배치를 함께 고려하고, 주어진 레이어 예산에 들어가는 가장 큰 다음 토큰 묶음을 선택한다. RTX 4090의 실제 FP16 체크포인트에서 고정 분할과 비교했다. [스케줄과 실행 코드](../../../../experiments/compact_moe_route/workspace_output.py) · [이전 전문가 작업 공간 실험](../workspace/README.ko.md)
+
+## 스케줄
+
+다음 묶음이 `[s, s+n)`이면 임시로 쓸 수 있는 출력은 `out[s+n:]`이다. 완성된 행과 현재 병합 대상 행은 두 임시 버퍼의 범위 밖이다. top-k를 `K`, 은닉 폭을 `H`, 중간 폭을 `F`, FC2 열 폭을 `C`라 할 때 두 버퍼는 각각 16 B 정렬한 `2nKF` B와 `2nKC` B를 사용한다. 패널은 FC2와 병합이 끝날 때마다 다음 열 묶음에 재사용된다.
+
+할당에는 최종 출력, 재사용하는 라우팅 배열 두 개(UInt16)와 오프셋(Int32), 전체 묶음에 걸쳐 필요한 최대 외부 임시 공간이 들어간다. 활성값과 패널 각각을 미기록 출력 또는 외부에 두는 네 배치를 검사하고, 가능한 배치 중 외부 요구량이 가장 작은 것을 사용한다. 묶음이 길어질수록 임시 공간 요구는 증가하고 가용 출력은 감소하므로 이분 탐색으로 가능한 최대 길이를 구한다. 계획은 텐서 형상과 예산에서 계산한다. 각 커널을 같은 CUDA 스트림에 제출해 다음 묶음이 앞 묶음의 임시 공간 사용이 끝난 뒤 쓰도록 한다.
+
+고정 분할도 같은 라우팅·FC1·FC2·병합 커널을 사용하고, 외부 공간에 두 버퍼가 모두 들어가는 최대 고정 길이를 사용한다. 배치 효과만 측정하는 `same_chunks_external`은 재사용 경로의 토큰 경계·커널·타일을 그대로 두고 두 버퍼를 외부에 배치한다. 이 대조군의 피크는 원래 예산을 넘을 수 있다.
+
+## 레이어 검증
+
+2,048토큰 WikiText-2 프리필에서 Granite 3.0 1B A400M Instruct의 레이어 0·12·23, OLMoE-1B-7B-0924-Instruct의 레이어 0·8·15를 측정했다. 실제 은닉 입력, top-k ID와 가중치, 전문가 체크포인트 가중치를 사용했다. [입력과 체크포인트 해시](../README.ko.md#재현) · [Granite 해시](../granite.json) · [OLMoE 해시](../olmoe.json)
+
+첫 입력 구간에서 FC2 열 폭 128·256·512·H와 GEMM M 타일 16·32·64를 탐색했다. 각 정책에서 세 레이어의 실측 추가 피크가 예산에 든 후보 중 GPU 지연 중앙값이 가장 낮은 설정을 선택했다. 3,072번째 토큰부터 시작하는 별도 구간에서 두 프로세스로 검증했다. 프로세스당 3개 레이어를 측정했으며, 각 레이어에서는 실행 순서를 섞어 3회 CUDA Graph 재실행씩 5묶음의 GPU 이벤트 시간 중앙값을 기록했다. 추가 피크는 그래프 밖 단일 호출에서 `torch.cuda.max_memory_allocated()`의 증가분이며, 캐시를 비우기 전과 후의 값 모두를 확인했다. 활성 입력과 모델 가중치, allocator의 예약 메모리는 이 증가분의 범위 밖이다.
+
+| 모델·예산 | 선택된 고정 분할 → 재사용 열 폭/M 타일 | 묶음 수 | GPU 지연 중앙값 | 쌍별 지연 감소 | 개선 쌍 |
+|---|---|---:|---:|---:|---:|
+| Granite 4.5 MiB | 256/32 → 128/16 | 50 → 15 | 9.192 → 2.933 ms | 68.33% | 6/6 |
+| Granite 6 MiB | 128/16 → 128/16 | 11 → 8 | 2.061 → 1.697 ms | 16.70% | 6/6 |
+| OLMoE 8.5 MiB | 128/32 → 256/16 | 76 → 19 | 93.899 → 26.008 ms | 72.88% | 6/6 |
+
+| 모델·예산 | 동일 열 폭·M 타일에서 묶음 수 | 동일 타일에서 쌍별 지연 감소 | 동일 묶음·타일에서 외부 전용 → 출력 재사용 추가 피크 | 피크 감소 |
+|---|---:|---:|---:|---:|
+| Granite 4.5 MiB | 42 → 15 | 65.77% | 8,274,432 → 4,717,056 B | 42.99% |
+| Granite 6 MiB | 11 → 8 | 16.70% | 8,399,360 → 6,289,920 B | 25.11% |
+| OLMoE 8.5 MiB | 86 → 19 | 74.43% | 15,389,184 → 8,909,312 B | 42.11% |
+
+쌍별 감소는 같은 레이어와 프로세스에서 측정한 감소율의 중앙값이다. 동일 묶음에서 배치만 바꾼 경우 쌍별 지연 변화 중앙값은 각각 −0.15%, +0.13%, −0.02%였다. 엄격한 예산에서의 이득은 더 큰 묶음을 처리할 수 있을 때 나타났다. Granite의 여유 있는 6 MiB 조건에서는 차이가 작아졌다. OLMoE의 10 MiB 탐색은 72개 레이어·설정의 예상 피크가 예산에 들었지만 PyTorch 할당 피크는 모두 10,502,656 B로 상한을 16,896 B 넘겼다. 따라서 10 MiB에서는 승자를 선택하지 않았다. 스케줄은 512 B 단위의 텐서 할당을 추정하며 실제 allocator 동작은 별도로 측정해야 한다.
+
+레이어의 개발·검증 CSV 354행 전부에서 같은 M 타일로 실행한 프로젝트의 무제한 Int32 전문가 경로와 FP16 전문가 출력이 비트 단위로 일치했다. 별도 검사는 작은 형상에서 네 배치의 전수 검사로 최대 묶음을 확인하고, 라우팅 ID·은닉 입력·라우팅 가중치를 바꿔 홀수 너비의 FC2 패널을 포함하는 CUDA Graph를 다시 실행했다. [검사 코드](../../../../experiments/compact_moe_route/check_output_workspace.py)
+
+- Granite 개발 [기본](granite-development.csv) · [추가 타일](granite-development-extra.csv). 검증 4.5 MiB [101](granite-validation-tight-101.csv) · [157](granite-validation-tight-157.csv), 6 MiB [101](granite-validation-loose-101.csv) · [157](granite-validation-loose-157.csv).
+- OLMoE 개발 [기본](olmoe-development.csv) · [추가 타일](olmoe-development-extra.csv). 검증 8.5 MiB [101](olmoe-validation-tight-101.csv) · [157](olmoe-validation-tight-157.csv).
+
+## 전체 모델 프리필
+
+2,048토큰, 배치 1, FP16에서 모든 전문가 레이어에 선택한 일정과 타일을 적용했다. SDPA와 KV 캐시를 사용했고 마지막 위치의 FP16 로짓이 무제한 프로젝트 경로와 비트 단위로 일치하는지 비교했다. 두 WikiText 구간의 각 4회 타이밍은 실행 순서를 섞은 동기화 wall time이며, 피크는 각 구간에서 allocator 캐시를 비운 별도 반복이다. 실제 전체 피크에는 가중치, attention 및 KV 캐시도 포함된다. 레이어 예산은 전문가 호출의 스케줄을 정할 때만 사용한다.
+
+| 모델 | 정책 | 동기화 지연 중앙값 | 처리량 중앙값 (tok/s) | 전체 할당 피크 (B) | 상주량 위 추가 피크 |
+|---|---|---:|---:|---:|---:|
+| Granite | 무제한 | 26.182 ms | 78,222 | 2,846,688,768 | 161.05 MiB |
+| Granite | 고정 분할, 4.5 MiB | 260.882 ms | 7,851 | 2,808,398,848 | 124.53 MiB |
+| Granite | 출력 재사용, 4.5 MiB | 142.631 ms | 14,359 | 2,808,398,848 | 124.53 MiB |
+| OLMoE | 무제한 | 58.358 ms | 35,094 | 14,251,161,088 | 385.55 MiB |
+| OLMoE | 고정 분할, 8.5 MiB | 1,540.549 ms | 1,329 | 14,183,494,656 | 321.02 MiB |
+| OLMoE | 출력 재사용, 8.5 MiB | 436.633 ms | 4,691 | 14,183,494,656 | 321.02 MiB |
+
+같은 예산의 고정 분할보다 두 모델 모두 8쌍 중 8쌍에서 전체 지연이 낮았다. 쌍별 지연 감소 중앙값은 Granite 45.06%, OLMoE 71.77%였다. 두 예산 경로의 전체 모델 피크는 모델별로 같았다. 무제한 실행과 비교한 출력 재사용의 피크 절감은 Granite 36.52 MiB, OLMoE 64.53 MiB였고, 무제한 실행의 처리량이 더 높았다. 두 모델의 두 구간에서 세 경로의 타이밍·피크 60행 전부가 마지막 위치 로짓의 비트 일치 검사를 통과했다. [Granite 전체 모델 CSV](granite-model.csv) · [OLMoE 전체 모델 CSV](olmoe-model.csv)
+
+RTX 4090, driver 560.28.03, PyTorch 2.14.1+cu126, Triton 3.8.0, Transformers 5.20.2를 사용했다. 공유 GPU에서 클록을 고정하지 않았다. 범위는 위 두 체크포인트의 단일 GPU 프리필과 프로젝트 고정 분할 대조군이다.
+
+## 재현
+
+[체크포인트와 WikiText 준비](../README.ko.md#재현) 후 저장소 루트에서 실행한다. 개발 CSV에는 `--samples 3 --replays 2`, 검증 CSV에는 `--samples 5 --replays 3`을 사용한다. [레이어 벤치마크](../../../../experiments/compact_moe_route/bench_output_workspace.py) · [전체 모델 벤치마크](../../../../experiments/compact_moe_route/bench_output_workspace_model.py)
+
+```bash
+export PYTHONPATH=.
+corpus=results/local/granite-input/wikitext-2-raw-v1/test-00000-of-00001.parquet
+out=results/local/output-reuse
+mkdir -p "$out"
+python -m experiments.compact_moe_route.check_output_workspace
+
+for name in granite olmoe; do
+  if [[ $name == granite ]]; then
+    model=results/local/granite-input/model
+    hidden=1024
+    budgets=(4.5 6)
+    tight=(fixed:256:32 fixed:128:16 reuse:128:16)
+  else
+    model=results/local/olmoe-input
+    hidden=2048
+    budgets=(8.5 10)
+    tight=(fixed:128:32 fixed:256:16 reuse:256:16)
+  fi
+  extra=()
+  for policy in fixed reuse; do
+    extra+=("$policy:128:16" "$policy:128:32")
+    for width in 128 256 512 "$hidden"; do
+      extra+=("$policy:$width:64")
+    done
+  done
+
+  python -m experiments.compact_moe_route.bench_output_workspace \
+    "$model" "$corpus" "$out/$name-development.csv" --split development \
+    --budgets "${budgets[@]}" --seed 47 --samples 3 --replays 2
+  python -m experiments.compact_moe_route.bench_output_workspace \
+    "$model" "$corpus" "$out/$name-development-extra.csv" --split development \
+    --budgets "${budgets[@]}" --candidates "${extra[@]}" --seed 71 --samples 3 --replays 2
+
+  for seed in 101 157; do
+    python -m experiments.compact_moe_route.bench_output_workspace \
+      "$model" "$corpus" "$out/$name-validation-tight-$seed.csv" --split validation \
+      --budgets "${budgets[0]}" --candidates "${tight[@]}" --seed "$seed" --samples 5 --replays 3 --ablation
+    if [[ $name == granite ]]; then
+      python -m experiments.compact_moe_route.bench_output_workspace \
+        "$model" "$corpus" "$out/$name-validation-loose-$seed.csv" --split validation \
+        --budgets 6 --candidates fixed:128:16 reuse:128:16 --seed "$seed" --samples 5 --replays 3 --ablation
+    fi
+  done
+
+  python -m experiments.compact_moe_route.bench_output_workspace_model \
+    "$model" "$corpus" "$out/$name-model.csv" --budget "${budgets[0]}" \
+    --candidates "${tight[0]}" "${tight[2]}" --seed 17 --repeats 4
+done
+```

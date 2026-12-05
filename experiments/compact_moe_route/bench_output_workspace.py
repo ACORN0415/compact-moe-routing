@@ -1,0 +1,139 @@
+"""Measure output-space reuse and fixed chunks under the same MoE tensor budget."""
+
+import argparse
+import csv
+from pathlib import Path
+import random
+import statistics
+
+import torch
+
+from experiments.compact_moe_route.bench import capture
+from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, peak_bytes
+from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace
+from moe_forward import moe_forward
+
+
+def time_graphs(graphs, seed, samples, replays):
+    rng = random.Random(seed)
+    elapsed = {key: [] for key in graphs}
+    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+    for _ in range(samples):
+        order = list(graphs)
+        rng.shuffle(order)
+        for key in order:
+            start.record()
+            for _ in range(replays):
+                graphs[key][0].replay()
+            end.record()
+            end.synchronize()
+            elapsed[key].append(start.elapsed_time(end) * 1000 / replays)
+    return {key: statistics.median(values) for key, values in elapsed.items()}
+
+
+def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablation):
+    a, ids, probs = inputs[:3]
+    up, down = weights
+    tokens, hidden = a.shape
+    experts, intermediate, _ = down.shape
+    shape = (tokens, hidden, intermediate, experts, ids.shape[1])
+    references = {}
+    for _, _, block_m in candidates:
+        if block_m not in references:
+            references[block_m] = moe_forward(
+                a, up, down, ids, probs, route_kernel_sort=True, fused_swiglu=True,
+                config={"BLOCK_M": block_m},
+            )
+    for budget in budgets:
+        plans = {}
+        calls = {}
+        for policy, width, block_m in candidates:
+            plan = plan_workspace(*shape, width, budget, reuse=policy == "reuse")
+            plans[policy, width, block_m] = plan
+            if policy == "reuse" and ablation:
+                plans["same_chunks_external", width, block_m] = plan_workspace(
+                    *shape, width, budget, reuse=False, fixed_schedule=plan,
+                )
+        for key, plan in plans.items():
+            calls[key] = lambda plan=plan, block_m=key[2]: run_output_workspace(a, ids, probs, weights, plan, block_m)
+        graphs = {}
+        peak = {}
+        warm_peak = {}
+        for key, call in calls.items():
+            graph, out = capture(call)
+            graph.replay()
+            assert_bitwise_equal(out, references[key[2]])
+            graphs[key] = graph, out
+            warm_peak[key] = peak_bytes(call)
+            # The caching allocator can give a request a slightly larger
+            # existing block. Measure the requested-cap comparison from the
+            # same allocator state for every candidate.
+            torch.cuda.empty_cache()
+            peak[key] = peak_bytes(call)
+        results = time_graphs(graphs, seed, samples, replays)
+        for (policy, width, block_m), plan in plans.items():
+            key = (policy, width, block_m)
+            chunk_sizes = [part.stop - part.start for part in plan.chunks]
+            yield {
+                "budget_bytes": budget, "policy": policy, "panel_cols": width, "block_m": block_m,
+                "seed": seed, "chunk_count": len(plan.chunks),
+                "chunk_sizes": "/".join(map(str, chunk_sizes)),
+                "activation_reuse_chunks": sum(part.activation_in_output for part in plan.chunks),
+                "panel_reuse_chunks": sum(part.panel_in_output for part in plan.chunks),
+                "external_scratch_bytes": 2 * plan.external_elements,
+                "predicted_peak_bytes": plan.allocated_bytes, "measured_peak_bytes": peak[key],
+                "warm_peak_bytes": warm_peak[key],
+                "fits_budget": max(peak[key], warm_peak[key]) <= budget,
+                "gpu_us": results[key], "bitwise_equal": True,
+            }
+
+
+def parse_candidate(spec):
+    policy, width, block_m = spec.split(":")
+    if policy not in ("fixed", "reuse") or int(block_m) not in (16, 32, 64):
+        raise ValueError(f"Unsupported candidate {spec}")
+    return policy, int(width), int(block_m)
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("model", type=Path)
+    parser.add_argument("corpus", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--budgets", type=float, nargs="+", required=True, metavar="MIB")
+    parser.add_argument("--sizes", type=int, nargs="+", default=(2048,))
+    parser.add_argument("--split", choices=("development", "validation"), required=True)
+    parser.add_argument("--candidates", nargs="+", metavar="POLICY:PANEL_COLS:BLOCK_M")
+    parser.add_argument("--seed", type=int, default=31)
+    parser.add_argument("--samples", type=int, default=5)
+    parser.add_argument("--replays", type=int, default=4)
+    parser.add_argument("--ablation", action="store_true")
+    args = parser.parse_args()
+    torch.backends.cuda.matmul.allow_tf32 = False
+    model, weights, cases = capture_checkpoint(args.model, args.corpus)
+    torch.cuda.empty_cache()
+    hidden = next(iter(weights.values()))[1].shape[-1]
+    candidates = ([parse_candidate(spec) for spec in args.candidates] if args.candidates else
+                  [(mode, width, block_m) for mode in ("fixed", "reuse")
+                   for width in (256, 512, hidden) for block_m in (16, 32)])
+    budgets = [int(mib * 2**20) for mib in args.budgets]
+    with args.output.open("w", newline="") as file:
+        writer = None
+        for (split, size), layers in cases.items():
+            if size not in args.sizes or split != args.split:
+                continue
+            for layer, inputs in layers.items():
+                for result in compare(inputs, weights[layer], budgets, candidates, args.samples,
+                                      args.replays, args.seed, args.ablation):
+                    row = {"model": model, "split": split, "tokens": size, "layer": layer, **result}
+                    if writer is None:
+                        writer = csv.DictWriter(file, fieldnames=row.keys())
+                        writer.writeheader()
+                    writer.writerow(row)
+                file.flush()
+                print(f"{model}: {split}, {size} tokens, layer {layer}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
