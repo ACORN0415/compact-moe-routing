@@ -87,9 +87,9 @@ def compare_trace(actual, expected):
     assert_bitwise_equal(actual[1].cpu(), expected[1].cpu())
 
 
-def verify_graph_reuse(model, path, capture_prompt, snapshots, references, block_m, steps):
-    for donate in (False, True):
-        path.choice = (block_m, "mixed", donate)
+def verify_graph_reuse(model, path, capture_prompt, snapshots, references, block_m, steps, methods):
+    for method in methods:
+        path.choice = (block_m, "mixed", method == "donate", None if method in ("preserve", "donate") else method)
         state = StaticStep(model, capture_prompt, steps)
         step, _ = capture_step(state, capture_prompt)
         for split in ("validation", "unseen", "validation"):
@@ -136,7 +136,9 @@ def capture_step(state, snapshot):
 
 
 def static_run(model, path, capture_prompt, snapshot, block_m, mode, steps, memory, *, verify=False):
-    path.choice = (block_m, "mixed", mode.endswith("donate"))
+    _, method = mode.split("_", 1)
+    slots = None if method in ("preserve", "donate") else method
+    path.choice = (block_m, "mixed", method == "donate", slots)
     state = StaticStep(model, capture_prompt, steps)
     setup = dict.fromkeys(CAPTURE_FIELDS)
     step = state.run
@@ -202,10 +204,13 @@ def main():
     parser.add_argument("--block-m", type=int, choices=(16, 32, 64), default=16)
     parser.add_argument("--seed", type=int, default=443)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--slot-methods", nargs="+", choices=("direct_slots", "expert_scan", "first_slot"), default=())
     args = parser.parse_args()
     profiles = [tuple(map(int, value.split(":"))) for value in args.profiles]
     if args.steps < 1 or args.repeats < 1 or any(b < 1 or p < 1 or b * p > 4096 for b, p in profiles):
         parser.error("Use positive steps, repeats, batch and prompt, with at most 4096 prompt tokens per batch")
+    if args.slot_methods and any(b > 8 for b, _ in profiles):
+        parser.error("Slot dispatch supports at most eight decode tokens")
     model, ids = load_inputs(args.model, args.corpus, max(OFFSETS.values()) + max(b * p for b, p in profiles))
     if any(p + args.steps > model.config.max_position_embeddings for _, p in profiles):
         parser.error("Prompt and steps exceed the checkpoint context")
@@ -213,6 +218,7 @@ def main():
     records = []
     rng = random.Random(args.seed)
     modes = ("dynamic_preserve", "static_preserve", "static_donate", "graph_preserve", "graph_donate")
+    modes += tuple(f"{execution}_{method}" for method in args.slot_methods for execution in ("static", "graph"))
     for batch, prompt in profiles:
         capture_prompt = snapshot_prompt(model, path, prompt_batch(ids, OFFSETS["capture"], prompt, batch))
         snapshots = {}
@@ -253,7 +259,8 @@ def main():
                                     "dynamic_static_max_abs": dynamic_error, **stats,
                                     "tokens_per_s": batch * args.steps * 1000 / stats["wall_ms"]})
             del sequence
-        verify_graph_reuse(model, path, capture_prompt, snapshots, references, args.block_m, args.steps)
+        verify_graph_reuse(model, path, capture_prompt, snapshots, references, args.block_m, args.steps,
+                           ("preserve", "donate", *args.slot_methods))
         write_csv(args.output, records)
         print(f"{model.config.model_type}: batch {batch}, prompt {prompt}, checked changed prompts", flush=True)
 
