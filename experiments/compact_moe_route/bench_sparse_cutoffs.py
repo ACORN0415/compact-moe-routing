@@ -39,7 +39,7 @@ def eager_times(calls):
 def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False,
             compact_local_directory=False, comparison_formats=False, wide_local_groups=False, paired_local_directory=False,
             interleaved_local_directory=False, ef_bidirectional=False, ef_packed_head=False, ef_count_samples=False,
-            ef_grouped_samples=False, ef_fused_samples=False):
+            ef_grouped_samples=False, ef_fused_samples=False, ef_low_split=False):
     gpu_ids = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
     def build(**options):
         return prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits, **options)
@@ -99,6 +99,13 @@ def compare(ids, experts, bits, timing, capacity_words=None, local_cutoffs=False
                 builders[f"ef{interval}_bidir8_fused"] = lambda interval=interval: build(
                     ef_cutoffs=interval, ef_bidirectional=True, ef_low_probes=8,
                     ef_grouped_samples=True, ef_fused_samples=True,
+                )
+    if ef_low_split:
+        for interval in (8, 16, 32):
+            for adjustment in (-1, 0, 1):
+                builders[f"ef{interval}_low{adjustment:+d}"] = lambda interval=interval, adjustment=adjustment: build(
+                    ef_cutoffs=interval, ef_bidirectional=True, ef_low_probes=8, ef_count_samples=True,
+                    ef_low_adjustment=adjustment,
                 )
     routes = {name: call() for name, call in builders.items()}
     order = torch.argsort(gpu_ids.flatten(), stable=True)
@@ -160,8 +167,9 @@ def main():
     parser.add_argument("--count-density-sweep", action="store_true", help="Add a density sweep for count samples")
     parser.add_argument("--ef-grouped-samples", action="store_true", help="Compare grouped sample differences at intervals 8 and 16")
     parser.add_argument("--ef-fused-samples", action="store_true", help="Compare fused and two-stage grouped sample construction")
+    parser.add_argument("--ef-low-split", action="store_true", help="Sweep the Elias–Fano low split and sample interval")
     args = parser.parse_args()
-    if args.count_density_sweep and not (args.ef_count_samples or args.ef_grouped_samples or args.ef_fused_samples):
+    if args.count_density_sweep and not (args.ef_count_samples or args.ef_grouped_samples or args.ef_fused_samples or args.ef_low_split):
         parser.error("--count-density-sweep requires a sample encoding comparison")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("model", "sample", "offset", "layer", "tokens", "rank_bits", "method",
@@ -179,7 +187,7 @@ def main():
                                   args.compact_local_directory, args.comparison_formats, args.local_256,
                                   args.paired_local_directory, args.interleaved_local_directory,
                                   args.ef_bidirectional, args.ef_packed_head, args.ef_count_samples,
-                                  args.ef_grouped_samples, args.ef_fused_samples):
+                                  args.ef_grouped_samples, args.ef_fused_samples, args.ef_low_split):
                 writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 

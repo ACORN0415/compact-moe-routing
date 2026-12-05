@@ -3076,3 +3076,91 @@ lock for these commands.
 [Qwen and Granite results](cutoff-ef-fused-samples-cuda.csv) ·
 [Density sweep](cutoff-ef-fused-samples-density.csv) ·
 [Preparation and combine](cutoff-ef-fused-samples-prepare-combine.csv)
+
+### Adjust the Elias–Fano low split at equal bytes
+
+The default cutoff encoding uses the floor of log2(U/K) low
+bits for K cutoffs in key universe U. With L low bits, the
+streams contain K times L low bits and K plus ceil(U/2^L)
+unary high bits, before word alignment. A smaller L leaves
+fewer possible lows per bucket but creates more buckets in
+the high stream. When the default bucket count is close to K,
+subtracting one low bit removes close to the same number of
+bits that it adds to the high stream. Doubling the zero-sample
+interval then keeps the sample count fixed. The low split
+changes how queries scan and compare values in the existing
+lossless representation.
+[Pibiri, The Elias–Fano coding method](https://jermp.github.io/assets/pdf/notes/elias_fano_notes.pdf)
+
+The RTX 3080 A/B uses bidirectional zero scans, count samples
+and up to eight packed low probes. All 216 rows matched stable
+expert ends and both routing maps. The table gives six-case
+medians with equal resident bytes and preparation allocation
+peak within each row.
+
+| Input | Default low bits / interval → smaller low bits / interval | Resident bytes | Preparation peak bytes | Graph prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen residue 2 | 5 / 16 → 4 / 32 | 148,480 | 174,080 | 21.551 → 22.016 | 7.552 → 7.374 | 6.880 → 5.936 |
+| Qwen residue 3 | 5 / 16 → 4 / 32 | 148,480 | 174,080 | 19.104 → 19.120 | 7.072 → 6.719 | 6.016 → 5.824 |
+| Granite residue 2 | 2 / 16 → 1 / 32 | 17,024 | 18,432 | 12.448 → 12.704 | 3.680 → 3.680 | 3.552 → 3.536 |
+
+At the same 148,480 bytes, Qwen with six low bits and interval
+16 took 7.709 and 7.741 µs for the residue-2 and residue-3
+combine maps. The narrower split improved both Qwen residue-2
+maps in all six pairs. The residue-3 and Granite paired changes
+varied by case.
+
+The whole-layer Granite benchmark used checkpoint weights, hidden
+states and router probabilities for the six 2,048-token cases.
+All 60 rows matched FC1, expert output, combine and end-to-end
+output bitwise. At 17,024 resident bytes, the default → narrower
+split medians were 632.768 → 631.988 µs for FC1,
+59.776 → 59.764 µs for combine, and 1,034.368 → 1,033.728 µs
+for preparation through the final output. The paired changes
+were mixed. Dense4 occupied 16,768 bytes and its whole-layer
+median was 1,013.056 µs.
+
+The Qwen preparation-plus-combine replay used actual routes,
+synthetic width-2,048 FP16 expert outputs and equal probabilities.
+All 72 rows matched the baseline output exactly. With four
+column tiles per lookup the corresponding combined medians
+were 669.248 → 673.920 µs. With one tile they were
+687.168 → 688.256 µs, with improvements in some pairs and
+regressions in others.
+
+Set `ef_low_adjustment=-1` or `ef_low_adjustment=1` with
+`prepare_windowed_inverse` to change the split by one bit.
+The default remains the unadjusted width. An adjusted split
+can increase fused-construction scratch. Shapes requiring
+more than 64 KiB of sample scratch use the two-stage grouped
+builder. The adjusted-split checks include zero low bits,
+partial groups, both scan directions and a 262,143-cutoff
+route with 32-bit samples.
+
+Run `bench_sparse_cutoffs QWEN_TRACE --qwen-rank-bits 2 3
+--granite MODEL CORPUS --granite-rank-bits 2 --ef-low-split
+--timing` for lookup. Omit Granite and add `--count-density-sweep`
+for the density repeat. Run `bench_qwen_cutoff_combine QWEN_TRACE
+--rank-bits 2 --ef-interval 16 --ef-bidirectional --ef-low-split
+--include-prepare` for Qwen preparation and combine. Run
+`bench_bitmap MODEL CORPUS OUTPUT --sizes 2048 --quotient-bits 2
+--bitmap-cutoffs 4 --ef-cutoffs 16 --ef-low-split --batched-timing`
+for the Granite layer. Hold the shared RTX 3080 lock for the
+GPU runs, including `check_ef_fused_samples`.
+
+The locked density repeat added uniform and clustered routing at
+six expert counts and matched the stable maps in all 432 rows.
+Qwen residue 2 repeated the equal-byte improvement in all six
+pairs, with a combine-map median of 6.752 → 5.776 µs. Across the
+two runs, all 12 paired improvements were between 3.1% and 16.5%.
+The narrower split also improved seven of ten equal-byte
+synthetic residue-2 pairs. At 224 experts, the sample count
+stayed fixed while the two streams grew by 576 bytes at
+residue 2 and by 288 bytes at residue 3. At this density the
+default bucket count exceeds the cutoff count enough to
+break the equal-size comparison.
+
+[Actual-route map sweep](cutoff-ef-low-split-cuda.csv) ·
+[Density repeat](cutoff-ef-low-split-density.csv) ·
+[Qwen preparation and combine](cutoff-ef-low-split-qwen-combine.csv) ·
+[Granite layer results](cutoff-ef-low-split-granite-layer.csv)

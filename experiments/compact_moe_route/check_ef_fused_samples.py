@@ -73,6 +73,40 @@ def check_large_directory():
     print("65,535-cutoff route with 15,872 samples matched both maps")
 
 
+@torch.inference_mode()
+def check_adjusted_splits():
+    gen = torch.Generator(device="cuda").manual_seed(47)
+    tests = 0
+    for tokens, experts, residue in ((31, 8, 2), (257, 13, 3), (2051, 32, 2),
+                                     (4097, 224, 2), (16384, 63, 1)):
+        ids = torch.rand((tokens, experts), device="cuda", generator=gen).topk(8).indices.int()
+        order = torch.argsort(ids.flatten(), stable=True)
+        reference = (order // 8).int(), torch.argsort(order).int()
+        count = (tokens * 8 - 1) >> residue
+        universe = experts * triton.cdiv(tokens, 1 << residue)
+        default = (universe // count).bit_length() - 1
+        for change in (-1, 0, 1):
+            for reverse in (False, True):
+                route = prepare_windowed_inverse(
+                    ids, experts, rank_bits=residue, ef_cutoffs=8, ef_bidirectional=reverse,
+                    ef_grouped_samples=True, ef_fused_samples=True, ef_low_adjustment=change,
+                )
+                assert route.cutoff_bits == max(0, default + change)
+                for lookup, expected in zip(maps(ids, route), reference, strict=True):
+                    torch.testing.assert_close(lookup(), expected, atol=0, rtol=0)
+                tests += 1
+
+    ids = torch.rand((16384, 1000), device="cuda", generator=gen).topk(32).indices.int()
+    order = torch.argsort(ids.flatten(), stable=True)
+    route = prepare_windowed_inverse(ids, 1000, rank_bits=1, ef_cutoffs=8,
+                                     ef_low_adjustment=-1, ef_bidirectional=True)
+    select, rank = maps(ids, route)
+    torch.testing.assert_close(select(), (order // 32).int(), atol=0, rtol=0)
+    torch.testing.assert_close(rank(), torch.argsort(order).int(), atol=0, rtol=0)
+    print(f"{tests + 1} adjusted-split cases matched both maps")
+
+
 if __name__ == "__main__":
     check_graph_replays()
     check_large_directory()
+    check_adjusted_splits()

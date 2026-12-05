@@ -31,7 +31,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False, ticket_byte_ends=False,
             plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(),
             local_cutoffs=(), staged_local_rank=False, local_combine_blocks=(), local_combine_reuse=(),
-            ef_bidirectional=False):
+            ef_bidirectional=False, ef_low_split=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -55,7 +55,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
     preparations.update(quotient_preparations(
         ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast,
         quotient_slot, quotient_relative, rounded_cutoffs, ef_cutoffs, bitmap_cutoffs, local_cutoffs,
-        ef_bidirectional=ef_bidirectional,
+        ef_bidirectional=ef_bidirectional, ef_low_split=ef_low_split,
     ))
     local = {name: fn for name, fn in preparations.items()
              if name.startswith("quotient_") and "_local_" in name}
@@ -302,6 +302,7 @@ def main():
     parser.add_argument("--rounded-cutoffs", action="store_true")
     parser.add_argument("--ef-cutoffs", nargs="?", type=int, choices=(8, 16, 32), const=32, default=False)
     parser.add_argument("--ef-bidirectional", action="store_true", help="Time both Elias–Fano scan directions")
+    parser.add_argument("--ef-low-split", action="store_true", help="Compare nearby Elias–Fano low widths at matched storage")
     parser.add_argument("--bitmap-cutoffs", type=int, choices=(1, 2, 4, 7, 8, 9), nargs="+", default=())
     parser.add_argument("--local-cutoffs", type=int, choices=(128, 256), nargs="+", default=())
     parser.add_argument("--staged-local-rank", action="store_true")
@@ -310,6 +311,8 @@ def main():
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
         parser.error("--ef-bidirectional requires --ef-cutoffs and --quotient-bits")
+    if args.ef_low_split and (args.ef_cutoffs not in (8, 16) or not args.quotient_bits):
+        parser.error("--ef-low-split requires --ef-cutoffs 8 or 16 and --quotient-bits")
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
     torch.cuda.empty_cache()
@@ -332,7 +335,7 @@ def main():
                                         local_cutoffs=args.local_cutoffs, staged_local_rank=args.staged_local_rank,
                                         local_combine_blocks=args.local_combine_blocks,
                                         local_combine_reuse=args.local_combine_reuse,
-                                        ef_bidirectional=args.ef_bidirectional):
+                                        ef_bidirectional=args.ef_bidirectional, ef_low_split=args.ef_low_split):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

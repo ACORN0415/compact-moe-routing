@@ -178,7 +178,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              sparse_bitmap_cutoffs=False, sparse_capacity_words=None,
                              local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False, paired_local_directory=False,
                              interleaved_local_directory=False, ef_bidirectional=False, ef_low_probes=0,
-                             ef_count_samples=False, ef_grouped_samples=False, ef_fused_samples=False):
+                             ef_count_samples=False, ef_grouped_samples=False, ef_fused_samples=False,
+                             ef_low_adjustment=0):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
@@ -189,8 +190,10 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     tokens, top_k = ids.shape
     if ef_low_probes not in (0, 4, 8):
         raise ValueError("Elias–Fano packed probe count must be 0, 4, or 8")
-    if (ef_bidirectional or ef_low_probes or ef_count_samples or ef_grouped_samples) and not ef_cutoffs:
-        raise ValueError("Bidirectional scans, packed low probes and count samples require Elias–Fano cutoffs")
+    if not isinstance(ef_low_adjustment, int) or ef_low_adjustment not in (-1, 0, 1):
+        raise ValueError("Elias–Fano low-width adjustment must be -1, 0, or 1")
+    if (ef_bidirectional or ef_low_probes or ef_count_samples or ef_grouped_samples or ef_low_adjustment) and not ef_cutoffs:
+        raise ValueError("Scan, sample and low-width options require Elias–Fano cutoffs")
     if ef_fused_samples and not ef_grouped_samples:
         raise ValueError("Fused sample construction requires grouped samples")
     if interleaved_local_directory and not paired_local_directory:
@@ -258,6 +261,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     cutoff_interval = 32 if isinstance(ef_cutoffs, bool) else ef_cutoffs
     count_samples = False
     grouped_words = 0
+    fused_scratch_items = 0
     if bitmap_cutoffs:
         cutoff_interval = bitmap_cutoffs
         if cutoff_count > 65535:
@@ -271,7 +275,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             raise ValueError("Elias–Fano sampling interval must be 8, 16, or 32")
         cutoff_bins = triton.cdiv(tokens, 1 << rank_bits)
         universe = experts * cutoff_bins
-        cutoff_bits = (universe // cutoff_count).bit_length() - 1
+        default_low_bits = (universe // cutoff_count).bit_length() - 1
+        cutoff_bits = max(0, default_low_bits + ef_low_adjustment)
         buckets = triton.cdiv(universe, 1 << cutoff_bits)
         high_bits = cutoff_count + buckets
         cutoffs = torch.zeros(triton.cdiv(cutoff_count * cutoff_bits, 32), dtype=torch.uint32, device=ids.device)
@@ -293,6 +298,12 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                 grouped_words = capacity
                 count_samples = True
         if ef_fused_samples and grouped_words:
+            word_block = triton.next_power_of_2(cutoff_highs.numel())
+            scratch_items = triton.next_power_of_2(ef_sample_count + word_block)
+            # Larger adjusted splits fall back to the two-stage pack above 64 KiB of count scratch.
+            if scratch_items <= 32768:
+                fused_scratch_items = scratch_items
+        if fused_scratch_items:
             cutoff_samples = torch.empty(grouped_words, dtype=torch.uint32, device=ids.device)
         else:
             cutoff_samples = torch.empty(ef_sample_count, dtype=sample_dtype, device=ids.device)
@@ -403,13 +414,13 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             del checkpoints, totals
             high_words = cutoff_highs.numel()
             word_block = triton.next_power_of_2(high_words)
-            if ef_fused_samples and grouped_words:
+            if fused_scratch_items:
                 from experiments.compact_moe_route.ef_grouped_samples_gluon import write_grouped_samples
 
                 write_grouped_samples[(1,)](
                     cutoff_highs, cutoff_samples, high_words, ef_sample_count, word_block,
                     triton.next_power_of_2(triton.cdiv(ef_sample_count, 8)),
-                    triton.next_power_of_2(ef_sample_count + word_block), cutoff_interval, num_warps=8,
+                    fused_scratch_items, cutoff_interval, num_warps=8,
                 )
             else:
                 write_zero_samples[(1,)](cutoff_highs, cutoff_samples, high_words, ef_sample_count,
@@ -450,10 +461,19 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
     return PackedInverseRoute(None, ends, packed, bits)
 
 
+def ef_adjacent_split_options(interval):
+    """Pair neighboring low widths with sample intervals for comparison."""
+    for stride, adjustment in ((interval, 0), (2 * interval, -1), (interval, 1)):
+        yield f"ef{stride}_low{adjustment:+d}", dict(
+            ef_cutoffs=stride, ef_low_adjustment=adjustment, ef_bidirectional=True,
+            ef_count_samples=True, ef_low_probes=8,
+        )
+
+
 def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_choices,
                           forecast_choices=(), slot_choices=(), relative_choices=(),
                           rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(), local_cutoffs=(),
-                          *, ef_bidirectional=False):
+                          *, ef_bidirectional=False, ef_low_split=False):
     """Name configurations consistently across routing and layer benchmarks."""
     if not rank_choices:
         return
@@ -498,6 +518,12 @@ def quotient_preparations(ids, experts, rank_choices, directory_choices, leaf_ch
 
                 suffix_mode = "_bidirectional" if bidirectional else ""
                 yield f"quotient_{rank_bits}_ef{suffix}{suffix_mode}", prepare_ef
+            if ef_low_split:
+                for name, options in ef_adjacent_split_options(ef_cutoffs):
+                    def prepare_split(rank_bits=rank_bits, options=options):
+                        return prepare_windowed_inverse(ids, experts, tiles_per_window=8, rank_bits=rank_bits, **options)
+
+                    yield f"quotient_{rank_bits}_{name}", prepare_split
 
         for interval in bitmap_cutoffs:
             if tile_routes * (expert_bits + rank_bits) % 32:
