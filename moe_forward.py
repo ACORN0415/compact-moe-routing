@@ -19,9 +19,28 @@ class Route(NamedTuple):
 
 
 @triton.jit
+def _decode_tail_metadata(ids, mask, joint_offsets, bounds, experts: tl.constexpr,
+                          expert_block: tl.constexpr, suffix: tl.constexpr):
+    expert = tl.arange(0, expert_block)
+    positions = tl.arange(0, triton.next_power_of_2(suffix))
+    active = tl.load(ids + positions, positions < suffix, other=-1)
+    hits = expert[:, None] == active[None, :]
+    bits = tl.where(hits, tl.full(positions.shape, 1, tl.uint32)[None, :] << (positions[None, :] % 32), 0)
+    low = tl.sum(tl.where(positions[None, :] < 32, bits, 0), axis=1).to(tl.uint32)
+    tl.store(mask + expert, low, expert < experts)
+    if suffix > 32:
+        high = tl.sum(tl.where(positions[None, :] >= 32, bits, 0), axis=1).to(tl.uint32)
+        tl.store(mask + experts + expert, high, expert < experts)
+    hits_per_expert = tl.sum(hits.to(tl.int32), axis=1)
+    joint = bounds + tl.cumsum(hits_per_expert)
+    tl.store(joint_offsets + expert, joint, expert < experts)
+
+
+@triton.jit
 def _route_small(ids, tokens, offsets, inverse, assignments, count,
                  experts: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr,
-                 expert_block: tl.constexpr):
+                 expert_block: tl.constexpr, decode_ids=None, decode_mask=None, joint_offsets=None,
+                 suffix: tl.constexpr = 0):
     row = tl.arange(0, block)
     expert = tl.load(ids + row, row < count, other=experts).to(tl.int32)
     valid_expert = (expert >= 0) & (expert < experts)
@@ -37,12 +56,15 @@ def _route_small(ids, tokens, offsets, inverse, assignments, count,
     bounds = tl.cumsum(counts)
     e = tl.arange(0, expert_block)
     tl.store(offsets + e, bounds, e < experts)
+    if decode_ids is not None:
+        _decode_tail_metadata(decode_ids, decode_mask, joint_offsets, bounds, experts, expert_block, suffix)
 
 
 @triton.jit
 def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, assignments, count,
                     experts: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr,
-                    expert_block: tl.constexpr):
+                    expert_block: tl.constexpr, decode_ids=None, decode_mask=None, joint_offsets=None,
+                    suffix: tl.constexpr = 0):
     pid = tl.program_id(0)
     i = pid * block + tl.arange(0, block)
     assignment = tl.load(permutation + i, i < count, 0)
@@ -62,6 +84,8 @@ def _route_metadata(sorted_ids, permutation, tokens, offsets, inverse, assignmen
             lo = tl.where(advance, mid + 1, lo)
             hi = tl.where(active & ~advance, mid, hi)
         tl.store(offsets + expert, lo, expert < experts)
+        if decode_ids is not None:
+            _decode_tail_metadata(decode_ids, decode_mask, joint_offsets, lo, experts, expert_block, suffix)
 
 
 def _route_index_dtype(size, index_layout):
@@ -73,7 +97,7 @@ def _route_index_dtype(size, index_layout):
 
 
 def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, kernel_sort=False,
-                  index_layout="int32"):
+                  index_layout="int32", _decode_metadata=None):
     """Sort assignments by expert and retain the inverse for token-order output.
 
     Compact layouts choose index widths from tensor shape without reading GPU data.
@@ -92,6 +116,12 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
     token_layout = "uint16" if index_layout == "mixed" else index_layout
     token_dtype = _route_index_dtype(expert_ids.shape[0], token_layout)
     position_dtype = _route_index_dtype(count, index_layout)
+    meta_args = ()
+    if _decode_metadata is not None:
+        decode_ids, mask, joint = _decode_metadata
+        if not fused:
+            raise ValueError("Virtual decode tail metadata requires the fused routing kernel")
+        meta_args = (decode_ids, mask, joint, decode_ids.numel())
     if kernel_sort and count <= 512:
         tokens = torch.empty(count, device=expert_ids.device, dtype=token_dtype)
         offsets = torch.empty(experts, device=expert_ids.device, dtype=torch.int32)
@@ -101,7 +131,7 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
             _route_small[(1,)](
                 expert_ids.flatten(), tokens, offsets, inverse, assignments, count,
                 experts, top_k, max(16, triton.next_power_of_2(count)),
-                max(2, triton.next_power_of_2(experts)),
+                max(2, triton.next_power_of_2(experts)), *meta_args,
             )
         return Route(tokens, offsets, inverse, assignments)
     sorted_experts, permutation = torch.sort(expert_ids.flatten(), stable=True)
@@ -117,7 +147,7 @@ def prepare_route(expert_ids, experts, *, fused=True, keep_assignments=False, ke
         with torch.cuda.device(expert_ids.device):
             _route_metadata[(max(1, triton.cdiv(permutation.numel(), 256)),)](
                 sorted_experts, permutation, tokens, offsets, inverse, compact_assignments, count,
-                experts, top_k, 256, triton.next_power_of_2(experts),
+                experts, top_k, 256, triton.next_power_of_2(experts), *meta_args,
             )
         return Route(tokens, offsets, inverse, assignments)
     bounds = torch.arange(experts, device=expert_ids.device, dtype=expert_ids.dtype)
@@ -145,7 +175,8 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     source_stride, output_stride, hidden: tl.constexpr,
                     top_k: tl.constexpr, block: tl.constexpr,
                     secondary_probs=None, PRIMARY_ROWS: tl.constexpr = 0,
-                    residual=None, secondary_residual=None, RESIDUAL_SCALE: tl.constexpr = 1.0):
+                    residual=None, secondary_residual=None, RESIDUAL_SCALE: tl.constexpr = 1.0,
+                    SECONDARY_RAW_SLOTS: tl.constexpr = False):
     index = tl.program_id(0) * block + tl.arange(0, block)
     token, column = index // hidden, index % hidden
     if secondary_probs is not None:
@@ -158,7 +189,14 @@ def _combine_kernel(source, inverse, probabilities, output, total,
     acc = tl.full((block,), 0, tl.float32)
     for i in tl.static_range(top_k):
         assignment = token * top_k + i
-        row = assignment if inverse is None else tl.load(inverse + assignment, index < total, 0)
+        if inverse is None:
+            row = assignment
+        elif SECONDARY_RAW_SLOTS:
+            # Only the primary cohort was sorted. Secondary rows follow in raw slot order.
+            sorted_row = tl.load(inverse + assignment, (index < total) & ~second, 0)
+            row = tl.where(second, assignment, sorted_row.to(tl.int32))
+        else:
+            row = tl.load(inverse + assignment, index < total, 0)
         value = tl.load(source + row.to(tl.int64) * source_stride + column, index < total, 0)
         weight = tl.load(probability_base + probability_start + i, index < total, 0)
         acc += value.to(tl.float32) * weight.to(tl.float32)

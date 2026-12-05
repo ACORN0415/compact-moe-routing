@@ -368,6 +368,21 @@ FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9�
 
 각 값은 FC1·FC2에 동일한 디스패치를 사용한 개발 선택을 기준으로 비교한 16쌍의 중앙값이며, 음수는 지연 증가다. 선택한 대조군의 할당 피크는 모든 쌍에서 같았다. 전체 모델 3,504개 행과 실제 라우팅 및 가중치를 사용한 전문가 단계 360개 행이 일치했다. OLMoE B4의 작은 차이는 동일 타일 조건에서는 재현되지 않아 단계별 디스패치의 속도 우위는 확인하지 못했다. [Granite 전문가 단계](granite-slot-stages-797.csv) · [809](granite-stage-dispatch-809.csv) · [811](granite-stage-dispatch-811.csv) · [OLMoE 전문가 단계](olmoe-slot-stages-797.csv) · [809](olmoe-stage-dispatch-809.csv) · [811](olmoe-stage-dispatch-811.csv)
 
+### 같은 전문가 타일에 프리필과 디코드 배정
+
+한 전문가에 프리필 행이 (p)개 있고 M 타일의 마지막 부분에 빈 행이 있으면, 같은 전문가로 향하는 기존 요청의 디코드 행을 그곳에 넣는다. 프리필의 정렬 결과와 디코드의 원래 top-k 슬롯을 따로 유지한다. 두 프로젝션은 서로 다른 입력 주소에서 로드하고, 병합은 두 요청 집합의 가중치를 원래 순서로 읽는다. `virtual_joint_tiles`에서는 프리필 라우팅 메타데이터를 쓰는 커널이 디코드 슬롯의 전문가별 비트마스크와 통합 오프셋도 계산한다. 두 프로젝션이 이를 읽으므로 각 후보 타일에서 디코드 ID를 다시 스캔하지 않는다. 공동 정렬과 실행하는 M 타일 수가 같으며, 별도 입력을 사용하는 공동 정렬도 대조했다. [Sarathi-Serve의 프리필·디코드 동시 배치](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [MegaBlocks의 전문가 타일](https://arxiv.org/abs/2211.15841)
+
+실제 WikiText 프리필과 512토큰 KV가 있는 네 요청의 디코드 라우팅에서, M=32의 1,024토큰 묶음은 각 조합의 디코드 행 중 평균 Granite 92.85%, OLMoE 96.11%를 기존 타일에 넣을 수 있었다. 같은 디코드 스텝을 여러 프리필 묶음의 후보로 각각 분석했으므로 이 수치는 실제 처리한 고유 디코드 토큰의 비율과 구별된다. [Granite 타일 기회 원본](granite-mixed-expert-tile-opportunities-827.csv) · [OLMoE 타일 기회 원본](olmoe-mixed-expert-tile-opportunities-827.csv)
+
+| 모델 · 프리필 토큰 · M | 공동 정렬 전체 연결 | 공동 정렬 ID만 연결 | 통합 오프셋으로 타일 선택 | ID만 연결 대비 쌍별 중앙값 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite · 1,024 · 32 | 328.43 µs | 335.91 µs | 315.22 µs | 6.77% 감소 · 6/6 |
+| Granite · 2,048 · 32 | 526.54 µs | 520.53 µs | 507.01 µs | 2.67% 감소 · 6/6 |
+| OLMoE · 1,024 · 32 | 1,802.54 µs | 1,777.15 µs | 1,845.80 µs | 1.94% 증가 · 2/6 개선 |
+| OLMoE · 2,048 · 32 | 2,361.86 µs | 2,440.27 µs | 2,166.39 µs | 8.17% 감소 · 4/6 |
+
+첫 프리필 묶음과 첫 디코드 스텝에서, 두 입력의 처음·중간·마지막 레이어 전문가를 재생한 개발 측정이다. 표에는 요청 전체 지연이 포함되지 않는다. 모델마다 252개 행에서 독립 전문가 실행과 동일한 FP16 결과를 확인했다. OLMoE의 256토큰 묶음에서도 공동 정렬이 더 빨랐다. 2,048토큰의 통합 오프셋 경로는 ID만 연결한 대조보다 추가 할당 피크를 두 모델에서 131,584 B 줄였다. [Granite 전문가 단계](granite-mixed-expert-tiles-827.csv) · [OLMoE 전문가 단계](olmoe-mixed-expert-tiles-827.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -449,3 +464,5 @@ Graph 묶음 튜닝에서는 741 개발 실행에 `--windows`로 두 목록을 �
 분리 배치의 Eager 실행은 `bench_kv_arena_workspace`에 `--panel-width 256 --large-windows 2048 1536 1024 768 512 --split-workspace-mib 16 --offsets 237568 245760 --seed 773 --audit`를 주었다. 작은 한도는 Granite 4.5 MiB, OLMoE 8.5 MiB다. Graph는 `bench_kv_arena_graph`에서 `--windows 2048 1536 1024 768 512 --split-workspace-mib 16 --persistent-kv --decode-steps 8 --seed 777 --modes arena_big_borrow arena_unsplit_budget arena_split_borrow arena_split_same_schedule`로 재생했다. cuBLAS 대조는 `bench_kv_graph_capacity`의 기준과 두 재생 조건 모두에 `--blas-workspace-bytes 0`을 주었다.
 
 디코드 단계별 선택은 `bench_decode_workspace --stage-dispatch --steps 12 --offsets 155648 163840 172032`에 두 시드 809와 811을 주었다. 전문가 단계는 `bench_decode_kernels --stage-dispatch --block-m 16 --offsets 143360 151552 --seed 797`이다.
+
+타일 여유 행 분석은 `bench_prefill_decode_tile_capacity`에 두 모델의 작업 공간 인수와 `--offsets 270336 278528`을 준다. 전문가 Graph 대조는 `--decode-steps 1 --window 256 1024 2048 --expert-output <출력 CSV>`를 더했다.
