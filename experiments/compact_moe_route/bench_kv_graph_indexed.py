@@ -2,7 +2,7 @@
 
 import argparse
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import accumulate, chain
 import json
 from pathlib import Path
@@ -224,6 +224,120 @@ def replay_with_decode(model, target, local_slot, prompt, length, peer, survivor
             [start.elapsed_time(ready) for ready in survivor_ready])
 
 
+@dataclass
+class QueuedRequest:
+    logical: int
+    first: torch.Tensor
+    state: Cohort
+    decoded_steps: int = 0
+    digests: list = field(default_factory=list)
+
+
+def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args):
+    """Drain the same FIFO request list with fixed per-request output work."""
+    active = {}
+    unused = set(range(args.slots))
+    next_request = 0
+    first_times = [None] * len(prompts)
+    completion_times = [None] * len(prompts)
+    peak_active = peak_long = prefill_matches = completions_exact = 0
+    decode_calls = 0
+    decode_stream = streams[0]
+    whole = isinstance(kv, WholeKVStorage)
+    if args.steps < 1:
+        raise ValueError("At least one token after prefill is needed for this queue workload")
+    torch.cuda.synchronize()
+    begin = perf_counter()
+
+    while next_request < len(prompts) or active:
+        can_admit = False
+        if next_request < len(prompts) and unused:
+            long = lengths[next_request] != kv.short
+            can_admit = bool(kv.free[long]) if whole else not long or bool(kv.free)
+        if can_admit:
+            logical = next_request
+            slot = min(unused)
+            size = lengths[logical]
+            unused.remove(slot)
+            if whole:
+                location, relocation = kv.assign(slot, size)
+                if relocation is not None:
+                    raise RuntimeError("Queue admission must use an empty size-class slab")
+                overflow = None
+            else:
+                overflow = kv.graph_overflow_slot(slot, kv.assign(slot, size))
+            owner, local = slot_owner(slot, size)
+            if not args.timed_queue:
+                with torch.cuda.stream(owner.stream):
+                    if whole:
+                        kv.view(size, location).fill_(float("nan"))
+                    else:
+                        kv.poison(slot, size, overflow)
+            if active and args.survivor_decode != "none":
+                peer = streams[1 - slot % args.lanes]
+                survivors = [(i, request.state) for i, request in active.items()]
+                (first, state), decoded, _, _, _ = replay_with_decode(
+                    model, owner, local, prompts[logical], size, peer, survivors,
+                    order=args.survivor_decode, overflow_index=overflow,
+                )
+            else:
+                first, state = owner.replay(local, prompts[logical], size, overflow)
+                owner.stream.synchronize()
+                decoded = []
+            first_times[logical] = 1000 * (perf_counter() - begin)
+            active[slot] = QueuedRequest(logical, first, state)
+            next_request += 1
+            peak_active = max(peak_active, len(active))
+            active_long = kv.active_longs if whole else sum(value is not None for value in kv.assignments)
+            peak_long = max(peak_long, active_long)
+            if not args.timed_queue:
+                prefill_matches += prefix_digest(state, first) == expected[logical][0]
+        else:
+            if not active:
+                raise RuntimeError("The queue cannot admit its next request")
+            prior_tokens = [request.state.token for request in active.values()]
+            with torch.cuda.stream(decode_stream):
+                decoded = []
+                for slot, request in active.items():
+                    logits = advance(model, request.state)
+                    decoded.append((slot, request.state.token, logits))
+            decode_stream.synchronize()
+            del prior_tokens
+
+        for slot, token, logits in decoded:
+            request = active[slot]
+            request.decoded_steps += 1
+            decode_calls += 1
+            if not args.timed_queue:
+                request.digests.append(digest((token, logits)))
+            if request.decoded_steps == args.steps:
+                logical = request.logical
+                completion_times[logical] = 1000 * (perf_counter() - begin)
+                if not args.timed_queue:
+                    completions_exact += (request.digests == expected[logical][1]
+                                          and prefix_digest(request.state, request.first) == expected[logical][2])
+                del active[slot]
+                unused.add(slot)
+                kv.release(slot)
+            del token, logits
+        del decoded
+    elapsed = perf_counter() - begin
+    if decode_calls != len(prompts) * args.steps:
+        raise RuntimeError("Some queued requests did not complete their fixed output workload")
+    row = {"queue_requests": len(prompts), "queue_prompt_tokens": sum(lengths), "queue_decode_calls": decode_calls,
+           "queue_generated_tokens": len(prompts) + decode_calls, "queue_peak_active": peak_active,
+           "queue_peak_long": peak_long}
+    if args.timed_queue:
+        row.update({"queue_wall_ms": elapsed * 1000, "queue_completed_requests_per_s": len(prompts) / elapsed,
+                    "queue_output_tokens_per_s": (len(prompts) + decode_calls) / elapsed,
+                    "queue_first_ready_each_ms": "|".join(map(str, first_times)),
+                    "queue_completion_each_ms": "|".join(map(str, completion_times)), "status": "timed"})
+    else:
+        row.update({"queue_prefills_exact": prefill_matches, "queue_completions_exact": completions_exact,
+                    "status": "ok" if prefill_matches == completions_exact == len(prompts) else "mismatch"})
+    return row
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -275,6 +389,10 @@ def main():
     parser.add_argument("--prompt-lengths", type=int, nargs="+",
                         help="List the lengths for initial requests followed by replacement requests")
     parser.add_argument("--steps", type=int, default=8)
+    parser.add_argument("--complete-queue", action="store_true",
+                        help="Drain an initially pending FIFO queue with identical output lengths")
+    parser.add_argument("--timed-queue", action="store_true",
+                        help="Time the queue without copying tensors for verification")
     parser.add_argument("--cut", type=int, default=4)
     parser.add_argument("--service-rate", action="store_true",
                         help="Time continuous replacement without per-wave validation copies")
@@ -291,20 +409,29 @@ def main():
                         help="Capture the whole-slab relocation at the selected replacement")
     args = parser.parse_args()
     victims = args.retire_sequence if args.retire_sequence else (args.victim,)
-    count = args.slots + len(victims)
+    count = len(args.prompt_lengths or ()) if args.complete_queue else args.slots + len(victims)
     lengths = args.prompt_lengths or [args.tokens] * count
     max_length = max(lengths, default=0)
     extra_decode = args.survivor_decode != "none"
     whole_kv = args.kv_overflow == "whole"
     split_kv = args.kv_overflow in ("dense", "shared")
-    if (min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0
-            or args.cut < 0 or args.cut + extra_decode < 1
-            or any(not 0 <= slot < args.slots for slot in victims)):
+    if min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0:
         parser.error("Use positive workload lengths, capacity, and a valid offset")
-    if not fits_decode_capacity(args.slots, victims, args.cut, extra_decode, args.steps):
-        parser.error("The longest-lived request exceeds the decode capacity")
-    if args.service_rate and (args.nsight or args.profile_prefills):
-        parser.error("Measure the service rate without profiler instrumentation")
+    if not args.complete_queue:
+        if args.cut < 0 or args.cut + extra_decode < 1 or any(not 0 <= slot < args.slots for slot in victims):
+            parser.error("Use a valid slot and advance at least one request per replacement")
+        if not fits_decode_capacity(args.slots, victims, args.cut, extra_decode, args.steps):
+            parser.error("The longest-lived request exceeds the decode capacity")
+    if args.service_rate and (args.complete_queue or args.nsight or args.profile_prefills):
+        parser.error("Measure the replacement service rate independently of the queue and profiler")
+    if args.complete_queue and (
+        not (split_kv or whole_kv) or count <= args.slots or args.lanes != 2 or args.per_slot_graphs
+        or args.admission_lane is not None
+        or args.nsight or args.profile_prefills or args.survivor_decode not in ("none", "serial", "overlap", "decode_first")
+    ):
+        parser.error("The fixed-output queue needs both dynamic lanes, size-aware KV and more requests than slots")
+    if args.timed_queue and not args.complete_queue:
+        parser.error("Time the fixed-output queue with --complete-queue")
     if len(lengths) != count or min(lengths) < 1:
         parser.error("Map a positive prompt length to every initial and arriving request")
     if args.nsight and not 0 <= args.nsight_wave < len(victims):
@@ -371,6 +498,10 @@ def main():
            "match_static_output_copies": args.match_static_output_copies,
            "cublas_workspace_bytes": torch.backends.cuda.cublas_workspace_size(),
            "cublaslt_workspace_bytes": torch.backends.cuda.cublaslt_workspace_size(), "status": "headroom"}
+    if args.complete_queue:
+        row["complete_queue"], row["timed_queue"] = True, args.timed_queue
+        for field_name in ("retired_slot", "retired_after_steps", "replacements", "retire_sequence", "arrival_tokens"):
+            row.pop(field_name)
     if cap + 512 * 2**20 > free:
         write_csv(args.output, [row])
         return
@@ -448,13 +579,19 @@ def main():
         staging = [torch.empty(arena_shape[1:], device="cuda", dtype=model.dtype)
                    if args.mode == "one_layer_staging" else None for _ in streams]
         by_shape = {}
-        slots = (*range(args.slots), *victims)
-        for logical, (slot, size, prompt) in enumerate(zip(slots, lengths, prompts, strict=True)):
+        if args.complete_queue:
+            cases = ((lane, size, prompts[lengths.index(size)]) for lane in range(args.lanes) for size in windows)
+        else:
+            cases = zip((*range(args.slots), *victims), lengths, prompts, strict=True)
+        for logical, (slot, size, prompt) in enumerate(cases):
             lane_index = slot % args.lanes
             if logical >= args.slots and args.admission_lane is not None:
                 lane_index = args.admission_lane
             owner_index = slot if args.per_slot_graphs else lane_index
-            banks = ((False, True) if size == short else (True,)) if whole_kv else (None,)
+            if whole_kv and args.complete_queue:
+                banks = (size != short,)
+            else:
+                banks = ((False, True) if size == short else (True,)) if whole_kv else (None,)
             for bank in banks:
                 key = owner_index, size, bank
                 if key in by_shape:
@@ -535,6 +672,14 @@ def main():
         row["graph_pool_bytes"] = sum(pool_reserved(graph) for graph in graphs.values())
         row["graph_pools"] = len(graphs)
         row["kv_relocation_bytes"] = 0
+        if args.complete_queue:
+            stage = "queue"
+            path.use_prefill = False
+            row.update(run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args))
+            row.update(cuda_memory())
+            write_csv(args.output, [row])
+            print(f"{row['model']}: fixed-output queue {row['status']}", flush=True)
+            return
 
         stage = "prefill"
         main_stream = torch.cuda.current_stream()

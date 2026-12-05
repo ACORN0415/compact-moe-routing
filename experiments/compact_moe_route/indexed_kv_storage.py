@@ -42,9 +42,7 @@ class SplitKVStorage:
     def assign(self, slot, size):
         existing = self.assignments[slot]
         if size == self.short:
-            if existing is not None:
-                self.assignments[slot] = None
-                self.free.add(existing)
+            self.release(slot)
             return None
         if existing is not None:
             return existing
@@ -54,6 +52,12 @@ class SplitKVStorage:
         self.free.remove(new)
         self.assignments[slot] = new
         return new
+
+    def release(self, slot):
+        existing = self.assignments[slot]
+        if existing is not None:
+            self.assignments[slot] = None
+            self.free.add(existing)
 
     def graph_storage(self, size):
         return (self.short_view, None) if size == self.short else (self.long_view, self.overflow)
@@ -96,6 +100,14 @@ class WholeKVStorage:
         index = min(self.free[wide])
         self.free[wide].remove(index)
         return WholeKVSlot(wide, index)
+
+    def release(self, slot):
+        existing = self.locations[slot]
+        if existing is not None:
+            self.free[existing.wide].add(existing.index)
+            self.shorts_in_wide.discard(slot)
+            self.active_longs -= self.sizes[slot] != self.short
+            self.sizes[slot] = self.locations[slot] = None
 
     def assign(self, slot, size):
         old = self.locations[slot]
