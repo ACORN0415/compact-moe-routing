@@ -160,6 +160,16 @@ def survivor_signature(survivors, *, allow_append):
     return [prefix_digest(state, first) for _, first, state, _ in survivors]
 
 
+def fits_decode_capacity(slots, victims, cut, extra_decode, steps):
+    ages = [0] * slots
+    for victim in victims:
+        ages = [age + cut + (extra_decode and i != victim) for i, age in enumerate(ages)]
+        if max(ages) > steps:
+            return False
+        ages[victim] = 0
+    return True
+
+
 def verify_continuations(model, retained, requests, history, expected, steps, stream):
     exact = 0
     with torch.cuda.stream(stream):
@@ -262,6 +272,8 @@ def main():
                         help="List the lengths for initial requests followed by replacement requests")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--cut", type=int, default=4)
+    parser.add_argument("--service-rate", action="store_true",
+                        help="Time continuous replacement without per-wave validation copies")
     retire = parser.add_mutually_exclusive_group()
     retire.add_argument("--victim", type=int, default=0)
     retire.add_argument("--retire-sequence", type=int, nargs="+",
@@ -282,9 +294,13 @@ def main():
     whole_kv = args.kv_overflow == "whole"
     split_kv = args.kv_overflow in ("dense", "shared")
     if (min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0
-            or not 0 < (args.cut + extra_decode) * len(victims) < args.steps
+            or args.cut < 0 or args.cut + extra_decode < 1
             or any(not 0 <= slot < args.slots for slot in victims)):
         parser.error("Use positive workload lengths, capacity, and a valid offset")
+    if not fits_decode_capacity(args.slots, victims, args.cut, extra_decode, args.steps):
+        parser.error("The longest-lived request exceeds the decode capacity")
+    if args.service_rate and (args.nsight or args.profile_prefills):
+        parser.error("Measure the service rate without profiler instrumentation")
     if len(lengths) != count or min(lengths) < 1:
         parser.error("Map a positive prompt length to every initial and arriving request")
     if args.nsight and not 0 <= args.nsight_wave < len(victims):
@@ -326,6 +342,7 @@ def main():
     row = {"checkpoint": args.model.name, "mode": args.mode, "offset": args.offset, "cap_mib": args.cap_mib,
            "device_free_at_admission": free, "requested_slots": args.slots, "tokens": max_length,
            "steps": args.steps, "retired_slot": victims[0], "retired_after_steps": args.cut,
+           "service_rate": args.service_rate,
            "replacements": len(victims), "retire_sequence": "|".join(map(str, victims)),
            "prompt_lengths": "|".join(map(str, lengths)), "arrival_tokens": "|".join(map(str, lengths[args.slots:])),
            "prefill_policy": args.prefill_policy, "packed_slots": True,
@@ -512,14 +529,17 @@ def main():
                 location, relocation = kv.assign(i, size)
                 if relocation is not None:
                     raise RuntimeError("Initial admission must use empty slabs")
-                kv.view(size, location).fill_(float("nan"))
+                if not args.service_rate:
+                    kv.view(size, location).fill_(float("nan"))
         elif split_kv:
             overflow_ids = [kv.graph_overflow_slot(i, kv.assign(i, size))
                             for i, size in enumerate(lengths[:args.slots])]
-            for i, size in enumerate(lengths[:args.slots]):
-                kv.poison(i, size, overflow_ids[i])
+            if not args.service_rate:
+                for i, size in enumerate(lengths[:args.slots]):
+                    kv.poison(i, size, overflow_ids[i])
         else:
-            storage.fill_(float("nan"))
+            if not args.service_rate:
+                storage.fill_(float("nan"))
         main_stream.synchronize()
         start = torch.cuda.Event(enable_timing=True)
         ready = [torch.cuda.Event(enable_timing=True) for _ in range(args.slots)]
@@ -556,8 +576,9 @@ def main():
         row["slot_zero_ready_ms"] = ready_ms[0]
         row["all_prefill_gpu_ms"] = max(ready_ms)
         stage = "initial_verification"
-        row["prefixes_exact"] = sum(prefix_digest(state, out) == expected[i][0]
-                                     for i, (out, state) in enumerate(retained))
+        if not args.service_rate:
+            row["prefixes_exact"] = sum(prefix_digest(state, out) == expected[i][0]
+                                         for i, (out, state) in enumerate(retained))
         stage = "first_decode"
         path.use_prefill = False
         decode_stream = streams[0] if args.decode_on_prefill_stream else main_stream
@@ -574,24 +595,30 @@ def main():
         replacement_matches = 0
         prefix_matches = 0
         unchanged = True
+        service_start = perf_counter()
         for wave, victim in enumerate(victims):
             stage = "first_decode" if wave == 0 else "decode_between_replacements"
             with torch.cuda.stream(decode_stream):
                 for _ in range(args.cut):
                     for logical, (_, state) in zip(requests, retained, strict=True):
-                        history[logical].append(decode_step(model, state))
+                        if args.service_rate:
+                            advance(model, state)
+                        else:
+                            history[logical].append(decode_step(model, state))
                         if wave == 0:
                             row["first_decode_completed_calls"] += 1
             decode_stream.synchronize()
-            matches = sum(history[index] == expected[index][1][:len(history[index])] for index in requests)
-            prefix_matches += matches
-            if wave == 0:
-                row["initial_decode_exact"] = matches
+            if not args.service_rate:
+                matches = sum(history[index] == expected[index][1][:len(history[index])] for index in requests)
+                prefix_matches += matches
+                if wave == 0:
+                    row["initial_decode_exact"] = matches
 
             stage = "replacement"
             survivors = [(requests[i], first, state, state.cache.get_seq_length())
                          for i, (first, state) in enumerate(retained) if i != victim]
-            survivor_digests = survivor_signature(survivors, allow_append=extra_decode)
+            if not args.service_rate:
+                survivor_digests = survivor_signature(survivors, allow_append=extra_decode)
             arriving = args.slots + wave
             size = lengths[arriving]
             begin_admission = perf_counter()
@@ -604,9 +631,10 @@ def main():
                     else:
                         overflow_ids[victim] = kv.graph_overflow_slot(victim, kv.assign(victim, size))
                 except OverflowCapacityError:
-                    row["rejected_admission_continuations_exact"] = verify_continuations(
-                        model, retained, requests, history, expected, args.steps, decode_stream,
-                    )
+                    if not args.service_rate:
+                        row["rejected_admission_continuations_exact"] = verify_continuations(
+                            model, retained, requests, history, expected, args.steps, decode_stream,
+                        )
                     raise
             target, local_slot = slot_owner(victim, size)
             target.stream.wait_stream(decode_stream)
@@ -641,14 +669,16 @@ def main():
                     relocate_gpu_times.append(0)
                     if profile and args.nsight_relocation:
                         raise ValueError("The selected wave does not relocate an existing request")
-                if whole_kv:
-                    kv.view(size, location).fill_(float("nan"))
-                elif split_kv:
-                    kv.poison(victim, size, overflow_ids[victim])
-                else:
-                    storage[victim].fill_(float("nan"))
+                if not args.service_rate:
+                    if whole_kv:
+                        kv.view(size, location).fill_(float("nan"))
+                    elif split_kv:
+                        kv.poison(victim, size, overflow_ids[victim])
+                    else:
+                        storage[victim].fill_(float("nan"))
             arrival_overflow_slots.append(overflow_ids[victim])
-            target.stream.synchronize()
+            if not args.service_rate:
+                target.stream.synchronize()
             label = (f"kv-indexed-arrival/{row['model']}/{args.survivor_decode}/{wave}" if extra_decode else
                      f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}")
             profile = profile and not args.nsight_relocation
@@ -672,15 +702,19 @@ def main():
                     replacement_times.append(1000 * (perf_counter() - tick))
             admission_times.append(1000 * (perf_counter() - begin_admission))
             if extra_decode:
-                for index, token, logits in outputs:
-                    history[index].append(digest((token, logits)))
-                del outputs, token, logits
+                if not args.service_rate:
+                    for index, token, logits in outputs:
+                        history[index].append(digest((token, logits)))
+                    del token, logits
+                del outputs
             requests[victim] = arriving
-            stage = "replacement_verification"
-            unchanged &= survivor_digests == survivor_signature(survivors, allow_append=extra_decode)
-            out, state = retained[victim]
-            replacement_matches += prefix_digest(state, out) == expected[arriving][0]
+            if not args.service_rate:
+                stage = "replacement_verification"
+                unchanged &= survivor_digests == survivor_signature(survivors, allow_append=extra_decode)
+                out, state = retained[victim]
+                replacement_matches += prefix_digest(state, out) == expected[arriving][0]
 
+        elapsed = perf_counter() - service_start
         if extra_decode:
             row["arrival_group_each_ms"] = "|".join(map(str, arrival_groups))
             row["arrival_prefill_ready_each_ms"] = "|".join(map(str, prefill_times))
@@ -690,7 +724,6 @@ def main():
         else:
             row["replacement_wall_ms"] = median(replacement_times)
             row["replacement_wall_each_ms"] = "|".join(map(str, replacement_times))
-        row["decode_round_prefix_matches"] = prefix_matches
         row["kv_relocation_bytes"] = sum(relocations)
         row["kv_relocation_each_bytes"] = "|".join(map(str, relocations))
         row["kv_relocation_wall_each_ms"] = "|".join(map(str, relocate_times))
@@ -698,15 +731,24 @@ def main():
         row["arrival_preparation_and_group_each_ms"] = "|".join(map(str, admission_times))
         if split_kv:
             row["arrival_overflow_slots"] = "|".join("-" if slot is None else str(slot) for slot in arrival_overflow_slots)
-        row["live_kv_unchanged"] = unchanged
-        row["replacement_prefix_exact"] = replacement_matches == len(victims)
-        row["replacement_prefix_matches"] = replacement_matches
-        stage = "continuations"
-        exact = verify_continuations(model, retained, requests, history, expected, args.steps, decode_stream)
-        row["continuations_exact"] = exact
-        row["status"] = ("ok" if row["prefixes_exact"] == exact == args.slots
-                         and prefix_matches == args.slots * len(victims)
-                         and row["replacement_prefix_exact"] and unchanged else "mismatch")
+        if args.service_rate:
+            decode_tokens = len(victims) * (args.cut * args.slots + extra_decode * (args.slots - 1))
+            prefill_tokens = sum(lengths[args.slots:])
+            row.update({"service_wall_ms": elapsed * 1000, "service_decoded_tokens": decode_tokens,
+                        "service_prefill_tokens": prefill_tokens, "service_requests_per_s": len(victims) / elapsed,
+                        "service_prefill_tokens_per_s": prefill_tokens / elapsed,
+                        "service_decoded_tokens_per_s": decode_tokens / elapsed, "status": "timed"})
+        else:
+            row["decode_round_prefix_matches"] = prefix_matches
+            row["live_kv_unchanged"] = unchanged
+            row["replacement_prefix_exact"] = replacement_matches == len(victims)
+            row["replacement_prefix_matches"] = replacement_matches
+            stage = "continuations"
+            exact = verify_continuations(model, retained, requests, history, expected, args.steps, decode_stream)
+            row["continuations_exact"] = exact
+            row["status"] = ("ok" if row["prefixes_exact"] == exact == args.slots
+                             and prefix_matches == args.slots * len(victims)
+                             and row["replacement_prefix_exact"] and unchanged else "mismatch")
     except OverflowCapacityError:
         row["status"] = f"overflow_capacity_{stage}"
     except torch.OutOfMemoryError as error:

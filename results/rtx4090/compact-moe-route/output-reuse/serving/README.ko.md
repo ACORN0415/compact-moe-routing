@@ -644,6 +644,21 @@ ScatterMoE는 이미 행 재배치를 전문가 GEMM에 융합한다. 프로젝�
 
 56회 중 42회에서 토큰·로짓·KV가 일치했고 14회는 Graph 캡처에서 OOM이었다. 검증 입력의 여섯 라운드에서 KV 배치가 빠른 경우는 Granite 4회, OLMoE 2회였다. 튜닝한 외부 경로도 같은 상한에서 실행됐고, 두 모델 모두 KV 배치의 예약 피크가 20 MiB 낮았다. [탐색과 별도 입력 원본](kv-graph-indexed-arrival-tuned-external.csv)
 
+#### 동시 보관 슬롯을 채운 연속 교체
+
+초기 프리필 이후 슬롯을 가득 유지하고 새 요청 24개를 순서대로 교체했다. 동일한 입력 오프셋과 32,768개 프리필 토큰을 사용했다. 각 라운드에서 모든 기존 요청의 디코드를 한 스텝 실행하고, 교체할 요청을 제외한 나머지의 디코드를 새 프리필과 중첩했다. 유효 KV·로짓 해시는 별도 정확성 실행에서 확인했다. 시간에는 초기 프리필과 마지막 드레인을 제외했고, 예약 피크는 준비와 실행을 모두 포함했다.
+
+| 모델 · native 상한 | 슬롯 · KV 배치 | 예약 피크 | 초당 새 요청 | 초당 후속 디코드 토큰 |
+| --- | --- | ---: | ---: | ---: |
+| Granite · 3,250 MiB | 5 · 슬롯별 최대 길이 | 3,182 MiB | 14.04 | 126.39 |
+| Granite · 3,250 MiB | 5 · 공용 추가 레이어 | 3,040 MiB | 13.94 | 125.42 |
+| Granite · 3,250 MiB | 8 · 공용 추가 레이어 | 3,188 MiB | 8.52 | 127.76 |
+| OLMoE · 14,920 MiB | 5 · 슬롯별 최대 길이 | 14,854 MiB | 9.16 | 82.46 |
+| OLMoE · 14,920 MiB | 5 · 공용 추가 레이어 | 14,474 MiB | 9.03 | 81.25 |
+| OLMoE · 14,920 MiB | 8 · 공용 추가 레이어 | 14,870 MiB | 6.76 | 101.46 |
+
+두 모델에서 입력 두 개와 조건별 세 반복을 쟀고 표는 여섯 시간 측정의 중앙값이다. 별도 정확성 실행 12회에서 프리필과 디코드 로짓·토큰, 살아 있는 요청의 기존 KV 접두부와 최종 KV가 일치했다. 동일한 5슬롯 작업에서 공용 추가 레이어로 Granite 142 MiB, OLMoE 380 MiB를 줄였다. 8슬롯은 후속 디코드를 216회에서 360회로 늘렸고 두 모델 모두 새 요청 처리율이 낮아졌다. 초당 후속 디코드 토큰은 Granite에서 비슷했고 OLMoE에서 늘었다. 프리필에서 생성한 첫 출력 토큰은 후속 디코드 열에서 제외했다. [시간과 정확성 원본](kv-graph-indexed-mixed-service-rate.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -968,5 +983,7 @@ FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block
 공유 라우팅 맵은 `python -m experiments.compact_moe_route.check_route_store`로 경계를 검증했다. 5×2048의 오프셋 225280, 258048에 `--prefill-route-store sorted`, `token_order`, `single_map`을 지정했다. 두 번째 오프셋에서 Nsight를 수집했다.
 
 외부 일정 튜닝은 길이 혼합 옵션에서 초기 프리필 중첩을 제거하고 `--prefill-window-limit 512|768|1024|1536|2048`을 탐색했다. 개발 오프셋 106496, 147456에서 설정을 고르고 188416, 230400에서 재실행했다. 검증에서 선택된 두 외부 경로는 `--shared-external-expert-scratch`를 사용했다.
+
+연속 교체는 원본의 `offset`, `prompt_lengths`, `retire_sequence`를 각각 `--offset`, `--prompt-lengths`, `--retire-sequence`로 사용했다. 입력 도착 오프셋은 104448과 207872다. `--steps 32 --cut 1 --survivor-decode overlap --long-slot-count 2`를 지정하고, 시간 측정에만 `--service-rate`를 추가했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
