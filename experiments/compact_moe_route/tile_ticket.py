@@ -24,7 +24,8 @@ class TicketRoute(NamedTuple):
 def _ticket_directory(ids, bases, starts, boundaries, active, codes, tokens: tl.constexpr,
                       experts: tl.constexpr, top_k: tl.constexpr, tile_tokens: tl.constexpr,
                       buckets: tl.constexpr, expert_block: tl.constexpr, route_block: tl.constexpr,
-                      ticket_words: tl.constexpr, expert_words: tl.constexpr, packed: tl.constexpr, direct: tl.constexpr):
+                      ticket_words: tl.constexpr, expert_words: tl.constexpr, packed: tl.constexpr, direct: tl.constexpr,
+                      scan_active=None, base_stride: tl.constexpr = 0, scan_active_words: tl.constexpr = 0):
     bucket = tl.program_id(0)
     local = tl.arange(0, route_block)
     index = bucket * tile_tokens * top_k + local
@@ -39,7 +40,11 @@ def _ticket_directory(ids, bases, starts, boundaries, active, codes, tokens: tl.
         # Inclusive endpoints fit in two bytes even for all 256 tickets.
         # Inverted endpoints encode an empty run. The scan overwrites this scratch.
         interval = tl.where(is_active, ((start + count - 1) << 8) | start, 255)
-        tl.store(bases + directory_entry, interval, expert < experts)
+        if scan_active is None:
+            tl.store(bases + directory_entry, interval, expert < experts)
+        else:
+            local_run = tl.cumsum(is_active.to(tl.int32)) - 1
+            tl.store(bases + bucket * base_stride + local_run, interval, is_active & (expert < experts))
         key = tl.where(valid, ((selected << 8) | local).to(tl.uint32), 0xffffffff)
         sorted_keys = tl.sort(key, descending=False)
         original_slot = (sorted_keys & 255).to(tl.int32)
@@ -54,7 +59,7 @@ def _ticket_directory(ids, bases, starts, boundaries, active, codes, tokens: tl.
 
     stride: tl.constexpr = 24 if direct else 32
     word = tl.arange(0, triton.next_power_of_2(ticket_words))
-    if direct and experts > 128:
+    if direct and (experts > 128 or scan_active is not None):
         previous = tl.gather(sorted_keys, tl.maximum(local - 1, 0), 0) >> 8
         head = (sorted_keys != 0xffffffff) & ((local == 0) | ((sorted_keys >> 8) != previous))
         mark = local
@@ -68,6 +73,15 @@ def _ticket_directory(ids, bases, starts, boundaries, active, codes, tokens: tl.
         earlier = (mark[None, :] < word[:, None] * stride) & head[None, :]
         header |= tl.sum(earlier.to(tl.uint32), 1) << stride
     tl.store(boundaries + bucket * ticket_words + word, header, word < ticket_words)
+
+    if scan_active is not None:
+        live_expert = (sorted_keys >> 8).to(tl.int32)
+        word = tl.arange(0, triton.next_power_of_2(scan_active_words))
+        bit = tl.full((), 1, tl.uint32) << (live_expert % 24)
+        marks = tl.where((word[:, None] == live_expert[None, :] // 24) & head[None, :], bit[None, :], 0)
+        prior = tl.sum(((live_expert[None, :] < word[:, None] * 24) & head[None, :]).to(tl.uint32), 1)
+        header = tl.reduce_or(marks, 1) | (prior << 24)
+        tl.store(scan_active + bucket * scan_active_words + word, header, word < scan_active_words)
 
     if active is not None:
         word = tl.arange(0, triton.next_power_of_2(expert_words))
@@ -103,6 +117,63 @@ def _pack_ticket_bases(intervals, bases, starts, boundaries, ends, experts: tl.c
         # as they contributed to this tile. The displacement is unsigned.
         base -= start
     tl.store(bases + bucket * base_stride + run, base, valid & (count > 0))
+    tl.store(ends + index // buckets, end, valid & (bucket == buckets - 1))
+
+
+@triton.jit
+def _scan_interval_offsets(scan_active, index, valid, buckets: tl.constexpr, base_stride: tl.constexpr,
+                           scan_active_words: tl.constexpr):
+    if scan_active is None:
+        return index, valid
+    else:
+        expert, bucket = index // buckets, index % buckets
+        word = tl.load(scan_active + bucket * scan_active_words + expert // 24, valid, 0)
+        bit = tl.full((), 1, tl.uint32) << (expert % 24)
+        present = valid & ((word & bit) != 0)
+        # A full 256-prefix can wrap only for a word with no active experts.
+        run = (word >> 24).to(tl.int32) + libdevice.popc((word & (bit - 1)).to(tl.int32))
+        return bucket * base_stride + run, present
+
+
+@triton.jit
+def _ticket_scan_totals(intervals, totals, scan_active, size: tl.constexpr, buckets: tl.constexpr,
+                        base_stride: tl.constexpr, scan_active_words: tl.constexpr, block: tl.constexpr):
+    chunk = tl.program_id(0)
+    index = chunk * block + tl.arange(0, block)
+    physical, valid = _scan_interval_offsets(scan_active, index, index < size, buckets,
+                                             base_stride, scan_active_words)
+    raw = tl.load(intervals + physical, valid, 0).to(tl.int32)
+    count = tl.maximum((raw >> 8) - (raw & 255) + 1, 0)
+    tl.store(totals + chunk, tl.sum(tl.where(valid, count, 0)))
+
+
+@triton.jit
+def _ticket_scan_chunks(intervals, totals, bases, boundaries, ends, scan_active,
+                        experts: tl.constexpr, buckets: tl.constexpr, base_stride: tl.constexpr,
+                        words: tl.constexpr, scan_active_words: tl.constexpr, block: tl.constexpr,
+                        chunks: tl.constexpr):
+    chunk = tl.program_id(0)
+    i = tl.arange(0, triton.next_power_of_2(chunks))
+    prior = tl.sum(tl.load(totals + i, i < chunk, 0))
+    index = chunk * block + tl.arange(0, block)
+    valid = index < experts * buckets
+    bucket = index % buckets
+    physical, present = _scan_interval_offsets(scan_active, index, valid, buckets, base_stride, scan_active_words)
+    raw = tl.load(intervals + physical, present, 0).to(tl.int32)
+    start = raw & 255
+    count = tl.maximum((raw >> 8) - start + 1, 0)
+    active = present & (count > 0)
+    end = prior + tl.cumsum(tl.where(present, count, 0))
+    if scan_active is not None:
+        # Each active interval is owned by one logical (expert, tile) pair;
+        # a parallel chunk reads and writes the same physical interval.
+        destination = physical
+    else:
+        header = tl.load(boundaries + bucket * words + start // 24, active, 0)
+        earlier = (tl.full((), 1, tl.uint32) << (start % 24 + 1)) - 1
+        run = (header >> 24).to(tl.int32) + libdevice.popc((header & earlier).to(tl.int32)) - 1
+        destination = bucket * base_stride + run
+    tl.store(bases + destination, end - count - start, active)
     tl.store(ends + index // buckets, end, valid & (bucket == buckets - 1))
 
 
@@ -168,13 +239,18 @@ def _expand_tickets(codes, boundaries, active, bases, dest, size: tl.constexpr, 
         tl.store(dest + index, row, valid)
 
 
-def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False):
+def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False, scan_block=0,
+                    compact_scan=False):
     tokens, top_k = ids.shape
     max_experts = 1024 if direct else 128
     if (tile_tokens not in (32, 64, 128, 256) or not ids.is_cuda or not ids.is_contiguous()
             or ids.dtype not in (torch.int32, torch.int64) or not 1 <= top_k <= experts <= max_experts
             or tile_tokens * top_k > 256 or not 1 <= tokens <= 8192):
         raise ValueError("Ticket format requires no more than 256 assignments per token tile")
+    if scan_block and (not direct or scan_block not in (128, 256, 512)):
+        raise ValueError("Parallel scan requires the direct format and a block of 128, 256 or 512 intervals")
+    if compact_scan and not scan_block:
+        raise ValueError("Compact scan requires a parallel scan block")
     buckets = triton.cdiv(tokens, tile_tokens)
     if experts * buckets > 16384:
         raise ValueError("Too many expert/tile intervals for the single-CTA scan")
@@ -185,22 +261,35 @@ def prepare_tickets(ids, experts, *, tile_tokens, packed=False, direct=False):
     dtype = torch.uint16 if size < 65536 else torch.int32
     base_stride = min(experts, tile_tokens * top_k) if direct else experts
     bases = torch.empty((base_stride, buckets), dtype=dtype, device=ids.device)
-    intervals = (bases if base_stride == experts else
+    intervals = (bases if compact_scan or (base_stride == experts and not scan_block) else
                  torch.empty((experts, buckets), dtype=dtype, device=ids.device))
     offsets = torch.empty(experts, dtype=torch.int32, device=ids.device)
     starts = None if direct else torch.empty_like(bases, dtype=torch.uint16 if packed else torch.uint8)
     boundaries = torch.empty((buckets, ticket_words), dtype=torch.uint32, device=ids.device)
     active = (None if packed else torch.empty((buckets, expert_words), dtype=torch.uint32, device=ids.device))
     codes = torch.empty_like(ids, dtype=torch.uint8)
+    scan_active_words = triton.cdiv(experts, 24) if compact_scan else 0
+    scan_active = (torch.empty((buckets, scan_active_words), dtype=torch.uint32, device=ids.device)
+                   if compact_scan else None)
     plane_width = 8
     with torch.cuda.device(ids.device):
         _ticket_directory[(buckets,)](
             ids, intervals, starts, boundaries, active, codes, tokens, experts, top_k, tile_tokens, buckets,
             triton.next_power_of_2(experts), triton.next_power_of_2(tile_tokens * top_k),
-            ticket_words, expert_words, packed, direct,
+            ticket_words, expert_words, packed, direct, scan_active, base_stride, scan_active_words,
         )
         block = max(16, triton.next_power_of_2(experts * buckets))
-        if packed:
+        if scan_block:
+            chunks = triton.cdiv(experts * buckets, scan_block)
+            totals = torch.empty(chunks, dtype=torch.int32, device=ids.device)
+            _ticket_scan_totals[(chunks,)](
+                intervals, totals, scan_active, experts * buckets, buckets, base_stride, scan_active_words, scan_block,
+            )
+            _ticket_scan_chunks[(chunks,)](
+                intervals, totals, bases, boundaries, offsets, scan_active, experts, buckets,
+                base_stride, ticket_words, scan_active_words, scan_block, chunks,
+            )
+        elif packed:
             _pack_ticket_bases[(1,)](
                 intervals, bases, starts, boundaries, offsets, experts, buckets,
                 base_stride, ticket_words, block, direct, num_warps=8,

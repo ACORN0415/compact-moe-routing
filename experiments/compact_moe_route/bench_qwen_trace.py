@@ -21,6 +21,8 @@ def main():
     parser.add_argument("--layers", type=int, nargs="+", default=(0, 19, 39))
     parser.add_argument("--offsets", type=int, nargs="+", default=(64, 2112))
     parser.add_argument("--seed", type=int, default=47)
+    parser.add_argument("--ticket-scan-blocks", type=int, choices=(128, 256, 512), nargs="+", default=())
+    parser.add_argument("--ticket-compact-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
     args = parser.parse_args()
     if any(i < 0 or i >= 40 for i in args.layers):
         parser.error("Expected Qwen layers in [0, 39]")
@@ -51,7 +53,9 @@ def main():
                     for i, layer in enumerate(args.layers):
                         ids = segment[:, i, :].contiguous().cuda()
                         for row in measure(ids, 256, (8,), args.seed, (), batched_timing=True,
-                                           materialized_bitmap=True, ticket_tiles=(32,)):
+                                           materialized_bitmap=True, ticket_tiles=(32,),
+                                           ticket_scan_blocks=args.ticket_scan_blocks,
+                                           ticket_compact_scans=args.ticket_compact_scans):
                             result = dict(trace_sha256=sha, topic=topic, offset=offset, tokens=tokens, layer=layer,
                                           experts=256, top_k=8, seed=args.seed, **row)
                             if writer is None:

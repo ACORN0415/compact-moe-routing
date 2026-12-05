@@ -548,3 +548,30 @@ python -m experiments.compact_moe_route.bench_routing_storage \
   --experts 256 512 1024 --top-k 2 8 --seeds 47 53 --sample-words 8 \
   --ticket-tiles 32 128 --batched-timing --materialized-bitmap
 ```
+
+### Parallel construction scan
+
+CUDA activity measurements on a 2,048-row Qwen window put the original
+one-CTA interval scan at 17.9 µs and tile encoding at 4.3 µs. The new
+builder splits the expert-major interval scan into blocks. One pass
+computes block totals, and the next evaluates each local prefix plus the
+sum of prior block totals. It emits the same resident displacement
+format. The plain parallel variant keeps an independent interval buffer.
+A compact variant uses an auxiliary expert-presence rank directory to
+locate each interval at its final packed address. It overwrites each
+interval in place under exclusive ownership of its expert/tile pair.
+
+With 256 intervals per chunk, the plain parallel builder reduced
+prepare time by 67.5% paired median versus the single-CTA builder on
+the 18 matched Qwen traces of 2,048 rows (18 of 18 faster). It was
+also 25.4% faster than bitmap-built mixed arrays and 6.1% faster than
+the ordinary bitmap on paired medians. It retains 52,992 B with an
+86,528 B preparation peak. At 128 Qwen rows the extra launch is
+slower than the single-CTA builder. The lookup kernels read exactly
+the same layout for both builders. All 54 cases reproduced both
+index mappings exactly.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_trace QWEN_JSONL \
+  results/rtx3080/routing-storage/ticket-qwen36-scan.csv --ticket-scan-blocks 128 256 512
+```

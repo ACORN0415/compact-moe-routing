@@ -186,7 +186,7 @@ def coded_route_metrics(ids, route):
 
 
 def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batched_timing=False,
-            materialized_bitmap=False, rank_codes=(), ticket_tiles=()):
+            materialized_bitmap=False, rank_codes=(), ticket_tiles=(), ticket_scan_blocks=(), ticket_compact_scans=()):
     calls = {"mixed_arrays": lambda: prepare_route(ids, experts, index_layout="mixed", kernel_sort=True)}
     bitmap_supported = triton.cdiv(ids.shape[0], 32) <= 256 and triton.cdiv(ids.shape[0], 32) * experts <= 16384
     if bitmap_supported:
@@ -213,6 +213,18 @@ def measure(ids, experts, samples, seed, payload_tiles, bucket_lists=(), *, batc
                 name = f"ticket_{tile}" + (f"_{mode}" if mode != "bitmap" else "")
                 calls[name] = lambda tile=tile, mode=mode: prepare_tickets(
                     ids, experts, tile_tokens=tile, packed=mode == "packed", direct=mode == "direct",
+                )
+            for scan_block in ticket_scan_blocks:
+                calls[f"ticket_{tile}_scan_{scan_block}"] = (
+                    lambda tile=tile, scan_block=scan_block: prepare_tickets(
+                        ids, experts, tile_tokens=tile, direct=True, scan_block=scan_block,
+                    )
+                )
+            for scan_block in ticket_compact_scans:
+                calls[f"ticket_{tile}_compact_{scan_block}"] = (
+                    lambda tile=tile, scan_block=scan_block: prepare_tickets(
+                        ids, experts, tile_tokens=tile, direct=True, scan_block=scan_block, compact_scan=True,
+                    )
                 )
     coded_bench = bool(rank_codes or ticket_tiles)
     captured = {name: capture(call) for name, call in calls.items()}
@@ -275,6 +287,8 @@ def main():
     parser.add_argument("--materialized-bitmap", action="store_true")
     parser.add_argument("--rank-codes", choices=("escape", "modulo", "exact"), nargs="+", default=())
     parser.add_argument("--ticket-tiles", choices=(32, 64, 128, 256), type=int, nargs="+", default=())
+    parser.add_argument("--ticket-scan-blocks", type=int, choices=(128, 256, 512), nargs="+", default=())
+    parser.add_argument("--ticket-compact-scans", type=int, choices=(128, 256, 512), nargs="+", default=())
     args = parser.parse_args()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -294,7 +308,8 @@ def main():
                             for row in measure(ids, experts, args.sample_words, seed, args.rank_payload,
                                                args.bucket_list, batched_timing=args.batched_timing,
                                                materialized_bitmap=args.materialized_bitmap, rank_codes=args.rank_codes,
-                                               ticket_tiles=args.ticket_tiles):
+                                               ticket_tiles=args.ticket_tiles, ticket_scan_blocks=args.ticket_scan_blocks,
+                                               ticket_compact_scans=args.ticket_compact_scans):
                                 row = dict(tokens=tokens, experts=experts, top_k=top_k, pattern=pattern,
                                            seed=seed, **row)
                                 if writer is None:
