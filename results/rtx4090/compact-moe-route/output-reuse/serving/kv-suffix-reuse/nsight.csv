@@ -1,0 +1,7 @@
+capture,model,policy,prefix,suffix,offset,gpu_span_ns,route_metadata_launches,route_metadata_kernel_ns,fc1_launches,fc1_kernel_ns,fc2_launches,fc2_kernel_ns,combine_launches,combine_kernel_ns
+granite-2048-1024-borrow,granitemoe,borrow,2048,1024,249856,21550593,44,134141,44,6409644,176,3154174,176,364576
+granite-2048-1024-external_same_chunks,granitemoe,external_same_chunks,2048,1024,249856,21500017,44,134527,44,6382218,176,3143449,176,328191
+granite-2048-1024-external_same_scratch,granitemoe,external_same_scratch,2048,1024,249856,48394524,192,519424,192,24045396,768,8427348,768,1066591
+olmoe-2048-1024-borrow,olmoe,borrow,2048,1024,249856,54688480,24,93185,24,27990025,192,11155300,192,437905
+olmoe-2048-1024-external_same_chunks,olmoe,external_same_chunks,2048,1024,249856,66345269,24,93377,24,35203985,192,13090250,192,376964
+olmoe-2048-1024-external_same_scratch,olmoe,external_same_scratch,2048,1024,249856,159279881,96,318020,96,106871404,768,34352545,768,1069852

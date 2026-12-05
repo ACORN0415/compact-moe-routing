@@ -14,6 +14,7 @@ from experiments.compact_moe_route.bench_decode_workspace import decode_expert, 
 from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, decode_step, prefill_digest
 from experiments.compact_moe_route.bench_model import ExpertPath, measure
 from experiments.compact_moe_route.bench_model_peak_budget import full_route_donor, write_csv
+from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_paged_expert_scratch import planned_route
 from experiments.compact_moe_route.bench_serving_hard_cap import digest
 from experiments.compact_moe_route.bench_serving_overlap import CapacityKVLayer
@@ -203,6 +204,7 @@ def main():
     parser.add_argument("--scratch-mib", type=float, required=True)
     parser.add_argument("--policy", choices=POLICIES, required=True)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--nsight", action="store_true", help="Capture one verified suffix prefill Graph")
     args = parser.parse_args()
     prefix, suffix, steps = args.prefix, args.suffix, 8
     if min(prefix, suffix, args.repeats) < 1 or abs(args.offsets[0] - args.offsets[1]) < prefix + suffix:
@@ -285,9 +287,18 @@ def main():
             end.record()
             end.synchronize()
             elapsed[address].append(start.elapsed_time(end))
+    if args.nsight:
+        address = 1
+        input_buffer.copy_(prompts[address])
+        restore_prefix(bank, fixtures[address])
+        label = f"kv-suffix-prefill/{config.model_type}/{args.policy}/{prefix}/{suffix}/{args.offsets[address]}"
+        with capture_range(True), torch.cuda.nvtx.range(label):
+            graph.replay()
+            torch.cuda.synchronize()
     chosen = [fallback] * layers if args.policy == "external_same_scratch" else plan
     write_csv(args.output, [{"policy": args.policy, "model": config.model_type, "offsets": "|".join(map(str, args.offsets)),
                              "prefix": prefix, "suffix": suffix, "steps": steps, "block_m": args.block_m,
+                             "profiled": args.nsight,
                              "kv_backing_bytes": backing.nbytes, "head_page_bytes": bank.pages.shape[1] * backing.element_size(),
                              "external_scratch_bytes": path.external.nbytes, "reference_allocated_bytes": common,
                              "absolute_additional_peak_bytes": memory["peak_allocated_bytes"] - common,
