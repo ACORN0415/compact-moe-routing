@@ -16,6 +16,11 @@ from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inve
 from moe_forward import combine
 
 
+def prepare_and_combine(prepare, source, probs, block, column_tiles):
+    return combine_bitmap(source, None, probs, prepare(), block=block,
+                          column_tiles=column_tiles, schedule="parallel_ranks")
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -28,10 +33,13 @@ def main():
     parser.add_argument("--ef-low-probes", type=int, choices=(4, 8), help="Add packed Elias–Fano low probes")
     parser.add_argument("--ef-count-samples", action="store_true", help="Add narrow count samples")
     parser.add_argument("--ef-grouped-samples", action="store_true", help="Add grouped sample differences")
+    parser.add_argument("--ef-fused-samples", action="store_true", help="Add fused grouped sample construction")
+    parser.add_argument("--include-prepare", action="store_true", help="Time route construction and combine together")
     args = parser.parse_args()
     if args.hidden <= 0:
         parser.error("--hidden must be positive")
-    if (args.ef_low_probes or args.ef_count_samples or args.ef_grouped_samples) and not args.ef_bidirectional:
+    grouped = args.ef_grouped_samples or args.ef_fused_samples
+    if (args.ef_low_probes or args.ef_count_samples or grouped) and not args.ef_bidirectional:
         parser.error("Elias–Fano probe and sample variants require --ef-bidirectional")
     writer = csv.writer(sys.stdout, lineterminator="\n")
     if args.ef_bidirectional:
@@ -45,14 +53,18 @@ def main():
             layouts[f"{prefix}_bidirectional_packed{args.ef_low_probes}"] = {
                 "ef_cutoffs": args.ef_interval, "ef_bidirectional": True, "ef_low_probes": args.ef_low_probes,
             }
-        if args.ef_count_samples or args.ef_grouped_samples:
+        if args.ef_count_samples or grouped:
             layouts[f"{prefix}_bidirectional_counts"] = {
                 "ef_cutoffs": args.ef_interval, "ef_bidirectional": True, "ef_low_probes": args.ef_low_probes or 0,
                 "ef_count_samples": True,
             }
-        if args.ef_grouped_samples:
+        if grouped:
             layouts[f"{prefix}_bidirectional_grouped"] = dict(
                 layouts[f"{prefix}_bidirectional_counts"], ef_grouped_samples=True,
+            )
+        if args.ef_fused_samples:
+            layouts[f"{prefix}_bidirectional_fused"] = dict(
+                layouts[f"{prefix}_bidirectional_grouped"], ef_fused_samples=True,
             )
         rank_bits = args.rank_bits or 3
         tiles = ((256, 1), (256, 4))
@@ -66,8 +78,9 @@ def main():
         rank_bits = args.rank_bits or 4
         tiles = ((256, 1), (512, 1), (1024, 1), (256, 2), (256, 4))
         layout_columns = ("group_keys",)
+    latency_column = "prepare_and_combine_us" if args.include_prepare else "combine_us"
     writer.writerow(("sample", "offset", "layer", "tokens", "hidden", *layout_columns,
-                     "block", "column_tiles", "combine_us", "output_equal"))
+                     "block", "column_tiles", latency_column, "output_equal"))
     for _, sample, offset, layer, ids, experts in qwen_cases(args.qwen_trace):
         if len(ids) != 12288:
             continue
@@ -79,11 +92,15 @@ def main():
         expected = combine(source, inverse, probs, token_tiles=True)
         calls = {}
         for name, options in layouts.items():
-            route = prepare_windowed_inverse(x, experts, tiles_per_window=8, rank_bits=rank_bits, **options)
+            prepare = partial(prepare_windowed_inverse, x, experts, tiles_per_window=8, rank_bits=rank_bits, **options)
+            route = prepare()
             labels = (name, rank_bits, bytes_used(route)) if args.ef_bidirectional else (name,)
             for block, column_tiles in tiles:
-                call = partial(combine_bitmap, source, None, probs, route,
-                               block=block, column_tiles=column_tiles, schedule="parallel_ranks")
+                if args.include_prepare:
+                    call = partial(prepare_and_combine, prepare, source, probs, block, column_tiles)
+                else:
+                    call = partial(combine_bitmap, source, None, probs, route,
+                                   block=block, column_tiles=column_tiles, schedule="parallel_ranks")
                 torch.testing.assert_close(call(), expected, rtol=0, atol=0)
                 calls[(*labels, block, column_tiles)] = call
         for layout, elapsed in time_batched(calls, 47, repeats=8 if args.ef_bidirectional else 32).items():

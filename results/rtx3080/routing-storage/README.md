@@ -3008,3 +3008,71 @@ combine with `bench_qwen_cutoff_combine QWEN_TRACE --rank-bits 3
 [Initial lookup timings](cutoff-ef-grouped-samples-initial.csv) ·
 [Lookup and density sweep](cutoff-ef-grouped-samples-density.csv) ·
 [Qwen fused combine](cutoff-ef-grouped-samples-combine.csv)
+
+### Fused construction of grouped samples
+
+The fused builder keeps the 16-bit sample counts in one CUDA
+thread block's shared memory. The prefix scan over high-stream
+words gives the zero ordinals. Each word writes the sampled
+counts it owns into shared memory. After synchronization, the
+same block packs groups of eight and assigns the patch indices.
+The output layout, shape-sized capacity and lookup kernel are
+shared with the two-stage builder. The fused builder skips the
+temporary global count array and the second kernel launch.
+[Triton Gluon shared memory API](https://triton-lang.org/main/gluon/api/generated/triton.experimental.gluon.language.shared_memory_descriptor.html)
+
+All 162 rows in the locked Qwen and Granite lookup comparison
+matched expert ends and both stable maps. The preflight samples
+were at 3%. Another 60 CUDA graph replays matched both maps
+after switching between uniform and concentrated routing. Across
+the 24 configurations that used the fused builder, decoded sample
+positions also matched the ungrouped directory after each replay.
+
+| Input | Interval | Preparation peak, two-stage → fused (B) | Graph preparation, two-stage → fused (µs) |
+|---|---:|---:|---:|
+| Qwen, residue 2 | 8 | 177,152 → 175,616 | 25.248 → 25.327 |
+| Qwen, residue 2 | 16 | 174,080 → 173,568 | 21.936 → 21.326 |
+| Qwen, residue 3 | 8 | 175,616 → 175,104 | 21.824 → 20.539 |
+| Qwen, residue 3 | 16 | 174,080 → 174,080 | 20.128 → 18.880 |
+| Granite, residue 2 | 8 | 18,944 → 18,944 | 20.256 → 18.928 |
+| Granite, residue 2 | 16 | 18,432 → 18,432 | 19.664 → 18.336 |
+
+Values are medians over six cases. On Qwen residue 3 and interval 8,
+the fused grouped format retained 149,052 bytes, 964 fewer than
+plain samples at the same interval. The fused preparation median
+was 0.332 µs above the plain-sample median.
+
+The density sweep added uniform and clustered top-8 routing
+across six expert counts. All 324 rows matched the reference
+maps. The Qwen residue-3 interval-8 graph preparation result
+repeated in all six cases. Its medians were 21.760 → 20.448 µs.
+For synthetic residue 3, fusion reduced the interval-8
+preparation time in 11 of 12 cases and the interval-16 time in
+12 of 12. The Qwen residue-2 interval-8 preparation time was
+similar across both runs. The density sweep held the shared
+GPU lock after six utilization samples at 0–3%.
+
+The Qwen preparation-plus-combine run used six actual routes,
+synthetic FP16 expert rows of width 2,048 and equal weights.
+All 84 rows matched exact combine output. With four column
+tiles, the two-stage and fused preparation medians including
+combine were 669.952 and 668.736 µs. Every paired case was
+faster by 0.1–0.6%. At one tile, the medians were 683.392 and
+683.198 µs, with paired changes in both directions.
+
+Enable the fused builder with `ef_grouped_samples=True,
+ef_fused_samples=True` in `prepare_windowed_inverse`.
+Reproduce the lookup experiment with `bench_sparse_cutoffs
+QWEN_TRACE --qwen-rank-bits 2 3 --granite MODEL CORPUS
+--granite-rank-bits 2 --ef-fused-samples --timing`. For the
+density sweep, omit Granite and add `--count-density-sweep`.
+For the combined timing use `bench_qwen_cutoff_combine
+QWEN_TRACE --rank-bits 3 --ef-interval 8 --ef-bidirectional
+--ef-low-probes 8 --ef-fused-samples --include-prepare`.
+Run `check_ef_fused_samples` to verify graph replay and the
+65,535-cutoff case with 15,872 samples. Hold the shared GPU
+lock for these commands.
+
+[Qwen and Granite results](cutoff-ef-fused-samples-cuda.csv) ·
+[Density sweep](cutoff-ef-fused-samples-density.csv) ·
+[Preparation and combine](cutoff-ef-fused-samples-prepare-combine.csv)

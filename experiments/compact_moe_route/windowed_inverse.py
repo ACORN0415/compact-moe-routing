@@ -178,7 +178,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                              sparse_bitmap_cutoffs=False, sparse_capacity_words=None,
                              local_bitmap_cutoffs=False, compact_local_directory=False, wide_local_groups=False, paired_local_directory=False,
                              interleaved_local_directory=False, ef_bidirectional=False, ef_low_probes=0,
-                             ef_count_samples=False, ef_grouped_samples=False):
+                             ef_count_samples=False, ef_grouped_samples=False, ef_fused_samples=False):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
     Sparse cutoffs size the payload with a host length read unless given a
@@ -191,6 +191,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         raise ValueError("Elias–Fano packed probe count must be 0, 4, or 8")
     if (ef_bidirectional or ef_low_probes or ef_count_samples or ef_grouped_samples) and not ef_cutoffs:
         raise ValueError("Bidirectional scans, packed low probes and count samples require Elias–Fano cutoffs")
+    if ef_fused_samples and not ef_grouped_samples:
+        raise ValueError("Fused sample construction requires grouped samples")
     if interleaved_local_directory and not paired_local_directory:
         raise ValueError("Interleaving requires paired local directories")
     if paired_local_directory and (not compact_local_directory or wide_local_groups):
@@ -290,7 +292,10 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             if 4 * capacity < 2 * ef_sample_count:
                 grouped_words = capacity
                 count_samples = True
-        cutoff_samples = torch.empty(ef_sample_count, dtype=sample_dtype, device=ids.device)
+        if ef_fused_samples and grouped_words:
+            cutoff_samples = torch.empty(grouped_words, dtype=torch.uint32, device=ids.device)
+        else:
+            cutoff_samples = torch.empty(ef_sample_count, dtype=sample_dtype, device=ids.device)
     elif not rank_bits:
         cutoffs = None
     elif cutoff_bits == 8:
@@ -397,13 +402,23 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             # The tile encoder is their last consumer on the Elias–Fano path.
             del checkpoints, totals
             high_words = cutoff_highs.numel()
-            write_zero_samples[(1,)](cutoff_highs, cutoff_samples, high_words, cutoff_samples.numel(),
-                                    triton.next_power_of_2(high_words), cutoff_interval, count_samples, num_warps=8)
-            if grouped_words:
-                grouped = torch.empty(grouped_words, dtype=torch.uint32, device=ids.device)
-                pack_sample_groups[(1,)](cutoff_samples, grouped, ef_sample_count,
-                                         triton.next_power_of_2(triton.cdiv(ef_sample_count, 8)), num_warps=8)
-                cutoff_samples = grouped
+            word_block = triton.next_power_of_2(high_words)
+            if ef_fused_samples and grouped_words:
+                from experiments.compact_moe_route.ef_grouped_samples_gluon import write_grouped_samples
+
+                write_grouped_samples[(1,)](
+                    cutoff_highs, cutoff_samples, high_words, ef_sample_count, word_block,
+                    triton.next_power_of_2(triton.cdiv(ef_sample_count, 8)),
+                    triton.next_power_of_2(ef_sample_count + word_block), cutoff_interval, num_warps=8,
+                )
+            else:
+                write_zero_samples[(1,)](cutoff_highs, cutoff_samples, high_words, ef_sample_count,
+                                        word_block, cutoff_interval, count_samples, num_warps=8)
+                if grouped_words:
+                    grouped = torch.empty(grouped_words, dtype=torch.uint32, device=ids.device)
+                    pack_sample_groups[(1,)](cutoff_samples, grouped, ef_sample_count,
+                                             triton.next_power_of_2(triton.cdiv(ef_sample_count, 8)), num_warps=8)
+                    cutoff_samples = grouped
         if directory_stride:
             _quotient_directory[(experts,)](
                 checkpoints, ends, directory, windows, groups, directory_stride,
