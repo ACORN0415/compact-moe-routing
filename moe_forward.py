@@ -7,7 +7,9 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
-from experiments.claude_grouped_gemm.grouped_gemm import _check_indexed_workspace, grouped_gemm_direct, grouped_gemm_mapped
+from experiments.claude_grouped_gemm.grouped_gemm import (
+    _check_indexed_workspace, _page_row_address, grouped_gemm_direct, grouped_gemm_mapped,
+)
 from moe_tile_policy import select_int8_tile
 from moe_quantization import quantize_activation_rows
 
@@ -215,7 +217,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     SECONDARY_RESIDUAL_STRIDE: tl.constexpr = 0, DONATE_RESIDUAL: tl.constexpr = False,
                     workspace_slot=None, workspace_slots=0, source_slot_stride=0,
                     prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0,
-                    COLUMN_MAJOR_ROWS: tl.constexpr = 0):
+                    COLUMN_MAJOR_ROWS: tl.constexpr = 0, source_pages=None, PAGE_ELEMENTS: tl.constexpr = 0):
     pid, lanes = tl.program_id(0), tl.arange(0, block)
     if COLUMN_MAJOR_ROWS:
         token = tl.full((block,), 0, tl.int32) + pid % COLUMN_MAJOR_ROWS
@@ -250,7 +252,9 @@ def _combine_kernel(source, inverse, probabilities, output, total,
         else:
             row = tl.load(inverse + assignment, live, 0)
         row64 = row.to(tl.int64)
-        if prefix_source is not None:
+        if source_pages is not None:
+            source_cell = _page_row_address(source, source_pages, row64, source_stride, live, PAGE_ELEMENTS) + column
+        elif prefix_source is not None:
             prefix = column < PREFIX_COLUMNS
             decode_row = row64 >= first_rows
             prefix_base = tl.where(decode_row, decode_source, prefix_source)
