@@ -1260,6 +1260,12 @@ Nsight는 8개 요청이 활성인 같은 0기준 라운드 8에서 새 입장 �
 
 각 조건을 워밍업 후 한 번 측정했다. First-slot 경로에서는 같은 잔차 병합에서 입력 연결을 없앴을 때 처리량 변화가 Granite −0.05%, +4.92%, OLMoE +0.35%, −1.81%였다. 대조군 같은 피크에서 정확성을 확인했고, 추가 개선은 입력과 디스패치에 따라 방향이 달랐다.
 
+#### FC1 슬롯 비트맵을 FC2에서 재사용
+
+첫 슬롯 소유 방식의 FC1에서 각 슬롯의 첫 번째 열 타일이 소유자의 배정 비트맵을 남긴다. 비소유 슬롯에는 0을 쓴다. FC2는 동일한 스트림에서 이 비트맵을 읽어 라우팅 행 스캔과 소유자 판정을 생략한다. 8요청·top-8에서 최대 512 B의 논리 작업 공간이 필요하다. RTX 4090에서 2~8요청의 마스크와 출력이 분리 슬롯 실행과 비트 일치했고, 같은 Graph에서 라우팅을 A→B→A로 바꾸면서 상위 워드와 부분 마스크를 검증했다. [검증 코드 패치](joint-queue-bitmap/reuse-first-slot.patch)
+
+기존 first-slot 스캔과 같은 체크아웃·입력 결합·슬롯 수에서 비교했다. 18개 큐 시간 실행을 각각 다시 재생해 24개 요청의 프리필과 출력 이력·최종 KV를 검증했다. 204800의 같은 8요청 라운드에서 FC2 합계는 Granite 0.871→0.852 ms, OLMoE 2.358→2.357 ms였다. FC1·FC2 합계는 Granite 3.375→3.304 ms, OLMoE 11.109→11.109 ms였다. 전체 큐 처리량의 first-slot 대비 변화는 Granite −6.36%~+6.92%, OLMoE −2.07%~+0.52%였다. [Granite 원본](joint-queue-bitmap/granite.csv) · [OLMoE 원본](joint-queue-bitmap/olmoe.csv) · [Nsight](joint-queue-bitmap/nsight.csv)
+
 ### Azure 도착 간격에서 vLLM과 CPU 첫 토큰 대조
 
 RTX 4090에서 vLLM 0.8.5 V1과 프로젝트의 요청별 디코드를 비교했다. Azure Code에서 가져온 상대 도착 시각 간격을 ¼로 줄이고 WikiText 토큰 ID, 프롬프트 길이, 요청별 생성 쿼터를 동일하게 넘겼다. 마지막 도착은 두 입력에서 3,376.8 ms, 2,019.8 ms였다. 엔진별로 스케줄을 독립 실행하고 실제 Python CPU에서 출력 ID를 받은 시각을 기록했다. 프로젝트의 가변 레이어 KV 경로는 8슬롯이고 밀집 대조는 5슬롯이다. 한 프로세스의 워밍업 후 프로젝트는 한 번, vLLM은 세 번 재생했다. [입력 매니페스트](azure-queue/manifest.csv)
@@ -1527,3 +1533,5 @@ FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --pre
 CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-host-delivery blocking|pinned_round|pinned_stream`을 교차했다. 도착 간격을 ¼로 줄인 입력은 실행 순서를 뒤집어 반복했고, 전체 대기 조건은 모든 상대 도착 시간을 0으로 뒀다.
 
 공유 가중치 상수 대조는 `3b04158`에 위 혼합 패치, static geometry 패치와 [공유 대조 패치](packed-decode/shared-static-geometry.patch)를 `git apply --unidiff-zero`로 적용했다. 혼합 재실행과 같은 조건에 `--weight-layout checkpoint-static|split-static|packed-static --static-prefill-geometry`를 지정했다. 분리 타일의 프리필 상수 대조는 마지막 옵션만 제거했다. 검증 입력 245760의 체크포인트와 분리 타일을 `--nsight`로 기록하고 같은 패치의 집계 모듈에 넘겼다.
+
+비트맵 재사용은 별도 작업 트리의 `c0753ec`에 [패치](joint-queue-bitmap/reuse-first-slot.patch)를 `git apply --unidiff-zero`로 적용했다. `check_decode_bitmap_reuse --gpu`로 마스크와 Graph 입력 변경을 확인하고, 같은 FIFO 설정의 세 경로 `direct_slots|first_slot|reuse_first_slot`을 실행했다. Nsight는 204800의 `--profile-decode-width 8`을 사용했다.

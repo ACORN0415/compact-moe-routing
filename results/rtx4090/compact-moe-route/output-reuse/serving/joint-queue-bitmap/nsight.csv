@@ -1,0 +1,5 @@
+capture,model,plan,offset,round_index,width,kernel_launches,gpu_span_ns,profiled_host_span_ns,attention_calls,attention_reduction_launches,fc1_launches,fc1_kernel_ns,fc2_launches,fc2_kernel_ns,combine_launches,combine_kernel_ns,attention_launches,attention_kernel_ns,fused_pack_launches,torch_cat_launches
+granite-204800-width8-first_slot-nsys,granitemoe,first_slot,204800,8,8,8784,65498574,67001345,192,192,24,2504292,24,870848,24,29761,384,2246474,0,464
+granite-204800-width8-reuse_first_slot-nsys,granitemoe,reuse_first_slot,204800,8,8,8784,69384420,69660236,192,192,24,2452002,24,852034,24,29374,384,2246943,0,464
+olmoe-204800-width8-first_slot-nsys,olmoe,first_slot,204800,8,8,7568,56675206,56949651,128,128,16,8750369,16,2358432,16,26563,256,2596955,0,312
+olmoe-204800-width8-reuse_first_slot-nsys,olmoe,reuse_first_slot,204800,8,8,7568,57236029,57518881,128,128,16,8751969,16,2357088,16,26369,256,2594692,0,312

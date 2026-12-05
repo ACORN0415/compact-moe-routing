@@ -1,0 +1,198 @@
+diff --git a/experiments/compact_moe_route/bench_kv_graph_indexed.py b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+index b3292c0..248ae67 100644
+--- a/experiments/compact_moe_route/bench_kv_graph_indexed.py
++++ b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+@@ -585 +585 @@ def main():
+-                        choices=("serial", "layerwise", "direct_slots", "first_slot", "fused_first_slot",
++                        choices=("serial", "layerwise", "direct_slots", "first_slot", "fused_first_slot", "reuse_first_slot",
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 3232465..ef8c948 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -190 +190,2 @@ class LayerwiseDecoder:
+-        if use_fused_pack:
++        reuse_bitmap = method == "reuse_first_slot"
++        if use_fused_pack or reuse_bitmap:
+@@ -199,2 +200,4 @@ class LayerwiseDecoder:
+-                projected = (decode_expert(*packed, weights, self.block_m, "mixed", False)
+-                             if method == "grouped" else decode_slots(*packed, weights, self.block_m, method=method))
++                if method == "grouped":
++                    projected = decode_expert(*packed, weights, self.block_m, "mixed", False)
++                else:
++                    projected = decode_slots(*packed, weights, self.block_m, method=method, reuse_bitmap=reuse_bitmap)
+diff --git a/experiments/compact_moe_route/decode_slots.py b/experiments/compact_moe_route/decode_slots.py
+index 22e3b80..db8aab2 100644
+--- a/experiments/compact_moe_route/decode_slots.py
++++ b/experiments/compact_moe_route/decode_slots.py
+@@ -57,2 +57,2 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-                    secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr):
+-    owner = tl.program_id(0)
++                    secondary_a, secondary_ids, PRIMARY_ROWS: tl.constexpr, bitmap=None):
++    owner, column = tl.program_id(0), tl.program_id(1)
+@@ -60,6 +60,18 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-    slots = tl.arange(0, triton.next_power_of_2(ASSIGNMENTS))
+-    selected = _load_ids(ids, secondary_ids, slots, slots < ASSIGNMENTS, PRIMARY_ROWS * TOP_K) == expert
+-    if PARTITION_COHORTS:
+-        selected = selected & ((slots < cohort_boundary) == (owner < cohort_boundary))
+-    bits = tl.where(selected, tl.full(slots.shape, 1, tl.uint32) << (slots % 32), 0).to(tl.uint32)
+-    lo = tl.sum(tl.where(slots < 32, bits, 0)).to(tl.uint32)
++    if bitmap is not None and not SWIGLU:
++        lo = tl.load(bitmap + owner).to(tl.uint32)
++        hi = tl.load(bitmap + ASSIGNMENTS + owner).to(tl.uint32) if ASSIGNMENTS > 32 else 0
++        owns_slot = True
++    else:
++        slots = tl.arange(0, triton.next_power_of_2(ASSIGNMENTS))
++        selected = _load_ids(ids, secondary_ids, slots, slots < ASSIGNMENTS, PRIMARY_ROWS * TOP_K) == expert
++        if PARTITION_COHORTS:
++            selected = selected & ((slots < cohort_boundary) == (owner < cohort_boundary))
++        bits = tl.where(selected, tl.full(slots.shape, 1, tl.uint32) << (slots % 32), 0).to(tl.uint32)
++        lo = tl.sum(tl.where(slots < 32, bits, 0)).to(tl.uint32)
++        hi = tl.sum(tl.where(slots >= 32, bits, 0)).to(tl.uint32) if ASSIGNMENTS > 32 else 0
++        owns_slot = owner == tl.min(tl.where(selected, slots, ASSIGNMENTS)) if SLOT_OWNER else True
++        if bitmap is not None and column == 0:
++            # Each slot's first FC1 tile overwrites its bitmap, including inactive owners.
++            tl.store(bitmap + owner, tl.where(owns_slot, lo, 0))
++            if ASSIGNMENTS > 32:
++                tl.store(bitmap + ASSIGNMENTS + owner, tl.where(owns_slot, hi, 0))
+@@ -68 +79,0 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-        hi = tl.sum(tl.where(slots >= 32, bits, 0)).to(tl.uint32)
+@@ -72,3 +83 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-    enabled = count > 0
+-    if SLOT_OWNER:
+-        enabled = enabled & (owner == tl.min(tl.where(selected, slots, ASSIGNMENTS)))
++    enabled = owns_slot & (count > 0)
+@@ -81 +90 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-        _gemm_tile(a, b, out, expert, 0, count, tl.program_id(1), hidden, reduction,
++        _gemm_tile(a, b, out, expert, 0, count, column, hidden, reduction,
+@@ -87 +96,2 @@ def _expert_project(a, b, out, ids, hidden, reduction, stride_am, stride_ak,
+-def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secondary_a=None, secondary_ids=None):
++def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secondary_a=None, secondary_ids=None,
++            bitmap=None):
+@@ -90,0 +101,6 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
++    if bitmap is not None and (
++        method != "first_slot" or not 1 <= assignments <= 64 or bitmap.device != a.device
++        or bitmap.dtype != torch.int32 or not bitmap.is_contiguous()
++        or bitmap.shape != (triton.cdiv(assignments, 32), assignments)
++    ):
++        raise ValueError("Expected an on-device first-slot bitmap for up to 64 assignments")
+@@ -100 +116 @@ def project(a, weights, ids, block_m, *, swiglu, method, cohort_rows=None, secon
+-            secondary_a, secondary_ids, primary_rows, num_warps=4, num_stages=3,
++            secondary_a, secondary_ids, primary_rows, bitmap, num_warps=4, num_stages=3,
+@@ -162 +178 @@ def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohor
+-                 residual=None, residual_scale=1.0):
++                 residual=None, residual_scale=1.0, reuse_bitmap=False):
+@@ -169,0 +186 @@ def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohor
++    With first-slot dispatch in both projections, FC1 can save its bitmap for FC2.
+@@ -181,0 +199,2 @@ def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohor
++    if reuse_bitmap and (first != "first_slot" or second != "first_slot"):
++        raise ValueError("FC1 bitmap reuse requires first-slot dispatch in both projections")
+@@ -183,2 +202,6 @@ def decode_slots(a, ids, probs, weights, block_m, *, method, donate=False, cohor
+-        activation = project(a, up, ids, block_m, swiglu=True, method=first, cohort_rows=cohort_rows)
+-        projected = project(activation, down, ids, block_m, swiglu=False, method=second, cohort_rows=cohort_rows)
++        bitmap = (torch.empty((triton.cdiv(ids.numel(), 32), ids.numel()), dtype=torch.int32, device=a.device)
++                  if reuse_bitmap else None)
++        activation = project(a, up, ids, block_m, swiglu=True, method=first, cohort_rows=cohort_rows, bitmap=bitmap)
++        projected = project(activation, down, ids, block_m, swiglu=False, method=second, cohort_rows=cohort_rows,
++                            bitmap=bitmap)
++        del bitmap
+diff --git a/experiments/compact_moe_route/check_decode_bitmap_reuse.py b/experiments/compact_moe_route/check_decode_bitmap_reuse.py
+new file mode 100644
+index 0000000..65c0987
+--- /dev/null
++++ b/experiments/compact_moe_route/check_decode_bitmap_reuse.py
+@@ -0,0 +1,95 @@
++import inspect
++import sys
++
++import torch
++import triton
++from triton.backends.compiler import GPUTarget
++from triton.compiler import ASTSource
++
++from experiments.compact_moe_route.decode_slots import _expert_project, decode_slots, project
++
++
++def compile_cases():
++    signature = _expert_project.signature
++    target = GPUTarget("cuda", 89, 32)
++    options = {"num_warps": 4, "num_stages": 3}
++    for rows in range(2, 9):
++        for block in (16, 32):
++            for swiglu in (False, True):
++                constants = {name: param.default for name, param in signature.parameters.items()
++                             if param.default is not inspect.Parameter.empty}
++                constants.update(secondary_a=None, secondary_ids=None, PRIMARY_ROWS=0, ASSIGNMENTS=8 * rows, TOP_K=8,
++                                 BLOCK_M=block, SWIGLU=swiglu, SLOT_OWNER=True, PARTITION_COHORTS=False)
++                constants.pop("bitmap")
++                pointers = {"a": "*fp16", "b": "*fp16", "out": "*fp16", "ids": "*i64", "bitmap": "*i32"}
++                types = {name: pointers.get(name, "constexpr" if name in constants else "i32")
++                         for name in _expert_project.arg_names}
++                triton.compile(ASTSource(_expert_project, types, constexprs=constants), target=target, options=options)
++        print("SM89", rows, "compiled", flush=True)
++
++
++def expected_bitmap(ids, boundary):
++    flat = ids.flatten().cpu().tolist()
++    bitmap = torch.zeros((triton.cdiv(len(flat), 32), len(flat)), dtype=torch.int64)
++    for index, expert in enumerate(flat):
++        members = [slot for slot, value in enumerate(flat)
++                   if value == expert and (boundary is None or (slot < boundary) == (index < boundary))]
++        if members[0] == index:
++            for slot in members:
++                bitmap[slot // 32, index] |= 1 << (slot % 32)
++    return bitmap.to(torch.int32)
++
++
++@torch.inference_mode()
++def verify_cases():
++    torch.manual_seed(31)
++    experts, hidden, channels = 12, 288, 160
++    up = torch.randn((experts, 2 * channels, hidden), device="cuda", dtype=torch.float16).transpose(1, 2) * .125
++    down = torch.randn((experts, hidden, channels), device="cuda", dtype=torch.float16).transpose(1, 2) * .125
++    for rows in range(2, 9):
++        for top_k in (3, 8):
++            a = torch.randn((rows, hidden), device="cuda", dtype=torch.float16)
++            ids = torch.stack(tuple(torch.randperm(experts, device="cuda")[:top_k] for _ in range(rows)))
++            if rows == 8 and top_k == 8:
++                # IDs 8 and 9 occur only at upper-word boundary slots 32 and 63.
++                ids[:] = torch.arange(8, device="cuda").expand(rows, top_k)
++                ids[4, 0] = 8
++                ids[7, 7] = 9
++            shifted = (ids.roll(1, 0) + 1) % experts
++            probs = torch.randn((rows, top_k), device="cuda").softmax(-1).half()
++            for boundary in (None, rows // 2):
++                bitmap = torch.full((triton.cdiv(ids.numel(), 32), ids.numel()), -1, device="cuda", dtype=torch.int32)
++                for routes in (ids, shifted):
++                    intermediate = project(a, up, routes, 16, swiglu=True, method="first_slot",
++                                           cohort_rows=boundary, bitmap=bitmap)
++                    assert torch.equal(bitmap.cpu(), expected_bitmap(routes, None if boundary is None else boundary * top_k))
++                    plain = project(a, up, routes, 16, swiglu=True, method="first_slot", cohort_rows=boundary)
++                    assert torch.equal(intermediate.view(torch.int16), plain.view(torch.int16))
++                    ref = decode_slots(a, routes, probs, (up, down), 16, method="first_slot", cohort_rows=boundary)
++                    trial = decode_slots(a, routes, probs, (up, down), 16, method="first_slot",
++                                         cohort_rows=boundary, reuse_bitmap=True)
++                    ordered = decode_slots(a, routes, probs, (up, down), 16, method="direct_slots")
++                    assert torch.equal(ref.view(torch.int16), trial.view(torch.int16)), (rows, top_k, boundary)
++                    assert torch.equal(ordered.view(torch.int16), trial.view(torch.int16)), (rows, top_k, "ordered")
++            captured = torch.cuda.CUDAGraph()
++            work = torch.cuda.Stream()
++            work.wait_stream(torch.cuda.current_stream())
++            with torch.cuda.stream(work):
++                for _ in range(3):
++                    decode_slots(a, ids, probs, (up, down), 16, method="first_slot", reuse_bitmap=True)
++            work.synchronize()
++            with torch.cuda.graph(captured, stream=work):
++                out = decode_slots(a, ids, probs, (up, down), 16, method="first_slot", reuse_bitmap=True)
++            original = ids.clone()
++            for routes in (original, shifted, original):
++                ids.copy_(routes)
++                captured.replay()
++                expected = decode_slots(a, ids, probs, (up, down), 16, method="first_slot")
++                assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), (rows, top_k, "graph")
++        print("width", rows, "masks and FP16 output agree before and after Graph route change", flush=True)
++
++
++if "--gpu" in sys.argv:
++    verify_cases()
++else:
++    compile_cases()
