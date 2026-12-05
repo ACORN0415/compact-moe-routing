@@ -114,6 +114,17 @@ Granite 세 배치와 OLMoE 배치 1에서는 세 경로 모두 16/16쌍에서 �
 - Granite 모델 디코드 [479](granite-slots-479.csv) · [487](granite-slots-487.csv).
 - OLMoE 모델 디코드 [479](olmoe-slots-479.csv) · [487](olmoe-slots-487.csv).
 
+### 새 요청 프리필과 슬롯 디코드의 조합
+
+기존 요청 4개와 새 요청 1개를 같은 CUDA 스트림에서 교대로 처리했다. 프리필 정책(최속 적격 균일 또는 레이어별 계획)과 디코드 커널을 교차 비교했다. 개발 후 고정한 정책을 두 새 입력(오프셋 110,592 및 118,784)과 시드 509·521에서 재실행했다. 새 요청 첫 토큰과 두 배치의 모든 후속 디코드 로짓·토큰은 기준과 비트 단위로 일치했다.
+
+| 모델 | 프리필을 고정하고 슬롯 직접만 적용한 전체 지연 감소 | TTFT 이후 지연 감소 | 두 개선을 함께 적용한 전체 처리량 증가 | 최대 전체 할당 피크 |
+|---|---:|---:|---:|---:|
+| Granite | 11.60% · 16/16쌍 | 14.43% · 16/16쌍 | 16.02% · 16/16쌍 | 2,909,455,872 B |
+| OLMoE | 1.33% · 12/16쌍 | 2.21% · 13/16쌍 | 10.58% · 16/16쌍 | 14,452,971,008 B |
+
+첫 두 지연 열은 동일 레이어별 프리필과 정렬 디코드를 기준으로 한다. 조합 처리량은 상한 안의 가장 빠른 균일 프리필과 정렬 디코드를 기준으로 한다. 비교한 정책의 최대 피크는 모델별로 같았다. 슬롯 경로는 첫 토큰 이후에만 실행된다. 같은 프리필 정책에서 관측된 TTFT 변화는 별도로 기록했으며, 슬롯 최적화 효과에는 포함하지 않았다. OLMoE에서 조합으로 얻은 이득은 대부분 프리필에서 나왔다. [Granite 509](granite-service-slots-509.csv) · [521](granite-service-slots-521.csv) · [OLMoE 509](olmoe-service-slots-509.csv) · [521](olmoe-service-slots-521.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -155,3 +166,5 @@ python -m experiments.compact_moe_route.bench_decode_workspace \
 ```
 
 두 CUDA 스트림의 할당 재검증은 `bench_serving_overlap`에 원본 서빙의 `*.layers.csv`를 주고 `--limit-from-overlap --seed 503`으로 실행했다. 기존 상한과 비교할 때에는 `--limit-bytes 2909455872`(Granite) 또는 `--limit-bytes 14453003776`(OLMoE)를 사용한다. Nsight는 `--nsight --repeats 2 --seed 467`을 추가하고, 결과 SQLite 두 개를 `summarize_serving_overlap`에 전달해 집계했다.
+
+슬롯 디코드와 레이어별 프리필의 조합은 `bench_serving_workspace`에 `--loads 4 --decode-dispatch direct_slots expert_scan first_slot --seed 509`를 추가했다. 독립 실행은 시드 521을 사용했다.
