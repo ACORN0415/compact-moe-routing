@@ -36,7 +36,7 @@ class RouteOption:
 
 
 def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pack_workspace=False,
-                     scratch_parts=(True, True), indexed_scratch=None):
+                     scratch_parts=(True, True), indexed_scratch=None, fc1_block_n=None):
     """Consume the last-use RMSNorm output with private optional FP16 scratch."""
     up, down = weights
     route = prepare_route(ids, down.shape[0], kernel_sort=True, index_layout="mixed")
@@ -66,8 +66,9 @@ def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pa
             raise ValueError("Indexed scratch needs both expert slabs in the same backing")
         up_index = slot, slots, 0, stride
         down_index = slot, slots, stride, stride
+    up_config = config if fc1_block_n is None else {**config, "BLOCK_N": fc1_block_n}
     activation = grouped_gemm_direct(a, up, route.offsets, token_ids=route.tokens, swiglu=True,
-                                    out=activation, config=config, _indexed_workspace=up_index)
+                                    out=activation, config=up_config, _indexed_workspace=up_index)
     if panel is None:
         panel = a.new_empty((assignments, width))
     for start in range(0, hidden, width):

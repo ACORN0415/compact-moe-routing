@@ -537,6 +537,17 @@ Sarathi-Serve는 긴 프리필을 청크로 쪼개 기존 디코드와 한 배�
 
 각 모델과 크기에서 예약 피크는 정책을 바꿔도 같았다. 48회에서 토큰·로짓·KV가 일치했고, Nsight에서 두 선행 정책 모두 남은 디코드와 프리필 커널이 실제로 겹쳤다. [순서별 이벤트와 피크](kv-graph-indexed-arrival-lead.csv) · [완료 이벤트 대조의 Nsight](kv-graph-indexed-arrival-lead-nsight.csv)
 
+#### 프리필 FC1 타일 폭과 디코드 간섭
+
+5×2048에서 프리필 FC1의 `BLOCK_N`만 128과 64로 바꿨다. 전문가 묶음, FC2·병합·라우팅 준비, decode 커널과 KV 배치는 고정했다. 두 시작점을 각각 프리필 우선 직렬과 즉시 중첩으로 실행했다. 아래 지연은 조건별 여섯 라운드의 중앙값이다.
+
+| 모델 | 직렬 프리필 완료, 128 → 64 | 중첩 라운드, 128 → 64 | 중첩의 첫 기존 토큰, 128 → 64 |
+| --- | ---: | ---: | ---: |
+| Granite | 24.06 → 24.35 ms | 33.70 → 34.55 ms | 10.46 → 11.75 ms |
+| OLMoE | 89.48 → 89.54 ms | 97.27 → 99.56 ms | 33.89 → 29.75 ms |
+
+타일 64가 중첩 라운드에서 빠른 경우는 두 모델 모두 3/6이었다. Nsight의 한 입력에서는 중첩 시 FC1 커널 합이 Granite 9.00→8.71 ms로 줄었고 OLMoE 40.12→40.24 ms로 늘었다. 24회에서 비트 일치와 동일 예약 피크를 확인했다. 전체 라운드에 일관된 이점이 없어 기본 타일 128을 유지했다. [타일과 순서 교차 원본](kv-graph-indexed-arrival-fc1-tiles.csv) · [커널별 Nsight](kv-graph-indexed-arrival-fc1-tiles-nsight.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -843,5 +854,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 작업 공간 위치 대조는 5×2048의 동일 입력에서 `--survivor-decode overlap`에 `--prefill-policy arena_big_borrow` 또는 `arena_big_same_schedule`을 지정했다. Granite는 3,166/3,250 MiB, OLMoE는 14,840/15,000 MiB 한도에서 실행했다. 두 번째 오프셋은 넉넉한 한도에서 Nsight를 별도로 수집했다.
 
 선행 제출에는 `--survivor-decode lead --decode-lead-count 1`을 사용했고, GPU 실행 완료 대기의 대조에는 `soft_lead`를 지정했다. 기존 요청 절반을 선행시키는 조건의 개수는 5개 슬롯에서 2, 8개 슬롯에서 3이다.
+
+FC1 폭 대조는 5×2048의 오프셋 155648, 245760에서 `--prefill-fc1-block-n 64` 또는 `128`과 `--survivor-decode serial` 또는 `overlap`을 교차했다. Nsight는 두 번째 오프셋에서 기록했다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.

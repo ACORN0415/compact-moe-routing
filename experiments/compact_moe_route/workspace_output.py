@@ -152,7 +152,7 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
 
 @torch.no_grad()
 def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_input=False,
-                         external_scratch=None):
+                         external_scratch=None, fc1_block_n=None):
     """Run on one CUDA stream with fixed-order combine and valid in-range IDs.
 
     A donated input must be dead at the call boundary, with no live observers
@@ -191,6 +191,7 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
     inverse = torch.empty_like(token_ids)
     offsets = torch.empty(experts, device=a.device, dtype=torch.int32)
     config = {"BLOCK_M": block_m}
+    up_config = config if fc1_block_n is None else {**config, "BLOCK_N": fc1_block_n}
 
     with torch.cuda.device(a.device):
         for chunk in schedule.chunks:
@@ -210,7 +211,7 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
                 max(2, triton.next_power_of_2(experts)),
             )
             grouped_gemm_direct(a[start:stop], up, offsets, out=activation,
-                                token_ids=token_ids[:count], swiglu=True, config=config)
+                                token_ids=token_ids[:count], swiglu=True, config=up_config)
             for col in range(0, hidden, panel_cols):
                 end = min(col + panel_cols, hidden)
                 source = panel[:, :end - col]

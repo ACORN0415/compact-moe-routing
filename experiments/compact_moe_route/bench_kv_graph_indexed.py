@@ -187,6 +187,7 @@ def main():
     parser.add_argument("--low-mib", type=float, required=True)
     parser.add_argument("--high-mib", type=float, required=True)
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
+    parser.add_argument("--prefill-fc1-block-n", type=int, choices=(64, 128), default=128)
     parser.add_argument("--cap-mib", type=int, required=True)
     parser.add_argument("--mode", choices=("direct", "one_layer_staging"), required=True)
     parser.add_argument("--prefill-policy", choices=("arena_uniform", "arena_big_borrow", "arena_big_same_schedule"),
@@ -247,6 +248,7 @@ def main():
            "steps": args.steps, "retired_slot": victims[0], "retired_after_steps": args.cut,
            "replacements": len(victims), "retire_sequence": "|".join(map(str, victims)),
            "prefill_policy": args.prefill_policy, "packed_slots": True,
+           "prefill_fc1_block_n": args.prefill_fc1_block_n,
            "lanes": args.lanes, "overlap_prefills": args.overlap_prefills,
            "first_prefill_alone": args.first_prefill_alone,
            "decode_on_prefill_stream": args.decode_on_prefill_stream, "survivor_decode": args.survivor_decode,
@@ -274,7 +276,7 @@ def main():
         if args.prefill_policy != "arena_uniform" and not windows:
             raise ValueError("The large expert policy requires at least 512 prefill tokens")
         path = KVArenaExperts(model, args.block_m, length, int(args.low_mib * 2**20),
-                              int(args.high_mib * 2**20), 256, windows)
+                              int(args.high_mib * 2**20), 256, windows, prefill_fc1_block_n=args.prefill_fc1_block_n)
         prompts = [prompt_batch(ids, args.offset + i * length, length, 1) for i in range(count)]
         ref = json.loads(args.oracle.read_text())
         fingerprint = {"model": row["model"], "offset": args.offset, "tokens": length,
