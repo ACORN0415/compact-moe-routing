@@ -9,7 +9,7 @@ import json
 from math import isfinite
 from pathlib import Path
 from statistics import median
-from time import perf_counter, perf_counter_ns, sleep
+from time import perf_counter, perf_counter_ns, process_time, sleep
 
 import torch
 import triton
@@ -287,7 +287,9 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
         return drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args, phase)
     from experiments.compact_moe_route.queue_host_delivery import QueueHostDelivery
     output_lengths = args.queue_output_lengths or [args.steps + 1] * len(prompts)
-    with QueueHostDelivery(output_lengths) as delivery:
+    producer_streams = streams if args.queue_host_delivery == "pinned_stream_event" else ()
+    reorder = args.queue_host_delivery == "pinned_stream_reorder"
+    with QueueHostDelivery(output_lengths, producer_streams, reorder_tokens=reorder) as delivery:
         return drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args, phase, delivery)
 
 
@@ -301,7 +303,7 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
     blocking_delivery = args.cpu_delivery and delivery is None
     sequences = [[] for _ in prompts] if blocking_delivery else None
     delivery_times = [[] for _ in prompts] if blocking_delivery else None
-    publish_in_producer = args.queue_host_delivery == "pinned_stream"
+    publish_in_producer = args.queue_host_delivery.startswith("pinned_stream")
     output_lengths = args.queue_output_lengths or [args.steps + 1] * len(prompts)
     arrivals = args.queue_arrival_ms or [0.0] * len(prompts)
     peak_active = peak_long = prefill_matches = completions_exact = 0
@@ -348,6 +350,7 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
     torch.cuda.synchronize()
     mark_queue_phase(f"{phase}_start", args.phase_log)
     begin = perf_counter()
+    cpu_begin = process_time()
 
     while next_request < len(prompts) or active:
         can_admit = False
@@ -523,6 +526,7 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
         first_times = [times[0] for times in delivery_times]
         completion_times = [times[-1] for times in delivery_times]
     elapsed = perf_counter() - begin
+    cpu_ms = 1000 * (process_time() - cpu_begin)
     mark_queue_phase(f"{phase}_end", args.phase_log)
     if decode_calls != sum(output_lengths) - len(prompts):
         raise RuntimeError("Some queued requests did not complete their fixed output workload")
@@ -555,7 +559,9 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
         if delivery is not None:
             row["queue_host_pinned_bytes"] = delivery.values.nbytes
             row["queue_host_copy_packets"] = delivery.packets
-        row.update({"queue_wall_ms": elapsed * 1000, "queue_completed_requests_per_s": len(prompts) / elapsed,
+            row["queue_host_waiters_cpu_ms"] = 1000 * sum(delivery.worker_cpu_seconds)
+        row.update({"queue_wall_ms": elapsed * 1000, "queue_process_cpu_ms": cpu_ms,
+                    "queue_completed_requests_per_s": len(prompts) / elapsed,
                     "queue_output_tokens_per_s": (len(prompts) + decode_calls) / elapsed,
                     "queue_idle_wait_ms": idle_wait * 1000,
                     "queue_drain_after_last_arrival_ms": elapsed * 1000 - arrivals[-1],
@@ -638,8 +644,10 @@ def main():
                         help="Time the queue without copying tensors for verification")
     parser.add_argument("--phase-log", type=Path, help="Append monotonic timestamps for an external memory sampler")
     parser.add_argument("--cpu-delivery", action="store_true", help="Deliver generated token IDs to the host")
-    parser.add_argument("--queue-host-delivery", choices=("blocking", "pinned_round", "pinned_stream"),
-                        default="blocking", help="Choose when to submit the host token copy")
+    parser.add_argument("--queue-host-delivery",
+                        choices=("blocking", "pinned_round", "pinned_stream",
+                                 "pinned_stream_reorder", "pinned_stream_event"),
+                        default="blocking", help="Choose when to copy tokens and how to wait for them")
     parser.add_argument("--queue-decode-plan",
                         choices=("serial", "layerwise", "direct_slots", "first_slot", "fused_first_slot",
                                  "grouped", "expert_scan"),

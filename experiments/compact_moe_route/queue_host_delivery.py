@@ -2,8 +2,9 @@
 
 from collections import deque
 from dataclasses import dataclass
+from queue import SimpleQueue
 from threading import Condition, Thread
-from time import perf_counter
+from time import perf_counter, thread_time
 
 import torch
 
@@ -18,7 +19,7 @@ class TokenPacket:
 class QueueHostDelivery:
     """Deliver ready packets while preserving the output order of each request."""
 
-    def __init__(self, quotas):
+    def __init__(self, quotas, producer_streams=(), *, reorder_tokens=False):
         self.quotas = tuple(quotas)
         self.values = torch.empty(sum(self.quotas), dtype=torch.int64, pin_memory=True)
         self.tokens = [[] for _ in self.quotas]
@@ -31,17 +32,42 @@ class QueueHostDelivery:
         self.closed = False
         self.aborted = False
         self.failure = None
-        self.thread = Thread(target=self.observe)
+        self.mailboxes = {stream.cuda_stream: SimpleQueue() for stream in producer_streams}
+        self.reorder = [{} for _ in self.quotas] if self.mailboxes or reorder_tokens else None
+        if self.mailboxes:
+            tasks = [(self.await_packets, (mailbox,)) for mailbox in self.mailboxes.values()]
+        else:
+            tasks = [(self.observe, ())]
+        self.worker_cpu_seconds = [0.0] * len(tasks)
+        self.workers = [Thread(target=self.measure_worker, args=(index, worker, args))
+                        for index, (worker, args) in enumerate(tasks)]
+
+    def measure_worker(self, index, worker, args):
+        begin = thread_time()
+        try:
+            worker(*args)
+        finally:
+            self.worker_cpu_seconds[index] = thread_time() - begin
 
     def __enter__(self):
-        self.thread.start()
+        for worker in self.workers:
+            worker.start()
         return self
 
     def __exit__(self, exc_type, _value, _traceback):
+        self.stop(abort=True)
+
+    def stop(self, *, abort):
         with self.condition:
-            self.aborted = True
-            self.condition.notify()
-        self.thread.join()
+            if self.closed:
+                return
+            self.closed = True
+            self.aborted = abort
+            self.condition.notify_all()
+        for mailbox in self.mailboxes.values():
+            mailbox.put(None)
+        for worker in self.workers:
+            worker.join()
 
     def publish(self, entries):
         if not entries:
@@ -63,11 +89,41 @@ class QueueHostDelivery:
         self.used += len(targets)
         self.packets += 1
         values.copy_(source, non_blocking=True)
-        ready = torch.cuda.Event()
-        ready.record()
+        ready = torch.cuda.Event(blocking=bool(self.mailboxes))
+        ready.record(stream)
+        packet = TokenPacket(targets, values, ready)
+        if self.mailboxes:
+            self.mailboxes[stream.cuda_stream].put(packet)
+        else:
+            with self.condition:
+                self.incoming.append(packet)
+                self.condition.notify()
+
+    def await_packets(self, mailbox):
+        try:
+            while not self.aborted:
+                packet = mailbox.get()
+                if packet is None:
+                    return
+                packet.ready.synchronize()
+                self.accept_reordered(packet)
+        except BaseException as error:
+            with self.condition:
+                self.failure = error
+
+    def accept_reordered(self, packet):
+        tokens = packet.values.tolist()
         with self.condition:
-            self.incoming.append(TokenPacket(targets, values, ready))
-            self.condition.notify()
+            if self.aborted:
+                return
+            delivered = perf_counter()
+            for (logical, step), token in zip(packet.targets, tokens, strict=True):
+                waiting = self.reorder[logical]
+                waiting[step] = token
+                sequence = self.tokens[logical]
+                while len(sequence) in waiting:
+                    sequence.append(waiting.pop(len(sequence)))
+                    self.times[logical].append(delivered)
 
     def observe(self):
         pending = []
@@ -91,8 +147,13 @@ class QueueHostDelivery:
             self.failure = error
 
     def deliver_if_ready(self, packet):
-        if any(len(self.tokens[logical]) != step for logical, step in packet.targets) or not packet.ready.query():
+        if self.reorder is None and any(len(self.tokens[logical]) != step for logical, step in packet.targets):
             return False
+        if not packet.ready.query():
+            return False
+        if self.reorder is not None:
+            self.accept_reordered(packet)
+            return True
         tokens = packet.values.tolist()
         delivered = perf_counter()
         for (logical, _), token in zip(packet.targets, tokens, strict=True):
@@ -103,10 +164,7 @@ class QueueHostDelivery:
     def finish(self):
         if self.used != self.values.numel():
             raise RuntimeError("Pinned delivery received an incomplete queue")
-        with self.condition:
-            self.closed = True
-            self.condition.notify()
-        self.thread.join()
+        self.stop(abort=False)
         if self.failure is not None:
             raise RuntimeError("Pinned delivery failed") from self.failure
         if tuple(map(len, self.tokens)) != self.quotas:

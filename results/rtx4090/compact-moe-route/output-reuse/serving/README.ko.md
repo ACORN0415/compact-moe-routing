@@ -1321,6 +1321,23 @@ RTX 4090의 Granite와 OLMoE에서 같은 24개 요청을 실제 시간 간격�
 
 시작 시 모든 요청을 준비한 별도 입력에서는 각 입력의 A/D 순서가 세 경로에서 같았다. 두 도착 설정의 총 36개 실행이 각 요청의 전체 CPU 토큰열과 일치했고, 각 시간 이력을 재생해 864개 요청의 모델 출력과 최종 KV를 검증했다. [Granite NVML 구간](joint-queue-delivery/granite-memory-phases.csv) · [OLMoE NVML 구간](joint-queue-delivery/olmoe-memory-phases.csv)
 
+#### 이벤트 완료를 기다리는 CPU 토큰 공개
+
+각 생산 스트림에 전용 호스트 스레드를 두고 D2H 복사 뒤 기록된 blocking CUDA 이벤트를 기다렸다. 이벤트가 끝난 패킷은 요청별 순번 버퍼에 넣고, 선행 토큰을 받은 요청에서 연속된 토큰을 공개한다. `pinned_stream_reorder`는 같은 순번 버퍼를 쓰고 한 스레드에서 이벤트 상태를 반복 확인하는 대조다. 생산 스트림과 패킷 구성, 고정 호스트 버퍼 크기는 같다. PyTorch의 이벤트 동기화는 대기 중 GIL을 해제한다. [PyTorch CUDA Event 구현](https://github.com/pytorch/pytorch/blob/v2.14.1/torch/csrc/cuda/Event.cpp#L170-L175)
+
+표는 도착 간격 ¼에서 실행 순서를 바꾼 두 반복의 중앙값이다. 스레드 CPU 시간에는 복사 완료 확인과 토큰 공개가 포함된다. 프로세스 CPU 시간은 전체 스레드의 합이며 토큰 수로 나눴다. [Granite 원본](joint-queue-event-wait/granite.csv) · [OLMoE 원본](joint-queue-event-wait/olmoe.csv)
+
+| 모델 · 오프셋 | 대기 스레드 CPU ms/패킷, 조회 → 이벤트 | 프로세스 CPU ms/토큰 | 토큰/s | CPU 첫 토큰 p95 ms | 요청별 최대 토큰 간격 p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Granite · 114688 | 0.186 → 0.066 | 7.41 → 7.21 | 85.1 → 86.0 | 84.6 → 74.6 | 64.9 → 59.9 |
+| Granite · 204800 | 0.205 → 0.063 | 6.93 → 6.95 | 143.7 → 143.0 | 46.9 → 45.4 | 38.5 → 36.1 |
+| OLMoE · 114688 | 0.621 → 0.084 | 10.01 → 9.68 | 76.0 → 76.1 | 592.9 → 595.1 | 110.7 → 105.4 |
+| OLMoE · 204800 | 0.848 → 0.087 | 8.71 → 8.66 | 117.6 → 116.0 | 442.7 → 469.9 | 116.4 → 118.8 |
+
+이벤트 대기의 패킷당 CPU 사용은 네 실시간 입력에서 2.8–9.7배 낮았다. 전체 프로세스 CPU 시간과 처리량 변화는 작았고, OLMoE의 두 입력에서 첫 토큰 p95가 늘었다. 처음부터 모든 요청이 대기한 입력에서도 두 방식은 입장·디코드 순서를 동일하게 유지했고, 패킷당 CPU 시간이 Granite 0.374→0.070 ms, OLMoE 0.852→0.082 ms였다.
+
+총 40개 시간 실행에서 입력과 도착 설정이 같을 때 native 할당·예약 피크와 시간 구간의 sampled NVML 피크가 같았고, 요청별 CPU 토큰열도 일치했다. 각 실행의 입장·디코드 순서를 다시 실행해 960개 요청의 프리필, 토큰·로짓 이력과 마지막 KV를 비트 비교했다. 표의 CPU 시각은 프로세스 내 토큰 공개 시점이다. [Granite NVML 구간](joint-queue-event-wait/granite-memory-phases.csv) · [OLMoE NVML 구간](joint-queue-event-wait/olmoe-memory-phases.csv)
+
 ### 프리필 FC1의 CTA를 나눠 제출하는 대조
 
 2,048토큰 프리필 두 개와 디코드 32스텝에서 프리필 FC1의 CTA를 한 번에 512·1,024·2,048개까지만 실행하도록 Graph 노드를 나눴다. CTA 내부 계산, 순서, FC2·병합 커널, 두 스트림의 높은 디코드 우선순위와 KV 배치는 유지했다. 개발 입력에서 기존 최대 토큰 간격과 두 도착 중 늦은 준비시간을 각각 기준으로 나눈 뒤 큰 쪽이 최소인 1,024개를 두 모델에 적용해 검증했다. 각 모델의 예약 피크는 Granite 3,002 MiB, OLMoE 14,358 MiB로 같았고 16회 각각에서 입장 역할 세 가지의 출력이 비트 일치했다. [버스트 원본](fc1-cta-slicing/bursts.csv)
@@ -1550,6 +1567,8 @@ FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --pre
 실시간 전문가 묶음은 같은 Azure 매니페스트에 `--queue-arrival-ms`로 원래 상대 시각 또는 0.25배 시각을 지정했다. `--queue-warmup --queue-warmup-all-ready --cpu-delivery --phase-log`를 적용했고, 각 시간 행의 이력을 같은 `--queue-decode-plan`으로 `--queue-replay` 했다. 원본 실행 CSV에 전체 요청별 CPU 토큰 시각과 세 구간의 sampled NVML 피크가 있다. 압축 CSV의 샘플 시각은 모니터 시작을 기준으로 한다.
 
 CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-host-delivery blocking|pinned_round|pinned_stream`을 교차했다. 도착 간격을 ¼로 줄인 입력은 실행 순서를 뒤집어 반복했고, 전체 대기 조건은 모든 상대 도착 시간을 0으로 뒀다.
+
+대기 방식 대조는 같은 큐 입력에 `--queue-host-delivery blocking|pinned_stream|pinned_stream_reorder|pinned_stream_event`를 지정했다. 두 실시간 입력은 순서를 뒤집어 반복했고, 두 번째 입력은 상대 도착 시각을 모두 0으로 바꾸어 한 번씩 실행했다. `queue_host_waiters_cpu_ms / queue_host_copy_packets`는 패킷당 대기 스레드 CPU 시간을 구하는 데 사용한다.
 
 공유 가중치 상수 대조는 `3b04158`에 위 혼합 패치, static geometry 패치와 [공유 대조 패치](packed-decode/shared-static-geometry.patch)를 `git apply --unidiff-zero`로 적용했다. 혼합 재실행과 같은 조건에 `--weight-layout checkpoint-static|split-static|packed-static --static-prefill-geometry`를 지정했다. 분리 타일의 프리필 상수 대조는 마지막 옵션만 제거했다. 검증 입력 245760의 체크포인트와 분리 타일을 `--nsight`로 기록하고 같은 패치의 집계 모듈에 넘겼다.
 
