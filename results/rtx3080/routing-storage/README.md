@@ -1649,3 +1649,33 @@ the paired cases. Combine-map timing varied from 3.1% faster to
 remains smaller than either packed variant in this workload.
 
 [Per-case Qwen timing](cutoff-packed-count-qwen36-timing.csv)
+
+### Nine-word directory construction
+
+The ninth word contributes to the next group's absolute
+prefix, but its count does not occupy a field in this group's
+entry. The builder now packs the first eight counts with
+eight lanes and reads the ninth word separately only when
+the same kernel computes group totals. If an absolute
+prefix already exists, packing does not read the ninth word.
+
+RTX 3080 A/B used the original packing kernel from `b98f93b`
+with 16 lanes for nine words and the eight-lane kernel in the
+same process. Each case randomized CUDA graph replay order
+across full builders with `time_batched`, using 32 prepares
+per graph and nine repetitions. The run held the shared lock
+after six one-second samples at 3–4% GPU utilization. Both
+kernels built bit-identical directory entries throughout, and
+the updated route matched both stable maps for all 18 cases.
+
+| Workload | Residue bits | Seven-word prepare (µs) | Nine-word before (µs) | Nine-word after (µs) |
+|---|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | 2 | 22.37 | 22.94 | 22.45 |
+| Qwen, 12,288 tokens | 5 | 19.12 | 21.81 | 18.77 |
+| Granite CPU captures, 2,048 tokens | 2 | 11.25 | 11.25 | 10.96 |
+
+At residue width 5 in Qwen the six paired reductions ranged
+from 13.7% to 14.2%. The A/B measures preparation; storage
+and the lookup kernel are identical in both versions.
+
+[Per-case prepare A/B](cutoff-packed-count-prepare-ab.csv)

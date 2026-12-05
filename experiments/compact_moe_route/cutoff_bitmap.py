@@ -63,6 +63,9 @@ def pack_bitmap_prefixes(bitmap, absolute, directory, words: tl.constexpr,
                           relative.to(tl.uint64) << (shift[None, :] & 63), 0)
     if absolute is None:
         total = tl.sum(count, 1)
+        if interval == 9:
+            last = group * interval + 8
+            total += _popcount(tl.load(bitmap + last, last < words, 0))
         base = tl.cumsum(total) - total
     else:
         base = tl.load(absolute + group, group < groups, 0)

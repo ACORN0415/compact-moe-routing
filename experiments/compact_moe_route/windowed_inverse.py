@@ -281,9 +281,10 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                         cutoff_highs, counts, high_words, bitmap_groups, cutoff_interval, block, False, triton.next_power_of_2(cutoff_interval),
                     )
                     absolute = counts.cumsum(0, dtype=torch.int32)
+                pack_lanes = 8 if cutoff_interval == 9 else triton.next_power_of_2(cutoff_interval)
                 pack_bitmap_prefixes[(triton.cdiv(bitmap_groups, block),)](
                     cutoff_highs, absolute, cutoff_samples, high_words, bitmap_groups, cutoff_interval,
-                    block, triton.next_power_of_2(cutoff_interval),
+                    block, pack_lanes,
                 )
             elif bitmap_groups <= 1024:
                 cutoff_samples = torch.empty(bitmap_groups, dtype=prefix_dtype, device=ids.device)
