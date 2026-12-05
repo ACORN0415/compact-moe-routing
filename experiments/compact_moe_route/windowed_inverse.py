@@ -173,12 +173,20 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
 
 def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0,
                              forecast_stride=0, slot_certificate=False, relative_forecast=False,
-                             rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0, sparse_bitmap_cutoffs=False):
+                             rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0, sparse_bitmap_cutoffs=False, sparse_capacity_words=None):
     """Pack stable rows directly, optionally splitting their quotient and remainder.
 
-    Sparse cutoffs use an eager device-to-host length read to size the payload.
+    Sparse cutoffs size the payload with a host length read unless given a
+    fixed capacity. A fixed-capacity route falls back to packed token bins
+    on the device when the sparse payload would exceed that capacity.
     """
     tokens, top_k = ids.shape
+    if sparse_capacity_words is not None:
+        if not sparse_bitmap_cutoffs or not 1 <= rank_bits <= 8:
+            raise ValueError("A fixed capacity requires sparse cutoff bitmaps")
+        minimum = triton.cdiv((ids.numel() - 1) >> rank_bits, 2)
+        if sparse_capacity_words < minimum:
+            raise ValueError("Sparse capacity must hold packed 16-bit fallback cutoffs")
     if sparse_bitmap_cutoffs:
         if bitmap_cutoffs or not 1 <= rank_bits <= 8 or ((ids.numel() - 1) >> rank_bits) > 65535:
             raise ValueError("Sparse cutoff bitmaps require at most 65,535 cutoffs")
@@ -289,12 +297,16 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                     counts = torch.empty(bitmap_groups, dtype=torch.int64, device=ids.device)
                     sparse_group_counts[grid](cutoff_highs, counts, high_words, bitmap_groups, 128, False)
                     prefix = counts.cumsum(0)
-                # The exact payload length is data-dependent, so this path is eager.
-                payload_words = prefix[-1].item() >> 16
-                payload = torch.empty(payload_words, dtype=torch.uint32, device=ids.device)
                 cutoff_samples = torch.empty(bitmap_groups, dtype=torch.uint64, device=ids.device)
-                compact_bitmap_words[grid](cutoff_highs, prefix, payload, cutoff_samples,
-                                           high_words, bitmap_groups, 128)
+                if sparse_capacity_words is None:
+                    payload_words = prefix[-1].item() >> 16
+                    payload = torch.empty(payload_words, dtype=torch.uint32, device=ids.device)
+                    compact_bitmap_words[grid](cutoff_highs, prefix, payload, cutoff_samples,
+                                               high_words, bitmap_groups, 128)
+                else:
+                    payload = torch.zeros(sparse_capacity_words, dtype=torch.uint32, device=ids.device)
+                    compact_bitmap_words[grid](cutoff_highs, prefix, payload, cutoff_samples,
+                                               high_words, bitmap_groups, 128, sparse_capacity_words, cutoff_bins)
                 cutoff_highs = payload
             elif bitmap_cutoffs in (7, 9):
                 cutoff_samples = torch.empty(bitmap_groups, dtype=torch.uint64, device=ids.device)
@@ -333,12 +345,14 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                 checkpoints, ends, directory, windows, groups, directory_stride,
                 rank_bits, triton.next_power_of_2(groups + 1), num_warps=1,
             )
+    if sparse_bitmap_cutoffs:
+        cutoff_interval = 0 if sparse_capacity_words is None else -1
     if rank_bits:
         return QuotientRoute(None, ends, packed, cutoffs, directory, bits, rank_bits, group_tokens,
                              forecast_row_bits=row_bits if forecast_stride else 0,
                              slot_certificate=slot_certificate, relative_forecast=relative_forecast,
                              cutoff_bits=cutoff_bits, cutoff_highs=cutoff_highs, cutoff_samples=cutoff_samples,
-                             cutoff_bins=cutoff_bins, cutoff_interval=0 if sparse_bitmap_cutoffs else (cutoff_interval or 32))
+                             cutoff_bins=cutoff_bins, cutoff_interval=cutoff_interval)
     return PackedInverseRoute(None, ends, packed, bits)
 
 

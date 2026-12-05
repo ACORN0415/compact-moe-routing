@@ -36,16 +36,18 @@ def eager_times(calls):
     return {name: statistics.median(values) for name, values in samples.items()}
 
 
-def compare(ids, experts, bits, timing):
+def compare(ids, experts, bits, timing, capacity_words=None):
     gpu_ids = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
+    def build(**options):
+        return prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits, **options)
+
     builders = {
-        "dense4": lambda: prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits,
-                                                   bitmap_cutoffs=4),
-        "dense8": lambda: prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits,
-                                                   bitmap_cutoffs=8),
-        "sparse4": lambda: prepare_windowed_inverse(gpu_ids, experts, tiles_per_window=8, rank_bits=bits,
-                                                     sparse_bitmap_cutoffs=True),
+        "dense4": lambda: build(bitmap_cutoffs=4),
+        "dense8": lambda: build(bitmap_cutoffs=8),
+        "sparse4": lambda: build(sparse_bitmap_cutoffs=True),
     }
+    if capacity_words is not None:
+        builders["bounded4"] = lambda: build(sparse_bitmap_cutoffs=True, sparse_capacity_words=capacity_words)
     routes = {name: call() for name, call in builders.items()}
     order = torch.argsort(gpu_ids.flatten(), stable=True)
     tokens = (order // ids.shape[1]).int()
@@ -60,11 +62,14 @@ def compare(ids, experts, bits, timing):
     common = sparse.words.nbytes + sparse.offsets.nbytes
     assert bytes_used(sparse) == common + sparse_bitmap_stats(ids, experts, bits)[-2]
     prepare = eager_times(builders) if timing else {}
+    graph_builders = {name: call for name, call in builders.items() if name != "sparse4"}
+    graph_prepare = time_batched(graph_builders, 47) if timing else {}
     select = time_batched({name: pair[0] for name, pair in lookups.items()}, 47) if timing else {}
     rank = time_batched({name: pair[1] for name, pair in lookups.items()}, 47) if timing else {}
     for name, route in routes.items():
+        fallback = route.cutoff_samples.view(torch.int64)[0].item() < 0 if name == "bounded4" else ""
         yield (name, bytes_used(route), peak_bytes(builders[name]), prepare.get(name, ""),
-               select.get(name, ""), rank.get(name, ""), True)
+               graph_prepare.get(name, ""), select.get(name, ""), rank.get(name, ""), fallback, True)
 
 
 @torch.inference_mode()
@@ -73,17 +78,19 @@ def main():
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
     parser.add_argument("--timing", action="store_true")
+    parser.add_argument("--qwen-rank-bits", type=int, nargs="+", default=(4, 5))
+    parser.add_argument("--capacity-words", type=int)
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("model", "sample", "offset", "layer", "tokens", "rank_bits", "method",
-                     "resident_bytes", "prepare_peak_bytes", "prepare_eager_us", "select_us",
-                     "rank_us", "maps_equal"))
+                     "resident_bytes", "prepare_peak_bytes", "prepare_eager_us", "prepare_graph_us", "select_us",
+                     "rank_us", "fallback_used", "maps_equal"))
     cases = [case for case in qwen_cases(args.qwen_trace) if len(case[-2]) == 12288]
     if args.granite:
         cases.extend(granite_cases(*args.granite, device="cuda"))
     for model, sample, offset, layer, ids, experts in cases:
-        for bits in ((4, 5) if model == "qwen" else (2,)):
-            for result in compare(ids, experts, bits, args.timing):
+        for bits in (args.qwen_rank_bits if model == "qwen" else (2,)):
+            for result in compare(ids, experts, bits, args.timing, args.capacity_words):
                 writer.writerow((model, sample, offset, layer, len(ids), bits, *result))
         sys.stdout.flush()
 

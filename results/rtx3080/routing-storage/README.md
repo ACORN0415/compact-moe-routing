@@ -1801,3 +1801,45 @@ the synchronization that still sizes the payload. It does not time
 lookup.
 
 [Per-case sparse scan A/B](cutoff-sparse-scan-ab.csv)
+
+### Fixed-capacity sparse bitmap with an on-device fallback
+
+A fixed-capacity route avoids the host length read. The compaction
+kernel checks the scanned occupied-word count on the device. If the
+sparse bitmap fits, it writes the usual sparse payload and packed
+directory. If it exceeds capacity, the kernel writes the same
+cutoffs in global row order as 16-bit rounded token bins into the
+same payload. The first directory entry flags that mode, and the
+decoder uses the expert ends to bound its binary search. Capacity
+must cover at least half the cutoff count rounded up in 32-bit
+words. Both modes charge the full allocated capacity and directory.
+
+An RTX 3080 shared-lock run used 1,600 payload words at residue
+width 5 on the six aggregated Qwen 12,288-token cases. Six
+consecutive preflight samples were 2–3%. The two layer-0 cases
+exceeded capacity. Replaying a single CUDA graph while replacing
+the routing IDs with all six cases exercised switches in both
+directions. Both maps and fused combine matched a stable
+reference throughout. Combine verification used synthetic expert
+outputs and equal routing weights. An additional untimed check
+covered zero capacity with no cutoffs and the 65,535-cutoff limit.
+
+| Qwen variant | Cases | Resident (B) | Prepare peak (B) | Eager prepare (µs) | Graph prepare (µs) | Combine map (µs) |
+|---|---:|---:|---:|---:|---:|---:|
+| Dense, eight-word sample | 6 | 173,824 | 199,680 | 204.01 | 17.90 | 4.13 |
+| Sparse, exact allocation | 6 | 173,220 | 214,528 | 303.09 | — | 2.96 |
+| Fixed capacity, sparse path | 4 | 173,312 | 214,528 | 256.84 | 20.66 | 2.83 |
+| Fixed capacity, fallback | 2 | 173,312 | 214,528 | 263.55 | 24.75 | 5.41 |
+
+The fixed route saves 512 resident bytes relative to dense at
+this setting. It can build under graph capture and avoids the
+exact allocation's blocking length read. The fallback cases have
+a slower combine map than dense. Medians for the two fixed modes
+describe different cases; use the CSV to compare paired inputs.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_sparse_cutoffs \
+  QWEN_JSONL --qwen-rank-bits 5 --capacity-words 1600 --timing
+```
+
+[Per-case fixed-capacity benchmark](cutoff-sparse-capacity-qwen36.csv)

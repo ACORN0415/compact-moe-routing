@@ -132,7 +132,18 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
         token = index // top_k
         key = expert * cutoff_bins + ((token - residue) >> rank_bits)
         if cutoffs is None:
-            if cutoff_interval == 0:
+            if cutoff_interval == -1:
+                fallback = (tl.load(samples) >> 63) != 0
+                if fallback:
+                    row = _binary_quotient_row(
+                        words, ends, highs.to(tl.pointer_type(tl.uint16)), directory, index, valid,
+                        top_k, bits, rank_bits, group_tokens, directory_stride, leaf_width,
+                        max_candidates, forecast_row_bits, slot_certificate, relative_forecast, 16,
+                    )
+                    quotient = row >> rank_bits
+                else:
+                    quotient = sparse_bitmap_predecessor(highs, samples, key, valid)
+            elif cutoff_interval == 0:
                 quotient = sparse_bitmap_predecessor(highs, samples, key, valid)
             elif cutoff_interval == 5 or cutoff_interval == 6 or cutoff_interval == 7 or cutoff_interval == 9:
                 quotient = packed_bitmap_predecessor(highs, samples, key, valid, cutoff_interval)

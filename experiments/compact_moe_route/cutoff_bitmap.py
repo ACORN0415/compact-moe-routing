@@ -3,7 +3,7 @@
 import triton
 import triton.language as tl
 
-from experiments.compact_moe_route.ef_cutoffs import _popcount
+from experiments.compact_moe_route.ef_cutoffs import _find_bit, _popcount
 
 
 @triton.jit
@@ -116,22 +116,40 @@ def sparse_group_counts(bitmap, counts, words: tl.constexpr, groups: tl.constexp
 
 @triton.jit
 def compact_bitmap_words(bitmap, prefixes, payload, directory, words: tl.constexpr,
-                         groups: tl.constexpr, block: tl.constexpr):
+                         groups: tl.constexpr, block: tl.constexpr,
+                         capacity: tl.constexpr = 0, bins: tl.constexpr = 0):
     group = tl.program_id(0) * block + tl.arange(0, block)
     lane = tl.arange(0, 4)
     word = group[:, None] * 4 + lane[None, :]
     values = tl.load(bitmap + word, word < words, 0)
-    occupied = (values != 0).to(tl.int32)
     counts = _popcount(values)
     base = tl.load(prefixes + group - 1, (group > 0) & (group < groups), 0)
-    index = (base[:, None] >> 16).to(tl.int32) + tl.cumsum(occupied, 1) - occupied
-    tl.store(payload + index, values, occupied != 0)
-
-    relative = tl.cumsum(counts, 1) - counts
-    occupancy = occupied.to(tl.uint64) << (32 + lane[None, :])
-    rank_fields = relative.to(tl.uint64) << (36 + 8 * tl.maximum(lane[None, :] - 1, 0))
-    entry = base.to(tl.uint64) | tl.sum(occupancy | rank_fields, 1)
-    tl.store(directory + group, entry, group < groups)
+    use_sparse = True
+    if bins:
+        use_sparse = (tl.load(prefixes + groups - 1) >> 16) <= capacity
+    if use_sparse:
+        occupied = (values != 0).to(tl.int32)
+        index = (base[:, None] >> 16).to(tl.int32) + tl.cumsum(occupied, 1) - occupied
+        tl.store(payload + index, values, occupied != 0)
+        relative = tl.cumsum(counts, 1) - counts
+        occupancy = occupied.to(tl.uint64) << (32 + lane[None, :])
+        rank_fields = relative.to(tl.uint64) << (36 + 8 * tl.maximum(lane[None, :] - 1, 0))
+        entry = base.to(tl.uint64) | tl.sum(occupancy | rank_fields, 1)
+        tl.store(directory + group, entry, group < groups)
+    elif bins:
+        # The fallback reuses the same allocation as a globally ordered
+        # array of 16-bit token bins. Two lanes can share an output word.
+        if tl.program_id(0) == 0:
+            tl.store(directory, tl.full((), 1 << 63, tl.uint64))
+        ordinal = ((base[:, None] & 65535) + tl.cumsum(counts, 1) - counts).to(tl.int32)
+        max_count = tl.max(tl.max(counts, 1), 0)
+        for step in range(max_count):
+            active = values != 0
+            bit = _find_bit(values, 1)
+            token_bin = ((word * 32 + bit) % bins).to(tl.uint32)
+            index = ordinal + step
+            tl.atomic_or(payload + index // 2, token_bin << ((index % 2) * 16), active, sem="relaxed")
+            values &= values - 1
 
 
 @triton.jit
