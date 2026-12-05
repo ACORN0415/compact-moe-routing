@@ -201,10 +201,18 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     SECONDARY_RAW_SLOTS: tl.constexpr = False, RESIDUAL_STRIDE: tl.constexpr = 0,
                     SECONDARY_RESIDUAL_STRIDE: tl.constexpr = 0, DONATE_RESIDUAL: tl.constexpr = False,
                     workspace_slot=None, workspace_slots=0, source_slot_stride=0,
-                    prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0):
-    index = tl.program_id(0) * block + tl.arange(0, block)
-    token, column = index // hidden, index % hidden
-    live = index < total
+                    prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0,
+                    COLUMN_MAJOR_ROWS: tl.constexpr = 0):
+    pid, lanes = tl.program_id(0), tl.arange(0, block)
+    if COLUMN_MAJOR_ROWS:
+        token = tl.full((block,), 0, tl.int32) + pid % COLUMN_MAJOR_ROWS
+        column = (pid // COLUMN_MAJOR_ROWS) * block + lanes
+        index = token * hidden + column
+        live = column < hidden
+    else:
+        index = pid * block + lanes
+        token, column = index // hidden, index % hidden
+        live = index < total
     if workspace_slot is not None:
         target = tl.load(workspace_slot).to(tl.int64)
         live &= (target >= 0) & (target < workspace_slots)

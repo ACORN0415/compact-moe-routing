@@ -136,7 +136,7 @@ def check_reclaimed_panels(stream):
     scale = .21875
     keys = a[:, :16][None, None, :, :]
 
-    def run(width, layers):
+    def run(width, layers, combine_launch):
         arena = KVArena(layers, rows)
         layer_keys = a[:, :384][None, None, :, :] if layers > 1 else keys
         outputs, plans = [], []
@@ -146,20 +146,23 @@ def check_reclaimed_panels(stream):
             result, plan = budgeted_experts((a.clone(), ids, probs), (d.clone(), d_ids, d_probs),
                                             tuple(skip.clone() for skip in residuals), weights, 32, width,
                                             arena, index, 256 * 1024, "borrow", mapped=False, virtual=True, scale=scale,
-                                            epilogue=True, donate_residual=True, reuse_input_panel=True)
+                                            epilogue=True, donate_residual=True, reuse_input_panel=True,
+                                            combine_launch=combine_launch)
             outputs.append(result)
             plans.append(plan)
         return outputs, plans, arena.storage
 
     stream.wait_stream(torch.cuda.current_stream())
     captures = []
-    for width, expected_window, layers in ((128, 65, 1), (768, 32, 1), (200, 65, 3)):
+    geometries = ((128, 65, 1, (256, False)), (768, 32, 1, (256, False)),
+                  (200, 65, 3, (256, False)), (200, 65, 3, (512, True)), (200, 65, 3, (128, True)))
+    for width, expected_window, layers, combine_launch in geometries:
         with torch.cuda.stream(stream):
-            run(width, layers)
+            run(width, layers, combine_launch)
         stream.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
-            observed, plans, storage = run(width, layers)
+            observed, plans, storage = run(width, layers, combine_launch)
         assert plans == [(expected_window, width)] * layers
         captures.append((graph, observed, storage))
 
@@ -268,6 +271,7 @@ def main():
     check_windowed(primary, decode, weights, skips, arms["separate_direct"], stream)
     check_residual_pitches(primary, decode, weights, skips)
     check_reclaimed_panels(stream)
+    print("Column-major combine preserves multiple tiles and partial final panels", flush=True)
 
 
 if __name__ == "__main__":

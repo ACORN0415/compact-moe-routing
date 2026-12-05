@@ -133,7 +133,7 @@ def _project(a, b, route, secondary, decode_ids, prefill_rows, block, joint, mas
 
 
 def _ordered_outputs(projection, route, primary_probs, decode_probs, *, raw_decode, residuals, residual_scale,
-                     output=None, donate_residual=False, retired=None):
+                     output=None, donate_residual=False, retired=None, combine_launch=(256, False)):
     primary, top_k = primary_probs.shape
     prefix_source, decode_source, recycled = (None, None, 0) if retired is None else retired
     rows, hidden = primary + decode_probs.shape[0], projection.shape[1] + recycled
@@ -143,13 +143,16 @@ def _ordered_outputs(projection, route, primary_probs, decode_probs, *, raw_deco
     elif output is None:
         output = projection.new_empty((rows, hidden))
     total = rows * hidden
-    _combine_kernel[(triton.cdiv(total, 256),)](
+    block, column_major = combine_launch
+    count = rows * triton.cdiv(hidden, block) if column_major else triton.cdiv(total, block)
+    _combine_kernel[(count,)](
         projection, route.inverse, primary_probs, output, total, projection.stride(0), output.stride(0),
-        hidden, top_k, 256, secondary_probs=decode_probs, PRIMARY_ROWS=primary,
+        hidden, top_k, block, secondary_probs=decode_probs, PRIMARY_ROWS=primary,
         SECONDARY_RAW_SLOTS=raw_decode, residual=first, secondary_residual=second, RESIDUAL_SCALE=residual_scale,
         RESIDUAL_STRIDE=first.stride(0) if first is not None else 0,
         SECONDARY_RESIDUAL_STRIDE=second.stride(0) if second is not None else 0, DONATE_RESIDUAL=donate_residual,
         prefix_source=prefix_source, decode_source=decode_source, PREFIX_COLUMNS=recycled,
+        COLUMN_MAJOR_ROWS=rows if column_major else 0,
     )
     return residuals if donate_residual else (output[:primary], output[primary:])
 
@@ -160,7 +163,7 @@ def reusable_panel_columns(hidden, top_k, width):
 
 
 def _panel_outputs(activate, down, route, probs, d_probs, project, width, *, raw_decode, residuals, residual_scale,
-                   panel, donate_residual, consumed_inputs=None):
+                   panel, donate_residual, consumed_inputs=None, combine_launch=(256, False)):
     hidden = down.shape[-1]
     if width < 1:
         raise ValueError("FC2 panel width must be positive")
@@ -187,7 +190,7 @@ def _panel_outputs(activate, down, route, probs, d_probs, project, width, *, raw
         skips = None if residuals is None else tuple(residual[:, start:stop] for residual in residuals)
         _ordered_outputs(source, route, probs, d_probs, raw_decode=raw_decode, residuals=skips,
                          residual_scale=residual_scale, output=output[:, start:stop] if output is not None else None,
-                         donate_residual=donate_residual, retired=retired)
+                         donate_residual=donate_residual, retired=retired, combine_launch=combine_launch)
     return residuals if donate_residual else (output[:probs.shape[0]], output[probs.shape[0]:])
 
 
@@ -212,7 +215,8 @@ def _check_donated_residuals(residuals, inputs, workspace):
 
 @torch.no_grad()
 def joint_sorted_inputs(prefill, decode, weights, block, *, mapped=False, residuals=None, residual_scale=1.0,
-                        panel_width=None, workspace=(None, None), donate_residual=False):
+                        panel_width=None, workspace=(None, None), donate_residual=False,
+                        combine_launch=(256, False)):
     a, ids, probs = prefill
     d, d_ids, d_probs = decode
     if residuals is not None and not all(_valid_residual(r, x) for r, x in zip(residuals, (a, d), strict=True)):
@@ -234,11 +238,12 @@ def joint_sorted_inputs(prefill, decode, weights, block, *, mapped=False, residu
 
             return _panel_outputs(activation, weights[1], route, probs, d_probs, project, panel_width,
                                   raw_decode=False, residuals=residuals, residual_scale=residual_scale,
-                                  panel=workspace[1], donate_residual=donate_residual)
+                                  panel=workspace[1], donate_residual=donate_residual, combine_launch=combine_launch)
         projection = grouped_gemm_direct(activation, weights[1], route.offsets, config=config, tile_owners=owners)
         del activation
         return _ordered_outputs(projection, route, probs, d_probs, raw_decode=False, residuals=residuals,
-                                residual_scale=residual_scale, donate_residual=donate_residual)
+                                residual_scale=residual_scale, donate_residual=donate_residual,
+                                combine_launch=combine_launch)
 
 
 def _tile_owners(a, assignments, experts, block):
@@ -248,7 +253,7 @@ def _tile_owners(a, assignments, experts, block):
 @torch.no_grad()
 def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_grid=False, mapped=False,
                    residuals=None, residual_scale=1.0, panel_width=None, workspace=(None, None), donate_residual=False,
-                   reuse_input_panel=False, _prefill_only=False):
+                   reuse_input_panel=False, _prefill_only=False, combine_launch=(256, False)):
     """Use two input pointers and unique, in-range top-k IDs per token."""
     a, ids, probs = prefill
     d, d_ids, d_probs = decode
@@ -290,9 +295,10 @@ def hybrid_experts(prefill, decode, weights, block, *, fill_tail=True, compact_g
             return _panel_outputs(activation, weights[1], route, probs, d_probs, project, panel_width,
                                   raw_decode=True, residuals=residuals, residual_scale=residual_scale,
                                   panel=workspace[1], donate_residual=donate_residual,
-                                  consumed_inputs=(a, d) if reuse_input_panel else None)
+                                  consumed_inputs=(a, d) if reuse_input_panel else None, combine_launch=combine_launch)
         projection = _project(activation, weights[1], route, None, d_ids, a.shape[0], block, joint, masks, owners,
                               swiglu=False, fill_tail=fill_tail)
         del activation
         return _ordered_outputs(projection, route, probs, d_probs, raw_decode=True, residuals=residuals,
-                                residual_scale=residual_scale, donate_residual=donate_residual)
+                                residual_scale=residual_scale, donate_residual=donate_residual,
+                                combine_launch=combine_launch)

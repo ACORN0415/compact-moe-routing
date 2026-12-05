@@ -44,6 +44,7 @@ def rejected(args, status, **metrics):
         "panel_candidates": "|".join(map(str, args.fc2_panels or ())),
         "final_token_experts_only": args.final_token_experts_only, "donate_residual": args.donate_residual,
         "reuse_input_panel": args.reuse_input_panel, "virtual_tail": args.virtual_tail,
+        "combine_block": args.combine_block, "combine_column_major": args.combine_column_major,
         "status": status, **metrics,
     }])
 
@@ -79,6 +80,8 @@ def main():
                         help="Use normalization buffers after FC1 as the first columns of the FC2 panel")
     parser.add_argument("--virtual-tail", action="store_true",
                         help="Use virtual experts and fused residual for prefill-only tail windows")
+    parser.add_argument("--combine-block", type=int, choices=(128, 256, 512, 1024), default=256)
+    parser.add_argument("--combine-column-major", action="store_true")
     args = parser.parse_args()
     stage = {"name": "load"}
     try:
@@ -90,6 +93,12 @@ def main():
 
 def run(args, parser, stage):
     length = args.prefill_tokens
+    combine_launch = args.combine_block, args.combine_column_major
+    if combine_launch != (256, False):
+        if any(not m.startswith(("virtual_joint_tiles", "joint_sorted_ids_only")) for m in args.modes):
+            parser.error("Combine launch tuning requires the separate-pointer expert paths")
+        if args.external_mib is not None and not (args.virtual_tail or args.reuse_input_panel):
+            parser.error("With budgeted windows, choose virtual tails to tune every combine launch")
     context = args.incumbent_context
     span = length + args.incumbents * context
     if (length < 1 or context < 1 or not 1 <= args.incumbents <= 8 or min(args.offsets) < 0
@@ -186,7 +195,7 @@ def run(args, parser, stage):
                 joint_step(decoder, bind_inputs(inputs, backing, path, args.kv_arena), mode, None, False,
                            panel, args.kv_arena, limit, final_token_experts_only=args.final_token_experts_only,
                            donate_residual=args.donate_residual, reuse_input_panel=args.reuse_input_panel,
-                           virtual_tail=args.virtual_tail)
+                           virtual_tail=args.virtual_tail, combine_launch=combine_launch)
         stream.synchronize()
         torch.cuda.empty_cache()
         resident = torch.cuda.memory_allocated()
@@ -199,7 +208,7 @@ def run(args, parser, stage):
             logits = joint_step(decoder, cohorts, mode, None, False, panel, args.kv_arena, limit, windows,
                                 final_token_experts_only=args.final_token_experts_only,
                                 donate_residual=args.donate_residual, reuse_input_panel=args.reuse_input_panel,
-                                virtual_tail=args.virtual_tail)
+                                virtual_tail=args.virtual_tail, combine_launch=combine_launch)
         captured[mode] = graph, (cohorts, logits)
         peaks[mode] = (torch.cuda.max_memory_allocated() - resident, pool_reserved(graph),
                        torch.cuda.max_memory_reserved(), windows)
@@ -237,7 +246,8 @@ def run(args, parser, stage):
                              "panel_candidates": "|".join(map(str, args.fc2_panels or ())),
                              "final_token_experts_only": args.final_token_experts_only,
                              "donate_residual": args.donate_residual, "reuse_input_panel": args.reuse_input_panel,
-                             "virtual_tail": args.virtual_tail,
+                             "virtual_tail": args.virtual_tail, "combine_block": args.combine_block,
+                             "combine_column_major": args.combine_column_major,
                              "ingress_us": timing[mode], "capture_additional_peak_bytes": alloc,
                              "capture_process_reserved_bytes": process_reserved,
                              "graph_pool_reserved_bytes": reserved, "fixed_kv_bytes": sum(t.nbytes for t in backing),

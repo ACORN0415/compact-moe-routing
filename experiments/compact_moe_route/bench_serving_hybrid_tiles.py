@@ -90,7 +90,7 @@ def borrow_panel_workspace(arena, layer, routed, weights, width):
 
 def budgeted_experts(primary, decode, residuals, weights, block, panel_width, arena, layer, limit, placement,
                      *, mapped, virtual, scale, epilogue, donate_residual=False, reuse_input_panel=False,
-                     virtual_tail=False):
+                     virtual_tail=False, combine_launch=(256, False)):
     a, ids, _ = primary
     intermediate, hidden = weights[1].shape[1:]
     rows, incumbent_rows, top = a.shape[0], decode[0].shape[0], ids.shape[1]
@@ -123,7 +123,7 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
     options = {"compact_grid": True, "reuse_input_panel": reuse_input_panel} if virtual else {}
     cropped, decoded = project(first, decode, weights, block, mapped=mapped, residuals=skips,
                                residual_scale=scale, panel_width=panel, workspace=parts,
-                               donate_residual=donate_residual, **options)
+                               donate_residual=donate_residual, combine_launch=combine_launch, **options)
     if window == a.shape[0]:
         return (cropped, decoded), (window, panel)
     if not donate_residual:
@@ -140,7 +140,7 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
             skip = residuals[0][start:stop], residuals[1][:0]
             hybrid_experts(chunk, empty_decode, weights, block, fill_tail=False, residuals=skip, residual_scale=scale,
                            panel_width=panel, workspace=parts, donate_residual=True,
-                           reuse_input_panel=reuse_input_panel, _prefill_only=True)
+                           reuse_input_panel=reuse_input_panel, _prefill_only=True, combine_launch=combine_launch)
             continue
         sizes = workspace_sizes(stop - start, ids.shape[1], intermediate, panel)
         layout = workspace_parts(*sizes, tail.numel()) if placement == "borrow" else (False, False)
@@ -157,7 +157,7 @@ def budgeted_experts(primary, decode, residuals, weights, block, panel_width, ar
 
 def joint_step(decoder, cohorts, mode, ready, incumbent_first, panel_width=None, placement=None, limit=None,
                windows=None, *, final_token_experts_only=False, donate_residual=False, reuse_input_panel=False,
-               virtual_tail=False):
+               virtual_tail=False, combine_launch=(256, False)):
     states = [decoder.inputs(cohort) for cohort in cohorts]
     epilogue = mode in EPILOGUE
     pointer_path = mode.startswith(("virtual_joint_tiles", "joint_sorted_ids_only"))
@@ -174,11 +174,12 @@ def joint_step(decoder, cohorts, mode, ready, incumbent_first, panel_width=None,
                                                  cohorts[0].cache.layers[0].arena, index, limit, placement,
                                                  mapped="_mapped" in mode, virtual=mode.startswith("virtual"),
                                                  scale=scale, epilogue=epilogue, donate_residual=donate_residual,
-                                                 reuse_input_panel=reuse_input_panel, virtual_tail=virtual_tail)
+                                                 reuse_input_panel=reuse_input_panel, virtual_tail=virtual_tail,
+                                                 combine_launch=combine_launch)
             if windows is not None:
                 windows.append(geometry)
             del skips
-        elif epilogue or (pointer_path and panel_width is not None):
+        elif epilogue or (pointer_path and (panel_width is not None or combine_launch != (256, False))):
             scale = layer.residual_multiplier if decoder.granite else 1.0
             skips = tuple(r.flatten(0, 1) for r in residuals) if epilogue else None
             mapped = "_mapped" in mode
@@ -187,11 +188,12 @@ def joint_step(decoder, cohorts, mode, ready, incumbent_first, panel_width=None,
             if mode.startswith("virtual"):
                 outputs = hybrid_experts(*routed, weights, decoder.block_m, compact_grid=True,
                                          mapped=mapped, residuals=skips, residual_scale=scale, panel_width=panel_width,
-                                         workspace=scratch, donate_residual=donate_residual)
+                                         workspace=scratch, donate_residual=donate_residual, combine_launch=combine_launch)
             else:
                 outputs = joint_sorted_inputs(*routed, weights, decoder.block_m, mapped=mapped,
                                               residuals=skips, residual_scale=scale, panel_width=panel_width,
-                                              workspace=scratch, donate_residual=donate_residual)
+                                              workspace=scratch, donate_residual=donate_residual,
+                                              combine_launch=combine_launch)
             del skips, scratch
         else:
             outputs = expert_arms(*routed, weights, decoder.block_m, include_mapped=mode in MAPPED)[mode]()
