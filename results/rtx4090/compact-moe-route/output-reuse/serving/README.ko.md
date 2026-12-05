@@ -1205,6 +1205,25 @@ Granite와 OLMoE의 FP16 전체 모델을 RTX 4090에서 실행했다. 각 입�
 
 같은 경로에서 전문가 타일 공유를 추가한 `first_slot`은 `direct_slots` 대비 Granite에서 −0.8%, −6.3%, OLMoE에서 +2.4%, +0.2%였다. 이 차이는 두 관측값이며 증분 효과의 반복 분산은 아직 측정하지 않았다. ORCA는 요청별 attention과 선택적 배치를 제안했다. Bevy는 전문가 가중치를 오프로딩하는 환경에서 준비된 요청을 레이어별로 모은다. 이 실험은 고정 입장 순서와 KV 배치를 공유하는 단일 GPU FP16 구현에서 전문가 배치가 더하는 효과를 측정한다. [ORCA](https://www.usenix.org/conference/osdi22/presentation/yu) · [Bevy](https://arxiv.org/abs/2611.04794)
 
+### Azure 도착 간격에서 vLLM과 CPU 첫 토큰 대조
+
+RTX 4090에서 vLLM 0.8.5 V1과 프로젝트의 요청별 디코드를 비교했다. Azure Code에서 가져온 상대 도착 시각 간격을 ¼로 줄이고 WikiText 토큰 ID, 프롬프트 길이, 요청별 생성 쿼터를 동일하게 넘겼다. 마지막 도착은 두 입력에서 3,376.8 ms, 2,019.8 ms였다. 엔진별로 스케줄을 독립 실행하고 실제 Python CPU에서 출력 ID를 받은 시각을 기록했다. 프로젝트의 가변 레이어 KV 경로는 8슬롯이고 밀집 대조는 5슬롯이다. 한 프로세스의 워밍업 후 프로젝트는 한 번, vLLM은 세 번 재생했다. [입력 매니페스트](azure-queue/manifest.csv)
+
+개발 오프셋 114688에서 sampled NVML 프로세스 트리 피크 상한을 Granite 3,870 MiB와 OLMoE 15,600 MiB로 고정했다. vLLM의 KV 블록 수를 각각 492와 615로 고정한 상태에서 배치 토큰 한도 512·1,024·2,048을 비교했다. 처리량과 p95 첫 토큰 지연에서 개발 입력의 우위를 보인 2,048을 204800에 그대로 사용했다. 표에서 첫 토큰과 완료는 각 요청의 도착부터 잰 p95이며, vLLM 행은 세 반복의 중앙값이다. [프로젝트 원본](timestamped-vllm/native.csv) · [vLLM 원본](timestamped-vllm/vllm.csv)
+
+| 모델 · 오프셋 | 엔진 | 출력 토큰/s | 첫 토큰 p95 ms | 완료 p95 ms | NVML 프로세스 피크 MiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Granite · 114688 | 가변 레이어 KV | 80.6 | 141.4 | 906.1 | 3870 |
+| Granite · 114688 | vLLM 2048 | 98.6 | 29.3 | 117.7 | 3614 |
+| Granite · 204800 | 가변 레이어 KV | 134.3 | 100.7 | 1024.9 | 3798 |
+| Granite · 204800 | vLLM 2048 | 160.0 | 37.3 | 127.9 | 3572 |
+| OLMoE · 114688 | 가변 레이어 KV | 73.6 | 677.3 | 1490.1 | 15600 |
+| OLMoE · 114688 | vLLM 2048 | 93.8 | 87.8 | 354.5 | 15282 |
+| OLMoE · 204800 | 가변 레이어 KV | 107.7 | 656.5 | 1970.3 | 15536 |
+| OLMoE · 204800 | vLLM 2048 | 151.1 | 81.2 | 322.3 | 15206 |
+
+두 프로젝트 경로는 시간 측정에서 같은 CPU 출력 토큰을 반환했고, 각 입장 이력의 별도 정확성 재생에서 요청 192개의 프리필 및 디코드 이력과 최종 KV 해시가 일치했다. vLLM의 동일 토큰 전체열은 24개 요청 중 Granite 개발·검증 각각 20–21개와 22–23개, OLMoE 각각 21개와 19개였다. 프로젝트의 가변 KV는 밀집 경로 대비 모든 입력에서 첫 토큰 p95를 줄였고, 완료 p95는 Granite 개발 입력을 제외한 세 입력에서 늘었다. vLLM의 우위에는 엔진의 실행·스케줄 차이가 함께 들어 있다. [NVML 샘플](timestamped-vllm/memory-samples.csv.gz) · [샘플 구간 경계](timestamped-vllm/memory-phases.csv)
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1388,3 +1407,5 @@ Azure 추적의 정확성 기준에는 [매니페스트](azure-queue/manifest.cs
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
 
 전문가 배치 FIFO 대조는 [요청 매니페스트](joint-queue-decode/manifest.csv)의 길이·쿼터·오프셋을 가변 레이어 페이지 실행에 넘겼다. 모델별 native 상한은 Granite 3,400 MiB, OLMoE 15,420 MiB이며 `--kv-overflow layer_pages --layer-page-runs 0 --extent-page-bytes 256 --slots 8 --long-slot-count 2 --survivor-decode overlap`을 공통으로 사용했다. `--queue-decode-plan`에는 원본 행의 경로를 지정했다. 시간 측정에는 `--timed-queue --queue-warmup --cpu-delivery`를, 정확성에는 해당 시간 측정 CSV와 `--queue-replay`를 넘겼다. 입력마다 시차 인수는 생략했다.
+
+도착 간격의 vLLM 대조는 위 Azure 입력의 상대 도착 시각에 0.25를 곱했다. 프로젝트에는 `--queue-arrival-ms`와 `--queue-warmup --cpu-delivery --phase-log`를 지정했다. `prepare_queue_workload --arrival-ms`로 같은 시각과 토큰을 넘겨 `bench_vllm_queue --replay-arrivals --bounded-graphs --gpu-blocks 492|615 --max-batched-tokens 512|1024|2048 --repeats 3`을 실행했다. 초기화 예산과 장치 배경 사용량은 vLLM 원본에 있다. 양쪽 NVML 샘플은 `monitor_gpu_process_tree`에서 수집했고, phase 파일과 같은 monotonic clock으로 구간 피크를 계산했다.

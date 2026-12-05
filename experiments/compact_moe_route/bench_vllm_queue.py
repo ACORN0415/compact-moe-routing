@@ -3,9 +3,10 @@
 import argparse
 from hashlib import sha256
 import json
+from math import isfinite
 from os import environ
 from pathlib import Path
-from time import perf_counter, perf_counter_ns
+from time import perf_counter, perf_counter_ns, sleep
 
 import pynvml as nvml
 import torch
@@ -86,12 +87,15 @@ def main():
     parser.add_argument("--diagnostic", action="store_true")
     parser.add_argument("--staged-incumbent", action="store_true",
                         help="Add two newcomers after the first output of the resident request")
+    parser.add_argument("--replay-arrivals", action="store_true", help="Submit requests at the workload's relative times")
     parser.add_argument("--gpu-blocks", type=int)
     parser.add_argument("--gpu-uuid", required=True)
     parser.add_argument("--oracle", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
-    if args.staged_incumbent:
+    if args.staged_incumbent and args.replay_arrivals:
+        parser.error("Staged bursts and timestamped arrivals use separate workload entry points")
+    if args.staged_incumbent or args.replay_arrivals:
         environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
     import vllm
     from vllm import LLM, SamplingParams
@@ -102,6 +106,11 @@ def main():
     tokens = workload["prompts"]
     outputs = workload["outputs"]
     assert len(tokens) == len(outputs) and min(outputs) > 0
+    arrivals = workload.get("arrival_ms") if args.replay_arrivals else None
+    if args.replay_arrivals and (arrivals is None or len(arrivals) != len(tokens)
+                                 or any(not isfinite(t) or t < 0 for t in arrivals)
+                                 or sorted(arrivals) != arrivals):
+        parser.error("Timestamped replay requires an ordered nonnegative release time per request")
     if args.staged_incumbent and (len(outputs) != 3 or outputs[0] < 2 or outputs[1:] != [1, 1]):
         parser.error("The staggered burst uses one longer generation and two single-token arrivals")
     reference = json.loads(args.oracle.read_text())
@@ -109,6 +118,8 @@ def main():
     if lengths is None:
         lengths = [reference["tokens"]] * len(reference["prompts"])
     assert reference["offset"] == workload["offset"] and lengths == list(map(len, tokens))
+    if not args.staged_incumbent and "output_lengths" in reference:
+        assert reference["output_lengths"] == outputs
     prompt_hashes = []
     for prompt in tokens:
         tensor = torch.tensor([prompt], dtype=torch.int64)
@@ -183,20 +194,34 @@ def main():
                 samples.append(item)
             continue
         mark(f"{phase}_start", phase_log)
+        requests = tuple(zip(request_names, prompt_inputs, sampling, strict=True))
+        next_request = 0
+        idle_time = 0.0
         start = perf_counter()
-        for name, prompt, params in zip(request_names, prompt_inputs, sampling, strict=True):
-            engine.add_request(name, prompt, params)
-        while engine.has_unfinished_requests():
+        release_times = None if arrivals is None else [start + timestamp / 1000 for timestamp in arrivals]
+        while next_request < len(requests) or engine.has_unfinished_requests():
+            while next_request < len(requests) and (
+                release_times is None or perf_counter() >= release_times[next_request]
+            ):
+                engine.add_request(*requests[next_request])
+                next_request += 1
+            if not engine.has_unfinished_requests():
+                if next_request < len(requests):
+                    wait_start = perf_counter()
+                    sleep(max(0.0, release_times[next_request] - wait_start))
+                    idle_time += perf_counter() - wait_start
+                continue
             ready = engine.step()
             when = (perf_counter() - start) * 1000
             for result in ready:
                 index = request_ids[result.request_id]
                 sequence = result.outputs[0].token_ids
+                delay = when if arrivals is None else when - arrivals[index]
                 if sequence and first[index] is None:
-                    first[index] = when
+                    first[index] = delay
                 if result.finished:
                     sequences[index] = list(sequence)
-                    finished[index] = when
+                    finished[index] = delay
         elapsed = perf_counter() - start
         mark(f"{phase}_end", phase_log)
         assert [len(ids) for ids in sequences] == outputs
@@ -208,6 +233,8 @@ def main():
                 "preemptions": (sum(scheduler.num_cumulative_preemption for scheduler in schedulers)
                                 - preemptions_before if schedulers else None),
             }
+            if arrivals is not None:
+                item["idle_wait_ms"] = idle_time * 1000
             if args.diagnostic:
                 execution = schedule_samples[schedule_start:]
                 assert execution, "Diagnostic scheduler hook did not execute in this process"
@@ -226,6 +253,7 @@ def main():
         "background_device_used_mib": info.used / 2**20, "bounded_graphs": args.bounded_graphs,
         "scheduler_diagnostic": args.diagnostic,
         "staged_incumbent": args.staged_incumbent,
+        "replay_arrivals": arrivals is not None,
         "max_batched_tokens": args.max_batched_tokens, "max_model_len": max_model_len,
         "gpu_blocks_override": args.gpu_blocks, "startup_ms": init_ms, "offset": workload["offset"],
         "input_tokens": sum(map(len, tokens)), "output_tokens": sum(outputs), "runs": samples,
