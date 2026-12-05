@@ -1,0 +1,5 @@
+capture,model,replay,wave,offset,prefill_kernels,decode_kernels,prefill_active_ns,decode_active_ns,overlap_ns,kernel_span_ns
+granite-217088-3200-overlap-nsys,granitemoe,overlap,0,217088,1695,4608,24979038,16012876,9157721,48263074
+granite-217088-3200-serial-nsys,granitemoe,serial,0,217088,1695,4608,32896401,12897189,0,68410709
+olmoe-217088-14840-overlap-nsys,olmoe,overlap,0,217088,1512,3928,87559411,33501386,26929818,95022116
+olmoe-217088-14840-serial-nsys,olmoe,serial,0,217088,1512,3928,75287476,21930448,0,103297647

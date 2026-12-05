@@ -21,7 +21,7 @@ from experiments.compact_moe_route.bench_kv_graph_mixed_service import pool_rese
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_hard_cap import cuda_memory, digest
-from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
 
 
 @triton.jit
@@ -119,15 +119,47 @@ class IndexedLane:
             return self.first.clone(), Cohort(self.token.clone(), bind_cache(self.storage[index], length))
 
 
-def prefix_digest(state, logits):
-    def cpu_prefixes():
-        for layer in state.cache.layers:
-            length = layer.get_seq_length()
-            for storage in (layer.key_storage, layer.value_storage):
-                # Move the contiguous backing first so the CUDA allocator does not pack each strided prefix.
-                yield storage.detach().cpu()[..., :length, :]
+def cpu_cache_prefix(cache, length):
+    for layer in cache.layers:
+        for storage in (layer.key_storage, layer.value_storage):
+            # Move the contiguous backing first. The CUDA allocator need not pack a strided prefix.
+            yield storage.detach().cpu()[..., :length, :]
 
-    return digest(chain((state.token, logits), cpu_prefixes()))
+
+def prefix_digest(state, logits):
+    return digest(chain((state.token, logits), cpu_cache_prefix(state.cache, state.cache.get_seq_length())))
+
+
+def survivor_signature(survivors, *, allow_append):
+    if allow_append:
+        return [digest(cpu_cache_prefix(state.cache, prefix)) for _, _, state, prefix in survivors]
+    return [prefix_digest(state, first) for _, first, state, _ in survivors]
+
+
+def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *, overlap):
+    start = torch.cuda.Event(enable_timing=True)
+    prefill_ready = torch.cuda.Event(enable_timing=True)
+    decode_ready = torch.cuda.Event(enable_timing=True)
+    main_stream = torch.cuda.current_stream()
+    tick = perf_counter()
+    start.record()
+    target.stream.wait_event(start)
+    peer.wait_event(start)
+    arrival = target.replay(local_slot, prompt, length)
+    prefill_ready.record(target.stream)
+    if not overlap:
+        peer.wait_event(prefill_ready)
+    with torch.cuda.stream(peer):
+        decoded = []
+        for index, state in survivors:
+            logits = advance(model, state)
+            decoded.append((index, state.token, logits))
+        decode_ready.record()
+    main_stream.wait_event(prefill_ready)
+    main_stream.wait_event(decode_ready)
+    main_stream.synchronize()
+    return (arrival, decoded, 1000 * (perf_counter() - tick), start.elapsed_time(prefill_ready),
+            start.elapsed_time(decode_ready))
 
 
 @torch.inference_mode()
@@ -151,6 +183,8 @@ def main():
     parser.add_argument("--overlap-prefills", action="store_true")
     parser.add_argument("--first-prefill-alone", action="store_true",
                         help="Finish slot zero before overlapping the remaining prefills")
+    parser.add_argument("--survivor-decode", choices=("none", "serial", "overlap"), default="none",
+                        help="Run one decode step for each survivor during a replacement wave")
     parser.add_argument("--decode-on-prefill-stream", action="store_true",
                         help="Reuse lane zero for drained-group decode and its library workspaces")
     parser.add_argument("--per-slot-graphs", action="store_true",
@@ -163,19 +197,22 @@ def main():
     retire.add_argument("--retire-sequence", type=int, nargs="+",
                         help="Replace the listed slots in order after each group of decode steps")
     parser.add_argument("--offset", type=int, default=237568)
-    parser.add_argument("--offset", type=int, default=237568)
     trace = parser.add_mutually_exclusive_group()
     trace.add_argument("--nsight", action="store_true", help="Profile only the replacement prefill")
     trace.add_argument("--profile-prefills", action="store_true", help="Profile the initial prefill group")
     args = parser.parse_args()
     victims = args.retire_sequence if args.retire_sequence else (args.victim,)
+    extra_decode = args.survivor_decode != "none"
     if (min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0
-            or not 0 < args.cut * len(victims) < args.steps or any(not 0 <= slot < args.slots for slot in victims)):
+            or not 0 < (args.cut + extra_decode) * len(victims) < args.steps
+            or any(not 0 <= slot < args.slots for slot in victims)):
         parser.error("Use positive workload lengths, capacity, and a valid offset")
     if args.lanes > args.slots or (args.overlap_prefills and args.lanes == 1):
         parser.error("Overlap needs two occupied prefill lanes")
     if args.first_prefill_alone and not args.overlap_prefills:
         parser.error("The first-prefill policy extends overlapped replay")
+    if extra_decode and (args.lanes != 2 or not args.decode_on_prefill_stream):
+        parser.error("Survivor decode during admission needs two warmed, independently owned streams")
     if args.per_slot_graphs and not args.match_static_output_copies:
         parser.error("The per-slot comparison needs persistent output copies outside the shared pool")
     if torch.cuda.get_allocator_backend() != "native":
@@ -189,7 +226,8 @@ def main():
            "prefill_policy": args.prefill_policy, "packed_slots": True,
            "lanes": args.lanes, "overlap_prefills": args.overlap_prefills,
            "first_prefill_alone": args.first_prefill_alone,
-           "decode_on_prefill_stream": args.decode_on_prefill_stream, "per_slot_graphs": args.per_slot_graphs,
+           "decode_on_prefill_stream": args.decode_on_prefill_stream, "survivor_decode": args.survivor_decode,
+           "per_slot_graphs": args.per_slot_graphs,
            "slot_lanes": "|".join(str(i % args.lanes) for i in range(args.slots)),
            "match_static_output_copies": args.match_static_output_copies,
            "cublas_workspace_bytes": torch.backends.cuda.cublas_workspace_size(),
@@ -337,6 +375,7 @@ def main():
         requests = list(range(args.slots))
         history = [[] for _ in range(count)]
         replacement_times = []
+        arrival_groups, prefill_times, survivor_times = [], [], []
         replacement_matches = 0
         prefix_matches = 0
         unchanged = True
@@ -355,29 +394,51 @@ def main():
                 row["initial_decode_exact"] = matches
 
             stage = "replacement"
-            survivors = tuple((first, state) for i, (first, state) in enumerate(retained) if i != victim)
-            survivor_digests = tuple(prefix_digest(state, first) for first, state in survivors)
+            survivors = [(requests[i], first, state, state.cache.get_seq_length())
+                         for i, (first, state) in enumerate(retained) if i != victim]
+            survivor_digests = survivor_signature(survivors, allow_append=extra_decode)
             target, local_slot = slot_owner(victim)
             target.stream.wait_stream(decode_stream)
             with torch.cuda.stream(target.stream):
                 storage[victim].fill_(float("nan"))
             target.stream.synchronize()
-            label = f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}"
+            label = (f"kv-indexed-arrival/{row['model']}/{args.survivor_decode}/{wave}" if extra_decode else
+                     f"kv-expert-scratch/{row['model']}/{args.mode}/{args.prefill_policy}")
             profile = args.nsight and wave == 0
             arriving = args.slots + wave
             with capture_range(profile), torch.cuda.nvtx.range(label) if profile else nullcontext():
-                tick = perf_counter()
-                retained[victim] = target.replay(local_slot, prompts[arriving], length)
-                target.stream.synchronize()
-                replacement_times.append(1000 * (perf_counter() - tick))
+                if extra_decode:
+                    peer = streams[1 - victim % args.lanes]
+                    active = [(index, state) for index, _, state, _ in survivors]
+                    arrival, outputs, group, prefill_ms, decode_ms = replay_with_decode(
+                        model, target, local_slot, prompts[arriving], length, peer, active,
+                        overlap=(args.survivor_decode == "overlap"),
+                    )
+                    retained[victim] = arrival
+                    arrival_groups.append(group)
+                    prefill_times.append(prefill_ms)
+                    survivor_times.append(decode_ms)
+                else:
+                    tick = perf_counter()
+                    retained[victim] = target.replay(local_slot, prompts[arriving], length)
+                    target.stream.synchronize()
+                    replacement_times.append(1000 * (perf_counter() - tick))
+            if extra_decode:
+                for index, token, logits in outputs:
+                    history[index].append(digest((token, logits)))
             requests[victim] = arriving
             stage = "replacement_verification"
-            unchanged &= survivor_digests == tuple(prefix_digest(state, logit) for logit, state in survivors)
+            unchanged &= survivor_digests == survivor_signature(survivors, allow_append=extra_decode)
             out, state = retained[victim]
             replacement_matches += prefix_digest(state, out) == expected[arriving][0]
 
-        row["replacement_wall_ms"] = median(replacement_times)
-        row["replacement_wall_each_ms"] = "|".join(map(str, replacement_times))
+        if extra_decode:
+            row["arrival_group_each_ms"] = "|".join(map(str, arrival_groups))
+            row["arrival_prefill_ready_each_ms"] = "|".join(map(str, prefill_times))
+            row["survivor_decode_ready_each_ms"] = "|".join(map(str, survivor_times))
+        else:
+            row["replacement_wall_ms"] = median(replacement_times)
+            row["replacement_wall_each_ms"] = "|".join(map(str, replacement_times))
         row["decode_round_prefix_matches"] = prefix_matches
         row["live_kv_unchanged"] = unchanged
         row["replacement_prefix_exact"] = replacement_matches == len(victims)

@@ -481,6 +481,19 @@ KV 목적지와 FC1·FC2 작업 공간이 같은 GPU 슬롯 인덱스를 읽는�
 
 프리필 시간은 두 입력 그룹의 중앙값이고 교체 시간은 조건별 열 번의 교체를 합쳐 계산했다. 두 스트림은 처음에 첫 요청을 끝낸 뒤 나머지를 중첩했다. 교체 구간의 새 요청은 순차로 실행했다. [연속 교체 원본](kv-graph-indexed-multiple-replacements.csv)
 
+### 새 프리필과 진행 중인 네 요청의 디코드 중첩
+
+2,048토큰 요청 다섯 개를 유지하면서 슬롯 3→4→3에 새 요청을 넣었다. 교체 라운드마다 새 요청의 프리필 Graph 하나와 기존 네 요청 각각의 디코드 한 스텝을 실행했다. 프리필은 교체 슬롯의 KV와 미기록 영역만 사용했다. 디코드는 반대 스트림에서 기존 요청의 KV에 다음 토큰을 추가했다. 대조도 두 스트림과 같은 Graph 풀을 사용하며 프리필 완료 이벤트 뒤에 디코드를 시작했다.
+
+| 모델 | 전체 예약 피크 / Graph 풀 | 교체 라운드 중앙값, 프리필 우선 직렬 → 중첩 | 라운드별 감소율 중앙값 | Nsight 커널 중첩, 직렬 → 중첩 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 3,166 / 88 MiB | 54.71 → 35.66 ms | 33.26% | 0 → 9.16 ms |
+| OLMoE | 14,840 / 180 MiB | 111.55 → 99.74 ms | 9.36% | 0 → 26.93 ms |
+
+시간은 모델별 두 시작점에서 세 라운드씩 잰 값이다. 두 모델에서 여섯 쌍 모두 중첩이 빨랐으며 할당 피크도 각 모델에서 같았다. Nsight는 두 번째 시작점의 첫 라운드를 별도로 기록했다. 스트림별 프리필 Graph 노드 수와 디코드 커널 수는 순서를 바꿔도 같았다. 프리필 직렬 대조는 기존 요청을 프리필 뒤에 내보내므로 이 결과가 직접 보여주는 지표는 두 작업을 모두 끝내는 시간이다.
+
+프로파일링을 포함한 12회에서 새 프리필 결과, 진행 중인 요청의 토큰·로짓, 라운드 시작 시점까지 기록된 KV, 마지막에 남은 요청의 최종 KV가 일치했다. 첫 검증의 피크에는 직전 라운드 검증 후 아직 참조 중인 로짓이 포함된다. [라운드 원본](kv-graph-indexed-mixed-arrival.csv) · [Nsight 스트림 교차](kv-graph-indexed-mixed-arrival-nsight.csv)
+
 ### 디코드의 FC1·FC2 디스패치 독립 선택
 
 FC1과 FC2에 `direct_slots`, `expert_scan`, `first_slot`을 각각 지정해 9개 조합을 시험했다. 두 단계가 달라도 활성값과 결과를 원래 top-k 순서의 슬롯에 기록한다. 실제 모델에서 B1·B4는 512토큰, B8은 256토큰의 KV를 채운 뒤 12스텝을 실행했다. 개발 입력에서 단계별 선택과 M 타일을 고르고, 별도 입력 두 개와 시드 두 개에서 검증했다.
@@ -779,5 +792,7 @@ GPU 슬롯 방식은 같은 기준 해시로 `bench_kv_graph_indexed --slots 5 -
 스트림 수를 고정한 슬롯별 Graph 대조에는 `--per-slot-graphs --match-static-output-copies`를 지정했다. 스트림당 Graph 하나를 쓰는 조건은 슬롯별 캡처 플래그만 제거했다.
 
 연속 교체는 `--retire-sequence 3 4 3 0 4 --cut 1`로, 전체 입력 10개를 포함한 기준 해시는 같은 시작점에서 `bench_kv_graph_capacity --oracle-mode --slots 10`으로 생성했다. 시작 오프셋은 180224와 217088이다.
+
+프리필·디코드 중첩은 위 두 스트림 옵션에 `--retire-sequence 3 4 3 --cut 1 --survivor-decode serial` 또는 `overlap`을 지정했다. `--nsight`로 첫 교체 라운드의 CUDA Graph 노드를 수집하고 CSV와 같은 이름의 SQLite를 `summarize_indexed_arrival_overlap`에 넘겼다.
 
 FC2 패널과 KV 공간 배치는 `bench_serving_hybrid_graph --block-m 32 --prefill-tokens 2048 --fc2-panel 512 --modes virtual_joint_tiles_epilogue --offsets 253952 282624 --seed 871`에서 모델별 native 상한과 `--external-mib`, `--kv-arena external_plan`, `external`, `borrow`를 지정했다. Nsight는 `--seed 873 --nsight`를 더하고 출력 CSV와 같은 이름의 SQLite를 `summarize_hybrid_panel_trace`에 줬다.
