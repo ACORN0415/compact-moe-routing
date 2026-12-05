@@ -1888,3 +1888,40 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
 
 The two routing maps also matched on six Granite CUDA checkpoint
 captures at residue width 2 in an untimed run.
+
+### Word-level lookup for local cutoff groups
+
+The local-list decoder compares four seven-bit keys at a time
+using 32-bit arithmetic. A high bit in each byte of the broadcast
+query keeps subtraction from borrowing across valid keys; the
+resulting high bits can be counted directly. The bitmap decoder
+uses three seven-bit word prefixes in the existing directory
+entry and popcounts only the masked query word. A 32-bit read
+at an unaligned byte offset uses one or two aligned word loads.
+The allocation is rounded up to a whole word so the last read
+stays within the payload.
+
+The RTX 3080 A/B captured the baseline from `e136818` and the
+new implementation in the same process. It held the shared lock
+after six consecutive 3% GPU samples. Both implementations
+reproduced both maps exactly in six Qwen cases at residue width 5
+and six Granite CUDA cases at width 2. The updated format also
+passed fused combine with changed IDs in one captured graph
+using synthetic expert outputs and equal weights.
+
+| Input | Variant | Resident (B) | Graph prepare (µs) | FC1 map (µs) | Combine map (µs) |
+|---|---|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | Previous local | 169,983 | 22.05 | 13.33 | 12.03 |
+| | Word lookup | 169,984 | 22.05 | 6.00 | 4.70 |
+| | Four-word dense | 174,592 | 17.82 | 4.62 | 2.86 |
+| Granite, 2,048 tokens | Previous local | 19,583 | 12.77 | 3.73 | 3.58 |
+| | Word lookup | 19,584 | 12.85 | 3.06 | 2.93 |
+| | Four-word dense | 16,768 | 9.33 | 2.03 | 1.94 |
+
+The paired combine-map reductions for the local format were
+56.8–61.8% in Qwen and 13.5–18.7% in Granite. The local format
+remains smaller but slower than the sampled dense bitmap in Qwen.
+In Granite the sampled dense bitmap remains both smaller and
+faster at the measured width.
+
+[Per-case word lookup A/B](cutoff-local-word-ab.csv)

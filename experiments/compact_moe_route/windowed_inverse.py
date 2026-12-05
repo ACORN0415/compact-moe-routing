@@ -306,7 +306,7 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
                     prefix = counts.cumsum(0)
                 cutoff_samples = torch.empty(bitmap_groups, dtype=torch.uint64, device=ids.device)
                 if local_bitmap_cutoffs:
-                    payload = torch.empty(cutoff_count, dtype=torch.uint8, device=ids.device)
+                    payload = torch.empty(4 * triton.cdiv(cutoff_count, 4), dtype=torch.uint8, device=ids.device)
                     pack_local_cutoffs[grid](cutoff_highs, prefix, payload, cutoff_samples,
                                              high_words, bitmap_groups, 128)
                 elif sparse_capacity_words is None:

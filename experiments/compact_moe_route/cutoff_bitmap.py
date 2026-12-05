@@ -186,7 +186,11 @@ def pack_local_cutoffs(bitmap, prefixes, payload, directory, words: tl.constexpr
     start = (base >> 16).to(tl.int32)
     bitmap_group = population >= 16
     valid = group < groups
+    relative = tl.cumsum(count, 1) - count
+    shift = 37 + 7 * tl.maximum(lane - 1, 0)
+    fields = tl.sum(relative.to(tl.uint64) << shift[None, :], 1)
     entry = base.to(tl.uint64) | (tl.minimum(population, 16).to(tl.uint64) << 32)
+    entry |= tl.where(bitmap_group, fields, 0)
     tl.store(directory + group, entry, valid)
 
     # A 16-byte group stores all four words, even in the final partial group.
@@ -207,6 +211,19 @@ def pack_local_cutoffs(bitmap, prefixes, payload, directory, words: tl.constexpr
 
 
 @triton.jit
+def _load_local_word(payload, byte_offset, length, active):
+    words = payload.to(tl.pointer_type(tl.uint32))
+    offset = byte_offset // 4
+    residue = byte_offset % 4
+    low = tl.load(words + offset, active, 0)
+    high = tl.load(words + offset + 1, active & (residue + length > 4), 0)
+    return tl.inline_asm_elementwise(
+        "shf.r.wrap.b32 $0, $1, $2, $3;", "=r,r,r,r", (low, high, residue * 8),
+        dtype=tl.uint32, is_pure=True, pack=1,
+    )
+
+
+@triton.jit
 def local_cutoff_predecessor(payload, directory, key, valid):
     active = valid & (key >= 0)
     safe_key = tl.maximum(key, 0)
@@ -214,14 +231,24 @@ def local_cutoff_predecessor(payload, directory, key, valid):
     entry = tl.load(directory + safe_key // 128, active, 0)
     base = (entry & 65535).to(tl.int32)
     start = ((entry >> 16) & 65535).to(tl.int32)
-    length = (entry >> 32).to(tl.int32)
+    length = ((entry >> 32) & 31).to(tl.int32)
     bitmap_group = length == 16
-    byte = tl.arange(0, 16)
-    last = local_key // 8
-    use = active[:, None] & (byte[None, :] < length[:, None])
-    use &= ~bitmap_group[:, None] | (byte[None, :] <= last[:, None])
-    value = tl.load(payload + start[:, None] + byte[None, :], use, 0).to(tl.uint32)
-    last_mask = 255 >> (7 - local_key % 8)
-    masked = tl.where(byte[None, :] == last[:, None], value & last_mask[:, None], value)
-    result = tl.where(bitmap_group[:, None], _popcount(masked), (value <= local_key[:, None]).to(tl.int32))
-    return base + tl.sum(tl.where(use, result, 0), 1)
+    word = local_key // 32
+    lane = local_key % 32
+    bitmap = _load_local_word(payload, start + word * 4, 4, active & bitmap_group)
+    last_mask = tl.full(key.shape, 0xffffffff, tl.uint32) >> (31 - lane)
+    shift = 37 + 7 * tl.maximum(word - 1, 0)
+    before_word = tl.where(word > 0, (entry >> shift) & 127, 0).to(tl.int32)
+    rank = tl.where(bitmap_group, before_word + _popcount(bitmap & last_mask), 0)
+
+    # A high bit in each byte prevents a borrow from crossing valid keys.
+    target = local_key.to(tl.uint32) * 0x01010101 | 0x80808080
+    left = tl.where(active & ~bitmap_group, length, 0)
+    while tl.max(left, 0) > 0:
+        count = tl.minimum(left, 4)
+        values = _load_local_word(payload, start, count, left > 0)
+        keep = tl.full(key.shape, 0xffffffff, tl.uint32) >> ((32 - count * 8) & 31)
+        rank += _popcount((target - values) & 0x80808080 & tl.where(count > 0, keep, 0))
+        start += 4
+        left = tl.maximum(left - 4, 0)
+    return base + rank
