@@ -5,9 +5,10 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import accumulate, chain
 import json
+from math import isfinite
 from pathlib import Path
 from statistics import median
-from time import perf_counter
+from time import perf_counter, sleep
 
 import torch
 import triton
@@ -22,7 +23,11 @@ from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_hard_cap import cuda_memory, digest
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
+from experiments.compact_moe_route.indexed_kv_extents import VariableKVStorage
 from experiments.compact_moe_route.indexed_kv_storage import OverflowCapacityError, SplitKVStorage, WholeKVStorage
+
+
+EXTENT_LAYOUTS = ("split_extents", "whole_extents_matched", "whole_extents")
 
 
 @triton.jit
@@ -105,6 +110,7 @@ class IndexedLane:
     token: torch.Tensor | None = None
     overflow: torch.Tensor | None = None
     overflow_slot: torch.Tensor | None = None
+    extent_workspace: bool = False
 
     def prefill(self, model, path, policy):
         home_layers = self.storage.shape[1]
@@ -115,6 +121,8 @@ class IndexedLane:
             destinations.extend((self.overflow[:, i], self.overflow_slot) for i in range(self.overflow.shape[1]))
         path.indexed_scratch = ((work_slot, work.shape[0], work.stride(0))
                                 if policy == "arena_big_borrow" else None)
+        path.indexed_scratch_lease = ((work.storage_offset(), work[0].numel())
+                                      if self.extent_workspace else None)
         arena = None if policy == "arena_uniform" else IndexedFutureArena(work, self.stream, first_layer)
         cache = Cache(layers=[IndexedPrefillLayer(kv, selector, self.staging, arena, i)
                               for i, (kv, selector) in enumerate(destinations)])
@@ -234,16 +242,22 @@ class QueuedRequest:
 
 
 def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args):
-    """Drain the same FIFO request list with fixed per-request output work."""
+    """Drain the same FIFO arrival trace and output quotas."""
     active = {}
     unused = set(range(args.slots))
     next_request = 0
     first_times = [None] * len(prompts)
     completion_times = [None] * len(prompts)
+    output_lengths = args.queue_output_lengths or [args.steps + 1] * len(prompts)
+    arrivals = args.queue_arrival_ms or [0.0] * len(prompts)
     peak_active = peak_long = prefill_matches = completions_exact = 0
     decode_calls = 0
+    long_capacity_blocked_rounds = 0
+    fragmentation_blocked_rounds = 0
+    idle_wait = 0.0
     decode_stream = streams[0]
     whole = isinstance(kv, WholeKVStorage)
+    extents = isinstance(kv, VariableKVStorage)
     if args.steps < 1:
         raise ValueError("At least one token after prefill is needed for this queue workload")
     torch.cuda.synchronize()
@@ -252,14 +266,33 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
     while next_request < len(prompts) or active:
         can_admit = False
         if next_request < len(prompts) and unused:
-            long = lengths[next_request] != kv.short
-            can_admit = bool(kv.free[long]) if whole else not long or bool(kv.free)
+            size = lengths[next_request]
+            long = size > kv.short
+            now = 1000 * (perf_counter() - begin)
+            due = arrivals[next_request]
+            if not active and now < due:
+                wait_start = perf_counter()
+                sleep((due - now) / 1000)
+                idle_wait += perf_counter() - wait_start
+                continue
+            if extents:
+                capacity = kv.can_admit(size)
+                fragmentation_blocked_rounds += (now >= due and not capacity
+                                                and kv.pool.pages - kv.pool.used >= kv.extent_pages[size])
+            elif whole:
+                capacity = bool(kv.free[long])
+            else:
+                capacity = not long or bool(kv.free)
+            long_capacity_blocked_rounds += now >= due and long and not capacity
+            can_admit = now >= due and capacity
         if can_admit:
             logical = next_request
             slot = min(unused)
             size = lengths[logical]
             unused.remove(slot)
-            if whole:
+            if extents:
+                overflow = kv.assign(slot, size)
+            elif whole:
                 location, relocation = kv.assign(slot, size)
                 if relocation is not None:
                     raise RuntimeError("Queue admission must use an empty size-class slab")
@@ -284,11 +317,14 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
                 first, state = owner.replay(local, prompts[logical], size, overflow)
                 owner.stream.synchronize()
                 decoded = []
-            first_times[logical] = 1000 * (perf_counter() - begin)
+            first_times[logical] = 1000 * (perf_counter() - begin) - arrivals[logical]
             active[slot] = QueuedRequest(logical, first, state)
             next_request += 1
             peak_active = max(peak_active, len(active))
-            active_long = kv.active_longs if whole else sum(value is not None for value in kv.assignments)
+            if extents:
+                active_long = sum(value is not None and value > kv.short for value in kv.sizes)
+            else:
+                active_long = kv.active_longs if whole else sum(value is not None for value in kv.assignments)
             peak_long = max(peak_long, active_long)
             if not args.timed_queue:
                 prefill_matches += prefix_digest(state, first) == expected[logical][0]
@@ -310,9 +346,9 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             decode_calls += 1
             if not args.timed_queue:
                 request.digests.append(digest((token, logits)))
-            if request.decoded_steps == args.steps:
+            if request.decoded_steps == output_lengths[request.logical] - 1:
                 logical = request.logical
-                completion_times[logical] = 1000 * (perf_counter() - begin)
+                completion_times[logical] = 1000 * (perf_counter() - begin) - arrivals[logical]
                 if not args.timed_queue:
                     completions_exact += (request.digests == expected[logical][1]
                                           and prefix_digest(request.state, request.first) == expected[logical][2])
@@ -322,14 +358,18 @@ def run_complete_queue(model, prompts, lengths, expected, kv, slot_owner, stream
             del token, logits
         del decoded
     elapsed = perf_counter() - begin
-    if decode_calls != len(prompts) * args.steps:
+    if decode_calls != sum(output_lengths) - len(prompts):
         raise RuntimeError("Some queued requests did not complete their fixed output workload")
     row = {"queue_requests": len(prompts), "queue_prompt_tokens": sum(lengths), "queue_decode_calls": decode_calls,
            "queue_generated_tokens": len(prompts) + decode_calls, "queue_peak_active": peak_active,
-           "queue_peak_long": peak_long}
+           "queue_peak_long": peak_long, "queue_long_capacity_blocked_rounds": long_capacity_blocked_rounds}
+    if extents:
+        row.update({"queue_fragmentation_blocked_rounds": fragmentation_blocked_rounds,
+                    "queue_peak_extent_bytes": kv.pool.peak_used * kv.page_bytes})
     if args.timed_queue:
         row.update({"queue_wall_ms": elapsed * 1000, "queue_completed_requests_per_s": len(prompts) / elapsed,
                     "queue_output_tokens_per_s": (len(prompts) + decode_calls) / elapsed,
+                    "queue_idle_wait_ms": idle_wait * 1000,
                     "queue_first_ready_each_ms": "|".join(map(str, first_times)),
                     "queue_completion_each_ms": "|".join(map(str, completion_times)), "status": "timed"})
     else:
@@ -379,10 +419,12 @@ def main():
                         help="Capture one indexed-shaped graph per fixed slot with a shared pool on each lane")
     parser.add_argument("--share-shape-pools", action="store_true",
                         help="Share a graph pool across prompt lengths on each prefill stream")
-    parser.add_argument("--kv-overflow", choices=("none", "dense", "shared", "whole"), default="none",
+    parser.add_argument("--kv-overflow", choices=("none", "dense", "shared", "whole", *EXTENT_LAYOUTS), default="none",
                         help="Compare dense, split KV, and whole size-class KV backing")
     parser.add_argument("--long-slot-count", type=int,
-                        help="Maximum simultaneous long requests with split KV")
+                        help="Long request quota, or maximum-length reference count for the extent budget")
+    parser.add_argument("--short-limit", type=int,
+                        help="Reserve a short KV class up to this prompt length")
     parser.add_argument("--copy-whole-kv", action="store_true",
                         help="Relocate the contiguous short slab including its unused decode tail")
     parser.add_argument("--tokens", type=int, default=2048)
@@ -393,6 +435,10 @@ def main():
                         help="Drain an initially pending FIFO queue with identical output lengths")
     parser.add_argument("--timed-queue", action="store_true",
                         help="Time the queue without copying tensors for verification")
+    parser.add_argument("--queue-output-lengths", type=int, nargs="+",
+                        help="Output tokens for each queued request, including its prefill token")
+    parser.add_argument("--queue-arrival-ms", type=float, nargs="+",
+                        help="FIFO release times from the start of the queue benchmark")
     parser.add_argument("--cut", type=int, default=4)
     parser.add_argument("--service-rate", action="store_true",
                         help="Time continuous replacement without per-wave validation copies")
@@ -415,6 +461,7 @@ def main():
     extra_decode = args.survivor_decode != "none"
     whole_kv = args.kv_overflow == "whole"
     split_kv = args.kv_overflow in ("dense", "shared")
+    extent_kv = args.kv_overflow in EXTENT_LAYOUTS
     if min(args.slots, args.tokens, args.steps, args.cap_mib) < 1 or args.offset < 0:
         parser.error("Use positive workload lengths, capacity, and a valid offset")
     if not args.complete_queue:
@@ -425,13 +472,24 @@ def main():
     if args.service_rate and (args.complete_queue or args.nsight or args.profile_prefills):
         parser.error("Measure the replacement service rate independently of the queue and profiler")
     if args.complete_queue and (
-        not (split_kv or whole_kv) or count <= args.slots or args.lanes != 2 or args.per_slot_graphs
+        not (split_kv or whole_kv or extent_kv) or count <= args.slots or args.lanes != 2 or args.per_slot_graphs
         or args.admission_lane is not None
         or args.nsight or args.profile_prefills or args.survivor_decode not in ("none", "serial", "overlap", "decode_first")
     ):
         parser.error("The fixed-output queue needs both dynamic lanes, size-aware KV and more requests than slots")
     if args.timed_queue and not args.complete_queue:
         parser.error("Time the fixed-output queue with --complete-queue")
+    if args.queue_output_lengths is not None and (
+        not args.complete_queue or len(args.queue_output_lengths) != count
+        or min(args.queue_output_lengths) < 2 or max(args.queue_output_lengths) > args.steps + 1
+    ):
+        parser.error("The queue needs one output length of 2 through steps+1 per request")
+    if args.queue_arrival_ms is not None and (
+        not args.complete_queue or len(args.queue_arrival_ms) != count
+        or any(not isfinite(t) or t < 0 for t in args.queue_arrival_ms)
+        or sorted(args.queue_arrival_ms) != args.queue_arrival_ms
+    ):
+        parser.error("The queue needs one finite, nondecreasing arrival time per request")
     if len(lengths) != count or min(lengths) < 1:
         parser.error("Map a positive prompt length to every initial and arriving request")
     if args.nsight and not 0 <= args.nsight_wave < len(victims):
@@ -440,15 +498,18 @@ def main():
         parser.error("Relocation capture requires one profiled replacement with whole slabs")
     if args.copy_whole_kv and not whole_kv:
         parser.error("Whole-slab copy applies to the relocating baseline")
-    if split_kv or whole_kv:
-        if len(set(lengths)) != 2 or args.mode != "direct":
-            parser.error("The KV backing comparisons use two exact prompt lengths and direct layer views")
+    if extent_kv and not args.complete_queue:
+        parser.error("Variable KV extents require the complete queue")
+    if split_kv or whole_kv or extent_kv:
+        if (args.mode != "direct" or (args.short_limit is None and len(set(lengths)) != 2)
+                or (args.short_limit is not None and not min(lengths) <= args.short_limit < max_length)):
+            parser.error("Choose two KV capacity classes and direct layer views")
         if args.long_slot_count is None or not 1 <= args.long_slot_count <= args.slots:
             parser.error("Choose a positive number of overflow slots up to the active slot count")
         if whole_kv and args.long_slot_count == args.slots:
             parser.error("The whole-slab comparison needs some dedicated short slots")
-    elif args.long_slot_count is not None:
-        parser.error("The long-slot limit needs split KV")
+    elif args.long_slot_count is not None or args.short_limit is not None:
+        parser.error("KV size-class limits need a size-aware backing")
     if args.admission_lane is not None and (not split_kv or args.lanes != 2 or args.per_slot_graphs):
         parser.error("A fixed admission lane needs two dynamic Graph lanes with split KV")
     if args.decode_priority and args.admission_lane is None:
@@ -502,6 +563,10 @@ def main():
         row["complete_queue"], row["timed_queue"] = True, args.timed_queue
         for field_name in ("retired_slot", "retired_after_steps", "replacements", "retire_sequence", "arrival_tokens"):
             row.pop(field_name)
+        if args.queue_output_lengths is not None:
+            row["queue_output_lengths"] = "|".join(map(str, args.queue_output_lengths))
+        if args.queue_arrival_ms is not None:
+            row["queue_arrival_ms"] = "|".join(map(str, args.queue_arrival_ms))
     if cap + 512 * 2**20 > free:
         write_csv(args.output, [row])
         return
@@ -530,6 +595,8 @@ def main():
                        "steps": args.steps, "block_m": args.block_m}
         if args.prompt_lengths is not None:
             fingerprint["prompt_lengths"] = lengths
+        if args.queue_output_lengths is not None:
+            fingerprint["output_lengths"] = args.queue_output_lengths
         if (any(ref[k] != v for k, v in fingerprint.items()) or ref.get("blas_workspace_bytes") is not None
                 or ref["prompts"][:count] != [digest((p,)) for p in prompts] or len(ref["outputs"]) < count):
             raise ValueError("Oracle must match all original and replacement prompts")
@@ -537,12 +604,21 @@ def main():
         head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         arena_shape = (config.num_hidden_layers, 2, 1, config.num_key_value_heads, cap_tokens, head_dim)
         stage = "slot_storage"
-        if split_kv or whole_kv:
-            short = min(lengths)
+        if split_kv or whole_kv or extent_kv:
+            short = min(lengths) if args.short_limit is None else args.short_limit
+            row["short_limit"] = short
             short_shape = (*arena_shape[:-2], short + args.steps, head_dim)
             if whole_kv:
                 kv = WholeKVStorage(args.slots, short, short_shape, arena_shape, args.long_slot_count,
                                     model.dtype, model.device)
+            elif extent_kv:
+                kv = VariableKVStorage(args.slots, short, short_shape, arena_shape, lengths, args.steps,
+                                       args.long_slot_count, model.dtype, model.device, layout=args.kv_overflow)
+                row["kv_extent_page_bytes"] = kv.page_bytes
+                row["kv_extent_pool_bytes"] = kv.pool.pages * kv.page_bytes
+                row["kv_extent_pages_by_length"] = "|".join(
+                    f"{size}:{pages}" for size, pages in sorted(kv.extent_pages.items())
+                )
             else:
                 kv = SplitKVStorage(args.slots, short, short_shape, arena_shape, args.long_slot_count,
                                     model.dtype, model.device, dense=(args.kv_overflow == "dense"))
@@ -560,7 +636,7 @@ def main():
                 path.set_prefill_shape(size, shape_windows)
                 if whole_kv:
                     available = kv.graph_storage(size, True)[0, 1:].numel()
-                elif split_kv:
+                elif split_kv or extent_kv:
                     home, overflow = kv.graph_storage(size)
                     available = home[0, 1:].numel() if overflow is None else overflow[0].numel()
                 else:
@@ -589,9 +665,9 @@ def main():
                 lane_index = args.admission_lane
             owner_index = slot if args.per_slot_graphs else lane_index
             if whole_kv and args.complete_queue:
-                banks = (size != short,)
+                banks = (size > short,)
             else:
-                banks = ((False, True) if size == short else (True,)) if whole_kv else (None,)
+                banks = ((False, True) if size <= short else (True,)) if whole_kv else (None,)
             for bank in banks:
                 key = owner_index, size, bank
                 if key in by_shape:
@@ -599,7 +675,7 @@ def main():
                 overflow, overflow_selector = None, None
                 if whole_kv:
                     destinations = kv.graph_storage(size, bank)
-                elif split_kv:
+                elif split_kv or extent_kv:
                     destinations, overflow = kv.graph_storage(size)
                     if overflow is not None:
                         overflow_selector = torch.zeros((), device="cuda", dtype=torch.int32)
@@ -607,7 +683,7 @@ def main():
                     destinations = storage[slot:slot + 1] if args.per_slot_graphs else storage[lane_index::args.lanes]
                 owner = IndexedLane(destinations, prompt.clone(), torch.zeros((), device="cuda", dtype=torch.int32),
                                     staging[lane_index], streams[lane_index], overflow=overflow,
-                                    overflow_slot=overflow_selector)
+                                    overflow_slot=overflow_selector, extent_workspace=extent_kv)
                 by_shape[key] = owner, shared_pools[lane_index]
         captures = sorted(by_shape.values(), key=lambda entry: -entry[0].prompt.shape[-1])
 
@@ -619,6 +695,8 @@ def main():
             if whole_kv:
                 location = kv.locations[index]
                 bank, local = location.wide, location.index
+            elif extent_kv:
+                local = kv.home_index(index)
             elif split_kv:
                 local = index
             else:

@@ -92,6 +92,8 @@ def main():
     parser.add_argument("--tokens", type=int, default=2048)
     parser.add_argument("--prompt-lengths", type=int, nargs="+",
                         help="Generate reference digests for contiguous prompts of the listed lengths")
+    parser.add_argument("--output-lengths", type=int, nargs="+",
+                        help="Generate a variable number of tokens per reference, including the prefill token")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--catalog-reference", type=Path)
     parser.add_argument("--catalog-cap-bytes", type=int)
@@ -114,6 +116,11 @@ def main():
         not args.oracle_mode or len(args.prompt_lengths) != args.slots or min(args.prompt_lengths) < 1
     ):
         parser.error("Specify one positive prompt length per oracle slot")
+    if args.output_lengths is not None and (
+        not args.oracle_mode or len(args.output_lengths) != args.slots
+        or min(args.output_lengths) < 2 or max(args.output_lengths) > args.steps + 1
+    ):
+        parser.error("Specify 2 through steps+1 output tokens for each oracle slot")
     if args.replay in STREAM_MODES and args.mode in (
         "shared_external", "shared_pool", *STAGING,
     ):
@@ -248,16 +255,19 @@ def main():
         if args.oracle_mode:
             if args.prompt_lengths is not None:
                 fingerprint["prompt_lengths"] = lengths
+            output_lengths = args.output_lengths or [args.steps + 1] * args.slots
+            if args.output_lengths is not None:
+                fingerprint["output_lengths"] = output_lengths
             expected = []
             preceding = length
-            for p, size in zip(prompts, lengths, strict=True):
+            for p, size, output_length in zip(prompts, lengths, output_lengths, strict=True):
                 if size != preceding:
                     path.set_prefill_shape(size, tuple(w for w in windows if w <= size))
                     preceding = size
                 state, first = cached_prefill(model, path, p, "layer_append", capacity)
                 prefix = prefill_digest(state, first)
                 path.use_prefill = False
-                steps = [decode_step(model, state) for _ in range(args.steps)]
+                steps = [decode_step(model, state) for _ in range(output_length - 1)]
                 tail = prefill_digest(state, first)
                 expected.append((prefix, steps, tail))
                 del state, first

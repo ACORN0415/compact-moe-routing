@@ -82,6 +82,7 @@ class KVArenaExperts(ExpertPath):
         self.fixed_shapes = {}
         self.shared_workspace = None
         self.indexed_scratch = None
+        self.indexed_scratch_lease = None
         self.mode = "arena_uniform"
         self.use_prefill = True
         self.block_m = block_m
@@ -187,6 +188,7 @@ class KVArenaExperts(ExpertPath):
             full_route_donor(a[start:stop], ids[start:stop], probs[start:stop], weights,
                              panel, self.block_m, scratch=scratch, pack_workspace=True, scratch_parts=parts,
                              indexed_scratch=self.indexed_scratch if scratch is not None else None,
+                             indexed_scratch_lease=self.indexed_scratch_lease if scratch is not None else None,
                              fc1_block_n=self.prefill_fc1_block_n, route_store=self.prefill_route_store)
         return a
 

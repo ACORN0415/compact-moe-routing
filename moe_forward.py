@@ -320,7 +320,8 @@ def swiglu(source):
     return out
 
 
-def combine(source, inverse, probabilities, out=None, *, token_tiles=False, _indexed_workspace=None):
+def combine(source, inverse, probabilities, out=None, *, token_tiles=False, _indexed_workspace=None,
+            _indexed_lease=None):
     """Sum expert rows in assignment order; omit inverse for already ordered rows."""
     tokens, top_k = probabilities.shape
     hidden = source.shape[1]
@@ -331,7 +332,7 @@ def combine(source, inverse, probabilities, out=None, *, token_tiles=False, _ind
     else:
         workspace = _indexed_workspace
         slot, slots, stride = workspace
-        _check_indexed_workspace(slot, slots, (source, stride))
+        _check_indexed_workspace(slot, slots, (source, stride), lease=_indexed_lease)
     if out.numel() and token_tiles and _indexed_workspace is None and triton.cdiv(hidden, 256) <= 65535:
         _combine_token_kernel[(tokens, triton.cdiv(hidden, 256))](
             source, inverse, probabilities, out, source.stride(0), out.stride(0), hidden, top_k, 256,

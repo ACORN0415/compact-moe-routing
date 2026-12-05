@@ -416,7 +416,7 @@ def _strides(a, b, out):
             out.stride(0), out.stride(1))
 
 
-def _check_indexed_workspace(slot, slots, *views):
+def _check_indexed_workspace(slot, slots, *views, lease=None):
     device = views[0][0].device
     if slot.ndim != 0 or slot.dtype != torch.int32 or slot.device != device or slots < 1:
         raise ValueError("Expected a scalar CUDA int32 workspace slot and a positive slot count")
@@ -425,7 +425,16 @@ def _check_indexed_workspace(slot, slots, *views):
             continue
         extent = (matrix.shape[0] - 1) * matrix.stride(0) + (matrix.shape[1] - 1) * matrix.stride(1) + 1
         end = matrix.storage_offset() + (slots - 1) * stride + extent
-        if stride < extent or end * matrix.element_size() > matrix.untyped_storage().nbytes():
+        storage_elements = matrix.untyped_storage().nbytes() // matrix.element_size()
+        if lease is None:
+            valid = stride >= extent
+        else:
+            # Adjacent candidate starts may overlap. The caller leases disjoint ranges until the join.
+            origin, elements = lease
+            relative = matrix.storage_offset() - origin
+            valid = (stride > 0 and 0 <= origin and 0 <= relative and relative + extent <= elements
+                     and origin + (slots - 1) * stride + elements <= storage_elements)
+        if not valid or end > storage_elements:
             raise ValueError("Indexed matrix workspace exceeds its backing allocation or overlaps slots")
 
 
@@ -433,7 +442,7 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
                         combine_assignments=None, combine_weights=None, weight_scales=None, int4_group=0,
                         activation_scales=None, activation_dtype=None, int4_scale_after_dot=False,
                         secondary_a=None, tile_owners=None, _indexed_workspace=None, output_assignment_rows=None,
-                        token_assignment_top_k=1):
+                        token_assignment_top_k=1, _indexed_lease=None):
     """Return grouped outputs, optionally gathering token rows inside GEMM.
 
     With token_ids, offs splits the assignments rather than the input rows.
@@ -521,7 +530,8 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
     workspace = (None, 0, 0, 0) if _indexed_workspace is None else _indexed_workspace
     workspace_slot, workspace_slots, input_slot_stride, output_slot_stride = workspace
     if workspace_slot is not None:
-        _check_indexed_workspace(workspace_slot, workspace_slots, (a, input_slot_stride), (out, output_slot_stride))
+        _check_indexed_workspace(workspace_slot, workspace_slots, (a, input_slot_stride),
+                                 (out, output_slot_stride), lease=_indexed_lease)
     grid = (slots * triton.cdiv(N, cfg["BLOCK_N"]),)
     with _on(a.device):
         grouped_gemm_direct_kernel[grid](

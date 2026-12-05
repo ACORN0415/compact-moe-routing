@@ -41,7 +41,7 @@ class SplitKVStorage:
 
     def assign(self, slot, size):
         existing = self.assignments[slot]
-        if size == self.short:
+        if size <= self.short:
             self.release(slot)
             return None
         if existing is not None:
@@ -60,7 +60,7 @@ class SplitKVStorage:
             self.free.add(existing)
 
     def graph_storage(self, size):
-        return (self.short_view, None) if size == self.short else (self.long_view, self.overflow)
+        return (self.short_view, None) if size <= self.short else (self.long_view, self.overflow)
 
     def poison(self, slot, size, overflow):
         home, tail = self.graph_storage(size)
@@ -106,13 +106,13 @@ class WholeKVStorage:
         if existing is not None:
             self.free[existing.wide].add(existing.index)
             self.shorts_in_wide.discard(slot)
-            self.active_longs -= self.sizes[slot] != self.short
+            self.active_longs -= self.sizes[slot] > self.short
             self.sizes[slot] = self.locations[slot] = None
 
     def assign(self, slot, size):
         old = self.locations[slot]
-        long_request = size != self.short
-        was_long = self.sizes[slot] is not None and self.sizes[slot] != self.short
+        long_request = size > self.short
+        was_long = self.sizes[slot] is not None and self.sizes[slot] > self.short
         active_longs = self.active_longs + long_request - was_long
         if active_longs > len(self.wide):
             raise OverflowCapacityError("All long-context KV slots are occupied")
@@ -137,7 +137,7 @@ class WholeKVStorage:
         return location, relocation
 
     def graph_storage(self, size, wide):
-        if size != self.short:
+        if size > self.short:
             return self.wide
         return self.short_in_wide if wide else self.narrow
 
