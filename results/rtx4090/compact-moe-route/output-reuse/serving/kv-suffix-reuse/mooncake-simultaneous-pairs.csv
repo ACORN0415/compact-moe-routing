@@ -1,0 +1,5 @@
+model,trace,source_arrival_ms,prefix_tokens,first_source_row,first_suffix,first_source_output,second_source_row,second_suffix,second_source_output,first_chunks,second_chunks
+granite,conversation,2844000,512,9473,900,490,9469,617,535,512|388,384|233
+granite,toolagent,1947000,512,12358,1600,445,12369,385,233,896|704,385
+olmoe,conversation,2844000,512,9473,900,490,9469,617,535,512|388,384|233
+olmoe,toolagent,2313000,512,14933,1599,348,14930,383,205,896|703,383
