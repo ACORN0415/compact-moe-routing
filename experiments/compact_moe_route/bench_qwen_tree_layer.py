@@ -3,6 +3,7 @@
 import argparse
 import csv
 import hashlib
+import math
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -92,7 +93,10 @@ def main():
     parser.add_argument("--fetch-only", action="store_true", help="Download the two checkpoint tensor ranges without CUDA")
     parser.add_argument("--timing", action="store_true", help="Also measure execution times on a quiet GPU")
     parser.add_argument("--implicit-offsets", action="store_true", help="Use packed tree window and branch descriptors")
+    parser.add_argument("--tree-budget-bits", type=float, help="Reserve this many assignment bits per slot")
     args = parser.parse_args()
+    if args.tree_budget_bits is not None and not math.isfinite(args.tree_budget_bits):
+        parser.error("--tree-budget-bits requires a finite budget")
     if args.fetch_only:
         args.tensor_cache.mkdir(parents=True, exist_ok=True)
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -112,7 +116,7 @@ def main():
         inputs = (activations, torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32), logits.softmax(-1))
         for measured in compare(inputs, weights, 47, False, (), quotient_bits=(2,), bitmap_cutoffs=(4,),
                                 tree_windows=(2048, 16384), allocation_only=not args.timing, batched_timing=True,
-                                tree_implicit_offsets=args.implicit_offsets):
+                                tree_implicit_offsets=args.implicit_offsets, tree_budget_bits=args.tree_budget_bits):
             row = {"model": "qwen3.6", "sample": topic, "offset": offset, "tokens": len(ids),
                    "layer": layer, "experts": experts, "activation_input": "synthetic", **measured}
             if writer is None:

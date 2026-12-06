@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import math
 from functools import partial
 from pathlib import Path
 
@@ -36,7 +37,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(),
             local_cutoffs=(), staged_local_rank=False, local_combine_blocks=(), local_combine_reuse=(),
             ef_bidirectional=False, ef_low_split=False, tree_windows=(), tree_rank_bits=2, tree_cutoff="ef16",
-            allocation_only=False, tree_implicit_offsets=False):
+            allocation_only=False, tree_implicit_offsets=False, tree_budget_bits=None):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -74,6 +75,10 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             preparations[f"tree_eager_{window}"] = tree
             preparations[f"tree_fused_{window}"] = partial(tree, fused=True)
             preparations[f"tree_bounded_{window}"] = partial(tree, fused=True, bounded=True)
+            if tree_budget_bits is not None:
+                preparations[f"tree_budgeted_{window}"] = partial(
+                    tree, fused=True, bounded=True, assignment_budget_words=math.ceil(ids.numel() * tree_budget_bits / 32),
+                )
     local = {name: fn for name, fn in preparations.items()
              if name.startswith("quotient_") and "_local_" in name}
     if staged_local_rank:
@@ -193,7 +198,9 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         if isinstance(route, (RankPayloadRoute, BucketListRoute, TicketRoute, PackedInverseRoute, PlaneRoute, QuotientRoute)) or name == "bitmap_parallel_ranks":
             has_code = (isinstance(route, (PackedInverseRoute, PlaneRoute, QuotientRoute))
                         or isinstance(route, (BucketListRoute, TicketRoute)) and route.codes is not None)
-            return combine_bitmap(source, None if has_code else lookup_ids, probs, route, schedule="parallel_ranks")
+            borrowed = isinstance(route, QuotientRoute) and route.uses_router_ids
+            read_ids = ids if borrowed else (None if has_code else lookup_ids)
+            return combine_bitmap(source, read_ids, probs, route, schedule="parallel_ranks")
         if isinstance(route, BitmapRoute):
             block = int(name.rsplit("_n", 1)[-1]) if name.startswith("bitmap_bidir_n") else 256
             return combine_bitmap(source, lookup_ids, probs, route, block=block)
@@ -257,9 +264,12 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             backend = ""
             if name.startswith("tree_"):
                 backend = "bitmap4" if route.cutoffs is None else "ef16"
-            if name.startswith("tree_bounded_"):
+            if name.startswith(("tree_bounded_", "tree_budgeted_")):
                 body = route.words[0].item()
                 mode = "tree" if body else backend
+                if route.uses_router_ids and not body:
+                    mode = "residue"
+                    body = (ids.numel() * route.rank_bits + 31) // 32
                 if body:
                     used -= route.words.nbytes - 4 * (body + 1)
             elif name.startswith("tree_"):
@@ -270,9 +280,15 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
                           reference_rel_l2_vs_hf=hf_l2)
             if tree_cutoff != "ef16":
                 result["tree_cutoff"] = backend
+            if tree_budget_bits is not None:
+                result["borrowed_router_id_bytes"] = (
+                    ids.nbytes if isinstance(route, QuotientRoute) and route.uses_router_ids else 0
+                )
     if coded_bench:
         for name, route in routes.items():
-            results[name].update(coded_route_metrics(lookup_ids, route, forecast_metrics=bool(quotient_forecast or quotient_slot or quotient_relative)))
+            result = results[name]
+            result.update(coded_route_metrics(lookup_ids, route, forecast_metrics=bool(quotient_forecast or quotient_slot or quotient_relative)))
+            result["resident_index_bytes"] += result.get("borrowed_router_id_bytes", 0)
     for stage, calls in functions.items():
         graphs = {}
         eager_stage = bool(tree_windows) and stage in ("prepare", "total")
@@ -360,12 +376,15 @@ def main():
     parser.add_argument("--tree-rank-bits", type=int, choices=(2, 3), default=2)
     parser.add_argument("--tree-cutoff", choices=("ef16", "bitmap4", "smallest"), default="ef16")
     parser.add_argument("--tree-implicit-offsets", action="store_true", help="Use packed tree window and branch descriptors")
+    parser.add_argument("--tree-budget-bits", type=float, help="Reserve this many assignment bits per slot")
     parser.add_argument("--allocation-only", action="store_true", help="Check outputs and allocator peaks without timing")
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
         parser.error("--ef-bidirectional requires --ef-cutoffs and --quotient-bits")
     if args.ef_low_split and (args.ef_cutoffs not in (8, 16) or not args.quotient_bits):
         parser.error("--ef-low-split requires --ef-cutoffs 8 or 16 and --quotient-bits")
+    if args.tree_budget_bits is not None and (not args.tree_windows or not math.isfinite(args.tree_budget_bits)):
+        parser.error("--tree-budget-bits requires a finite budget and --tree-windows")
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus, args.sizes)
     torch.cuda.empty_cache()
@@ -392,7 +411,8 @@ def main():
                                         tree_windows=args.tree_windows, tree_rank_bits=args.tree_rank_bits,
                                         tree_cutoff=args.tree_cutoff,
                                         allocation_only=args.allocation_only,
-                                        tree_implicit_offsets=args.tree_implicit_offsets):
+                                        tree_implicit_offsets=args.tree_implicit_offsets,
+                                        tree_budget_bits=args.tree_budget_bits):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

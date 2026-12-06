@@ -4038,6 +4038,25 @@ The largest reduction was 73,728 bytes.
 [Graph replay at the fit budget](cutoff-local-alphabet-tree-borrowed-graph-fit.csv) ·
 [Graph replay below the tree size](cutoff-local-alphabet-tree-borrowed-graph-below.csv)
 
+With the 9-bit budget on both Qwen trace offsets, 2,048-slot windows
+used the residue path and 16,384-slot windows used the tree. Both
+reserved 136,196 bytes versus 148,484 bytes for the previous bounded
+layout. Median preparation and whole-block allocator peaks each fell
+by 12,288 bytes at both window sizes. All 34 benchmark rows matched
+the reference FC1, expert output, isolated combine and routed block
+bit for bit, using the layer-19 checkpoint weights and seeded
+synthetic activations and probabilities.
+[Qwen checkpoint verification](cutoff-local-alphabet-tree-borrowed-qwen.csv)
+
+At 6.95 bits per slot, Granite reserved 16,672 bytes at 2,048 tokens
+and 33,208 bytes at 4,096 tokens, saving 100 and 204 bytes of route
+metadata. The 2,048-slot format used residues in all 12 cases. The
+16,384-slot format used the tree in eight of 12 cases. Median
+preparation and whole-block allocator peaks each fell by 512 bytes
+for both sizes and windows. All 204 rows matched the four reference
+outputs bit for bit.
+[Granite checkpoint verification](cutoff-local-alphabet-tree-borrowed-granite.csv)
+
 ```sh
 for mode in fit below; do
   flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_alphabet_tree_graph \
