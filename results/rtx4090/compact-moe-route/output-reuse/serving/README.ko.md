@@ -1744,6 +1744,21 @@ OLMoE는 별도 프로세스의 두 입력군에서 각각 6.8%, 9.7% 빨랐다.
 
 한쪽이 빈 입력, 반복 전문가 ID, 타일 경계, 역위치의 65,536→65,537개 폭 경계를 포함한 108개 CUDA Graph 비교에서 순방향 토큰 ID·역위치·Int32 오프셋이 기존 경로와 정확히 일치했다. 실제 Granite·OLMoE의 마지막 위치 전체 로짓·KV와 후속 디코드도 비트 일치했다. 재현에는 `bench_kv_scratch_handoff --policy joint_routed_residual --joint-route-block 256`을 사용한다. 같은 정렬기에 ID를 먼저 연결하는 경로는 `joint_routed_cat_residual`이다. 교차 재생은 `--policy joint --paired-route --paired-joint-replays 12`를 지정한다.
 
+##### 실제 체크포인트 레이어와 전체 프리필에서 라우팅 정렬 재검증
+
+고정한 256행 정렬 타일을 실제 체크포인트의 첫·중간·끝 MoE 레이어와 전체 모델의 표준 attention 경로에 적용했다. 레이어에서는 기존 혼합 폭 정렬, 타일 정렬에 단일 ID 텐서를 주는 경로, 동일 순서의 ID를 두 주소에 나눠 주는 경로를 교차했다. 준비 이후 GEMM과 병합은 같은 FP16 커널과 입출력 값을 사용한다. 준비·전문가·병합·전체 지연, 메타데이터 크기 및 추가 할당 피크를 각각 기록했다. [레이어 원본 108개](kv-suffix-reuse/joint-route-checkpoint.csv)
+
+| 모델 | 128·512·2,048토큰에서 준비 지연 감소, 두 ID 주소 | 준비 피크, 2,048토큰 B |
+| --- | ---: | ---: |
+| Granite | 82.0% / 85.1% / 89.6% | 677,376→74,240 |
+| OLMoE | 81.8% / 84.4% / 88.8% | 677,376→82,432 |
+
+새 정렬의 최종 메타데이터 크기는 기존과 같다. 레이어 전체는 Granite의 두 주소 대조에서 세 길이 모두 약 11–12% 빨랐고 OLMoE는 실행과 형상에 따라 달랐다.
+
+전체 모델 프리필에서는 동일한 mixed 인덱스와 FP16 GEMM·병합에 단일 ID 텐서를 사용했다. 동일 프로세스에서 두 Graph를 순서를 바꿔 재생했다. Granite는 128토큰에서 6.8–7.3%, 512토큰에서 8.6–9.3%, 2,048토큰에서 4.6–5.5% 빨랐다. OLMoE는 세 길이와 두 입력의 여섯 비교에서 0.35–1.83% 빨랐다. 두 입력 A→B→A의 마지막 위치 로짓·토큰·KV는 모두 비트 일치했다. 별도로 계측한 eager 전체 할당 추가 피크는 모델·길이마다 두 정렬에서 같았다. [전체 모델 원본 24개](kv-suffix-reuse/joint-route-model.csv)
+
+재현에는 `bench_joint_route_checkpoint <model> <corpus> <output> --block 256`과 `bench_joint_route_model <model> <corpus> <output> --block 256 --offsets 135168 200704`를 사용한다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)
