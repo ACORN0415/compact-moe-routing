@@ -84,7 +84,30 @@ def expert_entry_positions(kernels, phases, geometry, layers, router_order):
     return positions
 
 
-def summarize(database, *, profile_expert_entry=False):
+def norm_projection_positions(kernels, phases, geometry, router_order):
+    attention_q = [i for i, name in enumerate(phases) if name == "projection"][::4]
+    vocabulary = [i for i, name in enumerate(phases) if name == "vocabulary"]
+    for starts, exact, tag in (
+        (attention_q, router_order in ("fused-entry-inputnorm", "fused-entry-allnorm"), "pre_attention_norm"),
+        (vocabulary, router_order == "fused-entry-allnorm", "pre_vocabulary_norm"),
+    ):
+        for stop in starts:
+            if exact:
+                if stop < 1 or kernels[stop-1]["kernel"] != "exact_expert_entry":
+                    raise ValueError(f"Expected exact singleton RMSNorm before {tag}")
+                yield stop-1, tag
+            else:
+                begin = stop - 8 * geometry.requests - 1
+                if (begin < 0 or phases[stop-1] != "concatenate"
+                        or any(phases[i] != "other" for i in range(begin, stop-1))
+                        or sum(kernels[i]["kernel"] == "reduce_kernel" for i in range(begin, stop-1))
+                        != geometry.requests):
+                    raise ValueError(f"Expected per-request norm and concatenate before {tag}")
+                for index in range(begin, stop):
+                    yield index, tag
+
+
+def summarize(database, *, profile_expert_entry=False, profile_norm_banks=False):
     with database.with_suffix(".csv").open(newline="") as handle:
         measured = list(csv.DictReader(handle))
     verified = {(r["scenario"], r["policy"], r["offset"], r["order"], r["repeat"], r["projection_policy"]): r
@@ -164,9 +187,14 @@ def summarize(database, *, profile_expert_entry=False):
                         raise ValueError("Expert-entry profiling requires packed attention and singleton router projections")
                     for index in expert_entry_positions(kernels, phases, geometry, expected_layers[stage], router_order):
                         phases[index] = "expert_entry"
+                if profile_norm_banks and decode:
+                    if router_order not in ("fused-entry-direct", "fused-entry-inputnorm", "fused-entry-allnorm"):
+                        raise ValueError("Use the paired exact norm-bank profile")
+                    for index, tag in norm_projection_positions(kernels, phases, geometry, router_order):
+                        phases[index] = tag
                 for index, (kernel, kind) in enumerate(zip(kernels, phases, strict=True)):
                     by_phase.setdefault(kind, []).append(kernel["end_ns"] - kernel["begin_ns"])
-                    if kind in raw_phases or kind == "expert_entry":
+                    if kind in raw_phases or kind in {"expert_entry", "pre_attention_norm", "pre_vocabulary_norm"}:
                         raw.setdefault(kind, []).append(dict(**identity, index=index, phase=kind, **dict(kernel)))
                 if decode:
                     launches_per_layer = 4 if method.startswith("rows") else 4 * geometry.requests
@@ -208,10 +236,13 @@ def main():
     parser.add_argument("databases", type=Path, nargs="+")
     parser.add_argument("--expert-entry", action="store_true",
                         help="Record kernels between each packed O projection and the first singleton gate")
+    parser.add_argument("--normalization-banks", action="store_true",
+                        help="Record the singleton norm and packing before QKV and the vocabulary projection")
     args = parser.parse_args()
     phases, selected = [], []
     for database in args.databases:
-        for timing, raw in summarize(database, profile_expert_entry=args.expert_entry):
+        for timing, raw in summarize(database, profile_expert_entry=args.expert_entry,
+                                     profile_norm_banks=args.normalization_banks):
             phases.append(timing)
             selected.extend(raw)
     write_csv(args.summary, phases)
