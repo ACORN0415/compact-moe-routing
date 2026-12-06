@@ -32,12 +32,53 @@ OLMoE FP16 4,096토큰에서 기존 다섯 묶음과 어텐션 버퍼를 재사�
 
 기준 재실행을 포함한 216개 기록에서 프리필과 기존 디코드의 정확성 검증을 모두 통과했다. Graph 생성과 재생의 할당·예약 피크는 두 일정에서 같았고, 두 묶음의 eager 할당 피크는 32 KiB 높았다. 측정 중 같은 GPU에 별도 프로세스가 상주했다. [원본 CSV · 우선순위 −1, 1스텝](matched-decode-lead/priority-1-lead1.csv) · [우선순위 0, 1스텝](matched-decode-lead/priority0-lead1.csv) · [우선순위 0, 4스텝](matched-decode-lead/priority0-lead4.csv)
 
-## 재현
+## src/ 구조에서 다시 측정
+
+RTX 4090에서 소스 재배치 커밋 `f35e73b`에 [재현 패치](matched-decode-lead/src-layout/experiment-src.patch)를 적용하고, 같은 OLMoE 체크포인트와 WikiText 입력으로 세 조건을 다시 실행했다. 비교당 24쌍이며, 아래 값은 두 묶음에서 다섯 묶음을 뺀 쌍별 중앙값이다. [요약 CSV](matched-decode-lead/src-layout/summary.csv) · [실행 상태](matched-decode-lead/src-layout/status.csv)
+
+| 양쪽 선행 스텝 | 디코드 스트림 우선순위 | 프리필 완료 변화 | 기존 네 디코드 완료 변화 | 둘 다 개선한 쌍 |
+|---|---:|---:|---:|---:|
+| 1 | −1 | −43.98 ms (24/24) | +0.09 ms (12/24) | 12/24 |
+| 1 | 0 | −39.70 ms (24/24) | +27.95 ms (0/24) | 0/24 |
+| 4 | 0 | −39.74 ms (24/24) | −0.40 ms (14/24) | 14/24 |
+
+프리필은 72쌍 모두 빨라졌다. 우선순위 0에서 양쪽이 1스텝을 선행한 경우, 기존 디코드 완료가 24쌍 모두 늦어졌다. 다른 두 조건의 디코드 완료 시간 차이는 기준 재실행 변동보다 작았다. 216개 기록 모두 프리필과 기존 디코드의 정확성 검증을 통과했고, 두 일정의 CUDA Graph 생성·재생 할당 및 예약 피크는 같았다. 측정 중 같은 GPU에 별도 프로세스가 상주했다. [원본 · 우선순위 −1, 1스텝](matched-decode-lead/src-layout/priority-1-lead1.csv) · [우선순위 0, 1스텝](matched-decode-lead/src-layout/priority0-lead1.csv) · [우선순위 0, 4스텝](matched-decode-lead/src-layout/priority0-lead4.csv)
+
+### src/ 구조에서 재현
+
+저장소 루트에서 GPU용 PyTorch·Triton·Transformers·PyArrow 환경을 활성화한다. `results/local/olmoe-input`의 고정 OLMoE 체크포인트와 `results/local/granite-input`의 WikiText 테스트 파일을 사용한다. [입력 준비](../../../../../../../../README.ko.md#재현)
+
+```bash
+repo=$PWD
+patch=$(git ls-files '*/matched-decode-lead/src-layout/experiment-src.patch')
+data="$repo/results/local"
+out=$(mktemp -d "$data/matched-decode-lead-src.XXXXXX")
+git worktree add --detach "$out/worktree" f35e73bdb1fac60385cb2c3ef07921c2bf6ec3f1
+cd "$out/worktree"
+git apply "$repo/$patch"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+export PYTORCH_ALLOC_CONF=backend:native
+
+for spec in '-1:1' '0:1' '0:4'; do
+    IFS=: read -r priority lead <<< "$spec"
+    python -m experiments.compact_moe_route.bench_retired_norm_model \
+        "$data/olmoe-input" "$data/granite-input/wikitext-2-raw-v1/test-00000-of-00001.parquet" \
+        "$out/priority${priority}-lead${lead}.csv" \
+        --tokens 4096 --budget 8.5 --terminal-fc1 --tiled-route --layer-scratch \
+        --retired-attention-window 2048 --sweep-chunks 512 --no-spill-three-budget 13.25 \
+        --spill-windows 536 672 840 1024 1024 --offsets 204800 271360 \
+        --live-prefix 768 --live-offsets 102400 151552 --live-decode-steps 4 \
+        --decode-lead-base spill5_joint --decode-lead-base hidden2_attention_reuse \
+        --decode-priority "$priority" --decode-lead-steps "$lead" --verify-expert-tiles \
+        --pair spill5_joint_decode_lead hidden2_attention_reuse_decode_lead \
+        --paired-blocks 12 --paired-burst 2
+done
+```
+
+### 초기 일곱 대조 재현
 
 [상위 실험의 공통 옵션과 패치](../../README.ko.md)를 적용하고 [추가 패치](experiment.patch)를 적용한다. OLMoE 4,096토큰 경로에서 `--live-prefix 768 --live-decode-steps 4 --verify-expert-tiles --paired-blocks 12 --paired-burst 2`를 사용한다.
 
 - 기본 모드는 `hidden2_attention_reuse`, 다섯 묶음 대조는 `spill5_joint`다.
 - 그리드 분할 대조에는 `--fc2-grid-base hidden2_attention_reuse --fc2-cta-limit 1024`를 넣고 `--pair hidden2_attention_reuse hidden2_attention_reuse_fc2_grid`를 쓴다.
 - 디코드 선행 대조에는 `--decode-lead-base hidden2_attention_reuse --decode-lead-steps 1` 또는 `4`를 넣고 후보를 `hidden2_attention_reuse_decode_lead`로 고른다. [실행 상태](status.csv)에 각 대조의 `--decode-priority`를 기록했다.
-- 양쪽의 선행 규칙을 맞추려면 `--decode-lead-base spill5_joint --decode-lead-base hidden2_attention_reuse --pair spill5_joint_decode_lead hidden2_attention_reuse_decode_lead`를 사용한다. `(--decode-priority, --decode-lead-steps)` 조합은 `(-1, 1)`, `(0, 1)`, `(0, 4)`다.
-- 같은 선행 대조의 프리필 설정은 `--tokens 4096 --budget 8.5 --terminal-fc1 --tiled-route --layer-scratch --retired-attention-window 2048 --sweep-chunks 512 --no-spill-three-budget 13.25 --spill-windows 536 672 840 1024 1024 --offsets 204800 271360`이다. 기존 디코드 입력에는 기본 `--live-offsets 102400 151552`를 사용했다.

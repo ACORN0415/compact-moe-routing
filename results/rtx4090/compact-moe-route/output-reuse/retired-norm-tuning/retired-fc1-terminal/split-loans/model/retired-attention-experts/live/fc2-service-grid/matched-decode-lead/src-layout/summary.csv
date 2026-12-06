@@ -1,0 +1,16 @@
+priority,lead_steps,metric,pairs,paired_delta_p50,faster,slower,duplicate_abs_delta_p50,both_prefill_and_decode_faster,exact_rows
+-1,1,prefill_ms,24,-43.9831,24,0,1.5984,12,72
+-1,1,first_decode_ms,24,0.1269,8,16,0.7102,12,72
+-1,1,decode_complete_ms,24,0.085,12,12,2.3327,12,72
+-1,1,decode_max_gap_ms,24,0.0371,12,12,0.6633,12,72
+-1,1,joint_ms,24,-43.9831,24,0,1.5984,12,72
+0,1,prefill_ms,24,-39.7011,24,0,1.8189,0,72
+0,1,first_decode_ms,24,0.0313,11,13,0.235,0,72
+0,1,decode_complete_ms,24,27.9545,0,24,2.4186,0,72
+0,1,decode_max_gap_ms,24,10.1192,0,24,1.1292,0,72
+0,1,joint_ms,24,-39.7011,24,0,1.8189,0,72
+0,4,prefill_ms,24,-39.7401,24,0,2.6335,14,72
+0,4,first_decode_ms,24,-0.0276,13,11,0.3792,14,72
+0,4,decode_complete_ms,24,-0.3978,14,10,1.3653,14,72
+0,4,decode_max_gap_ms,24,-0.2257,13,11,0.6544,14,72
+0,4,joint_ms,24,-39.7401,24,0,2.6335,14,72
