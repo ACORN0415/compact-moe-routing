@@ -12,7 +12,7 @@ def expert_stage_intervals(events, label):
     stages = {stage: [] for stage in ("indexed_kv_write", "route_metadata", "fc1", "fc2", "combine")}
     next_fc1 = False
     for start, stop, name in events:
-        if name.startswith("_route_"):
+        if name.startswith("_route_") or name == "_joint_route_maps":
             if next_fc1:
                 raise ValueError(f"Expected FC1 after routing in {label}")
             stages["route_metadata"].append((start, stop))

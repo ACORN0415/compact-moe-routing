@@ -83,6 +83,10 @@ def summarize(path, raw_dir):
         row["joint_pack_ns"] = sum(end - begin for begin, end in packing)
         for label, match in (
             ("concat", lambda name, signature: "CatArrayBatchedCopy" in name),
+            ("concat_64bit", lambda name, signature: "CatArrayBatchedCopy" in name
+             and "OpaqueType<(unsigned int)8>" in signature),
+            ("stable_sort", lambda name, signature: "sort" in name.lower() and not name.startswith("_joint_route")),
+            ("segmented_route", lambda name, signature: name.startswith("_joint_route_")),
             ("fp16_add", lambda name, signature: "CUDAFunctor_add<c10::Half>" in signature),
             ("fp16_scalar_mul", lambda name, signature: "AUnaryFunctor<c10::Half" in signature
              and "MulFunctor<float>" in signature),

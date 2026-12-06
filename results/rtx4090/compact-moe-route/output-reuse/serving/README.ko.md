@@ -1729,6 +1729,21 @@ OLMoE는 별도 프로세스의 두 입력군에서 각각 6.8%, 9.7% 빨랐다.
 
 재현에는 `bench_kv_scratch_handoff --policy joint_virtual_residual --joint-combine-block 256|512 --joint-combine-order token|column`과 원본의 모델별 패널 및 상한을 쓴다. 별도 브랜치에서 측정한 두 경로를 통합한 main에서도 기존 출력 작업 공간 검사와 부분 패널 검사를 통과했고, 두 모델에서 공동 배치 KV 임대와 직접 잔차 기록을 다시 확인했다. [통합 실행 네 건](kv-suffix-reuse/joint-main-regression.csv)
 
+##### 두 ID 버퍼를 직접 읽는 안정 정렬 라우팅
+
+기존 가상 배치는 두 요청의 top-k ID를 연결하고, PyTorch의 안정 정렬 뒤에 순방향 토큰 ID와 역위치를 만든다. 새 경로는 두 주소를 그대로 읽고 타일별 전문가 분포를 구한다. 전문가별 전체 시작점과 각 타일 시작점을 누적합으로 구한 뒤, 타일 내부의 안정 정렬 위치를 전체 순번으로 옮긴다. 한 타일 안에서 같은 전문가를 가진 토큰의 순위를 유지하며, 앞 타일의 동률도 앞선다. FC1·FC2의 입력과 잔차 병합은 기존 가상 배치 그대로다.
+
+| 모델 | 기존 정렬+메타데이터+ID 연결 합산 ms | 새 정렬·ID 연결 유지 ms | 새 정렬·두 주소 직접 읽기 ms | 동일 예약 피크 |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 1.440 | 0.137 | 0.112 | 2,868 MiB |
+| OLMoE | 0.979 | 0.097 | 0.080 | 14,090 MiB |
+
+별도 체크포인트 입력에서 위 세 값을 Nsight로 비교했다. 기존과 새 정렬에서 순방향과 역방향 인덱스 폭은 같다. 새 정렬기에도 ID 연결을 남기면 준비 시간 대부분이 이미 줄어든다. 연결 제거로 줄어든 시간은 Granite 약 0.026 ms, OLMoE 약 0.017 ms였다. 이 두 모델의 Nsight에서 병합 호출 수는 각각 48회와 256회로 유지됐다. [단계별 원본](kv-suffix-reuse/joint-route-nsight.csv) · [커널 이벤트](kv-suffix-reuse/joint-route-kernels/)
+
+동일 프로세스에서 네 Graph를 교차 재생했다. 두 주소를 직접 읽는 경로는 같은 가상 배치·잔차 융합의 기존 정렬 대비 Granite 7.50%, OLMoE 2.39% 빨랐고, 각각 24쌍 중 21쌍과 15쌍에서 개선됐다. 활성값을 패킹하는 기존 공동 배치 대비 Granite는 7.83% 빨랐고, OLMoE는 0.26% 느렸다. 런타임 할당과 예약 피크는 모델별로 같았다. [별도 상한 검증 18개](kv-suffix-reuse/joint-route.csv) · [교차 재생 192개](kv-suffix-reuse/joint-route-paired.csv)
+
+한쪽이 빈 입력, 반복 전문가 ID, 타일 경계, 역위치의 65,536→65,537개 폭 경계를 포함한 108개 CUDA Graph 비교에서 순방향 토큰 ID·역위치·Int32 오프셋이 기존 경로와 정확히 일치했다. 실제 Granite·OLMoE의 마지막 위치 전체 로짓·KV와 후속 디코드도 비트 일치했다. 재현에는 `bench_kv_scratch_handoff --policy joint_routed_residual --joint-route-block 256`을 사용한다. 같은 정렬기에 ID를 먼저 연결하는 경로는 `joint_routed_cat_residual`이다. 교차 재생은 `--policy joint --paired-route --paired-joint-replays 12`를 지정한다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)

@@ -26,7 +26,9 @@ from experiments.compact_moe_route.workspace_output import workspace_sizes
 KV_JOINT_POLICIES = ("joint_borrow", "joint_self")
 PAGED_JOINT_POLICIES = (*KV_JOINT_POLICIES, "joint_paged")
 VIRTUAL_COMPARISON = ("joint", "joint_virtual", "joint_virtual_residual")
-JOINT_POLICIES = (*VIRTUAL_COMPARISON, "joint_flat", "joint_matched", "joint_pooled", *PAGED_JOINT_POLICIES)
+ROUTE_POLICIES = ("joint_routed_residual", "joint_routed_cat_residual")
+DIRECT_JOINT_POLICIES = (*VIRTUAL_COMPARISON, *ROUTE_POLICIES)
+JOINT_POLICIES = (*DIRECT_JOINT_POLICIES, "joint_flat", "joint_matched", "joint_pooled", *PAGED_JOINT_POLICIES)
 POLICIES = ("private", "private_ordered", "pool", "slab", "serial", *JOINT_POLICIES)
 
 
@@ -81,11 +83,12 @@ def replay_stages(policy, streams, launches, *, profile_prefix=None):
     return front, donor, tail, start.elapsed_time(tail_start)
 
 
-def paired_joint_timings(count, seed, model_type, panel_cols, offsets, restore, execute, verify_outputs, references):
+def paired_joint_timings(count, seed, model_type, panel_cols, offsets, restore, execute, verify_outputs, references,
+                         policies=VIRTUAL_COMPARISON):
     """Alternate captures on one GPU; per-process memory comparisons belong to individual runs."""
     stream = torch.cuda.Stream()
     launches = {}
-    for policy in VIRTUAL_COMPARISON:
+    for policy in policies:
         restore(0)
         graph, = capture_lane(stream, (lambda policy=policy: execute(policy),))
         launches[policy] = graph
@@ -111,7 +114,7 @@ def paired_joint_timings(count, seed, model_type, panel_cols, offsets, restore, 
     result = []
     for block in range(count):
         for address in (block % 2, 1 - block % 2):
-            order = list(VIRTUAL_COMPARISON)
+            order = list(policies)
             rng.shuffle(order)
             for position, policy in enumerate(order):
                 restore(address)
@@ -143,9 +146,13 @@ def main():
     parser.add_argument("--nsight", action="store_true")
     parser.add_argument("--paired-joint-replays", type=int)
     parser.add_argument("--paired-seed", type=int, default=412)
+    parser.add_argument("--paired-route", action="store_true")
+    parser.add_argument("--joint-route-block", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--joint-combine-block", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--joint-combine-order", choices=("token", "column"), default="token")
     args = parser.parse_args()
+    if args.paired_route and args.paired_joint_replays is None:
+        parser.error("Specify the number of interleaved replays for a route comparison")
     if args.paired_joint_replays is not None and (
         args.paired_joint_replays < 1 or args.policy != "joint" or args.native_cap_mib is not None or args.nsight
     ):
@@ -164,7 +171,7 @@ def main():
     top_k, intermediate = cfg.num_experts_per_tok, cfg.intermediate_size
     joint = args.policy in JOINT_POLICIES
     combine_options = {"combine_block": args.joint_combine_block, "column_major": args.joint_combine_order == "column"}
-    joint_flat = joint and args.policy not in VIRTUAL_COMPARISON
+    joint_flat = joint and args.policy not in DIRECT_JOINT_POLICIES
     if joint:
         cut, page, fc1_pages, fc2_pages = None, 0, None, None
     else:
@@ -267,10 +274,12 @@ def main():
         for index, (layer, block, weights) in enumerate(decoder.layers):
             first_residual, first_routed = decoder.route(layer, block, a)
             second_residual, second_routed = decoder.route(layer, block, b)
-            if policy == "joint_virtual_residual":
+            if policy in ("joint_virtual_residual", *ROUTE_POLICIES):
                 scale = layer.residual_multiplier if decoder.granite else 1.0
+                route_block = args.joint_route_block if policy in ROUTE_POLICIES else None
                 run_virtual_experts(first_routed, second_routed, weights, args.panel_cols, args.block_m,
-                                    residuals=(first_residual, second_residual), scale=scale, **combine_options)
+                                    residuals=(first_residual, second_residual), scale=scale, route_block=route_block,
+                                    route_cat=policy == "joint_routed_cat_residual", **combine_options)
                 a.hidden, b.hidden = first_residual, second_residual
                 del first_residual, second_residual, first_routed, second_routed
                 continue
@@ -323,8 +332,9 @@ def main():
         del eager
     restore(0)
     if args.paired_joint_replays is not None:
+        policies = (*VIRTUAL_COMPARISON, "joint_routed_residual") if args.paired_route else VIRTUAL_COMPARISON
         rows = paired_joint_timings(args.paired_joint_replays, args.paired_seed, cfg.model_type, args.panel_cols,
-                                    args.offsets, restore, run_joint, verify_outputs, references)
+                                    args.offsets, restore, run_joint, verify_outputs, references, policies)
         write_csv(args.output, rows)
         return
     second_elements = sum(workspace_sizes(args.suffixes[1], top_k, intermediate, hidden))
@@ -435,8 +445,9 @@ def main():
     write_csv(args.output, [{
         "model": cfg.model_type, "policy": args.policy, "cut": None if joint else cut, "panel_cols": args.panel_cols,
         "block_m": args.block_m, "prefixes": "|".join(map(str, args.prefixes)),
-        "joint_combine_block": args.joint_combine_block if args.policy in VIRTUAL_COMPARISON[1:] else None,
-        "joint_combine_order": args.joint_combine_order if args.policy in VIRTUAL_COMPARISON[1:] else None,
+        "joint_combine_block": args.joint_combine_block if args.policy in DIRECT_JOINT_POLICIES[1:] else None,
+        "joint_combine_order": args.joint_combine_order if args.policy in DIRECT_JOINT_POLICIES[1:] else None,
+        "joint_route_block": args.joint_route_block if args.policy in ROUTE_POLICIES else None,
         "suffixes": "|".join(map(str, args.suffixes)), "offsets": "|".join(map(str, args.offsets)),
         "native_cap_bytes": cap, "front_fc1_pages": None if joint else fc1_pages,
         "front_fc2_pages": None if joint else fc2_pages,
@@ -444,7 +455,7 @@ def main():
         "donor_workspace_bytes": None if joint else second_elements * element_bytes,
         "joint_expert_workspace_bytes": (
             sum(workspace_sizes(sum(args.suffixes), top_k, intermediate, args.panel_cols)) * element_bytes
-            if args.policy in VIRTUAL_COMPARISON else None
+            if args.policy in DIRECT_JOINT_POLICIES else None
         ),
         "joint_scratch_budget_bytes": int(args.joint_scratch_mib * 2**20) if joint_flat else None,
         "joint_window_priority": args.joint_window_priority if joint_flat else None,

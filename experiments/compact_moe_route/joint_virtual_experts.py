@@ -4,11 +4,12 @@ import torch
 import triton
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
+from experiments.compact_moe_route.joint_route import prepare_joint_route
 from moe_forward import _combine_kernel, prepare_route
 
 
 def run_virtual_experts(first, second, weights, panel_width, block_m, *, residuals=None, scale=1.0,
-                        combine_block=256, column_major=False):
+                        combine_block=256, column_major=False, route_block=None, route_cat=False):
     primary, primary_ids, primary_probs = first
     secondary, secondary_ids, secondary_probs = second
     up, down = weights
@@ -29,11 +30,20 @@ def run_virtual_experts(first, second, weights, panel_width, block_m, *, residua
             if residual.shape != activation.shape or residual.stride(1) != 1 or residual.dtype != activation.dtype:
                 raise ValueError("A donated residual must have the corresponding activation shape and dtype")
     tokens = primary_rows + secondary.shape[0]
-    choices = torch.cat((primary_ids, secondary_ids))
-    assignments, top_k = choices.numel(), choices.shape[1]
+    top_k = primary_ids.shape[1]
+    assignments = tokens * top_k
     config = {"BLOCK_M": block_m}
-    route = prepare_route(choices, down.shape[0], kernel_sort=True, index_layout="mixed")
-    del choices
+    if route_block is None:
+        choices = torch.cat((primary_ids, secondary_ids))
+        route = prepare_route(choices, down.shape[0], kernel_sort=True, index_layout="mixed")
+        del choices
+    else:
+        if route_cat:
+            choices = torch.cat((primary_ids, secondary_ids))
+            primary_ids, secondary_ids = choices.split((primary_rows, secondary.shape[0]))
+        route = prepare_joint_route(primary_ids, secondary_ids, down.shape[0], block=route_block)
+        if route_cat:
+            del choices, primary_ids, secondary_ids
     activation = grouped_gemm_direct(primary, up, route.offsets, token_ids=route.tokens, swiglu=True,
                                      secondary_a=secondary, config=config)
     panel = primary.new_empty((assignments, panel_width))
