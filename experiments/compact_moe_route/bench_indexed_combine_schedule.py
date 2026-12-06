@@ -12,7 +12,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint
 from experiments.compact_moe_route.bench_workspace import time_calls
-from moe_forward import _combine_kernel, prepare_route
+from src.moe_forward import _combine_kernel, prepare_route
 
 
 @triton.jit

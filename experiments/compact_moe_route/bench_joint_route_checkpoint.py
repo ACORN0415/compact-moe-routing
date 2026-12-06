@@ -11,7 +11,7 @@ from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal,
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.joint_route import prepare_joint_route
-from moe_forward import combine, moe_forward, prepare_route
+from src.moe_forward import combine, moe_forward, prepare_route
 
 
 MODES = ("existing", "single_buffer", "two_buffers")

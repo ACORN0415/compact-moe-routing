@@ -6,7 +6,7 @@ import torch
 
 from experiments.compact_moe_route.bench_kv_turn_wave import capture_lane
 from experiments.compact_moe_route.joint_route import prepare_joint_route
-from moe_forward import prepare_route
+from src.moe_forward import prepare_route
 
 
 @torch.inference_mode()

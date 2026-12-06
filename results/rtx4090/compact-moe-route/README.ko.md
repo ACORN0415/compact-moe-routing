@@ -79,11 +79,11 @@ RTX 4090에서 공개 체크포인트를 FP16으로 로드하고 WikiText-2 테�
 
 ## 재현
 
-저장소 루트에서 GPU용 PyTorch와 Triton을 사용할 수 있는 환경을 활성화한다. 이 실험에서는 `transformers==5.20.2`와 `pyarrow==25.0.1`을 추가로 설치했다. Granite는 저장소의 [고정 리비전](../../../granite_prepare.py)을 사용한다. OLMoE-1B-7B-0924-Instruct도 고정 리비전으로 받는다. [Granite 체크포인트](https://huggingface.co/ibm-granite/granite-3.0-1b-a400m-instruct/tree/ffec3c35bdfd97a06f0b4cd5fcc92cd9b1584445) · [OLMoE 체크포인트](https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct/tree/7f1c97f440f06ce36705e4f2b843edb5925f4498)
+저장소 루트에서 GPU용 PyTorch와 Triton을 사용할 수 있는 환경을 활성화한다. 이 실험에서는 `transformers==5.20.2`와 `pyarrow==25.0.1`을 추가로 설치했다. Granite는 저장소의 [고정 리비전](../../../src/granite_prepare.py)을 사용한다. OLMoE-1B-7B-0924-Instruct도 고정 리비전으로 받는다. [Granite 체크포인트](https://huggingface.co/ibm-granite/granite-3.0-1b-a400m-instruct/tree/ffec3c35bdfd97a06f0b4cd5fcc92cd9b1584445) · [OLMoE 체크포인트](https://huggingface.co/allenai/OLMoE-1B-7B-0924-Instruct/tree/7f1c97f440f06ce36705e4f2b843edb5925f4498)
 
 ```bash
 export PYTHONPATH=.
-python granite_prepare.py results/local/granite-input
+python -m src.granite_prepare results/local/granite-input
 python - <<'PY'
 from huggingface_hub import snapshot_download
 

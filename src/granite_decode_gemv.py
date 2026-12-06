@@ -5,7 +5,7 @@ import triton
 import triton.language as tl
 
 from experiments.claude_grouped_gemm.grouped_gemm import _gemm_tile
-from moe_forward import combine
+from src.moe_forward import combine
 
 
 @triton.jit

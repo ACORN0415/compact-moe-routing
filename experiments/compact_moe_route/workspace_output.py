@@ -9,7 +9,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
     DEFAULT_CONFIG, grouped_gemm_direct, grouped_gemm_direct_kernel, num_row_slots,
 )
 from experiments.compact_moe_route.joint_route import _prepare_workspace_route
-from moe_forward import _combine_kernel, _route_small, combine, Route
+from src.moe_forward import _combine_kernel, _route_small, combine, Route
 
 
 @dataclass(frozen=True)

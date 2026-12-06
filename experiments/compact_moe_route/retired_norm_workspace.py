@@ -9,7 +9,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.joint_route import _prepare_workspace_route
 from experiments.compact_moe_route.workspace_output import align, round_allocation
 from experiments.compact_moe_route.workspace_retired_fc1 import finish_band
-from moe_forward import _combine_kernel, _route_small, Route
+from src.moe_forward import _combine_kernel, _route_small, Route
 
 
 @dataclass(frozen=True)

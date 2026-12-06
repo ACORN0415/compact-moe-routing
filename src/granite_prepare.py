@@ -28,7 +28,7 @@ def benchmark_provenance(model, corpus):
     """Identify local artifacts by content and record the benchmark software."""
     import torch
 
-    repo = Path(__file__).resolve().parent
+    repo = Path(__file__).resolve().parents[1]
 
     def command(*args):
         return subprocess.check_output(args, cwd=repo, text=True).strip()

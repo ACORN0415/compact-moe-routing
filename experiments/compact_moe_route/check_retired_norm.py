@@ -5,7 +5,7 @@ import torch
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
 from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
-from moe_forward import moe_forward
+from src.moe_forward import moe_forward
 
 
 @torch.inference_mode()

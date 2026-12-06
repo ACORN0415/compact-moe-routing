@@ -13,7 +13,7 @@ from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal,
 from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bitmap_combine_warp import combine_warp
 from experiments.compact_moe_route.bitmap_route import _combine_parallel, combine_bitmap, prepare_bitmap
-from moe_forward import _combine_token_kernel, combine, prepare_route
+from src.moe_forward import _combine_token_kernel, combine, prepare_route
 
 
 def explicit_combine(source, inverse, probs, block, warps, schedule):

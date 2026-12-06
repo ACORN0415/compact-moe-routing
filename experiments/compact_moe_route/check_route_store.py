@@ -4,7 +4,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
 from experiments.compact_moe_route.bench_model_peak_budget import full_route_donor
 from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace
-from moe_forward import combine, moe_forward, prepare_route
+from src.moe_forward import combine, moe_forward, prepare_route
 
 
 @torch.inference_mode()

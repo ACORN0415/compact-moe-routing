@@ -14,7 +14,7 @@ from experiments.compact_moe_route.bitmap_route import (
     BitmapRoute, bitmap_down_slot_order, bitmap_up, combine_bitmap, combine_slot_order, prepare_bitmap,
 )
 from experiments.compact_moe_route.bitmap_upstream import upstream_input, upstream_route
-from moe_forward import combine, prepare_route
+from src.moe_forward import combine, prepare_route
 
 
 def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_sweep=False):

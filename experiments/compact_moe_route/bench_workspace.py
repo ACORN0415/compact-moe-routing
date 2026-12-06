@@ -12,7 +12,7 @@ from experiments.compact_moe_route.bench import capture, check_equal
 from experiments.compact_moe_route.bench_checkpoint import capture_checkpoint, error, peak_bytes
 from experiments.compact_moe_route.workspace_routes import prepare_windows
 from experiments.compact_moe_route.workspace_slots import ordered_slots
-from moe_forward import moe_forward, prepare_route
+from src.moe_forward import moe_forward, prepare_route
 
 
 def run_workspace(a, ids, probs, weights, *, layout, columns=None, tokens=None, atomic=False, batched_routes=False, local_sort=False, blockm=None, slots=False, shared_up=False):

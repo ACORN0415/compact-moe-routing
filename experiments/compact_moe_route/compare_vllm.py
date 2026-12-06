@@ -16,8 +16,8 @@ from vllm.model_executor.layers.fused_moe.moe_permute_unpermute import (
 )
 
 from bench import bytes_used, capture, time_graphs
-from moe_forward import combine, moe_forward, prepare_route
-from moe_forward_bench import separate
+from src.moe_forward import combine, moe_forward, prepare_route
+from experiments.compact_moe_route.moe_forward_bench import separate
 
 
 def peak_bytes(call):

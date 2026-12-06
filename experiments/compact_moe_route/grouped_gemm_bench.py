@@ -11,8 +11,8 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
     grouped_gemm_direct,
     grouped_gemm_mapped,
 )
-from grouped_gemm import grouped_gemm
-from grouped_gemm_persistent import grouped_gemm_persistent
+from src.grouped_gemm import grouped_gemm
+from src.grouped_gemm_persistent import grouped_gemm_persistent
 
 
 def padded_bmm(a, w, counts):

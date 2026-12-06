@@ -11,7 +11,7 @@ from experiments.compact_moe_route.bench_decode_workspace import load_inputs, pr
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_serving_workspace import advance, prefill
 from experiments.compact_moe_route.joint_route import prepare_small_rank_route
-from moe_forward import moe_forward, prepare_route
+from src.moe_forward import moe_forward, prepare_route
 
 
 def check_maps(expected, actual):

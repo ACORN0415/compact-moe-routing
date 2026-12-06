@@ -13,7 +13,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
     grouped_gemm_direct_kernel,
     num_row_slots,
 )
-from moe_forward import Route, _combine_token_kernel, _route_index_dtype
+from src.moe_forward import Route, _combine_token_kernel, _route_index_dtype
 
 
 class BitmapRoute(NamedTuple):

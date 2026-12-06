@@ -10,8 +10,8 @@ from triton.language.extra.cuda import libdevice
 from experiments.claude_grouped_gemm.grouped_gemm import (
     _check_indexed_workspace, _page_row_address, grouped_gemm_direct, grouped_gemm_mapped,
 )
-from moe_tile_policy import select_int8_tile
-from moe_quantization import quantize_activation_rows
+from src.moe_tile_policy import select_int8_tile
+from src.moe_quantization import quantize_activation_rows
 
 
 class Route(NamedTuple):
@@ -468,7 +468,7 @@ def moe_forward(a, gate_up, down, expert_ids, probabilities, *, route=None, conf
                         and scale.shape == (weight.shape[0], weight.shape[2])
                         and scale.stride(1) == 1
                         for scale, weight in zip(weight_scales, (gate_up, down)))):
-            from granite_decode_gemv import single_token
+            from src.granite_decode_gemv import single_token
 
             return single_token(a, gate_up, down, weight_scales, expert_ids, probabilities,
                                 ordered=single_token_gemv == "ordered")

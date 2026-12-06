@@ -17,7 +17,7 @@ from experiments.compact_moe_route.bench_model import ExpertPath, measure
 from experiments.compact_moe_route.workspace_output import (
     plan_workspace, round_allocation, run_output_workspace, workspace_sizes,
 )
-from moe_forward import combine, moe_forward, prepare_route
+from src.moe_forward import combine, moe_forward, prepare_route
 
 
 WINDOWS = {

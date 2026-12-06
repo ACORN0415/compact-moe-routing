@@ -55,7 +55,7 @@ Granite와 OLMoE의 실제 체크포인트로 범위를 넓혔다. 같은 커널
 
 ## 재현
 
-Granite 모델과 WikiText는 저장소의 `granite_prepare.py`에 지정한 공개 리비전을 사용한다. 저장소 루트에서 실행한다.
+Granite 모델과 WikiText는 [체크포인트 준비 모듈](../../src/granite_prepare.py)에 지정한 공개 리비전을 사용한다. 저장소 루트에서 실행한다.
 
 ```bash
 export PYTHONPATH=.

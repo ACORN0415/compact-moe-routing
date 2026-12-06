@@ -2,7 +2,7 @@
 
 import torch
 
-from grouped_gemm import grouped_gemm
+from src.grouped_gemm import grouped_gemm
 
 
 def reference(a, w, counts):

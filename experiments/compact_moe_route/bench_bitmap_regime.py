@@ -10,7 +10,7 @@ from experiments.compact_moe_route.bench import bytes_used, capture, check_equal
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
 from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bitmap_route import prepare_bitmap
-from moe_forward import prepare_route
+from src.moe_forward import prepare_route
 
 
 @torch.inference_mode()

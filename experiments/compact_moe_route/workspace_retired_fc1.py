@@ -7,7 +7,7 @@ import triton
 from experiments.claude_grouped_gemm.grouped_gemm import (
     DEFAULT_CONFIG, grouped_gemm_direct, grouped_gemm_direct_kernel, num_row_slots,
 )
-from moe_forward import _combine_kernel
+from src.moe_forward import _combine_kernel
 
 
 @dataclass(frozen=True)

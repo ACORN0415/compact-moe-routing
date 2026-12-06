@@ -11,7 +11,7 @@ from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal,
 from experiments.compact_moe_route.bench_decode_workspace import DecodeExperts, decode_expert, load_inputs, prefill, prompt_batch
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace import time_graphs
-from moe_forward import prepare_route
+from src.moe_forward import prepare_route
 
 
 OFFSETS = {"validation": 38912, "unseen": 43008}

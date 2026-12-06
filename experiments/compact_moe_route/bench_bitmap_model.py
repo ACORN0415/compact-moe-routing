@@ -14,7 +14,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench_checkpoint import WINDOWS, assert_bitwise_equal
 from experiments.compact_moe_route.bench_model import ExpertPath, measure
 from experiments.compact_moe_route.bitmap_route import bitmap_up, combine_bitmap, prepare_bitmap
-from moe_forward import combine, prepare_route
+from src.moe_forward import combine, prepare_route
 
 
 class BitmapExpertPath(ExpertPath):

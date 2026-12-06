@@ -6,7 +6,7 @@ import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
 from experiments.claude_grouped_gemm.grouped_gemm import _gemm_tile
-from moe_forward import _combine_kernel, combine
+from src.moe_forward import _combine_kernel, combine
 
 
 @triton.jit

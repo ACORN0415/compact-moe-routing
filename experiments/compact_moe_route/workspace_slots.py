@@ -11,7 +11,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
     num_row_slots,
 )
 from experiments.compact_moe_route.workspace_routes import prepare_windows
-from moe_forward import prepare_route
+from src.moe_forward import prepare_route
 
 
 def ordered_slots(a, ids, probs, weights, layout, config, *, shared_up=False):

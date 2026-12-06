@@ -9,7 +9,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
     _gemm_tile, _load_bounds, _swizzle, grouped_gemm_direct, num_row_slots,
 )
 from experiments.compact_moe_route.decode_slots import _select_bit, _valid_cohort, _valid_projection, _valid_residual
-from moe_forward import _combine_kernel, prepare_route
+from src.moe_forward import _combine_kernel, prepare_route
 
 
 @triton.jit

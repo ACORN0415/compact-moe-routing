@@ -5,7 +5,7 @@ import triton
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.joint_route import prepare_joint_route
-from moe_forward import _combine_kernel, prepare_route
+from src.moe_forward import _combine_kernel, prepare_route
 
 
 def run_virtual_experts(first, second, weights, panel_width, block_m, *, residuals=None, scale=1.0,

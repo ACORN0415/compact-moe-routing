@@ -8,7 +8,7 @@ import torch
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, peak_bytes
 from experiments.compact_moe_route.workspace_output import Chunk, Schedule, panel_layout, plan_workspace, run_output_workspace
-from moe_forward import moe_forward
+from src.moe_forward import moe_forward
 
 
 def check_planner():

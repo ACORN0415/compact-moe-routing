@@ -9,7 +9,7 @@ from pathlib import Path
 import torch
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
-from moe_forward import combine, moe_forward, prepare_route
+from src.moe_forward import combine, moe_forward, prepare_route
 
 
 PILOT_LAYOUTS = ("int32", "uint16", "compact")

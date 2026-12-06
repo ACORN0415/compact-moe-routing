@@ -17,7 +17,7 @@ from experiments.compact_moe_route.bench_output_workspace import make_plan, pars
 from experiments.compact_moe_route.workspace_output import (
     panel_external_elements, panel_layout, plan_workspace, round_allocation, run_output_workspace,
 )
-from moe_forward import moe_forward
+from src.moe_forward import moe_forward
 
 
 class OutputWorkspaceExperts(ExpertPath):

@@ -12,7 +12,7 @@ from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal,
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace import time_graphs
 from experiments.compact_moe_route.decode_slots import project
-from moe_forward import combine
+from src.moe_forward import combine
 
 
 @triton.jit

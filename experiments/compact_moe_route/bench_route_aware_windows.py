@@ -14,7 +14,7 @@ from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal,
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace import time_graphs
 from experiments.compact_moe_route.workspace_output import Chunk, Schedule, placements, plan_workspace, round_allocation, run_output_workspace
-from moe_forward import moe_forward
+from src.moe_forward import moe_forward
 
 
 def candidates(plan, budget, grid):

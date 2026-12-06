@@ -6,7 +6,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
 from experiments.compact_moe_route.decode_slots import _dispatch_pair, decode_slot_pair, decode_slots, project
-from moe_forward import _combine_kernel, combine, prepare_route
+from src.moe_forward import _combine_kernel, combine, prepare_route
 
 
 def check_residual_rounding():

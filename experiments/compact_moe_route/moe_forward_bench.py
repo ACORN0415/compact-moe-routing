@@ -7,8 +7,8 @@ import torch
 from torch.nn import functional as F
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
-from grouped_gemm_bench import measure
-from moe_forward import moe_forward, prepare_route
+from experiments.compact_moe_route.grouped_gemm_bench import measure
+from src.moe_forward import moe_forward, prepare_route
 
 
 def separate(a, w1, w2, ids, probabilities, route=None, config=None):

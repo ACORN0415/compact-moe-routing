@@ -14,7 +14,7 @@ from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_paged_expert_scratch import planned_route
 from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.joint_route import prepare_joint_route
-from moe_forward import moe_forward
+from src.moe_forward import moe_forward
 
 
 def tail_offsets(lengths, *, block, guard, planes, row_elements, unit, first_offset):

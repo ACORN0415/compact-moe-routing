@@ -4,7 +4,7 @@ import torch
 import triton
 import triton.language as tl
 
-from moe_forward import Route, _route_index_dtype
+from src.moe_forward import Route, _route_index_dtype
 
 
 @triton.jit

@@ -13,7 +13,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint
 from experiments.compact_moe_route.bench_workspace import time_calls
-from moe_forward import _combine_kernel, prepare_route
+from src.moe_forward import _combine_kernel, prepare_route
 
 
 def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0, swiglu=False,

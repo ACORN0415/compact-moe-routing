@@ -15,7 +15,7 @@ from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
 from experiments.compact_moe_route.bench_model import ExpertPath, measure
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.decode_slots import decode_slots
-from moe_forward import combine, moe_forward, prepare_route
+from src.moe_forward import combine, moe_forward, prepare_route
 
 
 def load_inputs(model_path, corpus, max_tokens):

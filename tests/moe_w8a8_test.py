@@ -3,8 +3,8 @@
 import torch
 from torch.nn import functional as F
 
-from moe_forward import moe_forward
-from moe_quantization import quantize_expert_weights
+from src.moe_forward import moe_forward
+from src.moe_quantization import quantize_expert_weights
 
 
 def quantize(a):

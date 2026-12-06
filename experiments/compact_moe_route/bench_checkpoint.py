@@ -12,8 +12,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from experiments.claude_grouped_gemm.grouped_gemm import DEFAULT_CONFIG, grouped_gemm_direct
 from experiments.compact_moe_route.bench import bytes_used, capture, check_equal, time_graphs
-from granite_prepare import benchmark_provenance
-from moe_forward import combine, moe_forward, prepare_route
+from src.granite_prepare import benchmark_provenance
+from src.moe_forward import combine, moe_forward, prepare_route
 
 
 LAYOUTS = ("int32", "mixed")

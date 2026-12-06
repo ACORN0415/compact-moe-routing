@@ -13,8 +13,8 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from experiments.compact_moe_route.bench_checkpoint import LAYOUTS, WINDOWS, assert_bitwise_equal
-from granite_prepare import benchmark_provenance
-from moe_forward import moe_forward, prepare_route
+from src.granite_prepare import benchmark_provenance
+from src.moe_forward import moe_forward, prepare_route
 
 
 class ExpertPath:
