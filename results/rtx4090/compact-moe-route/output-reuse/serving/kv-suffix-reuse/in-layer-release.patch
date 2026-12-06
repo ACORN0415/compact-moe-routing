@@ -1,0 +1,562 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e4b8a14..ebdef92 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -97 +97 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, secondary_c=None, PRIMARY_OUTPUT_ROWS: tl.constexpr = 0):
+@@ -178,0 +179,5 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++    elif secondary_c is not None:
++        second = out_rows >= PRIMARY_OUTPUT_ROWS
++        out_base = tl.where(second, secondary_c, c_ptr)
++        local_rows = tl.where(second, out_rows - PRIMARY_OUTPUT_ROWS, out_rows)
++        c_ptrs = out_base[:, None] + local_rows[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
+@@ -282 +287 @@ def grouped_gemm_direct_kernel(
+-        PREFIX_COLUMNS: tl.constexpr = 0):
++        PREFIX_COLUMNS: tl.constexpr = 0, secondary_c=None, PRIMARY_OUTPUT_ROWS: tl.constexpr = 0):
+@@ -323 +328,2 @@ def grouped_gemm_direct_kernel(
+-                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
++                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS,
++                   secondary_c=secondary_c, PRIMARY_OUTPUT_ROWS=PRIMARY_OUTPUT_ROWS)
+diff --git a/experiments/compact_moe_route/bench_kv_release_in_layer.py b/experiments/compact_moe_route/bench_kv_release_in_layer.py
+new file mode 100644
+index 0000000..a32b64a
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_kv_release_in_layer.py
+@@ -0,0 +1,356 @@
++"""Release a peer prefill's KV on an expert-window boundary in Granite 3.1."""
++
++import argparse
++from contextlib import nullcontext
++from dataclasses import dataclass
++from pathlib import Path
++from random import Random
++
++import torch
++
++from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
++from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
++from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, decode_step, prefill_digest
++from experiments.compact_moe_route.bench_kv_turn_wave import capture_lane
++from experiments.compact_moe_route.bench_model import ExpertPath
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_output_workspace_model import capture_range
++from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
++from experiments.compact_moe_route.bench_serving_hard_cap import digest
++from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
++from experiments.compact_moe_route.kv_release_experts import run_window
++from moe_forward import moe_forward
++
++
++TOKENS = 2048
++WINDOWS = (0, 576, 1152, 1504, TOKENS)
++OWN_WINDOWS = (0, 512, 1024, 1536, TOKENS)
++MODES = {
++    "peer_late": ("peer", "peer", "expert"),
++    "spill_late": ("peer", "spill", "expert"),
++    "spill_early": ("peer", "spill", "front"),
++    "own_no_lend": ("own", "own", None),
++    "external_spill": ("external", "spill", None),
++}
++
++
++@dataclass(frozen=True)
++class Fixture:
++    a_prompt: torch.Tensor
++    b_prompt: torch.Tensor
++    a_hidden: torch.Tensor
++    a_earlier_kv: torch.Tensor
++    reference: tuple
++    a_norm: torch.Tensor
++    a_expert_output_hash: str
++
++
++def run_layers(decoder, state, layer_indices):
++    for index in layer_indices:
++        layer, block, weights = decoder.layers[index]
++        residual, routed = decoder.route(layer, block, state)
++        value = moe_forward(routed[0], *weights, *routed[1:], fused_swiglu=True, route_kernel_sort=True)
++        decoder.finish_layer(layer, state, residual, value)
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--offsets", type=int, nargs=2, default=(172032, 237568))
++    parser.add_argument("--peer-tokens", type=int, default=384)
++    parser.add_argument("--peer-capacity", type=int, help="Preallocated prompt capacity before one continuation token")
++    parser.add_argument("--donor-layer", type=int, default=1)
++    parser.add_argument("--peer-spill", action="store_true", help="Borrow only FC1 rows that exceed own KV capacity")
++    parser.add_argument("--max-panel", type=int, choices=(128, 256, 384, 512, 640, 768), default=128)
++    parser.add_argument("--samples", type=int, default=12)
++    parser.add_argument("--only", choices=MODES)
++    parser.add_argument("--shared-pool", action="store_true", help="Share the sequential Graph pool within each lane")
++    parser.add_argument("--native-cap-mib", type=int)
++    parser.add_argument("--nsight", action="store_true")
++    args = parser.parse_args()
++    if args.shared_pool and args.only is None:
++        parser.error("Share Graph pools only when each lane has one fixed replay sequence")
++    b_tokens = args.peer_tokens
++    b_capacity = b_tokens if args.peer_capacity is None else args.peer_capacity
++    if not 1 <= b_tokens <= b_capacity or args.samples < 1 or min(args.offsets) < 0 or abs(args.offsets[1] - args.offsets[0]) < TOKENS + b_tokens:
++        parser.error("Use positive lengths and disjoint input pairs")
++    model, corpus = load_inputs(args.model, args.corpus, max(args.offsets) + TOKENS + b_tokens)
++    cfg = model.config
++    heads, layers = cfg.num_key_value_heads, cfg.num_hidden_layers
++    dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
++    if (cfg.model_type != "granitemoe" or (cfg.hidden_size, cfg.intermediate_size, cfg.num_experts_per_tok) != (1536, 512, 8)
++            or (heads, dim) != (8, 64) or not 1 <= args.donor_layer < layers or max(TOKENS, b_capacity) + 1 > cfg.max_position_embeddings):
++        parser.error("Use the Granite 3.1 3B geometry and choose a valid peer donor layer")
++    native_cap = None if args.native_cap_mib is None else args.native_cap_mib * 2**20
++    if native_cap is not None and (args.only is None or args.nsight or torch.cuda.get_allocator_backend() != "native"
++                                  or not 0 < native_cap <= torch.cuda.mem_get_info()[1]):
++        parser.error("The reservation cap requires an isolated mode and the native CUDA allocator")
++    ExpertPath(model, False)
++    decoder = LayerwiseDecoder(model, 16)
++    opts = dict(dtype=model.dtype, device=model.device)
++    a_bank = torch.empty((layers, 2, 1, heads, TOKENS + 1, dim), **opts)
++    b_bank = torch.empty((layers, 2, 1, heads, b_capacity + 1, dim), **opts)
++    own = a_bank[-1].view(-1)[:2 * heads * TOKENS * dim]
++    maximum_assignments = max(b - a for a, b in zip(WINDOWS, WINDOWS[1:])) * cfg.num_experts_per_tok
++    activation_elements = maximum_assignments * cfg.intermediate_size
++    spill_elements = activation_elements - own.numel()
++    borrow_elements = spill_elements if args.peer_spill else activation_elements
++    peer = b_bank[args.donor_layer:].view(-1)[:borrow_elements]
++    if peer.numel() < borrow_elements:
++        parser.error("The peer's unrecorded KV region is too small")
++    a_prompt = torch.empty((1, TOKENS), device=model.device, dtype=torch.long)
++    b_prompt = torch.empty((1, b_tokens), device=model.device, dtype=torch.long)
++    a_hidden = torch.empty((1, TOKENS, cfg.hidden_size), **opts)
++    policies = (args.only,) if args.only else tuple(MODES)
++    external = torch.empty(spill_elements, **opts) if "external_spill" in policies else None
++    fixtures = []
++
++    def fresh(prompt, bank, latest):
++        cohort = Cohort(prompt, bind_cache(bank, 0))
++        state = decoder.inputs(cohort)
++        for layer, cells in zip(cohort.cache.layers[:latest], bank[:latest], strict=True):
++            layer.keys, layer.values = cells[..., :prompt.shape[1], :].unbind(0)
++        return cohort, state
++
++    def signature(bank, prompt_length, token, logits):
++        state = Cohort(token, bind_cache(bank, prompt_length))
++        main = prefill_digest(state, logits)
++        step = decode_step(model, state)
++        return main, step, prefill_digest(state, logits)
++
++    for offset in args.offsets:
++        pa = prompt_batch(corpus, offset, TOKENS, 1)
++        pb = prompt_batch(corpus, offset + TOKENS, b_tokens, 1)
++        expected = []
++        for prompt in (pa, pb):
++            state, logits = prefill(model, prompt)
++            main = prefill_digest(state, logits)
++            step = decode_step(model, state)
++            expected.append((main, step, prefill_digest(state, logits)))
++        a_bank.fill_(float("nan"))
++        a, state = fresh(pa, a_bank, 0)
++        run_layers(decoder, state, range(layers - 2))
++        bridge, a_earlier_kv = state.hidden.cpu(), a_bank[:-2].cpu()
++        layer, block, weights = decoder.layers[-2]
++        residual, routed = decoder.route(layer, block, state)
++        value = moe_forward(routed[0], *weights, *routed[1:], fused_swiglu=True, route_kernel_sort=True)
++        decoder.finish_layer(layer, state, residual, value)
++        fixtures.append(Fixture(pa, pb, bridge, a_earlier_kv, tuple(expected), routed[0].cpu(), digest((state.hidden,))))
++        del a, state
++
++    def restore(address):
++        fixture = fixtures[address]
++        a_bank[-2:].fill_(float("nan"))
++        b_bank.fill_(float("nan"))
++        a_bank[:-2].copy_(fixture.a_earlier_kv)
++        a_prompt.copy_(fixture.a_prompt)
++        b_prompt.copy_(fixture.b_prompt)
++        a_hidden.copy_(fixture.a_hidden)
++
++    def experts_window(mode, routed, weights, residual, first, end, scale):
++        slab = peer if mode == "peer" and not args.peer_spill else own
++        explicit_spill = peer if mode == "peer" and args.peer_spill else external if mode == "external" else None
++        run_window(routed, weights, residual.view(-1, cfg.hidden_size), first, end, slab, decoder.block_m,
++                   scale, external_spill=explicit_spill, max_panel=args.max_panel)
++
++    def a_front(mode):
++        _, state = fresh(a_prompt, a_bank, layers - 2)
++        state.hidden = a_hidden
++        layer, block, weights = decoder.layers[-2]
++        residual, routed = decoder.route(layer, block, state)
++        bound = OWN_WINDOWS[1] if mode == "own" else WINDOWS[1]
++        experts_window(mode, routed, weights, residual, 0, bound, layer.residual_multiplier)
++        return residual, *routed
++
++    def a_tail(mode, bridge):
++        residual, *routed = bridge
++        layer, _, weights = decoder.layers[-2]
++        bounds = OWN_WINDOWS if mode == "own" else WINDOWS
++        for begin, end in zip(bounds[1:], bounds[2:]):
++            experts_window(mode, routed, weights, residual, begin, end, layer.residual_multiplier)
++        return (residual,)
++
++    def finish_a(bridge):
++        residual, = bridge
++        cohort, state = fresh(a_prompt, a_bank, layers - 1)
++        state.hidden = residual
++        layer, block, weights = decoder.layers[-1]
++        residual, routed = decoder.route(layer, block, state)
++        x, ids, probs = (tensor[-1:] for tensor in routed)
++        last = moe_forward(x, *weights, ids, probs, fused_swiglu=True, route_kernel_sort=True)
++        decoder.finish_layer(layer, state, residual[:, -1:], last)
++        logits = decoder.output(state, cohort, last_only=True)
++        return cohort.token, logits
++
++    def b_front():
++        _, state = fresh(b_prompt, b_bank, 0)
++        run_layers(decoder, state, range(args.donor_layer))
++        return (state.hidden,)
++
++    def b_tail(bridge):
++        cohort, state = fresh(b_prompt, b_bank, args.donor_layer)
++        state.hidden, = bridge
++        run_layers(decoder, state, range(args.donor_layer, layers))
++        logits = decoder.output(state, cohort, last_only=True)
++        return cohort.token, logits
++
++    a_stream, b_stream = torch.cuda.Stream(), torch.cuda.Stream()
++    a_pool = torch.cuda.graph_pool_handle() if args.shared_pool else None
++    b_pool = torch.cuda.graph_pool_handle() if args.shared_pool else None
++
++    def begin_phase(phase):
++        torch.cuda.synchronize()
++        torch.cuda.empty_cache()
++        torch.cuda.reset_peak_memory_stats()
++        if native_cap is not None:
++            print(f"within_layer_cap_stage {phase}", flush=True)
++            if torch.cuda.memory_reserved() > native_cap:
++                raise torch.OutOfMemoryError("Resident storage exceeds the native reservation cap")
++            torch.cuda.set_per_process_memory_fraction(native_cap / torch.cuda.mem_get_info()[1])
++
++    def peak():
++        allocated, reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
++        if native_cap is not None:
++            assert reserved <= native_cap
++            torch.cuda.set_per_process_memory_fraction(1.0)
++        return allocated, reserved
++
++    common_bytes = torch.cuda.memory_allocated()
++    begin_phase("graph_construction")
++    restore(0)
++    b_early, = capture_lane(b_stream, (b_front,), pool=b_pool)
++    with torch.cuda.stream(b_stream):
++        b_early.graph.replay()
++    b_stream.synchronize()
++    b_late, = capture_lane(b_stream, (lambda: b_tail(b_early.outputs),), pool=b_pool)
++    fronts, tails, finishes = {}, {}, {}
++    for policy in policies:
++        first, last, _ = MODES[policy]
++        if first not in fronts:
++            restore(0)
++            fronts[first], = capture_lane(a_stream, (lambda: a_front(first),), pool=a_pool)
++        key = (first, last)
++        if key not in tails:
++            restore(0)
++            a_stream.wait_stream(torch.cuda.current_stream())
++            with torch.cuda.stream(a_stream):
++                fronts[first].graph.replay()
++            a_stream.synchronize()
++            tails[key], = capture_lane(a_stream, (lambda: a_tail(last, fronts[first].outputs),), pool=a_pool)
++            if first not in finishes:
++                restore(0)
++                a_stream.wait_stream(torch.cuda.current_stream())
++                with torch.cuda.stream(a_stream):
++                    fronts[first].graph.replay()
++                    tails[key].graph.replay()
++                a_stream.synchronize()
++                finishes[first], = capture_lane(a_stream, (lambda: finish_a(tails[key].outputs),), pool=a_pool)
++    graph_allocated, graph_reserved = peak()
++
++    def replay(policy, profile=False):
++        first, last, dependency = MODES[policy]
++        early, late = fronts[first], tails[first, last]
++        finish = finishes[first]
++        marks = {key: torch.cuda.Event(enable_timing=True)
++                 for key in ("start", "a_front", "a_expert", "a_tail", "b_front", "b_tail")}
++        marks["start"].record()
++        a_stream.wait_event(marks["start"])
++        b_stream.wait_event(marks["start"])
++
++        def launch(stage, captured):
++            region = torch.cuda.nvtx.range(f"kv-layer-release/{policy}/{stage}") if profile else nullcontext()
++            with region:
++                captured.graph.replay()
++            marks[stage].record()
++
++        with torch.cuda.stream(a_stream):
++            launch("a_front", early)
++            launch("a_expert", late)
++            launch("a_tail", finish)
++        with torch.cuda.stream(b_stream):
++            launch("b_front", b_early)
++            if dependency is not None:
++                b_stream.wait_event(marks[f"a_{dependency}"])
++            launch("b_tail", b_late)
++        a_stream.synchronize()
++        b_stream.synchronize()
++        elapsed = {key: marks["start"].elapsed_time(mark) for key, mark in marks.items() if key != "start"}
++        elapsed["peer_dependency_wait_ms"] = max(0, elapsed[f"a_{dependency}"] - elapsed["b_front"]) if dependency else 0
++        return elapsed, finish.outputs, b_late.outputs
++
++    def check_lease_regions(policy, fixture):
++        first, last, _ = MODES[policy]
++        boundary = OWN_WINDOWS[1] if first == "own" else WINDOWS[1]
++        first_borrow = args.donor_layer * b_bank[0].numel()
++        loaned = peer.nbytes if first == "peer" else 0
++        flat_peer = b_bank.view(-1)
++        a_stream.wait_stream(torch.cuda.current_stream())
++        with torch.cuda.stream(a_stream):
++            fronts[first].graph.replay()
++        a_stream.synchronize()
++        assert_bitwise_equal(fronts[first].outputs[1][boundary:].cpu(), fixture.a_norm[boundary:])
++        loan = peer.clone() if loaned else None
++        assert torch.isnan(flat_peer[:first_borrow]).all().item()
++        assert torch.isnan(flat_peer[first_borrow + loaned // b_bank.element_size():]).all().item()
++        a_stream.wait_stream(torch.cuda.current_stream())
++        with torch.cuda.stream(a_stream):
++            tails[first, last].graph.replay()
++        a_stream.synchronize()
++        assert digest(tails[first, last].outputs) == fixture.a_expert_output_hash
++        assert torch.isnan(flat_peer[:first_borrow]).all().item()
++        assert torch.isnan(flat_peer[first_borrow + loaned // b_bank.element_size():]).all().item()
++        if loan is not None and last != "peer":
++            assert_bitwise_equal(loan, peer)
++        if args.shared_pool:
++            a_stream.wait_stream(torch.cuda.current_stream())
++            with torch.cuda.stream(a_stream):
++                finishes[first].graph.replay()
++            a_stream.synchronize()
++
++    for address in (0, 1, 0):
++        for policy in policies:
++            fixture = fixtures[address]
++            restore(address)
++            check_lease_regions(policy, fixture)
++            restore(address)
++            _, a_output, b_output = replay(policy)
++            assert (signature(a_bank, TOKENS, *a_output), signature(b_bank, b_tokens, *b_output)) == fixture.reference
++
++    rows, rng = [], Random(827)
++    begin_phase("timed_replay")
++    for sample in range(args.samples):
++        for address in (sample % 2, 1 - sample % 2):
++            order = list(policies)
++            rng.shuffle(order)
++            for position, policy in enumerate(order):
++                restore(address)
++                elapsed, _, _ = replay(policy)
++                rows.append(dict(policy=policy, offset=args.offsets[address], peer_tokens=b_tokens,
++                                 peer_capacity=b_capacity, donor_layer=args.donor_layer, max_panel=args.max_panel,
++                                 sample=sample, order=position, **elapsed,
++                                 both_ready_ms=max(elapsed["a_tail"], elapsed["b_tail"]),
++                                 common_bytes=common_bytes, graph_peak_allocated_bytes=graph_allocated,
++                                 graph_peak_reserved_bytes=graph_reserved, exact_replays=3,
++                                 full_penultimate_and_lease_guards_exact=True,
++                                 native_cap_bytes=native_cap, profiled=args.nsight,
++                                 capture_policy_count=len(policies),
++                                 shared_lane_pool=args.shared_pool,
++                                 peer_spill_only=args.peer_spill,
++                                 borrowed_kv_bytes=peer.nbytes if MODES[policy][0] == "peer" else 0,
++                                 extra_external_bytes=external.nbytes if policy == "external_spill" else 0))
++    replay_allocated, replay_reserved = peak()
++    for row in rows:
++        row.update(replay_peak_allocated_bytes=replay_allocated, replay_peak_reserved_bytes=replay_reserved)
++    if args.nsight:
++        with capture_range(True):
++            for policy in policies:
++                restore(1)
++                replay(policy, True)
++    write_csv(args.output, rows)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_kv_turn_wave.py b/experiments/compact_moe_route/bench_kv_turn_wave.py
+index a491d7f..849cb3a 100644
+--- a/experiments/compact_moe_route/bench_kv_turn_wave.py
++++ b/experiments/compact_moe_route/bench_kv_turn_wave.py
+@@ -90,2 +90,2 @@ class WaveDelivery(QueueHostDelivery):
+-def capture_lane(stream, calls):
+-    pool = torch.cuda.graph_pool_handle()
++def capture_lane(stream, calls, *, pool=None):
++    pool = torch.cuda.graph_pool_handle() if pool is None else pool
+diff --git a/experiments/compact_moe_route/kv_release_experts.py b/experiments/compact_moe_route/kv_release_experts.py
+new file mode 100644
+index 0000000..5793d00
+--- /dev/null
++++ b/experiments/compact_moe_route/kv_release_experts.py
+@@ -0,0 +1,64 @@
++"""Keep expert activations in KV and retired normalization rows without copying."""
++
++import triton
++
++from experiments.claude_grouped_gemm.grouped_gemm import DEFAULT_CONFIG, grouped_gemm_direct_kernel, num_row_slots
++from experiments.compact_moe_route.joint_route import prepare_joint_route
++from moe_forward import _combine_kernel
++
++
++def project(a, weights, offsets, result, assignments, block_m, *, token_ids=None, spill_a=None, spill_result=None):
++    """Choose a second activation address by expert-sorted row in FC1 or FC2."""
++    experts, reduction, columns = weights.shape
++    swiglu = token_ids is not None
++    columns = columns // 2 if swiglu else columns
++    cfg = DEFAULT_CONFIG
++    slots = num_row_slots(assignments, experts, block_m)
++    grouped_gemm_direct_kernel[(slots * triton.cdiv(columns, cfg["BLOCK_N"]),)](
++        a, weights, result, offsets, assignments, columns, reduction, experts, slots,
++        *a.stride(), *weights.stride(), *result.stride(),
++        BLOCK_M=block_m, BLOCK_N=cfg["BLOCK_N"], BLOCK_K=cfg["BLOCK_K"],
++        BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=cfg["GROUP_M"],
++        token_ids=token_ids, input_rows=a.shape[0], SWIGLU=swiglu,
++        secondary_a=spill_a, PRIMARY_ROWS=a.shape[0] if spill_a is not None else 0,
++        secondary_c=spill_result, PRIMARY_OUTPUT_ROWS=result.shape[0] if spill_result is not None else 0,
++        num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
++    )
++
++
++def run_window(routed, weights, residual, first, stop, slab, block_m, scale, *, external_spill=None, max_panel=128):
++    """Read live inputs in this window; only use earlier dead input for FC1 spill."""
++    a, ids, probabilities = routed
++    up, down = weights
++    experts, intermediate, hidden = down.shape
++    rows, top_k = stop - first, ids.shape[1]
++    assignments = rows * top_k
++    primary = min(assignments, slab.numel() // intermediate)
++    spill = assignments - primary
++    dead = a.view(-1)
++    if spill and external_spill is None and spill * intermediate > first * hidden:
++        raise ValueError("FC1 spill would overwrite normalization rows that still feed FC1")
++    if external_spill is not None and spill * intermediate > external_spill.numel():
++        raise ValueError("The external spill is too small")
++    slab = slab[:primary * intermediate].view(primary, intermediate)
++    spill_space = dead if external_spill is None else external_spill
++    spill_matrix = spill_space[:spill * intermediate].view(spill, intermediate) if spill else None
++    panel_start = spill * intermediate if external_spill is None else 0
++    width = min(max_panel, hidden, (stop * hidden - panel_start) // assignments // 128 * 128)
++    if width <= 0:
++        raise ValueError("No aligned FC2 panel in the retired interval")
++    panel = dead[panel_start:panel_start + assignments * width].view(assignments, width)
++    chunk_ids = ids[first:stop]
++    route = prepare_joint_route(chunk_ids, chunk_ids[:0], experts)
++    project(a[first:stop], up, route.offsets, slab, assignments, block_m, token_ids=route.tokens,
++            spill_result=spill_matrix)
++    for col in range(0, hidden, width):
++        end = min(col + width, hidden)
++        source = panel[:, :end - col]
++        project(slab, down[..., col:end], route.offsets, source, assignments, block_m, spill_a=spill_matrix)
++        output = residual[first:stop, col:end]
++        _combine_kernel[(triton.cdiv(output.numel(), 256),)](
++            source, route.inverse, probabilities[first:stop], output, output.numel(), panel.stride(0),
++            output.stride(0), end - col, top_k, 256, residual=output, RESIDUAL_SCALE=scale,
++            RESIDUAL_STRIDE=output.stride(0), DONATE_RESIDUAL=True,
++        )
+diff --git a/experiments/compact_moe_route/summarize_kv_release_in_layer.py b/experiments/compact_moe_route/summarize_kv_release_in_layer.py
+new file mode 100644
+index 0000000..157cefb
+--- /dev/null
++++ b/experiments/compact_moe_route/summarize_kv_release_in_layer.py
+@@ -0,0 +1,95 @@
++"""Check the physical overlap and KV-write fences in a within-layer handoff trace."""
++
++import argparse
++import csv
++import gzip
++from pathlib import Path
++import sqlite3
++
++from experiments.compact_moe_route.summarize_serving_overlap import intersection, union
++
++
++STAGES = ("a_front", "a_expert", "a_tail", "b_front", "b_tail")
++RELEASE = {"peer_late": "a_expert", "spill_late": "a_expert", "spill_early": "a_front"}
++
++
++def summarize(path, raw_dir):
++    with path.with_suffix(".csv").open(newline="") as file:
++        runs = {row["policy"]: row for row in csv.DictReader(file)}
++    if any(run["profiled"] != "True" or run["exact_replays"] != "3" for run in runs.values()):
++        raise ValueError(f"Use a verified Nsight manifest for {path.name}")
++    events = {policy: {} for policy in runs}
++    with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
++        ranges = db.execute("""
++            SELECT n.start, n.end, n.globalTid, COALESCE(n.text, s.value)
++            FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId = s.id
++            WHERE n.end IS NOT NULL AND COALESCE(n.text, s.value) LIKE 'kv-layer-release/%'
++            ORDER BY n.start
++        """).fetchall()
++        for begin, end, thread, label in ranges:
++            _, policy, stage = label.split("/")
++            if stage in events[policy] or stage not in STAGES:
++                raise ValueError(f"Unexpected or repeated stage {label}")
++            records = db.execute("""
++                SELECT k.start, k.end, k.deviceId, k.contextId, k.streamId, names.value
++                FROM CUPTI_ACTIVITY_KIND_RUNTIME api JOIN StringIds fn ON fn.id = api.nameId
++                JOIN CUPTI_ACTIVITY_KIND_KERNEL k ON k.correlationId = api.correlationId
++                JOIN StringIds names ON names.id = k.shortName
++                WHERE api.start >= ? AND api.end <= ? AND api.globalTid = ? AND fn.value LIKE 'cudaGraphLaunch%'
++                ORDER BY k.start
++            """, (begin, end, thread)).fetchall()
++            if not records:
++                raise ValueError(f"No kernels attributed to {label}")
++            events[policy][stage] = records
++
++    for policy, stages in events.items():
++        if set(stages) != set(STAGES):
++            raise ValueError(f"Missing stages for {path.name} {policy}")
++        streams = [{row[2:5] for stage, records in stages.items() if stage.startswith(lane) for row in records}
++                   for lane in ("a_", "b_")]
++        (a_stream,), (b_stream,) = streams
++        if a_stream[:2] != b_stream[:2] or a_stream == b_stream:
++            raise ValueError("Expected distinct streams in the same CUDA context")
++        active = {stage: union([(begin, end) for begin, end, *_ in rows]) for stage, rows in stages.items()}
++        origin = min(i[0][0] for i in active.values())
++        release_stage = RELEASE.get(policy)
++        b_earliest = active["b_front"][-1][1]
++        b_actual = active["b_tail"][0][0]
++        required = b_earliest
++        if release_stage is not None:
++            required = max(required, active[release_stage][-1][1])
++        if b_actual < required:
++            raise ValueError(f"Peer write began before its dependency in {path.name} {policy}")
++        if raw_dir is not None:
++            with gzip.open(raw_dir / f"{path.stem}-{policy}.csv.gz", "wt", newline="") as file:
++                writer = csv.writer(file, lineterminator="\n")
++                writer.writerow(("stage", "start_ns", "end_ns", "device", "context", "stream", "kernel"))
++                for stage, rows in stages.items():
++                    writer.writerows((stage, *row) for row in rows)
++        yield dict(capture=path.stem, policy=policy, release_stage=release_stage,
++                   donor_layer=runs[policy]["donor_layer"], peer_spill_only=runs[policy]["peer_spill_only"],
++                   b_ready_for_donor_ns=b_earliest - origin, b_first_donor_kernel_ns=b_actual - origin,
++                   b_release_wait_ns=required - b_earliest,
++                   b_acknowledged_tail_gap_ns=b_actual - required,
++                   a_expert_with_b_donor_overlap_ns=intersection(active["a_expert"], active["b_tail"]),
++                   a_finish_with_b_donor_overlap_ns=intersection(active["a_tail"], active["b_tail"]),
++                   **{f"{stage}_finished_ns": active[stage][-1][1] - origin for stage in STAGES})
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("databases", type=Path, nargs="+")
++    parser.add_argument("--raw-dir", type=Path)
++    args = parser.parse_args()
++    if args.raw_dir is not None:
++        args.raw_dir.mkdir(parents=True, exist_ok=True)
++    rows = [row for path in args.databases for row in summarize(path, args.raw_dir)]
++    with args.output.open("w", newline="") as file:
++        writer = csv.DictWriter(file, rows[0].keys(), lineterminator="\n")
++        writer.writeheader()
++        writer.writerows(rows)
++
++
++if __name__ == "__main__":
++    main()
