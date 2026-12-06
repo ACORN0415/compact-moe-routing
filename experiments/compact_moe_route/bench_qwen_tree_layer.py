@@ -91,6 +91,7 @@ def main():
     parser.add_argument("--sizes", type=int, choices=(2048, 4096, 12288), nargs="+", default=(2048, 4096, 12288))
     parser.add_argument("--fetch-only", action="store_true", help="Download the two checkpoint tensor ranges without CUDA")
     parser.add_argument("--timing", action="store_true", help="Also measure execution times on a quiet GPU")
+    parser.add_argument("--implicit-offsets", action="store_true", help="Use packed tree window and branch descriptors")
     args = parser.parse_args()
     if args.fetch_only:
         args.tensor_cache.mkdir(parents=True, exist_ok=True)
@@ -110,7 +111,8 @@ def main():
         logits = torch.randn(ids.shape, device="cuda", dtype=torch.float32, generator=generator)
         inputs = (activations, torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32), logits.softmax(-1))
         for measured in compare(inputs, weights, 47, False, (), quotient_bits=(2,), bitmap_cutoffs=(4,),
-                                tree_windows=(2048, 16384), allocation_only=not args.timing, batched_timing=True):
+                                tree_windows=(2048, 16384), allocation_only=not args.timing, batched_timing=True,
+                                tree_implicit_offsets=args.implicit_offsets):
             row = {"model": "qwen3.6", "sample": topic, "offset": offset, "tokens": len(ids),
                    "layer": layer, "experts": experts, "activation_input": "synthetic", **measured}
             if writer is None:

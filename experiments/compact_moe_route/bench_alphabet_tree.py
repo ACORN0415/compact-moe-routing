@@ -20,13 +20,14 @@ ENTRY = struct.Struct("<4I")
 SHORT_WINDOW = struct.Struct("<2I")
 SHORT_BRANCH = struct.Struct("<3I")
 SHORT_LEAF = struct.Struct("<I")
+PACKED_DESCRIPTOR = struct.Struct("<I")
 BRANCH_BIT = 1 << 31
 
 
-def tree_plan(frequencies, bits, depth, rank_spacing=64, compact=False):
+def tree_plan(frequencies, bits, depth, rank_spacing=64, compact=False, implicit_offsets=False):
     prefix = [0, *map(int, frequencies.cumsum())]
     leaf_size = SHORT_LEAF.size if compact else ENTRY.size
-    branch_size = SHORT_BRANCH.size if compact else ENTRY.size
+    branch_size = PACKED_DESCRIPTOR.size if implicit_offsets else (SHORT_BRANCH.size if compact else ENTRY.size)
 
     @lru_cache(None)
     def best(first, last, remaining):
@@ -71,7 +72,8 @@ def pack_codes(code, remainder, bits, width):
     return pack_values((code.astype(np.int64) << bits) | remainder, width, words_for(len(code), width))
 
 
-def write_node(output, labels, remainder, bits, first, last, plan, words_per_sample, compact, centered):
+def write_node(output, labels, remainder, bits, first, last, plan, words_per_sample, compact, centered,
+               implicit_offsets=False):
     size, middle, left, right = plan
     start = len(output)
     if not middle:
@@ -81,7 +83,8 @@ def write_node(output, labels, remainder, bits, first, last, plan, words_per_sam
         output.extend(pack_codes(labels - first, remainder, bits, width + bits).tobytes())
         depth = 0
     else:
-        output.extend(bytes(SHORT_BRANCH.size if compact else ENTRY.size))
+        descriptor = PACKED_DESCRIPTOR if implicit_offsets else (SHORT_BRANCH if compact else ENTRY)
+        output.extend(bytes(descriptor.size))
         high = labels >= middle
         blocks = (len(high) + 63) // 64
         flags = np.zeros(64 * blocks, dtype=np.uint8)
@@ -97,10 +100,14 @@ def write_node(output, labels, remainder, bits, first, last, plan, words_per_sam
         output.extend(prefixes.astype("<u2").tobytes())
         output.extend(bytes((-len(output)) % 4))
         low_offset, low_depth = write_node(output, labels[~high], remainder[~high], bits, first, middle,
-                                           left, words_per_sample, compact, centered)
+                                           left, words_per_sample, compact, centered, implicit_offsets)
         high_offset, high_depth = write_node(output, labels[high], remainder[high], bits, middle, last,
-                                             right, words_per_sample, compact, centered)
-        if compact:
+                                             right, words_per_sample, compact, centered, implicit_offsets)
+        if implicit_offsets:
+            delta = (high_offset - start) // 4
+            assert len(labels) < 1 << 15 and delta < 1 << 16
+            PACKED_DESCRIPTOR.pack_into(output, start, BRANCH_BIT | (delta << 15) | len(labels))
+        elif compact:
             SHORT_BRANCH.pack_into(output, start, BRANCH_BIT | len(labels), low_offset // 4, high_offset // 4)
         else:
             ENTRY.pack_into(output, start, 1, low_offset // 4, high_offset // 4, len(labels))
@@ -109,28 +116,32 @@ def write_node(output, labels, remainder, bits, first, last, plan, words_per_sam
     return start, depth
 
 
-def encode_tree(ids, experts, remainder, bits, window, depth, rank_spacing=64, compact=False, centered=False):
+def encode_tree(ids, experts, remainder, bits, window, depth, rank_spacing=64, compact=False, centered=False,
+                implicit_offsets=False):
     if not 1 <= experts <= 256 or not 0 <= depth <= 2 or not 1 <= window <= 65536:
         raise ValueError("tree format supports at most 256 experts, two branch levels and 65536 slots per window")
     if rank_spacing not in (64, 256):
         raise ValueError("serialized tree rank spacing must be 64 or 256")
     if centered and (rank_spacing != 256 or not compact):
         raise ValueError("centered samples require compact descriptors and spacing 256")
+    if implicit_offsets and (not centered or window > 16384):
+        raise ValueError("implicit offsets require centered samples and at most 16384 slots per window")
     original = ids.ravel()
     width = (experts - 1).bit_length()
     groups = (len(original) + window - 1) // window
-    header = SHORT_WINDOW if compact else ENTRY
+    header = PACKED_DESCRIPTOR if implicit_offsets else (SHORT_WINDOW if compact else ENTRY)
     output = bytearray(header.size * groups)
     modes = [0, 0, 0, 0]
     for group in range(groups):
         begin = group * window
         local = original[begin:begin + window]
         local_remainder = remainder[begin:begin + window]
+        payload = len(output)
         frequencies = np.bincount(local, minlength=experts)
         labels = np.flatnonzero(frequencies)
         labels = labels[np.argsort(-frequencies[labels], kind="stable")]
         dictionary_size = 4 * words_for(len(labels), 8)
-        plan = tree_plan(frequencies[labels], bits, depth, rank_spacing, compact)
+        plan = tree_plan(frequencies[labels], bits, depth, rank_spacing, compact, implicit_offsets)
         if dictionary_size + plan[0] < 4 * words_for(len(local), width + bits):
             dictionary = len(output)
             output.extend(labels.astype(np.uint8).tobytes())
@@ -138,21 +149,27 @@ def encode_tree(ids, experts, remainder, bits, window, depth, rank_spacing=64, c
             inverse = np.empty(experts, dtype=np.int32)
             inverse[labels] = np.arange(len(labels))
             start, used_depth = write_node(output, inverse[local], local_remainder, bits, 0, len(labels), plan,
-                                           rank_spacing // 64, compact, centered)
+                                           rank_spacing // 64, compact, centered, implicit_offsets)
             modes[1 + used_depth] += 1
         else:
             start, dictionary = len(output), 0
             output.extend(pack_codes(local, local_remainder, bits, width + bits).tobytes())
             modes[0] += 1
-        fields = (start // 4, dictionary)
-        header.pack_into(output, header.size * group, *(fields if compact else (*fields, width, 0)))
+        if implicit_offsets:
+            if payload // 4 >= 1 << 23:
+                raise ValueError("tree payload exceeds the packed offset range")
+            active = len(labels) if dictionary else 0
+            header.pack_into(output, header.size * group, (active << 23) | (payload // 4))
+        else:
+            fields = (start // 4, dictionary)
+            header.pack_into(output, header.size * group, *(fields if compact else (*fields, width, 0)))
     raw_size = 4 * words_for(len(original), width + bits)
     if len(output) >= raw_size:
         return pack_codes(original, remainder, bits, width + bits), (groups, 0, 0, 0)
     return np.frombuffer(output, dtype="<u4"), tuple(modes)
 
 
-def decode_node(data, padded, offset, slots, bits, words_per_sample, compact, centered):
+def decode_node(data, padded, offset, slots, bits, words_per_sample, compact, centered, implicit_offsets=False):
     tag = int(data[offset])
     branch = tag & BRANCH_BIT if compact else tag
     if not branch:
@@ -161,10 +178,16 @@ def decode_node(data, padded, offset, slots, bits, words_per_sample, compact, ce
         width += bits
         codes = unpack(padded, offset + leaf_size, slots * width, width)
         return codes + (first << bits)
-    left, right = map(int, data[offset + 1:offset + 3])
-    count = tag & ~BRANCH_BIT if compact else int(data[offset + 3])
+    if implicit_offsets:
+        count = tag & 0x7fff
+        start = offset + 1
+        left = start + 2 * ((count + 63) // 64) + (count + 511) // 512
+        right = offset + ((tag >> 15) & 0xffff)
+    else:
+        left, right = map(int, data[offset + 1:offset + 3])
+        count = tag & ~BRANCH_BIT if compact else int(data[offset + 3])
+        start = offset + (SHORT_BRANCH.size if compact else ENTRY.size) // 4
     assert np.all(slots < count)
-    start = offset + (SHORT_BRANCH.size if compact else ENTRY.size) // 4
     blocks = (count + 63) // 64
     bitmap = data[start:start + 2 * blocks].view("<u8")
     samples = (blocks + words_per_sample - 1) // words_per_sample
@@ -194,11 +217,12 @@ def decode_node(data, padded, offset, slots, bits, words_per_sample, compact, ce
         take = high == take_high
         indices = before[take] if take_high else slots[take] - before[take]
         if len(indices):
-            codes[take] = decode_node(data, padded, child, indices, bits, words_per_sample, compact, centered)
+            codes[take] = decode_node(data, padded, child, indices, bits, words_per_sample, compact, centered,
+                                      implicit_offsets)
     return codes
 
 
-def decode_tree(data, count, experts, bits, window, recoded, rank_spacing, compact, centered):
+def decode_tree(data, count, experts, bits, window, recoded, rank_spacing, compact, centered, implicit_offsets):
     padded = np.r_[data, np.uint32(0)].astype(np.uint64)
     if not recoded:
         width = (experts - 1).bit_length() + bits
@@ -208,11 +232,18 @@ def decode_tree(data, count, experts, bits, window, recoded, rank_spacing, compa
     residues = np.empty_like(experts_out)
     for group, begin in enumerate(range(0, count, window)):
         end = min(begin + window, count)
-        stride = SHORT_WINDOW.size // 4 if compact else ENTRY.size // 4
-        start, dictionary = map(int, data[stride * group:stride * group + 2])
+        if implicit_offsets:
+            descriptor = int(data[group])
+            active, start = descriptor >> 23, descriptor & 0x7fffff
+            dictionary = 4 * start if active else 0
+            start += (active + 3) // 4
+        else:
+            stride = SHORT_WINDOW.size // 4 if compact else ENTRY.size // 4
+            start, dictionary = map(int, data[stride * group:stride * group + 2])
         slots = np.arange(end - begin)
         if dictionary:
-            codes = decode_node(data, padded, start, slots, bits, rank_spacing // 64, compact, centered)
+            codes = decode_node(data, padded, start, slots, bits, rank_spacing // 64, compact, centered,
+                                implicit_offsets)
             experts_out[begin:end] = data.view(np.uint8)[dictionary + (codes >> bits)]
         else:
             width = (experts - 1).bit_length() + bits if compact else int(data[stride * group + 2]) + bits
@@ -222,10 +253,13 @@ def decode_tree(data, count, experts, bits, window, recoded, rank_spacing, compa
     return experts_out, residues
 
 
-def check_tree(ids, experts, bits, window, depth, rank_spacing=64, compact=False, centered=False):
+def check_tree(ids, experts, bits, window, depth, rank_spacing=64, compact=False, centered=False,
+               implicit_offsets=False):
     keys, _, universe, remainder, rows, order = cutoff_inputs(ids, experts, bits)
-    data, modes = encode_tree(ids, experts, remainder, bits, window, depth, rank_spacing, compact, centered)
-    expert, residue = decode_tree(data, ids.size, experts, bits, window, any(modes[1:]), rank_spacing, compact, centered)
+    data, modes = encode_tree(ids, experts, remainder, bits, window, depth, rank_spacing, compact, centered,
+                              implicit_offsets)
+    expert, residue = decode_tree(data, ids.size, experts, bits, window, any(modes[1:]), rank_spacing, compact, centered,
+                                  implicit_offsets)
     np.testing.assert_array_equal(expert, ids.ravel())
     np.testing.assert_array_equal(residue, remainder)
     token = np.arange(ids.size) // ids.shape[1]
@@ -236,7 +270,7 @@ def check_tree(ids, experts, bits, window, depth, rank_spacing=64, compact=False
     return data, modes
 
 
-def tree_route(base, tree, modes, device, window, rank_spacing, compact=False, centered=False):
+def tree_route(base, tree, modes, device, window, rank_spacing, compact=False, centered=False, implicit_offsets=False):
     import torch
 
     if not any(modes[1:]):
@@ -249,6 +283,8 @@ def tree_route(base, tree, modes, device, window, rank_spacing, compact=False, c
         flags |= 1 << 19
     if centered:
         flags |= 1 << 20
+    if implicit_offsets:
+        flags |= 1 << 22
     return base._replace(words=torch.as_tensor(tree, device=device), cutoff_interval=-flags)
 
 
@@ -268,7 +304,8 @@ def time_routes(ids, routes, merge, tokens, ranks, expected):
     return [kind[name] for name in routes for kind in timings]
 
 
-def check_cuda(ids, experts, bits, windows, rank_spacing=64, timing=False, compact=False, centered=False):
+def check_cuda(ids, experts, bits, windows, rank_spacing=64, timing=False, compact=False, centered=False,
+               implicit_offsets=False):
     import torch
 
     from experiments.compact_moe_route.bench import bytes_used
@@ -292,8 +329,9 @@ def check_cuda(ids, experts, bits, windows, rank_spacing=64, timing=False, compa
     for window in windows:
         flat, directory, _ = check_flat(ids, experts, bits, window)
         for depth in ((2,) if timing else (1, 2)):
-            tree, modes = check_tree(ids, experts, bits, window, depth, rank_spacing, compact, centered)
-            route = tree_route(base, tree, modes, x.device, window, rank_spacing, compact, centered)
+            tree, modes = check_tree(ids, experts, bits, window, depth, rank_spacing, compact, centered,
+                                     implicit_offsets)
+            route = tree_route(base, tree, modes, x.device, window, rank_spacing, compact, centered, implicit_offsets)
             assert bytes_used(route) == shared + tree.nbytes
             if timing:
                 flat_route = base
@@ -311,14 +349,22 @@ def check_cuda(ids, experts, bits, windows, rank_spacing=64, timing=False, compa
                     routes["compact256"] = route
                 if centered:
                     forward, forward_modes = check_tree(ids, experts, bits, window, depth, rank_spacing, compact)
-                    assert forward.nbytes == tree.nbytes and forward_modes == modes
                     routes["compact256"] = tree_route(base, forward, forward_modes, x.device, window,
                                                       rank_spacing, compact)
                     routes["centered256"] = route
+                    if not implicit_offsets:
+                        assert forward.nbytes == tree.nbytes and forward_modes == modes
+                if implicit_offsets:
+                    prior, prior_modes = check_tree(ids, experts, bits, window, depth, rank_spacing, True, True)
+                    routes["centered256"] = tree_route(base, prior, prior_modes, x.device, window, rank_spacing,
+                                                       True, True)
+                    routes["implicit256"] = route
                 times = time_routes(x, routes, merge, tokens, rank, expected)
                 comparison_bytes = (bytes_used(base), bytes_used(reference_route))
                 if compact:
                     comparison_bytes += (bytes_used(routes["tree256"]),)
+                if implicit_offsets:
+                    comparison_bytes += (bytes_used(routes["centered256"]),)
                 yield (window, depth, shared + flat.nbytes + directory.nbytes, bytes_used(route), *modes,
                        True, True, *comparison_bytes, *times)
                 continue
@@ -337,6 +383,7 @@ def main():
     parser.add_argument("--rank-spacing", type=int, choices=(64, 256), default=64)
     parser.add_argument("--compact", action="store_true", help="Use shorter tree descriptors")
     parser.add_argument("--centered", action="store_true", help="Store rank samples at the center of each 256-bit group")
+    parser.add_argument("--implicit-offsets", action="store_true", help="Pack window offsets and inline branch deltas")
     parser.add_argument("--mixed-tail", action="store_true", help="Include a partial raw window in a mixed Qwen route")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--cuda", action="store_true", help="Check CUDA decoding and fused combine without timing")
@@ -349,6 +396,8 @@ def main():
         parser.error("--estimate-rank-spacing uses the original descriptors")
     if args.centered and not (args.compact and args.rank_spacing == 256):
         parser.error("--centered requires --compact --rank-spacing 256")
+    if args.implicit_offsets and not args.centered:
+        parser.error("--implicit-offsets requires --centered")
     cases = [row for row in qwen_cases(args.qwen_trace) if len(row[-2]) == 12288]
     if args.mixed_tail:
         layers = {layer: ids for _, _, offset, layer, ids, _ in cases if offset == 64}
@@ -377,6 +426,9 @@ def main():
                 comparison_bytes += ("tree256_bytes",)
             if args.centered:
                 variants += ("centered256",)
+            if args.implicit_offsets:
+                variants += ("implicit256",)
+                comparison_bytes += ("centered256_bytes",)
             fields = (*fields, *comparison_bytes, *(f"{name}_{operation}_us"
                        for name in variants for operation in ("select", "rank", "combine")))
         writer.writerow(fields)
@@ -384,7 +436,7 @@ def main():
         for bits in (2, 3) if model == "qwen" else (2,):
             if args.cuda:
                 for result in check_cuda(ids, experts, bits, (2048, 16384), args.rank_spacing, args.timing,
-                                         args.compact, args.centered):
+                                         args.compact, args.centered, args.implicit_offsets):
                     writer.writerow((model, sample, offset, layer, *ids.shape, experts, bits, *result))
                 continue
             for window in (2048, 16384):
@@ -399,7 +451,7 @@ def main():
                     continue
                 for depth in (1, 2):
                     tree, modes = check_tree(ids, experts, bits, window, depth, args.rank_spacing, args.compact,
-                                             args.centered)
+                                             args.centered, args.implicit_offsets)
                     writer.writerow((*prefix, depth, flat_bytes, tree.nbytes, *modes, True))
         sys.stdout.flush()
 

@@ -43,8 +43,8 @@ def _leaf_words(count, symbols, rank_bits: tl.constexpr):
 
 
 @triton.jit
-def _branch_words(count):
-    return 3 + 2 * tl.cdiv(count, 64) + tl.cdiv(count, 512)
+def _branch_words(count, implicit_offsets: tl.constexpr):
+    return (1 if implicit_offsets else 3) + 2 * tl.cdiv(count, 64) + tl.cdiv(count, 512)
 
 
 @triton.jit
@@ -53,13 +53,13 @@ def _before(prefix, label):
 
 
 @triton.jit
-def _shallow_plan(prefix, first, last, before, after, valid, rank_bits: tl.constexpr):
+def _shallow_plan(prefix, first, last, before, after, valid, rank_bits: tl.constexpr, implicit_offsets: tl.constexpr):
     option = tl.arange(0, 16)
     power = 1 << (option % 8)
     cut = tl.where(option[None, :] < 8, first[:, None] + power[None, :], last[:, None] - power[None, :])
     usable = valid[:, None] & (cut > first[:, None]) & (cut < last[:, None])
     center = tl.load(prefix + cut - 1, usable, 0).to(tl.int32)
-    branch = (_branch_words(after - before)[:, None]
+    branch = (_branch_words(after - before, implicit_offsets)[:, None]
               + _leaf_words(center - before[:, None], cut - first[:, None], rank_bits)
               + _leaf_words(after[:, None] - center, last[:, None] - cut, rank_bits))
     options = tl.where(usable, branch, 0x7fffffff)
@@ -72,7 +72,7 @@ def _shallow_plan(prefix, first, last, before, after, valid, rank_bits: tl.const
 
 @triton.jit
 def _plan(prefix, windows, size: tl.constexpr, window: tl.constexpr, alphabet: tl.constexpr,
-          expert_bits: tl.constexpr, rank_bits: tl.constexpr):
+          expert_bits: tl.constexpr, rank_bits: tl.constexpr, implicit_offsets: tl.constexpr):
     group = tl.program_id(0)
     active = tl.load(prefix + tl.num_programs(0) * alphabet + group).to(tl.int32)
     prefix += group * alphabet
@@ -83,9 +83,10 @@ def _plan(prefix, windows, size: tl.constexpr, window: tl.constexpr, alphabet: t
     valid = (cut > 0) & (cut < active)
     center = tl.load(prefix + cut - 1, valid, 0).to(tl.int32)
     zero = tl.full((16,), 0, tl.int32)
-    left_words, left_cut = _shallow_plan(prefix, zero, cut, zero, center, valid, rank_bits)
-    right_words, right_cut = _shallow_plan(prefix, cut, zero + active, center, zero + count, valid, rank_bits)
-    branch = tl.where(valid, _branch_words(count) + left_words + right_words, 0x7fffffff)
+    left_words, left_cut = _shallow_plan(prefix, zero, cut, zero, center, valid, rank_bits, implicit_offsets)
+    right_words, right_cut = _shallow_plan(prefix, cut, zero + active, center, zero + count, valid, rank_bits,
+                                           implicit_offsets)
+    branch = tl.where(valid, _branch_words(count, implicit_offsets) + left_words + right_words, 0x7fffffff)
     cheapest = tl.min(branch, 0)
     leaf = _leaf_words(count, active, rank_bits)
     root = tl.min(tl.where(branch == cheapest, cut, 0x7fffffff), 0)
@@ -112,16 +113,18 @@ def _plan(prefix, windows, size: tl.constexpr, window: tl.constexpr, alphabet: t
 
 
 @triton.jit
-def _offsets(windows, offsets, totals, groups: tl.constexpr, raw: tl.constexpr, block: tl.constexpr):
+def _offsets(windows, offsets, totals, groups: tl.constexpr, raw: tl.constexpr, block: tl.constexpr,
+             implicit_offsets: tl.constexpr):
     group = tl.arange(0, block)
     length = tl.load(windows + 5 * group, group < groups, 0)
-    tl.store(offsets + group, 2 * groups + tl.cumsum(length) - length, group < groups)
-    total = 2 * groups + tl.sum(length, 0)
+    headers: tl.constexpr = (1 if implicit_offsets else 2) * groups
+    tl.store(offsets + group, headers + tl.cumsum(length) - length, group < groups)
+    total = headers + tl.sum(length, 0)
     tl.store(totals, tl.minimum(total, raw))
     tl.store(totals + 1, total < raw)
 
 
-def plan_alphabet_tree(ids, experts, rank_bits, window):
+def plan_alphabet_tree(ids, experts, rank_bits, window, *, implicit_offsets=False):
     """Return per-window plans and exact packed offsets without a host size read."""
     if (not ids.is_cuda or not ids.is_contiguous() or not ids.numel()
             or ids.dtype not in (torch.int32, torch.int64)):
@@ -131,6 +134,9 @@ def plan_alphabet_tree(ids, experts, rank_bits, window):
     size = ids.numel()
     groups = triton.cdiv(size, window)
     bits = (experts - 1).bit_length()
+    plain_words = triton.cdiv(size * (bits + rank_bits), 32)
+    if implicit_offsets and plain_words >= 1 << 23:
+        raise ValueError("plain assignments exceed the packed offset range")
     alphabet = 1 << bits
     prefix = torch.empty(groups * (alphabet + 1), device=ids.device, dtype=torch.uint16)
     inverse = torch.empty((groups, alphabet), device=ids.device, dtype=torch.uint8)
@@ -138,16 +144,15 @@ def plan_alphabet_tree(ids, experts, rank_bits, window):
     offsets = torch.empty(groups, device=ids.device, dtype=torch.int32)
     totals = torch.empty(2, device=ids.device, dtype=torch.int32)
     _histograms[(groups,)](ids, prefix, inverse, size, window, alphabet, num_warps=8)
-    _plan[(groups,)](prefix, windows, size, window, alphabet, bits, rank_bits, num_warps=4)
+    _plan[(groups,)](prefix, windows, size, window, alphabet, bits, rank_bits, implicit_offsets, num_warps=4)
     del prefix
-    _offsets[(1,)](windows, offsets, totals, groups, triton.cdiv(size * (bits + rank_bits), 32),
-                   triton.next_power_of_2(groups))
+    _offsets[(1,)](windows, offsets, totals, groups, plain_words, triton.next_power_of_2(groups), implicit_offsets)
     return AlphabetTreePlan(inverse, windows, offsets, totals)
 
 
 @triton.jit
-def _child_words(first, last, cut, count, low_count, rank_bits: tl.constexpr):
-    return tl.where(cut > 0, _branch_words(count) + _leaf_words(low_count, cut - first, rank_bits)
+def _child_words(first, last, cut, count, low_count, rank_bits: tl.constexpr, implicit_offsets: tl.constexpr):
+    return tl.where(cut > 0, _branch_words(count, implicit_offsets) + _leaf_words(low_count, cut - first, rank_bits)
                     + _leaf_words(count - low_count, last - cut, rank_bits),
                     _leaf_words(count, last - first, rank_bits))
 
@@ -172,24 +177,30 @@ def _code(source, ids, index, valid, expert_bits: tl.constexpr, rank_bits: tl.co
 
 
 @triton.jit
-def _emit_branch(words, start, count, low, high, ordinal, population, inside, take_high):
-    tl.store(words + start, count.to(tl.uint32) | 0x80000000)
-    tl.store(words + start + 1, low)
-    tl.store(words + start + 2, high)
-    tl.atomic_or(words + start + 3 + ordinal // 32, tl.full(ordinal.shape, 1, tl.uint32) << (ordinal % 32),
+def _emit_branch(words, start, count, low, high, ordinal, population, inside, take_high, implicit_offsets: tl.constexpr):
+    descriptor = count.to(tl.uint32) | 0x80000000
+    if implicit_offsets:
+        descriptor |= (high - start).to(tl.uint32) << 15
+    else:
+        tl.store(words + start + 1, low)
+        tl.store(words + start + 2, high)
+    tl.store(words + start, descriptor)
+    bitmap = words + start + (1 if implicit_offsets else 3)
+    tl.atomic_or(bitmap + ordinal // 32, tl.full(ordinal.shape, 1, tl.uint32) << (ordinal % 32),
                  take_high, sem="relaxed")
     middle = (ordinal % 256) == 128
     tail = (ordinal == count - 1) & ((ordinal % 256) < 128)
     sample = ordinal // 256
     prefix_value = population - tl.where(middle, take_high.to(tl.int32), 0)
-    tl.atomic_or(words + start + 3 + 2 * tl.cdiv(count, 64) + sample // 2,
+    tl.atomic_or(bitmap + 2 * tl.cdiv(count, 64) + sample // 2,
                  prefix_value.to(tl.uint32) << (16 * (sample % 2)),
                  inside & (middle | tail), sem="relaxed")
 
 
 @triton.jit
 def _emit_window(words, start, root, left, right, active, count, left_count, left_low, right_low,
-                 label, residue, valid, local, window: tl.constexpr, rank_bits: tl.constexpr):
+                 label, residue, valid, local, window: tl.constexpr, rank_bits: tl.constexpr,
+                 implicit_offsets: tl.constexpr):
     if root == 0:
         leaf_width = _width(active - 1)
         tl.store(words + start, leaf_width)
@@ -207,22 +218,22 @@ def _emit_window(words, start, root, left, right, active, count, left_count, lef
         pop1 = ((counts >> counter_bits) & counter_mask).to(tl.int32)
         pop2 = ((counts >> (2 * counter_bits)) & counter_mask).to(tl.int32)
         pop3 = ((counts >> (3 * counter_bits)) & counter_mask).to(tl.int32)
-        low = start + _branch_words(count)
-        high = low + _child_words(0, root, left, left_count, left_low, rank_bits)
-        _emit_branch(words, start, count, low, high, local, pop2 + pop3, valid, valid & ~on_left)
+        low = start + _branch_words(count, implicit_offsets)
+        high = low + _child_words(0, root, left, left_count, left_low, rank_bits, implicit_offsets)
+        _emit_branch(words, start, count, low, high, local, pop2 + pop3, valid, valid & ~on_left, implicit_offsets)
 
         first1 = tl.where(left > 0, left, root)
         first3 = tl.where(right > 0, right, active)
-        leaf0 = low + tl.where(left > 0, _branch_words(left_count), 0)
+        leaf0 = low + tl.where(left > 0, _branch_words(left_count, implicit_offsets), 0)
         leaf1 = leaf0 + _leaf_words(left_low, first1, rank_bits)
-        leaf2 = high + tl.where(right > 0, _branch_words(count - left_count), 0)
+        leaf2 = high + tl.where(right > 0, _branch_words(count - left_count, implicit_offsets), 0)
         leaf3 = leaf2 + _leaf_words(right_low, first3 - root, rank_bits)
         if left > 0:
             _emit_branch(words, low, left_count, leaf0, leaf1, pop0 + pop1 - 1, pop1,
-                         valid & on_left, valid & (leaf == 1))
+                         valid & on_left, valid & (leaf == 1), implicit_offsets)
         if right > 0:
             _emit_branch(words, high, count - left_count, leaf2, leaf3, pop2 + pop3 - 1, pop3,
-                         valid & ~on_left, valid & (leaf == 3))
+                         valid & ~on_left, valid & (leaf == 3), implicit_offsets)
 
         width0 = _width(first1 - 1)
         width1 = _width(tl.maximum(root - first1 - 1, 0))
@@ -244,15 +255,16 @@ def _emit_window(words, start, root, left, right, active, count, left_count, lef
 @triton.jit
 def _emit_node(source, ids, words, inverse, group, node, start, active, root, left, right, count,
                left_count, left_low, right_low, index, valid,
-               alphabet: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr, separate: tl.constexpr):
+               alphabet: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr, separate: tl.constexpr,
+               implicit_offsets: tl.constexpr):
     # Resolve the at-most-two edges from the root in heap order.
     first, last, cut = tl.full((), 0, tl.int32), active, root
     present = (node == 0) | (root > 0)
     low_count = left_count
     if node > 0:
         root_left = (node == 1) | (node == 3) | (node == 4)
-        start += _branch_words(count)
-        start += tl.where(root_left, 0, _child_words(0, root, left, left_count, left_low, rank_bits))
+        start += _branch_words(count, implicit_offsets)
+        start += tl.where(root_left, 0, _child_words(0, root, left, left_count, left_low, rank_bits, implicit_offsets))
         first = tl.where(root_left, 0, root)
         last = tl.where(root_left, root, active)
         cut = tl.where(root_left, left, right)
@@ -260,7 +272,7 @@ def _emit_node(source, ids, words, inverse, group, node, start, active, root, le
         low_count = tl.where(root_left, left_low, right_low)
         if node >= 3:
             present &= cut > 0
-            start += _branch_words(count)
+            start += _branch_words(count, implicit_offsets)
             child_left = (node == 3) | (node == 5)
             start += tl.where(child_left, 0, _leaf_words(low_count, cut - first, rank_bits))
             first = tl.where(child_left, first, cut)
@@ -278,18 +290,18 @@ def _emit_node(source, ids, words, inverse, group, node, start, active, root, le
             value = (((label - first) << rank_bits) | (code & ((1 << rank_bits) - 1))).to(tl.uint32)
             _pack(words, start + 1, ordinal, width + rank_bits, value, inside)
         else:
-            low = start + _branch_words(count)
+            low = start + _branch_words(count, implicit_offsets)
             high = low + _child_words(first, cut, tl.where(node == 0, left, 0), low_count,
-                                      tl.where(node == 0, left_low, 0), rank_bits)
+                                      tl.where(node == 0, left_low, 0), rank_bits, implicit_offsets)
             take_high = inside & (label >= cut)
             population = tl.cumsum(take_high.to(tl.int32))
-            _emit_branch(words, start, count, low, high, ordinal, population, inside, take_high)
+            _emit_branch(words, start, count, low, high, ordinal, population, inside, take_high, implicit_offsets)
 
 
 @triton.jit
 def _emit(source, ids, words, inverse, windows, offsets, totals, size: tl.constexpr,
           window: tl.constexpr, alphabet: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr,
-          separate: tl.constexpr, bounded: tl.constexpr, fused: tl.constexpr):
+          separate: tl.constexpr, bounded: tl.constexpr, fused: tl.constexpr, implicit_offsets: tl.constexpr):
     group, node = tl.program_id(0), tl.program_id(1)
     plan = windows + 5 * group
     active = tl.load(plan + 1)
@@ -309,8 +321,11 @@ def _emit(source, ids, words, inverse, windows, offsets, totals, size: tl.conste
     valid = index < size
     if active == 0:
         if node == 0:
-            tl.store(words + 2 * group, start, compressed)
-            tl.store(words + 2 * group + 1, 0, compressed)
+            if implicit_offsets:
+                tl.store(words + group, start, compressed)
+            else:
+                tl.store(words + 2 * group, start, compressed)
+                tl.store(words + 2 * group + 1, 0, compressed)
             code = _code(source, ids, index, valid, expert_bits, rank_bits, separate)
             _pack(words, start, local, expert_bits + rank_bits, code, valid)
     else:
@@ -319,10 +334,13 @@ def _emit(source, ids, words, inverse, windows, offsets, totals, size: tl.conste
         left_count, left_low, right_low = root_entry >> 16, left_entry >> 16, right_entry >> 16
         count = tl.minimum(size - group * window, window)
         dictionary = start * 4
-        start += tl.cdiv(active, 4)
+        root_start = start + tl.cdiv(active, 4)
         if node == 0:
-            tl.store(words + 2 * group, start)
-            tl.store(words + 2 * group + 1, dictionary)
+            if implicit_offsets:
+                tl.store(words + group, (active.to(tl.uint32) << 23) | start.to(tl.uint32))
+            else:
+                tl.store(words + 2 * group, root_start)
+                tl.store(words + 2 * group + 1, dictionary)
             expert_id = tl.arange(0, alphabet)
             mapped = tl.load(inverse + group * alphabet + expert_id).to(tl.int32)
             tl.store(words.to(tl.pointer_type(tl.uint8)) + dictionary + mapped, expert_id, mapped < active)
@@ -330,11 +348,12 @@ def _emit(source, ids, words, inverse, windows, offsets, totals, size: tl.conste
             code = _code(source, ids, index, valid, expert_bits, rank_bits, separate)
             expert = code >> rank_bits
             label = tl.load(inverse + alphabet * group + expert, valid, 0).to(tl.int32)
-            _emit_window(words, start, root, left, right, active, count, left_count, left_low, right_low, label,
-                         code & ((1 << rank_bits) - 1), valid, local, window, rank_bits)
+            _emit_window(words, root_start, root, left, right, active, count, left_count, left_low, right_low, label,
+                         code & ((1 << rank_bits) - 1), valid, local, window, rank_bits, implicit_offsets)
         else:
-            _emit_node(source, ids, words, inverse, group, node, start, active, root, left, right, count,
-                       left_count, left_low, right_low, index, valid, alphabet, expert_bits, rank_bits, separate)
+            _emit_node(source, ids, words, inverse, group, node, root_start, active, root, left, right, count,
+                       left_count, left_low, right_low, index, valid, alphabet, expert_bits, rank_bits, separate,
+                       implicit_offsets)
 
 
 def centered_cutoff_bytes(tokens, top_k, experts, rank_bits):
@@ -351,7 +370,7 @@ def centered_cutoff_bytes(tokens, top_k, experts, rank_bits):
 
 
 def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=True, bounded=False, fused=False,
-                          cutoff="ef16"):
+                          cutoff="ef16", implicit_offsets=False):
     """Build a centered CUDA tree with exact eager allocation or a graph-safe arena."""
     if ids.ndim != 2 or experts < 2 or not ids.numel() or not 1 <= ids.shape[1] <= min(experts, 32):
         raise ValueError("the shared cutoff route requires token-by-top-k IDs and at least two experts")
@@ -370,7 +389,7 @@ def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=
     else:
         raise ValueError("cutoff must be ef16, bitmap4 or smallest")
     with torch.cuda.device(ids.device):
-        plan = plan_alphabet_tree(ids, experts, rank_bits, window)
+        plan = plan_alphabet_tree(ids, experts, rank_bits, window, implicit_offsets=implicit_offsets)
         bits = (experts - 1).bit_length()
         if bounded:
             words = 1 + triton.cdiv(ids.numel() * (bits + rank_bits), 32)
@@ -388,9 +407,11 @@ def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=
         _emit[(plan.offsets.numel(), 1 if fused else 7)](source, ids, arena,
                                         plan.inverse, plan.windows, plan.offsets, plan.totals,
                                         ids.numel(), window, 1 << bits, bits, rank_bits, separate_residues,
-                                        bounded, fused, num_warps=8)
+                                        bounded, fused, implicit_offsets, num_warps=8)
     flags = abs(base.cutoff_interval) | ((window.bit_length() - 1) << 11)
     flags |= (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
     if bounded:
         flags |= 1 << 21
+    if implicit_offsets:
+        flags |= 1 << 22
     return base._replace(words=arena, cutoff_interval=-flags)

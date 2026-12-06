@@ -22,7 +22,7 @@ def uniform_like(ids, experts):
     return (np.arange(ids.size, dtype=np.int32) % experts).reshape(ids.shape)
 
 
-def four_leaf_inputs():
+def four_leaf_inputs(implicit_offsets=False):
     profiles = (
         (2048, (3, 35, 7, 211), (1024, 128, 128, 4)),
         (16384, (7, 128, 92, 29), (16384, 2048, 2, 1)),
@@ -32,16 +32,18 @@ def four_leaf_inputs():
         frequency = np.repeat(weights, sizes)
         counts = 1 + rng.multinomial(window - 256, frequency / frequency.sum())
         for bits in (2, 3):
-            _, root, low, high = tree_plan(np.sort(counts)[::-1], bits, 2, 256, compact=True)
+            _, root, low, high = tree_plan(np.sort(counts)[::-1], bits, 2, 256, compact=True,
+                                           implicit_offsets=implicit_offsets)
             assert root and low[1] and high[1]
         ids = np.repeat(np.arange(256, dtype=np.int32), counts)
         rng.shuffle(ids)
         yield f"four_leaf_{window}", ids[:, None], 256, (2, 3)
 
 
-def check_graph(ids, experts, bits, window, fused_emitter=False, cutoff="ef16"):
+def check_graph(ids, experts, bits, window, fused_emitter=False, cutoff="ef16", implicit_offsets=False):
     plain = uniform_like(ids, experts)
-    payloads = [check_tree(a, experts, bits, window, 2, 256, compact=True, centered=True) for a in (plain, ids)]
+    payloads = [check_tree(a, experts, bits, window, 2, 256, compact=True, centered=True,
+                           implicit_offsets=implicit_offsets) for a in (plain, ids)]
     if any(payloads[0][1][1:]):
         raise AssertionError("uniform control must use the ordinary route")
     arrays = [torch.as_tensor(a.copy(), device="cuda", dtype=torch.int32) for a in (plain, ids)]
@@ -57,7 +59,7 @@ def check_graph(ids, experts, bits, window, fused_emitter=False, cutoff="ef16"):
 
     def emit():
         route = prepare_alphabet_tree(x, experts, rank_bits=bits, window=window, bounded=True, fused=fused_emitter,
-                                      cutoff=cutoff)
+                                      cutoff=cutoff, implicit_offsets=implicit_offsets)
         select, rank = maps(x, route)
         tokens = select().clone()
         ranks = rank().clone()
@@ -96,6 +98,7 @@ def main():
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
     parser.add_argument("--fused", action="store_true", help="Use one packed population scan per window")
     parser.add_argument("--cutoff", choices=("ef16", "bitmap4", "smallest"), default="ef16")
+    parser.add_argument("--implicit-offsets", action="store_true", help="Use packed window and branch descriptors")
     args = parser.parse_args()
     qwen = {layer: ids for _, _, offset, layer, ids, _ in qwen_cases(args.qwen_trace)
             if offset == 64 and len(ids) == 12288}
@@ -108,7 +111,7 @@ def main():
         for _, sample, offset, layer, ids, experts in granite_cases(*args.granite, device="cuda"):
             cases.append((f"granite_{sample}_{offset}_layer{layer}", ids, experts, (2,)))
     if args.fused:
-        cases.extend(four_leaf_inputs())
+        cases.extend(four_leaf_inputs(args.implicit_offsets))
 
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("case", "tokens", "top_k", "experts", "rank_bits", "window", "replay", "input", "mode",
@@ -116,7 +119,7 @@ def main():
     for name, ids, experts, widths in cases:
         for bits in widths:
             for window in (2048, 16384):
-                for result in check_graph(ids, experts, bits, window, args.fused, args.cutoff):
+                for result in check_graph(ids, experts, bits, window, args.fused, args.cutoff, args.implicit_offsets):
                     writer.writerow((name, *ids.shape, experts, bits, window, *result))
         sys.stdout.flush()
 

@@ -35,7 +35,7 @@ def cutoff_prefix_cases():
         yield "synthetic", "cutoff_prefix_width", 0, 0, ids, 64
 
 
-def check_plan(ids, experts, bits, window, cuda):
+def check_plan(ids, experts, bits, window, cuda, implicit_offsets=False):
     size = ids.size
     width = (experts - 1).bit_length()
     alphabet = 1 << width
@@ -48,7 +48,7 @@ def check_plan(ids, experts, bits, window, cuda):
         active = np.count_nonzero(counts)
         dictionaries.append(labels)
         frequencies = counts[labels[:active]]
-        plan = tree_plan(frequencies, bits, 2, 256, compact=True)
+        plan = tree_plan(frequencies, bits, 2, 256, compact=True, implicit_offsets=implicit_offsets)
         words = words_for(block.size, width + bits)
         tree = words_for(active, 8) + plan[0] // 4
         if tree < words:
@@ -63,13 +63,15 @@ def check_plan(ids, experts, bits, window, cuda):
     np.testing.assert_array_equal(cuda.inverse.cpu().numpy(), np.argsort(dictionaries, axis=1))
     np.testing.assert_array_equal(cuda.windows.cpu().numpy(), expected)
 
-    starts = 2 * len(expected) + np.r_[0, expected[:-1, 0].cumsum()]
+    headers = (1 if implicit_offsets else 2) * len(expected)
+    starts = headers + np.r_[0, expected[:-1, 0].cumsum()]
     np.testing.assert_array_equal(cuda.offsets.cpu().numpy(), starts)
-    with_headers = 2 * len(expected) + expected[:, 0].sum()
+    with_headers = headers + expected[:, 0].sum()
     plain = words_for(size, width + bits)
     used, compressed = cuda.totals.tolist()
     assert (used, compressed) == (min(plain, with_headers), with_headers < plain)
-    payload, _ = check_tree(ids, experts, bits, window, 2, 256, compact=True, centered=True)
+    payload, _ = check_tree(ids, experts, bits, window, 2, 256, compact=True, centered=True,
+                            implicit_offsets=implicit_offsets)
     assert payload.nbytes == 4 * used
     recoded = np.count_nonzero(expected[:, 1]) if compressed else 0
     return payload, (len(expected), recoded, plain * 4, used * 4, sum(t.nbytes for t in cuda))
@@ -78,7 +80,8 @@ def check_plan(ids, experts, bits, window, cuda):
 def check_routes(x, experts, bits, window, payload, reference, args):
     options = dict(rank_bits=bits, tiles_per_window=8, ef_cutoffs=16, ef_bidirectional=True,
                    ef_count_samples=True, ef_low_probes=8)
-    tree = partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window)
+    tree = partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window,
+                   implicit_offsets=args.implicit_offsets)
     builders = {
         "ef16": partial(prepare_windowed_inverse, x, experts, **options),
         "flat": partial(prepare_alphabet_cutoffs, x, experts, rank_bits=bits, window=window, separate_residues=True),
@@ -156,6 +159,7 @@ def main():
     parser.add_argument("--bounded", action="store_true", help="Include the fixed-capacity tree route")
     parser.add_argument("--fused", action="store_true", help="Compare the packed population scan emitter")
     parser.add_argument("--compare-cutoffs", action="store_true", help="Compare EF16 and dense four-word cutoffs")
+    parser.add_argument("--implicit-offsets", action="store_true", help="Use packed window and branch descriptors")
     parser.add_argument("--graph-timing", action="store_true", help="Time replay of graph-capturable preparations")
     args = parser.parse_args()
     if args.graph_timing and not args.bounded:
@@ -213,8 +217,8 @@ def main():
             reference = (source, probs, tokens, ranks, combine(source, ranks, probs, token_tiles=True))
         for bits in (2, 3) if model == "qwen" else (2,):
             for window in (2048, 16384):
-                plan = plan_alphabet_tree(x, experts, bits, window)
-                payload, result = check_plan(ids, experts, bits, window, plan)
+                plan = plan_alphabet_tree(x, experts, bits, window, implicit_offsets=args.implicit_offsets)
+                payload, result = check_plan(ids, experts, bits, window, plan, args.implicit_offsets)
                 del plan
                 if experts > 1:
                     routes = check_routes(x, experts, bits, window, payload, reference, args)

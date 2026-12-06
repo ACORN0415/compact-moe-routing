@@ -71,30 +71,43 @@ def _popcount64(mask):
 @triton.jit
 def tree_alphabet_assignment(words, index, valid, bits: tl.constexpr, rank_bits: tl.constexpr,
                              window: tl.constexpr, words_per_sample: tl.constexpr, compact: tl.constexpr,
-                             centered: tl.constexpr):
-    header = words + (2 if compact else 4) * (index // window)
-    dictionary = tl.load(header + 1, valid, 0).to(tl.int32)
-    indexed = valid & (dictionary != 0)
-    node = tl.load(header, valid, 0).to(tl.int32)
+                             centered: tl.constexpr, implicit_offsets: tl.constexpr):
+    if implicit_offsets:
+        descriptor = tl.load(words + index // window, valid, 0)
+        active_labels = (descriptor >> 23).to(tl.int32)
+        start = (descriptor & 0x7fffff).to(tl.int32)
+        dictionary = 4 * start
+        indexed = valid & (active_labels != 0)
+        node = start + tl.cdiv(active_labels, 4)
+    else:
+        header = words + (2 if compact else 4) * (index // window)
+        dictionary = tl.load(header + 1, valid, 0).to(tl.int32)
+        indexed = valid & (dictionary != 0)
+        node = tl.load(header, valid, 0).to(tl.int32)
     local = index % window
     for _ in tl.static_range(2):
         descriptor = tl.load(words + node, indexed, 0)
         if compact:
             branch = indexed & ((descriptor >> 31) != 0)
-            count = (descriptor & 0x7fffffff).to(tl.int32)
+            count = (descriptor & (0x7fff if implicit_offsets else 0x7fffffff)).to(tl.int32)
         else:
             branch = indexed & (descriptor != 0)
             count = tl.load(words + node + 3, branch, 0).to(tl.int32)
-        left = tl.load(words + node + 1, branch, 0).to(tl.int32)
-        right = tl.load(words + node + 2, branch, 0).to(tl.int32)
-        bitmap = words + node + (3 if compact else 4)
+        blocks = tl.cdiv(count, 64)
+        if implicit_offsets:
+            left = node + 1 + 2 * blocks + tl.cdiv(count, 512)
+            right = node + ((descriptor >> 15) & 0xffff).to(tl.int32)
+            bitmap = words + node + 1
+        else:
+            left = tl.load(words + node + 1, branch, 0).to(tl.int32)
+            right = tl.load(words + node + 2, branch, 0).to(tl.int32)
+            bitmap = words + node + (3 if compact else 4)
         word = local // 64
         lane = local % 64
         lo = tl.load(bitmap + 2 * word, branch, 0).to(tl.uint64)
         hi = tl.load(bitmap + 2 * word + 1, branch, 0).to(tl.uint64)
         mask = lo | (hi << 32)
         sample = word // words_per_sample
-        blocks = tl.cdiv(count, 64)
         prior = tl.load(bitmap + 2 * blocks + sample // 2, branch, 0)
         prefix = ((prior >> (16 * (sample % 2))) & 65535).to(tl.int32)
         before_lane = (tl.full(index.shape, 1, tl.uint64) << lane) - 1
@@ -144,9 +157,11 @@ def tree_alphabet_assignment(words, index, valid, bits: tl.constexpr, rank_bits:
 
 
 @triton.jit
-def bounded_tree_assignment(arena, index, valid, bits: tl.constexpr, rank_bits: tl.constexpr, window: tl.constexpr):
+def bounded_tree_assignment(arena, index, valid, bits: tl.constexpr, rank_bits: tl.constexpr,
+                             window: tl.constexpr, implicit_offsets: tl.constexpr):
     if tl.load(arena) != 0:
-        expert, residue = tree_alphabet_assignment(arena + 1, index, valid, bits, rank_bits, window, 4, True, True)
+        expert, residue = tree_alphabet_assignment(arena + 1, index, valid, bits, rank_bits, window, 4, True, True,
+                                                   implicit_offsets)
     else:
         code = _unpack_row(arena + 1, index, valid, bits)
         expert = (code >> rank_bits).to(tl.int32)

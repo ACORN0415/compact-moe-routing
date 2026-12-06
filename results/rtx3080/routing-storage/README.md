@@ -3908,3 +3908,58 @@ projection allocations in these runs.
 
 [Granite checkpoint rerun](cutoff-local-alphabet-tree-compact-plan-granite.csv) ·
 [Qwen checkpoint rerun](cutoff-local-alphabet-tree-compact-plan-qwen.csv)
+
+#### Derive tree offsets from the serialized layout
+
+The packed window entry is one 32-bit word containing a 23-bit
+body offset in words and a 9-bit active-label count. A zero count
+marks ordinary assignments. A nonzero count locates the root
+after the word-padded dictionary, including when all 256 labels
+are active. This replaces the separate root and dictionary
+offsets in the previous window descriptor.
+
+In a branch, one 32-bit word contains the branch tag, the
+15-bit assignment count and the 16-bit relative offset to its
+right child. The left child follows the bitmaps and the
+word-padded centered samples. At assignment count `n`, it starts
+`1 + 2 ceil(n/64) + ceil(n/512)` words after the branch.
+A recoded window has fewer words than its ordinary assignment
+window, which takes at most 5,632 words at 16,384 slots.
+The GPU planner rejects a body capacity that would exceed the
+packed window offset range.
+
+Deriving the first child from a depth-first layout has precedent
+in linear bounding volume hierarchies. Here the decoder skips a
+variable-length bitmap and rank directory before reaching that
+child. The planner prices the one-word branch descriptor when
+it chooses splits.
+[Linear BVH layout in Physically Based Rendering](https://www.pbr-book.org/4ed/Primitives_and_Intersection_Acceleration/Bounding_Volume_Hierarchies)
+
+Use `prepare_alphabet_tree(..., implicit_offsets=True)` or add
+`--implicit-offsets` to the tree planner and CUDA graph benchmarks.
+In the Granite checkpoint benchmark the flag is
+`--tree-implicit-offsets`. The fixed-capacity graph route keeps
+its ordinary allocation bound and can use fewer bytes inside it.
+
+| Input and window, residue 2 | Previous route (B) | Packed-offset route (B) | Saving (B) |
+|---|---:|---:|---:|
+| Qwen layer 19, 12,288 tokens, 2,048 slots | 137,268 | 136,316 | 952 |
+| Qwen layer 19, 12,288 tokens, 16,384 slots | 134,988 | 134,868 | 120 |
+| Granite, 2,048 tokens, 16,384 slots | 16,626 | 16,606 | 20 |
+
+Qwen medians cover the two combined-topic offsets with EF16.
+Granite medians cover six captures with four-word cutoffs. The
+CPU-only comparison also checked 104 Qwen and synthetic cases at
+both tree depths. Every case recovered both stable maps and used
+at most the previous number of assignment bytes.
+
+The CUDA planner and emitter matched the CPU words and both maps
+in all 68 complete routing cases. FP16 combine matched as well.
+Exact-size route bytes decreased in 38 cases and tied in 30.
+Two synthetic cases changed from an ordinary route to a tree
+and saved only 20 or 32 bytes. Their eager preparation peaks rose
+by 14,336 or 2,048 bytes respectively. The other cases did not
+show a preparation peak increase for the shape-selected cutoff.
+
+[Packed-offset CPU checks](cutoff-local-alphabet-tree-implicit-cpu.csv) ·
+[Packed-offset GPU construction and allocation checks](cutoff-local-alphabet-tree-implicit-plan.csv)

@@ -135,12 +135,14 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
     else:
         interval: tl.constexpr = -cutoff_interval if cutoff_interval < 0 else cutoff_interval
         if (interval & 2097152) != 0:
-            expert, residue = bounded_tree_assignment(words, index, valid, bits, rank_bits, 1 << ((interval >> 11) & 31))
+            expert, residue = bounded_tree_assignment(words, index, valid, bits, rank_bits, 1 << ((interval >> 11) & 31),
+                                                       (interval & 4194304) != 0)
         elif (interval & 131072) != 0:
             expert, residue = tree_alphabet_assignment(words, index, valid, bits, rank_bits,
                                                        1 << ((interval >> 11) & 31),
                                                        4 if (interval & 262144) != 0 else 1,
-                                                       (interval & 524288) != 0, (interval & 1048576) != 0)
+                                                       (interval & 524288) != 0, (interval & 1048576) != 0,
+                                                       (interval & 4194304) != 0)
         elif (interval & 65536) != 0:
             expert, residue = bounded_alphabet_assignment(words, index, valid, bits, rank_bits, 1 << ((interval >> 11) & 31))
         elif (interval & 1024) != 0:

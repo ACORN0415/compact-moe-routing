@@ -36,7 +36,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(),
             local_cutoffs=(), staged_local_rank=False, local_combine_blocks=(), local_combine_reuse=(),
             ef_bidirectional=False, ef_low_split=False, tree_windows=(), tree_rank_bits=2, tree_cutoff="ef16",
-            allocation_only=False):
+            allocation_only=False, tree_implicit_offsets=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -70,7 +70,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             preparations[f"flat_{window}"] = partial(prepare_alphabet_cutoffs, ids, experts, rank_bits=tree_rank_bits,
                                                       window=window, separate_residues=True)
             tree = partial(prepare_alphabet_tree, ids, experts, rank_bits=tree_rank_bits, window=window,
-                           cutoff=tree_cutoff)
+                           cutoff=tree_cutoff, implicit_offsets=tree_implicit_offsets)
             preparations[f"tree_eager_{window}"] = tree
             preparations[f"tree_fused_{window}"] = partial(tree, fused=True)
             preparations[f"tree_bounded_{window}"] = partial(tree, fused=True, bounded=True)
@@ -359,6 +359,7 @@ def main():
     parser.add_argument("--tree-windows", type=int, choices=(2048, 16384), nargs="+", default=())
     parser.add_argument("--tree-rank-bits", type=int, choices=(2, 3), default=2)
     parser.add_argument("--tree-cutoff", choices=("ef16", "bitmap4", "smallest"), default="ef16")
+    parser.add_argument("--tree-implicit-offsets", action="store_true", help="Use packed tree window and branch descriptors")
     parser.add_argument("--allocation-only", action="store_true", help="Check outputs and allocator peaks without timing")
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
@@ -390,7 +391,8 @@ def main():
                                         ef_bidirectional=args.ef_bidirectional, ef_low_split=args.ef_low_split,
                                         tree_windows=args.tree_windows, tree_rank_bits=args.tree_rank_bits,
                                         tree_cutoff=args.tree_cutoff,
-                                        allocation_only=args.allocation_only):
+                                        allocation_only=args.allocation_only,
+                                        tree_implicit_offsets=args.tree_implicit_offsets):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
