@@ -1,0 +1,7 @@
+cap_mib,repeat,position,normalization,exit
+6970,0,0,striped-256,0
+6970,0,1,striped-512,0
+6970,0,2,warp,0
+6970,1,0,warp,0
+6970,1,1,striped-512,0
+6970,1,2,striped-256,0
