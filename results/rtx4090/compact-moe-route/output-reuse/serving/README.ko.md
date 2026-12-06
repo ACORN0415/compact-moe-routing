@@ -1472,6 +1472,23 @@ Granite는 예약·할당 피크가 두 경로에서 같았고, 쌍별 지연은
 
 FlashDecoding++Next는 촘촘한 활성값 버퍼 일부를 디코드 KV에 넘기고, KV와 활성값을 통합 공간의 반대쪽에서 할당했다. Ostinato는 최대 프리필에 예약한 공간을 디코드 중 cold expert 가중치 슬롯으로 사용한다. 여기서는 기존 접두부를 그대로 둔 채 곧 KV가 들어갈 헤드별 토큰 범위를 잠시 쓰고, 레이어별 FC1·FC2의 묶음과 위치를 조정한다. [FlashDecoding++Next §V](https://doi.org/10.1109/TC.2025.3585339) · [Ostinato §3.4](https://arxiv.org/html/2611.11533v2#S3.SS4)
 
+### 먼저 실행하는 요청이 다음 요청의 KV를 재사용
+
+두 캐시 요청이 동시에 준비된 조건에서 앞 요청은 512+512토큰, 뒤 요청은 128토큰을 덧붙인다. 앞 요청의 마지막 묶음은 뒤 요청에 이미 예약된 미기록 KV 범위를 잠시 사용할 수 있다. 두 요청은 하나의 프리필 스트림을 공유하므로 앞 요청의 마지막 scratch 읽기가 끝난 뒤에만 뒤 요청이 KV를 기록한다. 별도 스트림의 기존 디코드 4개는 다른 KV에 접근한다. 앞 요청의 계획이 스스로 빌릴 때보다 큰 묶음을 허용할 때 임대를 선택한다.
+
+같은 GPU에서 자기 KV만 쓰는 경로, 뒤 요청의 KV를 사용하는 경로, 동일 묶음을 별도 연속 외부 공간에서 실행하는 경로를 비교했다. 뒤 요청의 예약은 세 경로 모두 갖고 있다. 표는 두 입력에서 완료시간을 측정한 결과다. [14개 실행 원본](kv-suffix-reuse/peer-kv-loan.csv)
+
+| 모델 · 제출 순서 | 자기 KV → 뒤 요청 KV → 같은 묶음 외부, 전체 완료 ms | 같은 묶음의 외부 → 뒤 요청 KV, Graph 예약 피크 MiB |
+| --- | ---: | ---: |
+| Granite · 묶음 경계 | 79.80→83.86→80.23 | 3,084→3,084 |
+| Granite · 스트림 겹침 | 59.64→60.42→60.53 | 3,084→3,084 |
+| OLMoE · 묶음 경계 | 184.70→176.47→173.60 | 14,602→14,586 |
+| OLMoE · 스트림 겹침 | 157.42→153.87→151.81 | 14,602→14,586 |
+
+같은 묶음의 외부 공간 대비 Graph 추가 할당 피크는 Granite 4 MiB, OLMoE 6 MiB 낮았다. OLMoE가 자기 KV만 쓰는 경우보다 전체 완료가 2.3–4.5% 빨랐고, Granite에서는 그 이득이 재현되지 않았다. 준비된 짧은 turn을 먼저 처리하는 별도 대조에서는 해당 turn의 CPU 첫 토큰이 Granite 20.84 ms, OLMoE 48.64 ms였고, 전체 완료는 85.76 ms와 182.96 ms였다. 이 대조는 디코드 한 번을 각 프리필보다 먼저 제출한다.
+
+뒤 요청이 자기 KV를 쓰기 직전, 접두부와 디코드 예비 공간 및 빌리지 않은 영역의 canary를 확인했다. 각 구성에서 두 입력 A→B→A의 로짓·토큰·최종 KV와 CPU 토큰열이 일치했다. 이 결과는 두 요청의 공간을 이미 준비한 실행의 관측 피크와 지연이다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)
@@ -1700,3 +1717,5 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 운영 트레이스 분석은 위 Mooncake 리비전의 `conversation_trace.jsonl`과 `toolagent_trace.jsonl`을 같은 디렉터리에 두고 `python -m experiments.compact_moe_route.analyze_cached_append_trace <trace-dir> <output-dir>`로 생성했다. 파일의 SHA-256은 각각 `b8cbb061a85206d729d91cdc2981f43c9e0d99209dce588d3af5f7934408b9df`, `48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71`이다.
 
 혼합 요청 실험은 `bench_kv_turn_wave`에 원본의 접두부·묶음·오프셋·기존 요청 길이와 둘째 요청 도착 시각을 지정했다. `--schedule ready_first|boundary|overlap|drain_decode_first`와 `--policy external|chunk_local|future_tokens`를 교차했다. 상한 열이 있는 실행은 `--native-cap-mib`에 환산한 값을 지정했고, Nsight는 `--nsight`와 `summarize_kv_turn_wave`를 사용했다.
+
+요청 간 임대에는 `bench_kv_turn_wave --chunks 512 512 --peer-chunks 128 --second-arrival-ms 0 --panel-cols 256`과 원본의 정밀값을 썼다. 비교는 `--policy future_tokens|peer_final|peer_external`이며, 뒤 요청을 먼저 실행하는 행은 `--append-order second_then_first --schedule ready_first`를 지정했다.

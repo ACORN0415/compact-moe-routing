@@ -23,7 +23,7 @@ def summarize(path):
             ORDER BY n.start
         """).fetchall()
         count = int(run["decode_steps"])
-        append_count = 2 * len(run["chunks"].split("|"))
+        append_count = len(run["chunks"].split("|")) + len(run.get("peer_chunks", run["chunks"]).split("|"))
         if len(labels) != count + append_count:
             raise ValueError(f"Missing Graph launches in {path.name}")
         events = {"append": [], "decode": []}

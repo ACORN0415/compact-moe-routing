@@ -14,7 +14,7 @@ import torch
 from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
 from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache
 from experiments.compact_moe_route.bench_kv_suffix_reuse import (
-    SuffixBank, SuffixExperts, plan_suffix, restore_prefix, snapshot_prefix,
+    SuffixBank, SuffixExperts, TAIL_SENTINEL, plan_suffix, restore_prefix, snapshot_prefix,
 )
 from experiments.compact_moe_route.bench_kv_turn_chunk_reuse import Chunk, incumbent_fixture
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
@@ -23,17 +23,42 @@ from experiments.compact_moe_route.bench_serving_hard_cap import digest
 from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
 from experiments.compact_moe_route.queue_host_delivery import QueueHostDelivery
+from experiments.compact_moe_route.workspace_output import workspace_sizes
 
 
 STEPS = 5
 SCHEDULES = ("drain_decode_first", "ready_first", "boundary", "overlap")
-POLICIES = ("external", "chunk_local", "future_tokens")
+PEER = ("peer_final", "peer_external")
+POLICIES = ("external", "chunk_local", "future_tokens", *PEER)
 
 
 @dataclass(frozen=True)
 class Launch:
     graph: torch.cuda.CUDAGraph
     outputs: tuple
+
+
+class PeerSuffixBank(SuffixBank):
+    """Lend only the other admitted request's still-unwritten suffix on the prefill lane."""
+
+    def __init__(self, owner, prefix, suffix, peer, peer_prefix, peer_tail, page_elements):
+        super().__init__(owner, prefix, suffix, 0)
+        if (owner.untyped_storage().data_ptr() == peer.untyped_storage().data_ptr()
+                or owner.shape[:-2] != peer.shape[:-2] or owner.shape[-1] != peer.shape[-1]
+                or owner.device != peer.device or owner.dtype != peer.dtype or not peer.is_contiguous()
+                or min(peer_prefix, peer_tail) < 1 or peer_prefix + peer_tail > peer.shape[-2]
+                or not 0 <= page_elements <= peer_tail * self.head_dim):
+            raise ValueError("Peer scratch requires a disjoint reserved suffix with the same KV geometry")
+        start = peer_prefix * self.head_dim
+        self.pages = peer.view(-1, peer.shape[-2] * self.head_dim)[:, start:start + page_elements]
+        self.page_elements, self.page_stride = page_elements, self.pages.stride(0)
+        self.ids = torch.arange(self.pages.shape[0] if page_elements else 0, device=owner.device, dtype=torch.int32)
+
+    def future(self, index, count):
+        if (self.visible != index + 1 or torch.cuda.current_stream(self.backing.device) != self.stream
+                or not 0 <= count <= self.ids.numel()):
+            raise ValueError("The peer suffix can only be borrowed by its captured prefill lane")
+        return self.ids[:count]
 
 
 class WaveDelivery(QueueHostDelivery):
@@ -77,24 +102,22 @@ def capture_lane(stream, calls):
     return stages
 
 
-def schedule_order(schedule, chunks):
-    prefill = tuple(f"append_{request}_{i}" for request in range(2) for i in range(chunks))
+def schedule_order(schedule, counts, request_order):
+    first, second = [tuple(f"append_{request}_{i}" for i in range(counts[request])) for request in request_order]
     decode = tuple(f"decode_{step}" for step in range(1, STEPS))
     if schedule == "drain_decode_first":
-        return decode + prefill
+        return decode + first + second
     if schedule == "ready_first":
-        return decode[:1] + prefill[:chunks] + decode[1:2] + prefill[chunks:] + decode[2:]
+        return decode[:1] + first + decode[1:2] + second + decode[2:]
     if schedule == "overlap":
-        # Start the first append before submitting high-priority decode work.
-        return prefill[:chunks] + decode + prefill[chunks:]
-    if chunks == 2:
-        return tuple(name for stages in zip(prefill, decode, strict=True) for name in stages)
-    return prefill[:1] + decode[:2] + prefill[1:] + decode[2:]
+        return first + decode + second
+    return (first[0], decode[0], *first[1:], decode[1], second[0], decode[2], *second[1:], decode[3])
 
 
-def replay_wave(schedule, append, decode, prefill_stream, decode_stream, participants, delay_ms, *, profile_label=None):
-    names = schedule_order(schedule, len(append) // 2)
-    append_names = tuple(f"append_{request}_{i}" for request in range(2) for i in range(len(append) // 2))
+def replay_wave(schedule, append, decode, prefill_stream, decode_stream, participants, delay_ms,
+                counts, request_order, *, profile_label=None, verify_peer=None):
+    names = schedule_order(schedule, counts, request_order)
+    append_names = tuple(f"append_{request}_{i}" for request, chunks in enumerate(counts) for i in range(chunks))
     job = dict(zip(append_names, append, strict=True))
     job.update({f"decode_{step}": stage for step, stage in enumerate(decode)})
     times = {name: torch.cuda.Event(enable_timing=True) for name in ("decode_0", *names)}
@@ -138,13 +161,17 @@ def replay_wave(schedule, append, decode, prefill_stream, decode_stream, partici
         release_b_submit_ms = None
         for name in names:
             if name == "append_1_0":
+                if verify_peer is not None:
+                    times[f"append_0_{counts[0] - 1}"].synchronize()
+                    verify_peer()
                 remaining = begin + arrivals[1] - perf_counter()
                 if remaining > 0:
                     sleep(remaining)
                 release_b_submit_ms = (perf_counter() - begin) * 1000
             launch(name, last if schedule != "overlap" else None)
             last = times[name]
-        join.wait_event(times[append_names[-1]])
+        final_append = f"append_{request_order[1]}_{counts[request_order[1]] - 1}"
+        join.wait_event(times[final_append])
         join.wait_event(times[f"decode_{STEPS - 1}"])
         complete = torch.cuda.Event(enable_timing=True)
         complete.record(join)
@@ -173,6 +200,9 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--prefix", type=int, default=2048)
     parser.add_argument("--chunks", type=int, nargs="+", default=(512, 512))
+    parser.add_argument("--peer-chunks", type=int, nargs="+", help="Allow a shorter or longer second continuation")
+    parser.add_argument("--append-order", choices=("first_then_second", "second_then_first"),
+                        default="first_then_second")
     parser.add_argument("--offsets", type=int, nargs=2, required=True)
     parser.add_argument("--incumbent-prefixes", type=int, nargs="+", required=True)
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
@@ -186,17 +216,24 @@ def main():
     parser.add_argument("--repeats", type=int, default=5)
     args = parser.parse_args()
     count = len(args.incumbent_prefixes)
-    if (len(args.chunks) not in (1, 2) or not 2 <= count <= 8
-            or min(args.prefix, args.repeats, *args.chunks, *args.incumbent_prefixes) < 1
-            or args.second_arrival_ms < 0 or args.policy == "future_tokens" and len(args.chunks) != 2):
+    sizes = (args.chunks, args.peer_chunks or args.chunks)
+    counts = tuple(map(len, sizes))
+    request_order = (0, 1) if args.append_order == "first_then_second" else (1, 0)
+    if (any(n not in (1, 2) for n in counts) or not 2 <= count <= 8
+            or min(args.prefix, args.repeats, *sizes[0], *sizes[1], *args.incumbent_prefixes) < 1
+            or args.second_arrival_ms < 0 or args.policy == "future_tokens" and max(counts) != 2):
         parser.error("Use one or two positive chunks and two to eight positive incumbent prefixes")
-    end = args.prefix + sum(args.chunks)
-    fixtures_size = 2 * end + sum(args.incumbent_prefixes)
+    if (args.policy in PEER or request_order == (1, 0)) and args.second_arrival_ms != 0:
+        parser.error("The two continuations must already be admitted")
+    if args.policy in PEER and (request_order != (0, 1) or counts[0] != 2):
+        parser.error("A peer loan requires two first-turn chunks before the peer writes")
+    ends = tuple(args.prefix + sum(chunks) for chunks in sizes)
+    fixtures_size = sum(ends) + sum(args.incumbent_prefixes)
     if min(args.offsets) < 0 or abs(args.offsets[0] - args.offsets[1]) < fixtures_size:
         parser.error("Provide disjoint wave fixtures")
     model, tokens = load_inputs(args.model, args.corpus, max(args.offsets) + fixtures_size)
     cfg = model.config
-    if max(end, max(args.incumbent_prefixes) + STEPS) > cfg.max_position_embeddings:
+    if max(*ends, max(args.incumbent_prefixes) + STEPS) > cfg.max_position_embeddings:
         parser.error("The wave must fit the model context")
     layers, heads = cfg.num_hidden_layers, cfg.num_key_value_heads
     dim = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
@@ -206,28 +243,52 @@ def main():
     def allocate(capacity):
         return torch.empty((layers, 2, 1, heads, capacity, dim), dtype=model.dtype, device=model.device)
 
-    backing = [allocate(end + 2) for _ in range(2)]
+    backing = [allocate(end + 2) for end in ends]
     incumbents = [allocate(length + STEPS + 2) for length in args.incumbent_prefixes]
-    fields = [SuffixBank(bank, args.prefix, end - args.prefix, 0) for bank in backing]
+    fields = [SuffixBank(bank, args.prefix, end - args.prefix, 0) for bank, end in zip(backing, ends, strict=True)]
     incumbent_fields = [SuffixBank(bank, length, STEPS, 0)
                         for bank, length in zip(incumbents, args.incumbent_prefixes, strict=True)]
-    chunks = []
-    for bank in backing:
-        for start, size in zip(accumulate((args.prefix, *args.chunks)), args.chunks):
-            future = end - start - size if args.policy == "future_tokens" else 0
-            plan, fallback, page = plan_suffix(size, layers, heads, dim, cfg.intermediate_size,
-                                               cfg.num_experts_per_tok, panel, elements, future_tokens=future)
-            chunks.append(Chunk(SuffixBank(bank, start, size, page, future_tokens=future), plan, fallback))
+    chunks, owners = [], []
+    peer_window = None
+    peer_tail = sum(sizes[1])
+    use_lookahead = args.policy in ("future_tokens", *PEER)
+    for owner, (bank, sizes_for_request, end) in enumerate(zip(backing, sizes, ends, strict=True)):
+        for start, size in zip(accumulate((args.prefix, *sizes_for_request)), sizes_for_request):
+            peer_loan = args.policy in PEER and owner == 0 and start + size == end
+            future = peer_tail if peer_loan else end - start - size if use_lookahead else 0
+            shape = (size, layers, heads, dim, cfg.intermediate_size, cfg.num_experts_per_tok, panel, elements)
+            plan, fallback, page = plan_suffix(*shape, future_tokens=future)
+            if peer_loan:
+                own_plan, own_fallback, own_page = plan_suffix(*shape)
+                if not (all(a.tokens >= b.tokens for a, b in zip(plan, own_plan, strict=True))
+                        and any(a.tokens > b.tokens for a, b in zip(plan, own_plan, strict=True))):
+                    peer_loan = False
+                    future = 0
+                    plan, fallback, page = own_plan, own_fallback, own_page
+            if peer_loan and args.policy == "peer_final":
+                allocation = PeerSuffixBank(bank, start, size, backing[1], args.prefix, peer_tail, page)
+            else:
+                allocation = SuffixBank(bank, start, size, page if not peer_loan else 0,
+                                        future_tokens=future if not peer_loan else 0)
+            if peer_loan:
+                peer_window = len(chunks)
+            chunks.append(Chunk(allocation, plan, fallback))
+            owners.append(owner)
     first = chunks[0]
+    if args.policy == "peer_external" and peer_window is not None:
+        elements = max(elements, max(sum(workspace_sizes(window.tokens, cfg.num_experts_per_tok,
+                                                            cfg.intermediate_size, panel))
+                                     for window in chunks[peer_window].plan))
     path = SuffixExperts(model, first.bank, first.plan, first.fallback, args.block_m, panel, elements)
     group = LayerwiseDecoder(model, args.block_m)
     fixtures = []
     for offset in args.offsets:
-        prefix = [snapshot_prefix(model, prompt_batch(tokens, offset + req * end, args.prefix, 1)) for req in range(2)]
-        prompts = [prompt_batch(tokens, offset + (i // len(args.chunks)) * end + chunk.bank.prefix,
-                                chunk.bank.suffix, 1).cpu() for i, chunk in enumerate(chunks)]
+        starts = (offset, offset + ends[0])
+        prefix = [snapshot_prefix(model, prompt_batch(tokens, start, args.prefix, 1)) for start in starts]
+        prompts = [prompt_batch(tokens, starts[owner] + chunk.bank.prefix, chunk.bank.suffix, 1).cpu()
+                   for owner, chunk in zip(owners, chunks, strict=True)]
         inc = [incumbent_fixture(model, prompt_batch(tokens, start, length, 1))
-               for start, length in zip(accumulate((offset + 2 * end, *args.incumbent_prefixes)),
+               for start, length in zip(accumulate((offset + sum(ends), *args.incumbent_prefixes)),
                                         args.incumbent_prefixes)]
         fixtures.append((prefix, prompts, inc))
     inputs = [prompt.to(model.device) for prompt in fixtures[0][1]]
@@ -249,8 +310,10 @@ def main():
         bank = chunk.bank
         path.bank, path.plan, path.fallback = bank, chunk.plan, chunk.fallback
         path.policy = mode if workspace else None
+        if workspace and args.policy == "peer_external" and index == peer_window:
+            path.policy = "external_same_chunks"
         cache = bank.start() if workspace else bind_cache(bank.backing, bank.prefix)
-        if chunk.end != end:
+        if chunk.end != ends[owners[index]]:
             model.model(prompt, past_key_values=cache, use_cache=True)
             return ()
         state, logits = prefill(model, prompt, cache=cache)
@@ -301,7 +364,9 @@ def main():
         print("wave_cap_stage graph_construction", flush=True)
     apply_cap()
     torch.cuda.reset_peak_memory_stats()
-    a = capture_lane(prefill_stream, [lambda i=i: append_call(i, True) for i in range(len(chunks))])
+    append_indices = [i for req in request_order for i, owner in enumerate(owners) if req == owner]
+    staged = capture_lane(prefill_stream, [lambda i=i: append_call(i, True) for i in append_indices])
+    a = [stage for _, stage in sorted(zip(append_indices, staged, strict=True))]
     d = capture_lane(decode_stream, [lambda step=step: decode_call(step, True) for step in range(STEPS)])
     construction = (torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved())
     if native_cap is not None:
@@ -313,7 +378,26 @@ def main():
         if native_cap is not None:
             print("wave_cap_stage verification_outside_cap", flush=True)
         restore(address)
-        ids, _ = replay_wave(args.schedule, a, d, prefill_stream, decode_stream, count, args.second_arrival_ms)
+        peer_prefix = digest((backing[1][..., :args.prefix, :],))
+
+        def verify_peer():
+            storage = backing[1]
+            assert digest((storage[..., :args.prefix, :],)) == peer_prefix
+            assert (storage[..., ends[1]:, :] == TAIL_SENTINEL).all().item()
+            aperture = storage.view(-1, storage.shape[-2] * dim)[:, args.prefix * dim:ends[1] * dim]
+            if args.policy == "peer_final" and peer_window is not None:
+                stage = chunks[peer_window]
+                page = stage.bank.pages.shape[1]
+                pages = max(window.pages for window in stage.plan)
+                assert torch.isnan(aperture[:pages, page:]).all().item()
+                assert torch.isnan(aperture[pages:]).all().item()
+                if pages:
+                    assert not torch.isnan(aperture[:pages, :page]).all().item()
+            else:
+                assert torch.isnan(aperture).all().item()
+
+        ids, _ = replay_wave(args.schedule, a, d, prefill_stream, decode_stream, count, args.second_arrival_ms,
+                             counts, request_order, verify_peer=verify_peer if request_order == (0, 1) else None)
         actual = signature((stage.outputs for stage in a), (stage.outputs for stage in d))
         mismatches = [i for i, (x, y) in enumerate(zip(actual, references[address], strict=True)) if x != y]
         if mismatches:
@@ -330,7 +414,7 @@ def main():
             apply_cap()
             torch.cuda.reset_peak_memory_stats()
             new_ids, timing = replay_wave(args.schedule, a, d, prefill_stream, decode_stream, count,
-                                          args.second_arrival_ms)
+                                          args.second_arrival_ms, counts, request_order)
             assert new_ids == ids
             all_timing.append({"address": address, **timing})
             replay_peak = tuple(max(x, y) for x, y in zip(replay_peak,
@@ -346,13 +430,17 @@ def main():
         label = f"kv-turn-wave/{cfg.model_type}/{args.schedule}/{args.policy}/{args.offsets[1]}"
         with capture_range(True):
             replay_wave(args.schedule, a, d, prefill_stream, decode_stream, count,
-                        args.second_arrival_ms, profile_label=label)
+                        args.second_arrival_ms, counts, request_order, profile_label=label)
     def two_fixture_median(value):
         return sum(median(value(run) for run in all_timing if run["address"] == group) for group in (0, 1)) / 2
 
+    final_chunk = chunks[counts[0] - 1]
+    final_plan = ([final_chunk.fallback] * layers if args.policy == "external" else final_chunk.plan)
     write_csv(args.output, [{
-        "model": cfg.model_type, "schedule": args.schedule, "policy": args.policy,
-        "prefix": args.prefix, "chunks": "|".join(map(str, args.chunks)),
+        "model": cfg.model_type, "append_order": args.append_order, "peer_loan_active": peer_window is not None, "schedule": args.schedule, "policy": args.policy,
+        "prefix": args.prefix, "chunks": "|".join(map(str, sizes[0])), "peer_chunks": "|".join(map(str, sizes[1])),
+        "peer_suffix_bytes": layers * 2 * heads * peer_tail * dim * backing[1].element_size(),
+        "first_turn_final_windows": "|".join(str(window.tokens) for window in final_plan),
         "incumbent_prefixes": "|".join(map(str, args.incumbent_prefixes)), "decode_steps": STEPS,
         "offsets": "|".join(map(str, args.offsets)), "second_arrival_ms": args.second_arrival_ms,
         "block_m": args.block_m, "panel_cols": panel, "native_cap_bytes": native_cap,
