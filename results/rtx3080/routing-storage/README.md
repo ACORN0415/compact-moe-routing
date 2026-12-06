@@ -3704,23 +3704,25 @@ against Hugging Face's eager output ranged from 0.000288 to
 0.000854. Each row measures the routed experts and excludes
 attention and the residual path.
 
-| Granite method | Tokens | Resident (B) | Prepare peak (B) | Whole routed block peak (B) |
-|---|---:|---:|---:|---:|
-| Mixed-width stable sort | 2,048 | 65,664 | 677,376 | 50,397,696 |
-| Bidirectional bitmap | 2,048 | 12,416 | 12,800 | 50,344,448 |
-| Four-word dense cutoff | 2,048 | 16,768 | 18,432 | 50,349,056 |
-| EF16 with count samples | 2,048 | 17,024 | 18,432 | 50,349,056 |
-| Fused tree, 16,384 slots | 2,048 | 16,882 | 24,576 | 50,349,056 |
-| Bidirectional bitmap | 4,096 | 24,704 | 25,088 | 100,688,384 |
-| Four-word dense cutoff | 4,096 | 33,408 | 35,328 | 100,697,088 |
-| EF16 with count samples | 4,096 | 33,920 | 35,840 | 100,697,600 |
-| Fused tree, 16,384 slots | 4,096 | 33,546 | 45,568 | 100,697,600 |
+| Granite method | Tokens | Metadata (B) | With retained expert IDs (B) | Prepare peak (B) | Whole routed block peak (B) |
+|---|---:|---:|---:|---:|---:|
+| Mixed-width stable sort | 2,048 | 65,664 | 65,664 | 677,376 | 50,397,696 |
+| Bidirectional bitmap | 2,048 | 12,416 | 28,800 | 12,800 | 50,344,448 |
+| Four-word dense cutoff | 2,048 | 16,768 | 16,768 | 18,432 | 50,349,056 |
+| EF16 with count samples | 2,048 | 17,024 | 17,024 | 18,432 | 50,349,056 |
+| Fused tree, 16,384 slots | 2,048 | 16,882 | 16,882 | 24,576 | 50,349,056 |
+| Bidirectional bitmap | 4,096 | 24,704 | 57,472 | 25,088 | 100,688,384 |
+| Four-word dense cutoff | 4,096 | 33,408 | 33,408 | 35,328 | 100,697,088 |
+| EF16 with count samples | 4,096 | 33,920 | 33,920 | 35,840 | 100,697,600 |
+| Fused tree, 16,384 slots | 4,096 | 33,546 | 33,546 | 45,568 | 100,697,600 |
 
 The table gives medians of six captures at each size. The
 16,384-slot tree compressed four cases per size. The 2,048-slot
 tree fell back to EF16 on every Granite capture. The bidirectional
-bitmap had the lowest resident bytes and full-block allocation peak
-among the listed methods at both lengths.
+bitmap had the smallest metadata and incremental allocation peak at
+both lengths. It consumes retained byte expert IDs. With those included,
+the four-word cutoff had the smallest resident index among the listed
+methods. The peak counters measure allocations above the live inputs.
 
 ```sh
 flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_bitmap \
@@ -3735,3 +3737,45 @@ projection and combine stages use the graph timing protocol
 selected by the benchmark flags.
 
 [Granite checkpoint route, projection and allocation checks](cutoff-local-alphabet-tree-granite-layer.csv)
+
+The Qwen replay uses layer 19 of the official Qwen3.6-35B-A3B
+checkpoint, pinned to revision `345d467b117d1fd5eda9b879a5988de9ae5f47a7`.
+The downloader reads only the two expert tensor ranges, totaling
+1.5 GiB in BF16, and verifies their SHA-256 digests. The benchmark
+converts both matrices to FP16. It uses the public trace's actual
+expert IDs. Activations and normalized top-k probabilities are
+seeded synthetic inputs because the trace records only IDs.
+This checks the complete routed expert block with checkpoint matrices.
+The trace SHA-256 is `55128052328e6c8d6171f396788a889f89d7d3fa7d1393089bf8fa3356466fee`.
+[Pinned Qwen checkpoint](https://huggingface.co/Qwen/Qwen3.6-35B-A3B/tree/345d467b117d1fd5eda9b879a5988de9ae5f47a7) ·
+[Public Qwen routing trace](https://gist.github.com/mabaeyens/de8314ba6d90e50ce46d5dd328682e4a)
+
+All 120 Qwen rows across eight trace cases at 2,048, 4,096,
+and 12,288 tokens reproduced FC1, FC2, isolated combine and the
+full routed output bit for bit. At 12,288 tokens the entries
+below are medians across combined-topic offsets 64 and 256.
+
+| Qwen layer 19 method | Resident metadata (B) | Used metadata (B) | Prepare peak (B) | Whole routed block peak (B) |
+|---|---:|---:|---:|---:|
+| Mixed-width stable sort | 590,848 | 590,848 | 3,187,200 | 503,907,328 |
+| Bidirectional bitmap | 787,456 | 787,456 | 788,480 | 504,103,936 |
+| Four-word dense cutoff | 234,496 | 234,496 | 309,248 | 503,550,976 |
+| EF16 with count samples | 148,480 | 148,480 | 174,080 | 503,464,960 |
+| Flat alphabet, 16,384 slots | 140,650 | 140,650 | 170,240 | 503,457,536 |
+| Fused tree, 16,384 slots | 134,988 | 134,988 | 168,192 | 503,451,904 |
+| Bounded fused tree, 16,384 slots | 148,484 | 134,992 | 181,760 | 503,465,472 |
+
+The exact-size fused tree saves 13,492 bytes of metadata versus
+EF16 and reduces the whole-block peak by 13,056 bytes in this
+comparison. The expert tensors dominate the whole-block peak.
+The focused FC1 and combine allocator peaks are equal between
+the tree and EF16. The bitmap retains another 98,304 bytes of
+expert IDs per 12,288-token input.
+
+```sh
+python -m experiments.compact_moe_route.bench_qwen_tree_layer QWEN_TRACE CACHE_DIR --fetch-only
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_qwen_tree_layer \
+  QWEN_TRACE CACHE_DIR > OUTPUT_CSV
+```
+
+[Qwen checkpoint route, projection and allocation checks](cutoff-local-alphabet-tree-qwen-layer.csv)

@@ -1,0 +1,124 @@
+"""Replay Qwen routing with the checkpoint expert matrices and controlled activations."""
+
+import argparse
+import csv
+import hashlib
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+import torch
+
+from experiments.compact_moe_route.bench_bitmap import compare
+from experiments.compact_moe_route.check_cutoffs import qwen_cases
+
+
+REVISION = "345d467b117d1fd5eda9b879a5988de9ae5f47a7"
+CHECKPOINT = f"https://huggingface.co/Qwen/Qwen3.6-35B-A3B/resolve/{REVISION}"
+LAYER = 19
+# The offsets include each shard's 8-byte header length and JSON header.
+EXPERT_TENSORS = (
+    ("gate_up_proj", 12, 2281703304, (256, 1024, 2048),
+     "c564b3221db76710360e1e9793a1d8ee88bb6d7a36e047ef905ceb752a117d9b"),
+    ("down_proj", 13, 1089111504, (256, 2048, 512),
+     "c4f84329634d58318f1f583fb9ec7dc02b4371ac87283313ad3da80ad767af13"),
+)
+
+
+def verify_tensor(path, size, digest):
+    if path.stat().st_size != size:
+        raise ValueError(f"Unexpected tensor size for {path}")
+    with path.open("rb") as data:
+        if hashlib.file_digest(data, "sha256").hexdigest() != digest:
+            raise ValueError(f"Unexpected checkpoint checksum for {path}")
+
+
+def fetch_tensor(directory, spec):
+    name, shard, offset, shape, digest = spec
+    path = directory / f"layer-{LAYER}-{name}.bf16"
+    size = 2 * shape[0] * shape[1] * shape[2]
+    if path.exists():
+        verify_tensor(path, size, digest)
+        return path
+
+    temporary = path.with_suffix(".part")
+    chunk = 32 * 1024 * 1024
+    with temporary.open("a+b") as output:
+        start = min(output.tell() // chunk * chunk, size)
+        output.truncate(start)
+        for position in range(start, size, chunk):
+            length = min(chunk, size - position)
+            low, high = offset + position, offset + position + length - 1
+            url = f"{CHECKPOINT}/model-{shard:05d}-of-00026.safetensors?download=true&range={low}-{high}"
+            request = Request(url, headers={"Range": f"bytes={low}-{high}", "Accept-Encoding": "identity"})
+            with urlopen(request, timeout=60) as response:
+                if response.status != 206 or not response.headers.get("Content-Range", "").startswith(
+                    f"bytes {low}-{high}/"
+                ):
+                    raise ValueError(f"Server did not return the requested tensor range for {name}")
+                remaining = length
+                while remaining:
+                    block = response.read(min(remaining, 1024 * 1024))
+                    if not block:
+                        raise EOFError(f"Truncated tensor range for {name}")
+                    output.write(block)
+                    remaining -= len(block)
+    try:
+        verify_tensor(temporary, size, digest)
+    except ValueError:
+        temporary.unlink()
+        raise
+    temporary.replace(path)
+    return path
+
+
+def load_expert(directory, spec):
+    name, _, _, shape, _ = spec
+    path = directory / f"layer-{LAYER}-{name}.bf16"
+    count = shape[0] * shape[1] * shape[2]
+    if path.stat().st_size != 2 * count:
+        raise ValueError(f"Unexpected tensor size for {path}")
+    weights = torch.from_file(str(path), dtype=torch.bfloat16, size=count).view(shape)
+    return weights.to(device="cuda", dtype=torch.float16).transpose(1, 2)
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("qwen_trace", type=Path)
+    parser.add_argument("tensor_cache", type=Path)
+    parser.add_argument("--sizes", type=int, choices=(2048, 4096, 12288), nargs="+", default=(2048, 4096, 12288))
+    parser.add_argument("--fetch-only", action="store_true", help="Download the two checkpoint tensor ranges without CUDA")
+    parser.add_argument("--timing", action="store_true", help="Also measure execution times on a quiet GPU")
+    args = parser.parse_args()
+    if args.fetch_only:
+        args.tensor_cache.mkdir(parents=True, exist_ok=True)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            for path in workers.map(lambda spec: fetch_tensor(args.tensor_cache, spec), EXPERT_TENSORS):
+                print(path, flush=True)
+        return
+
+    torch.backends.cuda.matmul.allow_tf32 = False
+    weights = tuple(load_expert(args.tensor_cache, spec) for spec in EXPERT_TENSORS)
+    writer = None
+    for _, topic, offset, layer, ids, experts in qwen_cases(args.qwen_trace):
+        if layer != LAYER or len(ids) not in args.sizes:
+            continue
+        generator = torch.Generator(device="cuda").manual_seed(47)
+        activations = torch.randn((len(ids), weights[0].shape[1]), device="cuda", dtype=torch.float16, generator=generator)
+        logits = torch.randn(ids.shape, device="cuda", dtype=torch.float32, generator=generator)
+        inputs = (activations, torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32), logits.softmax(-1))
+        for measured in compare(inputs, weights, 47, False, (), quotient_bits=(2,), bitmap_cutoffs=(4,),
+                                tree_windows=(2048, 16384), allocation_only=not args.timing, batched_timing=True):
+            row = {"model": "qwen3.6", "sample": topic, "offset": offset, "tokens": len(ids),
+                   "layer": layer, "experts": experts, "activation_input": "synthetic", **measured}
+            if writer is None:
+                writer = csv.DictWriter(sys.stdout, fieldnames=row.keys(), lineterminator="\n")
+                writer.writeheader()
+            writer.writerow(row)
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

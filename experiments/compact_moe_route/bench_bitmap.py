@@ -135,7 +135,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         for name in ("bitmap_slot_output_n1024", "bitmap_slot_major", "bitmap_slot_major_n1024"):
             preparations[name] = default_gather
     coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse
-                       or plane_groups or windowed_inverse or quotient_bits)
+                       or plane_groups or windowed_inverse or quotient_bits or tree_windows)
     lookup_ids = ids.to(torch.uint8) if coded_bench else ids
     routes = {name: fn() for name, fn in preparations.items()}
     check_equal(routes["stable_sort"], routes["bitmap_materialized"])
