@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from math import ceil, lcm
+from math import ceil, lcm, prod
 from pathlib import Path
 from statistics import median
 
@@ -17,10 +17,14 @@ from experiments.compact_moe_route.bench_output_workspace_model import capture_r
 from experiments.compact_moe_route.bench_paged_expert_scratch import planned_route
 from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder, StepInputs, pack_routed_rows
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+from experiments.compact_moe_route.joint_kv_workspace import combined_page_offsets, plan_joint_workspace
 from experiments.compact_moe_route.workspace_output import workspace_sizes
 
 
-POLICIES = ("private", "private_ordered", "pool", "slab", "serial", "joint")
+KV_JOINT_POLICIES = ("joint_borrow", "joint_self")
+PAGED_JOINT_POLICIES = (*KV_JOINT_POLICIES, "joint_paged")
+JOINT_POLICIES = ("joint", "joint_flat", "joint_matched", "joint_pooled", *PAGED_JOINT_POLICIES)
+POLICIES = ("private", "private_ordered", "pool", "slab", "serial", *JOINT_POLICIES)
 
 
 def handoff_geometry(layers, heads, dim, suffix, top_k, intermediate, panel):
@@ -86,6 +90,7 @@ def main():
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--panel-cols", type=int, choices=(128, 256, 512, 1024, 2048), default=256)
     parser.add_argument("--policy", choices=POLICIES, required=True)
+    parser.add_argument("--joint-scratch-mib", type=float, default=8)
     parser.add_argument("--native-cap-mib", type=int)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--nsight", action="store_true")
@@ -102,7 +107,8 @@ def main():
     layers, heads, hidden = cfg.num_hidden_layers, cfg.num_key_value_heads, cfg.hidden_size
     dim = getattr(cfg, "head_dim", None) or hidden // cfg.num_attention_heads
     top_k, intermediate = cfg.num_experts_per_tok, cfg.intermediate_size
-    joint = args.policy == "joint"
+    joint = args.policy in JOINT_POLICIES
+    joint_flat = joint and args.policy != "joint"
     if joint:
         cut, page, fc1_pages, fc2_pages = None, 0, None, None
     else:
@@ -112,9 +118,33 @@ def main():
     path = DecodeExperts(model)
     path.choice = (args.block_m, "mixed", False)
     decoder = LayerwiseDecoder(model, args.block_m)
-    banks = [SuffixBank(torch.empty((layers, 2, 1, heads, length + 4, dim), device=model.device,
-                                    dtype=model.dtype), prefix, suffix, page if idx == 0 else 0)
-             for idx, (prefix, suffix, length) in enumerate(zip(args.prefixes, args.suffixes, lengths, strict=True))]
+    shapes = tuple((layers, 2, 1, heads, length + 4, dim) for length in lengths)
+    space = None
+    layer_pages = ()
+    second_bank_layers = 0
+    joint_plan = None
+    if joint_flat:
+        joint_plan = plan_joint_workspace(layers, heads, dim, hidden, intermediate, top_k, args.suffixes,
+                                          args.panel_cols, int(args.joint_scratch_mib * 2**19),
+                                          include_peer=args.policy != "joint_self")
+        space = torch.empty(sum(map(prod, shapes)), device=model.device, dtype=model.dtype)
+        buffers = tuple(branch.view(shape) for branch, shape in zip(space.split(tuple(map(prod, shapes))), shapes, strict=True))
+        offset_type = torch.int32 if space.numel() <= torch.iinfo(torch.int32).max else torch.int64
+        if args.policy in PAGED_JOINT_POLICIES:
+            per_layer_offsets = []
+            for layer, window in enumerate(joint_plan.windows):
+                if args.policy == "joint_paged":
+                    offsets = range(0, window.pages * joint_plan.page_elements, joint_plan.page_elements or 1)
+                else:
+                    offsets = combined_page_offsets(shapes, args.prefixes, args.suffixes, joint_plan.page_elements,
+                                                    layer, window.pages)
+                    second_bank_layers += bool(offsets) and offsets[-1] >= prod(shapes[0])
+                per_layer_offsets.append(torch.tensor(offsets, device=model.device, dtype=offset_type))
+            layer_pages = tuple(per_layer_offsets)
+    else:
+        buffers = tuple(torch.empty(shape, device=model.device, dtype=model.dtype) for shape in shapes)
+    banks = [SuffixBank(buffer, prefix, suffix, page if idx == 0 else 0)
+             for idx, (buffer, prefix, suffix) in enumerate(zip(buffers, args.prefixes, args.suffixes, strict=True))]
     fixtures, prompts = [], []
     for offset in args.offsets:
         starts = (offset, offset + lengths[0])
@@ -176,16 +206,30 @@ def main():
     def run_joint():
         first, second = (cohort_for(idx) for idx in (0, 1))
         a, b = decoder.inputs(first), decoder.inputs(second)
-        for layer, block, weights in decoder.layers:
+        for index, (layer, block, weights) in enumerate(decoder.layers):
             first_residual, first_routed = decoder.route(layer, block, a)
             second_residual, second_routed = decoder.route(layer, block, b)
             packed = pack_routed_rows(first_routed, second_routed)
-            merged = full_route_donor(*packed, weights, args.panel_cols, args.block_m)
-            first_output, second_output = merged.split(args.suffixes)
+            if joint_plan is None:
+                full_route_donor(*packed, weights, args.panel_cols, args.block_m)
+            else:
+                window = joint_plan.windows[-1 if args.policy == "joint_flat" else index]
+                for start in range(0, sum(args.suffixes), window.rows):
+                    rows = tuple(part[start:start + window.rows] for part in packed)
+                    if args.policy in PAGED_JOINT_POLICIES and window.pages:
+                        pages = layer_pages[index]
+                        workspace = scratch if args.policy == "joint_paged" else space
+                        planned_route(*rows, weights, rows[0], workspace, workspace, window.cols, args.block_m,
+                                      page_elements=joint_plan.page_elements, activation_pages=pages[:window.activation_pages],
+                                      panel_pages=pages[window.activation_pages:], page_stride=1)
+                    else:
+                        full_route_donor(*rows, weights, window.cols, args.block_m, scratch=scratch)
+                    del rows
+            first_output, second_output = packed[0].split(args.suffixes)
             decoder.finish_layer(layer, a, first_residual, first_output)
             decoder.finish_layer(layer, b, second_residual, second_output)
             del first_residual, second_residual, first_routed, second_routed
-            del packed, merged, first_output, second_output
+            del packed, first_output, second_output
         first_logits = decoder.output(a, first, last_only=True)
         second_logits = decoder.output(b, second, last_only=True)
         return first_logits, first.token, second_logits, second.token
@@ -237,7 +281,14 @@ def main():
     torch.cuda.reset_peak_memory_stats()
     if args.policy == "slab":
         scratch = banks[0].backing.new_empty(max(second_elements, tail_elements))
-    if args.policy == "joint":
+    elif joint_plan is not None and args.policy != "joint_pooled":
+        needed = joint_plan.workspace_elements
+        if args.policy == "joint_matched":
+            needed = max(sum(workspace_sizes(w.rows, top_k, intermediate, w.cols)) for w in joint_plan.windows)
+        elif args.policy == "joint_paged":
+            needed = max(needed, max(w.pages for w in joint_plan.windows) * joint_plan.page_elements)
+        scratch = banks[0].backing.new_empty(needed)
+    if joint:
         joint_graph, = capture_lane(front_stream, (run_joint,))
     elif args.policy == "serial":
         donor_graph, front_graph, tail_graph = capture_lane(front_stream, (run_second, run_front, run_tail))
@@ -253,7 +304,7 @@ def main():
         donor_graph, tail_graph = capture_lane(donor_stream, (run_second, run_tail))
     graph_peak = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
     remove_cap()
-    if args.policy == "joint":
+    if joint:
         outputs = (joint_graph.outputs[:2], joint_graph.outputs[2:])
 
         def replay(profile_prefix=None):
@@ -315,8 +366,17 @@ def main():
         "donor_workspace_bytes": None if joint else second_elements * element_bytes,
         "joint_expert_workspace_bytes": (
             sum(workspace_sizes(sum(args.suffixes), top_k, intermediate, args.panel_cols)) * element_bytes
-            if joint else None
+            if args.policy == "joint" else None
         ),
+        "joint_scratch_budget_bytes": int(args.joint_scratch_mib * 2**20) if joint_flat else None,
+        "joint_windows": (
+            "|".join(f"{w.rows}x{w.cols}" for w in (
+                [joint_plan.windows[-1]] * layers if args.policy == "joint_flat" else joint_plan.windows
+            )) if joint_flat else None
+        ),
+        "joint_borrowed_layers": sum(bool(w.pages) for w in joint_plan.windows) if args.policy in KV_JOINT_POLICIES else 0,
+        "joint_second_bank_layers": second_bank_layers,
+        "joint_metadata_bytes": sum(ids.nbytes for ids in layer_pages),
         "explicit_slab_bytes": 0 if scratch is None else scratch.nbytes,
         "graph_peak_allocated_bytes": graph_peak[0], "graph_peak_reserved_bytes": graph_peak[1],
         "replay_peak_allocated_bytes": replay_allocated, "replay_peak_reserved_bytes": replay_reserved,

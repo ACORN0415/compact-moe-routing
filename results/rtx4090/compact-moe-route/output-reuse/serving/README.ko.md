@@ -1618,6 +1618,27 @@ Nsight의 공동 배치 입력 패킹은 Granite 24회·0.048 ms, OLMoE 16회·0
 
 재현에는 `bench_kv_scratch_handoff --prefixes 2560 2048 --suffixes 512 256`에 원본의 `--policy`, 오프셋, 패널 폭, M 타일을 준다. 상한 검증 오프셋은 141,312·224,256이다. 공유 Graph 풀은 같은 스트림에서 캡처 순서대로 재생했다. [PyTorch Graph 풀 규약](https://docs.pytorch.org/docs/2.14/notes/cuda.html#sharing-memory-across-captures)
 
+#### 전문가 공동 배치의 작업 공간을 두 요청 KV에서 확보
+
+레이어별로 두 요청 attention이 현재 KV를 기록한 뒤 전문가 입력을 한 배치로 묶는다. 이후 레이어의 미기록 KV에서 두 요청이 제공할 수 있는 페이지를 합쳐 FC1과 FC2를 배치한다. 각 레이어는 다음 레이어가 KV를 쓰기 전에 같은 CUDA 스트림에서 작업 공간 소비를 끝낸다. 뒤 레이어에서 대여 가능한 범위가 줄면 묶음 크기와 패널 폭을 바꾸고, 마지막에는 고정 외부 공간으로 전환한다. 이 비교에서 첫 요청과 둘째 요청의 새 구간은 512·256토큰이며, 로짓 계산까지 단일 Graph로 실행한다.
+
+한 요청의 KV만 허용해 같은 규칙으로 다시 계획한 경로를 포함했다. 두 요청 KV의 레이어별 묶음과 패널을 그대로 유지하고 주소 계산만 연속 외부 또는 페이지 외부로 바꾼 대조, 같은 기하의 작업 공간을 Graph allocator가 필요할 때 할당하는 대조도 측정했다. 모든 레이어에서 작은 외부 공간만 반복 사용하는 경로와 앞서 개발 입력에서 튜닝한 공동 배치도 별도 대조다.
+
+| 모델 · native 상한 | 정책 | 두 요청 GPU 완료 ms | Graph 예약 피크 MiB |
+| --- | --- | ---: | ---: |
+| Granite · 2,918 MiB | 두 요청 KV / 한 요청 KV | 21.58 / 20.89 | 2,886 / 2,886 |
+| Granite · 2,918 MiB | 기존 공동 배치 / 같은 기하의 외부 Graph 풀 | 21.99 / 21.04 | 2,868 / 2,878 |
+| OLMoE · 14,120 MiB | 두 요청 KV / 한 요청 KV | 44.99 / 43.80 | 14,110 / 14,110 |
+| OLMoE · 14,120 MiB | 기존 공동 배치 / 같은 기하의 외부 Graph 풀 | 45.93 / 42.08 | 14,090 / 14,112 |
+| OLMoE · 14,111 MiB | 두 요청 KV / 한 요청 KV | 42.97 / 46.87 | 14,110 / 14,110 |
+| OLMoE · 14,111 MiB | 기존 공동 배치 / 같은 기하의 외부 Graph 풀 | 47.18 / 캡처 OOM | 14,090 / — |
+
+OLMoE의 엄격한 상한은 개발에서 관측한 재사용 피크와 같은 기하의 최소 외부 피크 사이에서 정했다. 별도 입력 두 곳에서 두 요청의 KV를 빌릴 때 기존 공동 배치보다 각각 5.9%, 12.0% 빨랐고, 한 요청만 빌리는 대조보다 각각 3.1%, 13.4% 빨랐다. 더 높은 상한에서는 같은 기하의 외부 Graph 풀이 가장 빠르게 완료했다. Granite는 두 요청의 KV를 쓰면 명시적 공간이 같은 기하의 외부 대조의 18 MiB에서 7.5 MiB로 줄었고, 실제 Graph 예약 피크는 2 MiB 늘었다. 두 요청 KV 중 둘째 요청까지 실제 사용하는 레이어는 Granite 12/24개, OLMoE 6/16개였다. [42개 시도와 결과](kv-suffix-reuse/joint-resident-workspace.csv)
+
+Nsight에서 Granite의 같은 기하인 KV 재사용과 페이지 외부는 FC1 24회·병합 76회, 합산 병합 0.209 ms로 같았다. OLMoE의 기존 공동 배치와 두 요청 KV는 FC1 16회로 같고 병합은 256→66회, 합산 병합은 0.431→0.365 ms였다. OLMoE 대조에서는 레이어별 패널 폭도 달라졌다. 성공한 38개 구성은 각 요청의 마지막 위치 전체 로짓, 유효 KV, 토큰과 4개 후속 디코드가 A→B→A에서 독립 eager 실행과 비트 일치했다. [Nsight 집계](kv-suffix-reuse/joint-resident-nsight.csv) · [커널 원본](kv-suffix-reuse/joint-resident-kernels/)
+
+재현에는 `bench_kv_scratch_handoff --panel-cols 128 --joint-scratch-mib 8|14`를 쓴다. 재사용은 `--policy joint_borrow`, 한 요청의 KV는 `joint_self`, 같은 기하를 Graph allocator로 실행하려면 `joint_pooled`을 지정한다. 명시적 외부 대조는 `joint_matched`와 `joint_paged`다. 체크포인트와 각 형상의 오프셋, native 상한은 원본 행에 있다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)

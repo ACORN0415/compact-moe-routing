@@ -48,7 +48,7 @@ def summarize(path, raw_dir):
             WHERE n.end IS NOT NULL AND COALESCE(n.text, s.value) LIKE 'kv-scratch-handoff/%'
             ORDER BY n.start
         """).fetchall()
-        expected = 1 if run["policy"] == "joint" else 3
+        expected = 1 if run["policy"].startswith("joint") else 3
         if len(ranges) != expected:
             raise ValueError(f"Expected {expected} captured Graph launches in {path.name}")
         for begin, end, thread, label in ranges:
@@ -70,7 +70,7 @@ def summarize(path, raw_dir):
             streams[stage], = {tuple(row[2:5]) for row in records}
             kernels[stage] = [(begin, end, name) for begin, end, *_, name in records]
     row = {"capture": path.stem, "model": run["model"], "policy": run["policy"], "cut": run["cut"]}
-    if run["policy"] == "joint":
+    if run["policy"].startswith("joint"):
         joint = kernels["joint"]
         row["span_ns"] = joint[-1][1] - joint[0][0]
         row["joint_stream"] = streams["joint"][2]
