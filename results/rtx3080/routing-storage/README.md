@@ -4384,3 +4384,92 @@ tokens and 1,664 bytes at 4,096 tokens. The isolated fuse
 removes 32,768 or 65,536 bytes of staged inverse allocation
 at the two sizes.
 [Adaptive checkpoints with Granite expert projections](token-window-checkpoint-adaptive-granite.csv)
+
+#### Keep odd checkpoints for heavily queried coarse experts
+
+The adaptive route can reserve a fixed number of four-byte
+patches per 512-token block. Eligible experts use the coarse
+layout and have at least one assignment in an odd 64-token
+segment. The encoder ranks them by assignments in those
+segments, breaking ties by expert number.
+
+The 128-token prefix fits in eight bits, while the 256- and
+384-token prefixes fit in nine bits each. This leaves five
+bits for a one-based patch index and one bit for the layout
+tag. Each patch stores the four preceding even-segment counts
+in four seven-bit fields. An odd lookup adds its field to the
+preceding 128-token prefix. The 64-token prefix already
+exists for every even lookup, which can use the descriptor
+without reading the patch table. When the reserved slots
+fill, remaining experts use the coarse layout and its exact
+recount.
+
+PFOR stores exceptional values in a separate patch area.
+These patches are assigned under a fixed allocation budget
+by expected lookup traffic, and unpatched exceptions retain
+their exact 128-token samples and use the router IDs to
+recover omitted detail.
+[Super-Scalar RAM-CPU Cache Compression](https://ieeexplore.ieee.org/abstract/document/1617427)
+
+For a divisor `D`, the patch table reserves
+`K = min(31, ceil(E/D))` slots per block. Route bytes are
+`(6E + 4K) ceil(T/512) + 4E`, plus the retained router IDs.
+Use `--promotion-divisors 8 16` with the map, graph or
+expert-block benchmark. The comparison also includes the
+previous formats with `--windows 128 512 --adaptive-checkpoints
+--packed-checkpoints` for map and graph runs. In the
+expert-block benchmarks use `--checkpoint-windows 128 512`
+and `--checkpoint-fused` to include both combine paths.
+
+| Input and format | Route bytes | Prepare peak (B) | Tiles with an extra 64-token recount |
+|---|---:|---:|---:|
+| Qwen, adaptive | 37,888 | 37,888 | 3,646 / 9,216 |
+| Qwen, 16 patches per block | 39,424 | 39,424 | 835 / 9,216 |
+| Qwen, 31 patches per block | 40,864 | 40,960 | 0 / 9,216 |
+| Qwen, packed 64-token | 50,176 | 50,176 | 0 / 9,216 |
+| Granite, adaptive | 896 | 1,536 | 768 / 1,536 |
+| Granite, 2 patches per block | 928 | 2,048 | 760 / 1,536 |
+| Granite, 4 patches per block | 960 | 2,048 | 732 / 1,536 |
+| Granite, packed 64-token | 1,152 | 1,536 | 0 / 1,536 |
+
+These are six Qwen captures at 12,288 tokens and six Granite
+captures at 2,048 tokens. For eight-token combine tiles, the
+31-slot layout matches the packed Qwen route's logical ID
+recount while using 9,312 fewer route bytes. The four-slot
+Granite layout avoids 36 further recounts and adds 512 bytes
+of allocator peak. These counts describe the executed lookup
+paths. Latency also depends on the patch loads and the online
+sort used during preparation.
+
+On six companion Granite captures made on CPU, 725 of 768
+odd-segment tiles address more than four coarse experts.
+Any four-slot selection must recount on at least those tiles.
+This separate capture estimates how much room the selection
+policy has at the same patch capacity.
+
+All 264 map comparisons matched expert ends and both stable
+maps. All 48 patched cases also matched independent NumPy
+descriptors, anchors and patches. At divisor 8, the uniform
+64-expert input has no extra recounts. All clustered inputs
+still recount in every odd-segment tile at that divisor.
+[Checkpoint patches, map verification and recount counts](token-window-checkpoint-promoted-maps.csv)
+
+All 672 CUDA Graph replays matched the stable reference,
+including 224 patch-enabled replays. The input changes
+exercise exhausted budgets, unused slots, an unaligned top-9
+tail and a 65,536-token all-to-one route.
+[Checkpoint patches under CUDA Graph replay](token-window-checkpoint-promoted-graph.csv)
+
+All 58 Qwen layer-19 rows matched FC1, FC2, combine and
+complete output bitwise, using real routing decisions and
+checkpoint weights with seeded activations and routing
+probabilities. In both patched layouts, fusing the rank
+lookup into combine removes the 393,216-byte staged inverse
+allocation from the isolated combine peak.
+[Checkpoint patches with Qwen expert projections](token-window-checkpoint-promoted-qwen.csv)
+
+All 348 Granite expert-block rows matched the four reference
+outputs bitwise. The four-slot route uses 960 bytes at 2,048
+tokens and 1,792 bytes at 4,096 tokens. Fusing combine removes
+32,768 or 65,536 bytes from the isolated combine peak.
+[Checkpoint patches with Granite expert projections](token-window-checkpoint-promoted-granite.csv)

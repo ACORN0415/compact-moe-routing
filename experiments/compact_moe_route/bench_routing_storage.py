@@ -82,6 +82,18 @@ def _rank_map(ids, words, bases, destination, size: tl.constexpr, top_k: tl.cons
     tl.store(destination + index, row, index < size)
 
 
+def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promotion_divisors=()):
+    for window in windows:
+        yield str(window), dict(window_tokens=window)
+    if packed:
+        yield "packed_512", dict(window_tokens=512, packed=True)
+    if adaptive:
+        yield "adaptive_512", dict(window_tokens=512, adaptive=True)
+    for divisor in promotion_divisors:
+        limit = min(31, triton.cdiv(experts, divisor))
+        yield f"promoted_d{divisor}", dict(window_tokens=512, adaptive=True, promotion_limit=limit)
+
+
 def maps(ids, route, *, output_dtype=torch.int32):
     size = ids.numel()
     block = 128

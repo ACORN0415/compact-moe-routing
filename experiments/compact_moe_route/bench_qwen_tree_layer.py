@@ -98,10 +98,12 @@ def main():
     parser.add_argument("--checkpoint-fused", action="store_true")
     parser.add_argument("--packed-checkpoints", action="store_true")
     parser.add_argument("--adaptive-checkpoints", action="store_true")
+    parser.add_argument("--promotion-divisors", type=int, nargs="+", choices=(8, 16, 32), default=())
     args = parser.parse_args()
     if args.tree_budget_bits is not None and not math.isfinite(args.tree_budget_bits):
         parser.error("--tree-budget-bits requires a finite budget")
-    if args.checkpoint_fused and not (args.checkpoint_windows or args.packed_checkpoints or args.adaptive_checkpoints):
+    if args.checkpoint_fused and not (args.checkpoint_windows or args.packed_checkpoints or
+                                     args.adaptive_checkpoints or args.promotion_divisors):
         parser.error("--checkpoint-fused requires a checkpoint layout")
     if args.fetch_only:
         args.tensor_cache.mkdir(parents=True, exist_ok=True)
@@ -124,7 +126,8 @@ def main():
                                 tree_windows=(2048, 16384), allocation_only=not args.timing, batched_timing=True,
                                 tree_implicit_offsets=args.implicit_offsets, tree_budget_bits=args.tree_budget_bits,
                                 checkpoint_windows=args.checkpoint_windows, checkpoint_fused=args.checkpoint_fused,
-                                packed_checkpoints=args.packed_checkpoints, adaptive_checkpoints=args.adaptive_checkpoints):
+                                packed_checkpoints=args.packed_checkpoints, adaptive_checkpoints=args.adaptive_checkpoints,
+                                promotion_divisors=args.promotion_divisors):
             row = {"model": "qwen3.6", "sample": topic, "offset": offset, "tokens": len(ids),
                    "layer": layer, "experts": experts, "activation_input": "synthetic", **measured}
             if writer is None:
