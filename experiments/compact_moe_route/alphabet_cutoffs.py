@@ -63,7 +63,8 @@ def bounded_alphabet_assignment(arena, index, valid, bits: tl.constexpr, rank_bi
 
 
 @triton.jit
-def tree_alphabet_assignment(words, index, valid, rank_bits: tl.constexpr, window: tl.constexpr):
+def tree_alphabet_assignment(words, index, valid, rank_bits: tl.constexpr, window: tl.constexpr,
+                             words_per_sample: tl.constexpr):
     header = words + 4 * (index // window)
     dictionary = tl.load(header + 1, valid, 0).to(tl.int32)
     indexed = valid & (dictionary != 0)
@@ -80,8 +81,18 @@ def tree_alphabet_assignment(words, index, valid, rank_bits: tl.constexpr, windo
         lo = tl.load(bitmap + 2 * word, branch, 0).to(tl.uint64)
         hi = tl.load(bitmap + 2 * word + 1, branch, 0).to(tl.uint64)
         mask = lo | (hi << 32)
-        prior = tl.load(bitmap + 2 * tl.cdiv(count, 64) + word // 2, branch, 0)
-        prefix = ((prior >> (16 * (word % 2))) & 65535).to(tl.int32)
+        sample = word // words_per_sample
+        prior = tl.load(bitmap + 2 * tl.cdiv(count, 64) + sample // 2, branch, 0)
+        prefix = ((prior >> (16 * (sample % 2))) & 65535).to(tl.int32)
+        for i in tl.static_range(words_per_sample - 1):
+            previous = sample * words_per_sample + i
+            active = branch & (previous < word)
+            lower = tl.load(bitmap + 2 * previous, active, 0).to(tl.uint64)
+            upper = tl.load(bitmap + 2 * previous + 1, active, 0).to(tl.uint64)
+            prefix += tl.inline_asm_elementwise(
+                "popc.b64 $0, $1;", "=r,l", (lower | (upper << 32),),
+                dtype=tl.int32, is_pure=True, pack=1,
+            )
         prefix += tl.inline_asm_elementwise(
             "popc.b64 $0, $1;", "=r,l", (mask & ((tl.full(index.shape, 1, tl.uint64) << lane) - 1),),
             dtype=tl.int32, is_pure=True, pack=1,

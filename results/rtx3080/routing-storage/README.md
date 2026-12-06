@@ -3425,3 +3425,35 @@ unmeasured.
 Add `--estimate-rank-spacing` to the CPU command for this table.
 
 [CPU rank-spacing estimates](cutoff-local-alphabet-tree-rank-spacing.csv)
+
+The 256-assignment serializer stores one prefix for four bitmap
+words. CUDA loads the sampled prefix and counts the preceding
+bitmap words in that group. No extra prefix data is stored.
+The serializer matched every applicable size estimate in the
+60-row CPU comparison. With a partial-window Qwen case included,
+all 128 CPU rows preserved both stable maps and all 128 CUDA rows
+also matched FP16 fused combine bit for bit at width 128.
+
+| CUDA route, depth two, 16,384 slots per window | Cases smaller than flat | Savings on those cases (B) |
+|---|---:|---:|
+| Qwen | 12 of 12 | 380–5,608 |
+| Granite | 4 of 6 | 40–196 |
+| Synthetic | 1 of 12 | 1,112 |
+
+At 2,048 slots the 256-assignment format won eight Qwen cases
+and three synthetic cases. It used 504 more bytes than flat on
+one synthetic case at that window size. Granite tied in all six
+cases at 2,048 slots. The Granite CUDA routes were captured
+separately from the CPU estimates.
+
+Add `--rank-spacing 256 --mixed-tail` to the correctness commands.
+With the GPU idle and the shared lock held, `--cuda --rank-spacing 256
+--timing` compares EF16, flat and both tree spacings with randomized
+CUDA graph replay. It instruments the FC1 token map, the reverse
+rank map and the FP16 fused combine kernel. The tree builder still
+plans and serializes on the host. The preflight did not sustain
+six successive samples at or below 5%, so lookup timings and
+online preparation measurements remain pending.
+
+[256-spacing CPU round trips](cutoff-local-alphabet-tree-256-cpu.csv) ·
+[256-spacing RTX 3080 verification](cutoff-local-alphabet-tree-256-cuda.csv)
