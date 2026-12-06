@@ -63,8 +63,15 @@ def bounded_alphabet_assignment(arena, index, valid, bits: tl.constexpr, rank_bi
 
 
 @triton.jit
+def _popcount64(mask):
+    return tl.inline_asm_elementwise("popc.b64 $0, $1;", "=r,l", (mask,),
+                                     dtype=tl.int32, is_pure=True, pack=1)
+
+
+@triton.jit
 def tree_alphabet_assignment(words, index, valid, bits: tl.constexpr, rank_bits: tl.constexpr,
-                             window: tl.constexpr, words_per_sample: tl.constexpr, compact: tl.constexpr):
+                             window: tl.constexpr, words_per_sample: tl.constexpr, compact: tl.constexpr,
+                             centered: tl.constexpr):
     header = words + (2 if compact else 4) * (index // window)
     dictionary = tl.load(header + 1, valid, 0).to(tl.int32)
     indexed = valid & (dictionary != 0)
@@ -87,21 +94,28 @@ def tree_alphabet_assignment(words, index, valid, bits: tl.constexpr, rank_bits:
         hi = tl.load(bitmap + 2 * word + 1, branch, 0).to(tl.uint64)
         mask = lo | (hi << 32)
         sample = word // words_per_sample
-        prior = tl.load(bitmap + 2 * tl.cdiv(count, 64) + sample // 2, branch, 0)
+        blocks = tl.cdiv(count, 64)
+        prior = tl.load(bitmap + 2 * blocks + sample // 2, branch, 0)
         prefix = ((prior >> (16 * (sample % 2))) & 65535).to(tl.int32)
-        for i in tl.static_range(words_per_sample - 1):
-            previous = sample * words_per_sample + i
-            active = branch & (previous < word)
-            lower = tl.load(bitmap + 2 * previous, active, 0).to(tl.uint64)
-            upper = tl.load(bitmap + 2 * previous + 1, active, 0).to(tl.uint64)
-            prefix += tl.inline_asm_elementwise(
-                "popc.b64 $0, $1;", "=r,l", (lower | (upper << 32),),
-                dtype=tl.int32, is_pure=True, pack=1,
-            )
-        prefix += tl.inline_asm_elementwise(
-            "popc.b64 $0, $1;", "=r,l", (mask & ((tl.full(index.shape, 1, tl.uint64) << lane) - 1),),
-            dtype=tl.int32, is_pure=True, pack=1,
-        )
+        before_lane = (tl.full(index.shape, 1, tl.uint64) << lane) - 1
+        if centered:
+            position = word % 4
+            backwards = position < 2
+            adjacent = word ^ 1
+            active = branch & ((position == 0) | (position == 3)) & (adjacent < blocks)
+            lower = tl.load(bitmap + 2 * adjacent, active, 0).to(tl.uint64)
+            upper = tl.load(bitmap + 2 * adjacent + 1, active, 0).to(tl.uint64)
+            partial = tl.where(backwards, ~before_lane, before_lane)
+            distance = _popcount64(mask & partial) + _popcount64(lower | (upper << 32))
+            prefix += tl.where(backwards, -distance, distance)
+        else:
+            for i in tl.static_range(words_per_sample - 1):
+                previous = sample * words_per_sample + i
+                active = branch & (previous < word)
+                lower = tl.load(bitmap + 2 * previous, active, 0).to(tl.uint64)
+                upper = tl.load(bitmap + 2 * previous + 1, active, 0).to(tl.uint64)
+                prefix += _popcount64(lower | (upper << 32))
+            prefix += _popcount64(mask & before_lane)
         second = ((mask >> lane) & 1) != 0
         local = tl.where(branch, tl.where(second, prefix, local - prefix), local)
         node = tl.where(branch, tl.where(second, right, left), node)

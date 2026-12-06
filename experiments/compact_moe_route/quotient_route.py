@@ -138,7 +138,7 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
             expert, residue = tree_alphabet_assignment(words, index, valid, bits, rank_bits,
                                                        1 << ((interval >> 11) & 31),
                                                        4 if (interval & 262144) != 0 else 1,
-                                                       (interval & 524288) != 0)
+                                                       (interval & 524288) != 0, (interval & 1048576) != 0)
         elif (interval & 65536) != 0:
             expert, residue = bounded_alphabet_assignment(words, index, valid, bits, rank_bits, 1 << ((interval >> 11) & 31))
         elif (interval & 1024) != 0:

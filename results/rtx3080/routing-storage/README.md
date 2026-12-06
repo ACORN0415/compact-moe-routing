@@ -3513,3 +3513,33 @@ lookup-time difference for the shorter descriptors unmeasured.
 
 [Short descriptor CPU verification](cutoff-local-alphabet-tree-compact-cpu.csv) ·
 [Short descriptor RTX 3080 verification](cutoff-local-alphabet-tree-compact-cuda.csv)
+
+#### Centered rank samples in branch bitmaps
+
+Keep one 16-bit sample for each group of four 64-bit bitmap words.
+The sample gives the count before the third word instead of the
+count before the first. For a slot in the first half, subtract
+the count from the slot through the midpoint. For a slot in the
+second half, add the count from the midpoint up to the slot.
+This reads the target bitmap word and at most one adjacent word,
+compared with up to three adjacent words for start-of-group
+samples. The short final group treats padding as zero. Changing
+the sample positions does not change the tree plan, header widths,
+or resident bytes.
+
+The midpoint technique has precedent in BiRank. Here it is applied
+to a 256-assignment group with a 16-bit absolute count inside each
+window-local MoE branch bitmap. The GPU decoder masks the adjacent
+word for inner positions and partial groups.
+[BiRank and QuadRank, SEA 2026](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.SEA.2026.20)
+
+Add `--centered` to `--compact --rank-spacing 256` to reproduce the
+format. With `--timing`, the same graph replay comparison includes
+the start-sampled and midpoint-sampled routes.
+
+The 128-row CPU and 128-row RTX 3080 correctness outputs were
+byte-for-byte identical to the short-descriptor CSVs above.
+The two LUTs store different counts, while their serialized sizes,
+tree decisions, maps and FP16 fused combine results agree.
+Additional CPU checks covered 18 branch lengths around bitmap
+word and sample boundaries, including a 65,536-assignment branch.
