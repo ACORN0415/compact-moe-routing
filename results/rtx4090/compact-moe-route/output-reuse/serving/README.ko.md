@@ -1522,6 +1522,17 @@ Granite 두 경로와 OLMoE 외부 경로는 선택 규칙에서 양방향 대�
 
 재현에는 `bench_kv_turn_wave --schedule paired_overlap`과 원본의 분할·작업 공간을 준다. 양방향 대기는 기존 기본값이다. 대기를 없애려면 `--prefill-barriers --decode-barriers`, 둘째 요청 시작 전까지 디코드를 기다리려면 `--prefill-barriers 3 --decode-barriers`를 지정한다. 개발 오프셋은 36,864·198,656, 검증은 144,384·208,896이다.
 
+#### 진행 중인 디코드와 겹치는 프리필의 안정 정렬
+
+디코드 여덟 개와 cached turn 두 개가 실행되는 파형에서 프리필의 라우팅 준비만 바꿨다. 좋은 지연을 보였던 토큰 분할과 이벤트를 모델별로 고정했다. Granite는 768+256토큰과 양방향 대기, OLMoE는 640+384토큰과 둘째 요청 시작 전 대기 한 번을 사용했다. 동일한 mixed 맵을 사용했고 FC1·FC2·병합의 입력, 배치, 타일과 디코드 Graph는 같다.
+
+| 모델 | CPU 전체 완료 ms | 둘째 turn CPU 첫 토큰 ms | 기존 요청 최장 CPU 토큰 간격 ms | Nsight 라우팅 준비 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 111.12→107.17 | 94.34→90.14 | 29.89→29.86 | 3.058→0.828 |
+| OLMoE | 256.53→261.35 | 224.51→225.19 | 68.91→70.80 | 2.261→0.793 |
+
+별도 두 입력을 포함한 네 일반 실행과 네 Nsight 실행에서 로짓·토큰·KV 및 CPU 출력이 각 기준과 비트 일치했다. 각 모델의 Graph 추가 할당과 예약 피크는 같았다. 별도 Nsight에서 병합 호출은 Granite 192회, OLMoE 560회로 유지됐지만 FC1·FC2와 병합의 실행 시간도 달라졌다. 측정한 준비 단축은 OLMoE에서 전체 서빙 개선으로 이어지지 않았다. 재현에는 `bench_kv_turn_wave --stable-tiled-route`와 원본의 상한·입력·이벤트를 사용한다. [파형 8개와 CPU 원본](kv-suffix-reuse/tiled-turn-wave.csv) · [Nsight 단계별 집계](kv-suffix-reuse/tiled-turn-wave-nsight.csv) · [중간 묶음 커널 이벤트](kv-suffix-reuse/tiled-turn-wave-kernels/)
+
 #### 출력이 없는 중간 묶음의 마지막 레이어를 KV 기록에서 종료
 
 다음 프롬프트 토큰이 이미 정해진 중간 묶음에서 앞 레이어는 그대로 실행했다. 마지막 레이어는 기존 전체 실행, 전체 attention까지 실행, K/V 기록까지 실행하는 세 경우를 비교했다. K/V 경로는 입력 정규화, 원래 K/V 투영과 K의 RoPE, OLMoE의 K 정규화·클리핑 설정, 기존 캐시 기록을 사용한다. 마지막 출력 묶음, 미기록 KV 임대 계획, 두 스트림의 이벤트와 네이티브 메모리 상한은 각 모델에서 고정했다. Sarathi-Serve의 묶음 교차 실행과 vLLM 계열의 마지막 레이어 출력 행 생략이 관련 선례다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [vLLM FFN 대조](https://github.com/vllm-project/vllm/pull/68283) · [Qwen3.5 사본의 attention·MoE 대조](https://github.com/zincsabian/vllm/commit/248ba1590c20e53b0079b003825cf947cb65c5c1)

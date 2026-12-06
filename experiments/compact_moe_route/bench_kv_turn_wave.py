@@ -238,6 +238,7 @@ def main():
     parser.add_argument("--second-arrival-ms", type=float, default=8)
     parser.add_argument("--policy", choices=POLICIES, required=True)
     parser.add_argument("--intermediate-commit", choices=COMMIT_MODES, default="full")
+    parser.add_argument("--stable-tiled-route", action="store_true")
     parser.add_argument("--schedule", choices=SCHEDULES, required=True)
     parser.add_argument("--prefill-barriers", type=int, nargs="*",
                         help="One-based prefill stages that wait for the previous decode stage")
@@ -320,6 +321,7 @@ def main():
                                                             cfg.intermediate_size, panel))
                                      for window in chunks[peer_window].plan))
     path = SuffixExperts(model, first.bank, first.plan, first.fallback, args.block_m, panel, elements)
+    path.stable_tiled_route = args.stable_tiled_route
     group = LayerwiseDecoder(model, args.block_m)
     fixtures = []
     for offset in args.offsets:
@@ -500,6 +502,7 @@ def main():
     write_csv(args.output, [{
         "model": cfg.model_type, "append_order": args.append_order, "peer_loan_active": peer_window is not None, "schedule": args.schedule, "policy": args.policy,
         "intermediate_commit": args.intermediate_commit, "exact_intermediate_prefix_checks": 3 * len(intermediate),
+        "stable_tiled_route": args.stable_tiled_route,
         "prefix": args.prefix, "chunks": "|".join(map(str, sizes[0])), "peer_chunks": "|".join(map(str, sizes[1])),
         "stage_dependencies": json.dumps(dependencies),
         "peer_suffix_bytes": layers * 2 * heads * peer_tail * dim * backing[1].element_size(),

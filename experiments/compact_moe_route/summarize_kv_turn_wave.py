@@ -84,12 +84,21 @@ def summarize(path, raw_dir=None):
     row = {
         "capture": path.stem, "model": run["model"], "policy": run["policy"], "schedule": run["schedule"],
         "intermediate_commit": run.get("intermediate_commit", "full"),
+        "stable_tiled_route": run.get("stable_tiled_route", "False"),
         "append_stream": prefill_stream[2], "decode_stream": decode_stream[2], "append_active_ns": duration["append"],
         "decode_active_ns": duration["decode"], "overlap_ns": common,
         "fraction_decode_overlap": common / duration["decode"],
         "gpu_span_ns": max(i[-1][1] for i in active.values()) - min(i[0][0] for i in active.values()),
     }
     stages = expert_stage_intervals(sorted(events["append"]), path.name)
+    for label, prefixes in (
+        ("radix_sort", ("DeviceRadixSort",)),
+        ("tiled_route", ("_joint_route_",)),
+        ("route_prepare", ("DeviceRadixSort", "_joint_route_", "_route_")),
+    ):
+        selected = [(begin, end) for begin, end, name in events["append"] if name.startswith(prefixes)]
+        row[f"{label}_launches"] = len(selected)
+        row[f"{label}_kernel_ns"] = sum(end - begin for begin, end in selected)
     for name in ("route_metadata", "fc1", "fc2", "combine"):
         intervals = stages[name]
         row[f"{name}_launches"] = len(intervals)

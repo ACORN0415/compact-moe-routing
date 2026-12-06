@@ -21,6 +21,7 @@ from experiments.compact_moe_route.bench_paged_expert_scratch import planned_rou
 from experiments.compact_moe_route.bench_serving_hard_cap import digest
 from experiments.compact_moe_route.bench_serving_overlap import CapacityKVLayer
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+from experiments.compact_moe_route.joint_route import prepare_joint_route
 from experiments.compact_moe_route.workspace_output import workspace_sizes
 
 
@@ -212,6 +213,7 @@ class SuffixExperts(ExpertPath):
         self.top_k = model.config.num_experts_per_tok
         self.index = 0
         self.policy = None
+        self.stable_tiled_route = False
         self.external = None
         self.external_ids = None
         self.common_elements = common_elements
@@ -255,6 +257,9 @@ class SuffixExperts(ExpertPath):
             for start in range(0, a.shape[0], chunk.tokens):
                 stop = min(start + chunk.tokens, a.shape[0])
                 x, selected, scores = a[start:stop], ids[start:stop], probs[start:stop]
+                route = None
+                if self.stable_tiled_route and selected.numel() > 512:
+                    route = prepare_joint_route(selected, selected[:0], weights[0].shape[0])
                 if paged:
                     activation = workspace if chunk.fc1_pages else self.external
                     panel = workspace if chunk.fc2_pages else self.external
@@ -262,9 +267,9 @@ class SuffixExperts(ExpertPath):
                                   page_elements=self.bank.page_elements,
                                   activation_pages=pages[:chunk.fc1_pages] if chunk.fc1_pages else None,
                                   panel_pages=pages[chunk.fc1_pages:] if chunk.fc2_pages else None,
-                                  page_stride=stride)
+                                  page_stride=stride, route=route)
                 else:
-                    full_route_donor(x, selected, scores, weights, self.panel, self.block_m, scratch=self.external)
+                    full_route_donor(x, selected, scores, weights, self.panel, self.block_m, scratch=self.external, route=route)
             return a
 
         return forward
