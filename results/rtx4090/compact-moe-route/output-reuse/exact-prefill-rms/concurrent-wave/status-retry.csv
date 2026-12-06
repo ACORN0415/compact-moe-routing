@@ -1,0 +1,4 @@
+scenario,stage,cap_mib,exit
+toolagent,stock,15186,0
+toolagent,warp,15186,0
+toolagent,paired,15218,1

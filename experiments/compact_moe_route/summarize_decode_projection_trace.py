@@ -107,6 +107,30 @@ def norm_projection_positions(kernels, phases, geometry, router_order):
                     yield index, tag
 
 
+def prefill_norm_positions(kernels, expected_layers, tokens, exact, olmoe):
+    if exact:
+        norms = [i for i, kernel in enumerate(kernels) if kernel["kernel"] == "exact_prefill_norm"]
+        if len(norms) != 2 * expected_layers:
+            raise ValueError("Unexpected number of exact prompt normalization kernels")
+        return norms
+    means = [i for i, kernel in enumerate(kernels)
+             if ("MeanOps<float, float, float, float>" in kernel["demangled"]
+                 and kernel["block_x"] == 32 and kernel["block_y"] == 16
+                 and kernel["grid_x"] == ceil(tokens / 16))]
+    if olmoe and len(means) == 4 * expected_layers:
+        # Q/K normalization uses the same geometry between the two model normalizations.
+        means = [mean for index, mean in enumerate(means) if index % 4 in (0, 3)]
+    if len(means) != 2 * expected_layers:
+        raise ValueError(f"Unexpected number of PyTorch prompt means: {len(means)}")
+    positions = []
+    for mean in means:
+        if ("pow_tensor_scalar_kernel_impl<float, float>" not in kernels[mean-1]["demangled"]
+                or "rsqrt_kernel_cuda" not in kernels[mean+2]["demangled"]):
+            raise ValueError("Unexpected PyTorch prompt normalization sequence")
+        positions.extend(range(mean - 2, mean + 6))
+    return positions
+
+
 def expert_epilogue_positions(kernels, phases, scenario, router_order):
     if not router_order or not router_order.startswith(("fused-entry-separate-", "fused-entry-epilogue-")):
         raise ValueError("Use the paired expert boundary profile")
@@ -130,7 +154,8 @@ def expert_epilogue_positions(kernels, phases, scenario, router_order):
             raise ValueError("Unexpected separate residual operation after fused expert combine")
 
 
-def summarize(database, *, profile_expert_entry=False, profile_norm_banks=False, profile_expert_epilogue=False):
+def summarize(database, *, profile_expert_entry=False, profile_norm_banks=False, profile_expert_epilogue=False,
+              profile_prefill_norm=False):
     with database.with_suffix(".csv").open(newline="") as handle:
         measured = list(csv.DictReader(handle))
     verified = {(r["scenario"], r["policy"], r["offset"], r["order"], r["repeat"], r["projection_policy"]): r
@@ -216,12 +241,21 @@ def summarize(database, *, profile_expert_entry=False, profile_norm_banks=False,
                         raise ValueError("Expected paired PyTorch or exact normalization paths")
                     for index, tag in norm_projection_positions(kernels, phases, geometry, router_order):
                         phases[index] = tag
+                if profile_prefill_norm and not decode:
+                    prompt_tokens = {"granite_conversation": 386, "granite31_toolagent": 816, "toolagent": 817}
+                    layers = {"prefill_front": geometry.layers - 1, "prefill_expert": 0, "prefill_final": 1}
+                    for index in prefill_norm_positions(
+                        kernels, layers[stage], int(selected.get("prefill_rows") or prompt_tokens[scenario]),
+                        selected["prefill_exact_norm"] == "1", scenario == "toolagent",
+                    ):
+                        phases[index] = "prefill_rms"
                 if profile_expert_epilogue and decode:
                     for index in expert_epilogue_positions(kernels, phases, scenario, router_order):
                         phases[index] = "expert_residual"
                 for index, (kernel, kind) in enumerate(zip(kernels, phases, strict=True)):
                     by_phase.setdefault(kind, []).append(kernel["end_ns"] - kernel["begin_ns"])
-                    if kind in raw_phases or kind in {"expert_entry", "expert_residual", "pre_attention_norm", "pre_vocabulary_norm"}:
+                    if kind in raw_phases or kind in {"expert_entry", "expert_residual", "pre_attention_norm",
+                                                      "pre_vocabulary_norm", "prefill_rms"}:
                         raw.setdefault(kind, []).append(dict(**identity, index=index, phase=kind, **dict(kernel)))
                 if decode:
                     launches_per_layer = 4 if method.startswith("rows") else 4 * geometry.requests
@@ -267,11 +301,14 @@ def main():
                         help="Record the singleton norm and packing before QKV and the vocabulary projection")
     parser.add_argument("--expert-epilogue", action="store_true",
                         help="Record FP16 scaling and residual writes after the separate expert combine")
+    parser.add_argument("--prefill-normalization", action="store_true",
+                        help="Record the exact and native RMSNorms in the prompt lane")
     args = parser.parse_args()
     phases, selected = [], []
     for database in args.databases:
         for timing, raw in summarize(database, profile_expert_entry=args.expert_entry,
-                                     profile_norm_banks=args.normalization_banks, profile_expert_epilogue=args.expert_epilogue):
+                                     profile_norm_banks=args.normalization_banks, profile_expert_epilogue=args.expert_epilogue,
+                                     profile_prefill_norm=args.prefill_normalization):
             phases.append(timing)
             selected.extend(raw)
     write_csv(args.summary, phases)

@@ -31,3 +31,5 @@ ExactLoop는 루프 모델에서 PyTorch 축소 순서와 반올림을 재현했
 [4,096·8,192토큰 모델 전체 대조](long-prefill/README.ko.md)에서 프롬프트 길이와 예약 상한을 바꿔 재검증했다.
 
 [타일 단위의 정확한 PyTorch 대조](striped-control/README.ko.md)를 추가했다. 6,524 MiB에서 128행 대조도 실행됐고 warp 경로와 동일한 실제 예약 피크에서 시간을 비교했다.
+
+[프리필·디코드 정규화를 독립적으로 바꾼 동시 실행](concurrent-wave/README.ko.md)을 세 체크포인트에서 검증했다.
