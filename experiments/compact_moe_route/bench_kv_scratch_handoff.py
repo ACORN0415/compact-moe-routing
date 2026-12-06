@@ -4,6 +4,7 @@ import argparse
 import json
 from math import ceil, lcm, prod
 from pathlib import Path
+from random import Random
 from statistics import median
 
 import torch
@@ -18,12 +19,14 @@ from experiments.compact_moe_route.bench_paged_expert_scratch import planned_rou
 from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder, StepInputs, pack_routed_rows
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
 from experiments.compact_moe_route.joint_kv_workspace import combined_page_offsets, plan_joint_workspace
+from experiments.compact_moe_route.joint_virtual_experts import run_virtual_experts
 from experiments.compact_moe_route.workspace_output import workspace_sizes
 
 
 KV_JOINT_POLICIES = ("joint_borrow", "joint_self")
 PAGED_JOINT_POLICIES = (*KV_JOINT_POLICIES, "joint_paged")
-JOINT_POLICIES = ("joint", "joint_flat", "joint_matched", "joint_pooled", *PAGED_JOINT_POLICIES)
+VIRTUAL_COMPARISON = ("joint", "joint_virtual", "joint_virtual_residual")
+JOINT_POLICIES = (*VIRTUAL_COMPARISON, "joint_flat", "joint_matched", "joint_pooled", *PAGED_JOINT_POLICIES)
 POLICIES = ("private", "private_ordered", "pool", "slab", "serial", *JOINT_POLICIES)
 
 
@@ -78,6 +81,49 @@ def replay_stages(policy, streams, launches, *, profile_prefix=None):
     return front, donor, tail, start.elapsed_time(tail_start)
 
 
+def paired_joint_timings(count, seed, model_type, panel_cols, offsets, restore, execute, verify_outputs, references):
+    """Alternate captures on one GPU; per-process memory comparisons belong to individual runs."""
+    stream = torch.cuda.Stream()
+    launches = {}
+    for policy in VIRTUAL_COMPARISON:
+        restore(0)
+        graph, = capture_lane(stream, (lambda policy=policy: execute(policy),))
+        launches[policy] = graph
+
+    def replay(stage):
+        start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            start.record()
+            stage.graph.replay()
+            end.record()
+        end.synchronize()
+        return start.elapsed_time(end)
+
+    for address in (0, 1, 0):
+        for graph in launches.values():
+            restore(address)
+            replay(graph)
+            outputs = (graph.outputs[:2], graph.outputs[2:])
+            assert verify_outputs(outputs) == references[address]
+
+    rng = Random(seed)
+    result = []
+    for block in range(count):
+        for address in (block % 2, 1 - block % 2):
+            order = list(VIRTUAL_COMPARISON)
+            rng.shuffle(order)
+            for position, policy in enumerate(order):
+                restore(address)
+                measured = replay(launches[policy])
+                result.append({
+                    "model": model_type, "panel_cols": panel_cols, "policy": policy, "block": block,
+                    "order_in_block": position, "address": address, "offset": offsets[address],
+                    "paired_seed": seed, "both_ready_ms": measured, "exact_replays_per_policy": 3,
+                })
+    return result
+
+
 @torch.inference_mode()
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -95,7 +141,13 @@ def main():
     parser.add_argument("--native-cap-mib", type=int)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--nsight", action="store_true")
+    parser.add_argument("--paired-joint-replays", type=int)
+    parser.add_argument("--paired-seed", type=int, default=412)
     args = parser.parse_args()
+    if args.paired_joint_replays is not None and (
+        args.paired_joint_replays < 1 or args.policy != "joint" or args.native_cap_mib is not None or args.nsight
+    ):
+        parser.error("Paired timing expects joint policy, positive blocks, and separately captured memory measurements")
     lengths = tuple(p + n for p, n in zip(args.prefixes, args.suffixes, strict=True))
     span = sum(lengths)
     if (min(*args.prefixes, *args.suffixes, args.repeats) < 1 or min(args.offsets) < 0
@@ -109,7 +161,7 @@ def main():
     dim = getattr(cfg, "head_dim", None) or hidden // cfg.num_attention_heads
     top_k, intermediate = cfg.num_experts_per_tok, cfg.intermediate_size
     joint = args.policy in JOINT_POLICIES
-    joint_flat = joint and args.policy != "joint"
+    joint_flat = joint and args.policy not in VIRTUAL_COMPARISON
     if joint:
         cut, page, fc1_pages, fc2_pages = None, 0, None, None
     else:
@@ -205,36 +257,50 @@ def main():
         state = StepInputs(bridge, *position_context, cohort.cache)
         return run_dense(cohort, state, decoder.layers[cut:], args.panel_cols)
 
-    def run_joint():
+    def run_joint(policy=None):
+        policy = args.policy if policy is None else policy
         first, second = (cohort_for(idx) for idx in (0, 1))
         a, b = decoder.inputs(first), decoder.inputs(second)
         for index, (layer, block, weights) in enumerate(decoder.layers):
             first_residual, first_routed = decoder.route(layer, block, a)
             second_residual, second_routed = decoder.route(layer, block, b)
-            packed = pack_routed_rows(first_routed, second_routed)
-            if joint_plan is None:
-                full_route_donor(*packed, weights, args.panel_cols, args.block_m)
+            if policy == "joint_virtual_residual":
+                scale = layer.residual_multiplier if decoder.granite else 1.0
+                run_virtual_experts(first_routed, second_routed, weights, args.panel_cols, args.block_m,
+                                    residuals=(first_residual, second_residual), scale=scale)
+                a.hidden, b.hidden = first_residual, second_residual
+                del first_residual, second_residual, first_routed, second_routed
+                continue
+            if policy == "joint_virtual":
+                first_output, second_output = run_virtual_experts(first_routed, second_routed, weights,
+                                                                  args.panel_cols, args.block_m)
             else:
-                window = joint_plan.windows[-1 if args.policy == "joint_flat" else index]
-                for start in range(0, sum(args.suffixes), window.rows):
-                    rows = tuple(part[start:start + window.rows] for part in packed)
-                    if args.policy in PAGED_JOINT_POLICIES and window.pages:
-                        pages = layer_pages[index]
-                        workspace = scratch if args.policy == "joint_paged" else space
-                        planned_route(*rows, weights, rows[0], workspace, workspace, window.cols, args.block_m,
-                                      page_elements=joint_plan.page_elements, activation_pages=pages[:window.activation_pages],
-                                      panel_pages=pages[window.activation_pages:], page_stride=1)
-                    else:
-                        full_route_donor(*rows, weights, window.cols, args.block_m, scratch=scratch)
-                    del rows
-            first_output, second_output = packed[0].split(args.suffixes)
+                first_output, second_output = run_packed_joint(index, first_routed, second_routed, weights)
             decoder.finish_layer(layer, a, first_residual, first_output)
             decoder.finish_layer(layer, b, second_residual, second_output)
-            del first_residual, second_residual, first_routed, second_routed
-            del packed, first_output, second_output
+            del first_residual, second_residual, first_routed, second_routed, first_output, second_output
         first_logits = decoder.output(a, first, last_only=True)
         second_logits = decoder.output(b, second, last_only=True)
         return first_logits, first.token, second_logits, second.token
+
+    def run_packed_joint(index, first_routed, second_routed, weights):
+        packed = pack_routed_rows(first_routed, second_routed)
+        if joint_plan is None:
+            full_route_donor(*packed, weights, args.panel_cols, args.block_m)
+        else:
+            window = joint_plan.windows[-1 if args.policy == "joint_flat" else index]
+            for start in range(0, sum(args.suffixes), window.rows):
+                rows = tuple(part[start:start + window.rows] for part in packed)
+                if args.policy in PAGED_JOINT_POLICIES and window.pages:
+                    pages = layer_pages[index]
+                    workspace = scratch if args.policy == "joint_paged" else space
+                    planned_route(*rows, weights, rows[0], workspace, workspace, window.cols, args.block_m,
+                                  page_elements=joint_plan.page_elements, activation_pages=pages[:window.activation_pages],
+                                  panel_pages=pages[window.activation_pages:], page_stride=1)
+                else:
+                    full_route_donor(*rows, weights, window.cols, args.block_m, scratch=scratch)
+                del rows
+        return packed[0].split(args.suffixes)
 
     def verify_outputs(outputs):
         result = []
@@ -253,6 +319,11 @@ def main():
         references.append(verify_outputs([(logits, state.token) for state, logits in eager]))
         del eager
     restore(0)
+    if args.paired_joint_replays is not None:
+        rows = paired_joint_timings(args.paired_joint_replays, args.paired_seed, cfg.model_type, args.panel_cols,
+                                    args.offsets, restore, run_joint, verify_outputs, references)
+        write_csv(args.output, rows)
+        return
     second_elements = sum(workspace_sizes(args.suffixes[1], top_k, intermediate, hidden))
     tail_elements = sum(workspace_sizes(args.suffixes[0], top_k, intermediate, args.panel_cols))
     front_stream = torch.cuda.Stream()
@@ -368,7 +439,7 @@ def main():
         "donor_workspace_bytes": None if joint else second_elements * element_bytes,
         "joint_expert_workspace_bytes": (
             sum(workspace_sizes(sum(args.suffixes), top_k, intermediate, args.panel_cols)) * element_bytes
-            if args.policy == "joint" else None
+            if args.policy in VIRTUAL_COMPARISON else None
         ),
         "joint_scratch_budget_bytes": int(args.joint_scratch_mib * 2**20) if joint_flat else None,
         "joint_window_priority": args.joint_window_priority if joint_flat else None,

@@ -1680,6 +1680,23 @@ OLMoE의 외부 slab은 10→9 MiB로 줄었고, 모델별 Graph 예약 피크�
 
 재현에는 `bench_kv_scratch_handoff --policy joint_borrow --panel-cols 128 --joint-window-priority rows|launches`를 사용한다. 개발의 입력 오프셋은 116,736·197,632, 별도 입력은 161,792·230,400이다.
 
+#### 공동 배치에서 두 요청의 활성값을 직접 읽고 잔차에 기록
+
+두 요청의 전문가 ID만 합쳐 정렬한다. FC1은 각 토큰의 원래 활성값 주소에서 읽는다. 병합은 요청별 확률을 읽고 각 요청의 활성값으로 결과를 돌려보내거나, 같은 FP16 반올림을 거쳐 기존 잔차에 합산해 기록한다. attention과 KV는 요청별로 계산한다. 대조는 활성값·ID·확률을 함께 패킹하는 기존 공동 배치, 활성값을 직접 읽고 쓰는 경로, 여기에 잔차를 함께 기록하는 경로다.
+
+| 모델 · 같은 프로세스의 입력 쌍 | 기존 공동 배치 GPU 시간 중앙값 ms | 직접 입출력, 쌍별 시간 변화 중앙값 | 직접 입출력·잔차 융합, 쌍별 시간 변화 중앙값 |
+| --- | ---: | ---: | ---: |
+| Granite · 첫째 | 20.13 | +0.23% | −0.45% |
+| Granite · 둘째 | 20.12 | +0.15% | −0.50% |
+| OLMoE · 첫째 | 41.36 | +2.86% | +9.40% |
+| OLMoE · 둘째 | 41.41 | +3.49% | +2.86% |
+
+세 Graph를 한 프로세스에 두고 입력마다 무작위 순서로 교차 재생했다. Granite의 잔차 융합은 48개 짝 중 45개에서 빨랐다. 별도 프로세스의 같은 상한 대조에서는 저보다 큰 변화가 입력과 실행에 따라 섞였다. 이 교차 재생은 GPU 시간 비교에 사용했다. 개별 Graph를 한 프로세스에 하나씩 둔 피크 검증에서는 Granite 할당 피크가 같았고, OLMoE의 두 직접 경로가 검증 입력의 할당 피크를 3.56 MiB 줄였다. 두 모델의 예약 피크는 같았다. [같은 프로세스 288개 재생](kv-suffix-reuse/joint-virtual-paired.csv) · [개별 프로세스 22개 구성](kv-suffix-reuse/joint-virtual.csv)
+
+Nsight에서 별도 입력 패킹은 Granite 24회, OLMoE 16회에서 없어졌다. ID 연결 때문에 전체 `CatArrayBatchedCopy` 호출은 각각 24회, 16회 늘었다. 잔차까지 융합하면 FP16 덧셈 커널은 Granite 192→144회, OLMoE 128→96회였고 Granite의 FP16 스칼라 곱은 98→50회였다. 병합 합산은 Granite 0.138→0.156 ms, OLMoE 0.877→0.497 ms였다. 개별 프로파일의 병합 이득과 전체 GPU 지연은 모델별로 같은 방향을 보이지 않았다. 두 모델의 입력 A→B→A와 불규칙 길이 513+255의 출력은 비트 일치했고, 부분 패널과 보호 열을 둔 합성 FP16 Graph 검사도 통과했다. [Nsight 집계](kv-suffix-reuse/joint-virtual-nsight.csv) · [커널 이벤트](kv-suffix-reuse/joint-virtual-kernels/)
+
+재현에는 `bench_kv_scratch_handoff --policy joint|joint_virtual|joint_virtual_residual`과 원본의 입력·패널·실제 상한을 사용한다. 같은 프로세스의 교차 재생은 `--policy joint --paired-joint-replays 12`와 기록된 시드 및 오프셋을 지정한다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)

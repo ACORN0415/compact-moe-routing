@@ -1,0 +1,7 @@
+capture,model,policy,cut,span_ns,joint_stream,joint_pack_calls,joint_pack_ns,joint_concat_calls,joint_concat_ns,joint_fp16_add_calls,joint_fp16_add_ns,joint_fp16_scalar_mul_calls,joint_fp16_scalar_mul_ns,joint_indexed_kv_write_calls,joint_indexed_kv_write_ns,joint_route_metadata_calls,joint_route_metadata_ns,joint_fc1_calls,joint_fc1_ns,joint_fc2_calls,joint_fc2_ns,joint_combine_calls,joint_combine_ns
+granite-profile-joint,granitemoe,joint,,22178261,13,24,46944,98,297219,192,366937,98,135428,0,0,24,79297,24,3541977,48,1685254,48,137630
+granite-profile-joint_virtual,granitemoe,joint_virtual,,24803205,13,0,0,122,321761,192,367941,98,135871,0,0,24,79936,24,3625636,48,1692811,48,143234
+granite-profile-joint_virtual_residual,granitemoe,joint_virtual_residual,,20616721,13,0,0,122,320930,144,270847,50,69312,0,0,24,79168,24,3596757,48,1690088,48,155648
+olmoe-profile-joint,olmoe,joint,,51532089,13,16,45729,66,299327,128,403680,0,0,0,0,16,71939,16,22505264,256,10069346,256,876933
+olmoe-profile-joint_virtual,olmoe,joint_virtual,,43072549,13,0,0,82,315297,128,404352,0,0,0,0,16,71615,16,19714654,256,8047160,256,463399
+olmoe-profile-joint_virtual_residual,olmoe,joint_virtual_residual,,43775028,13,0,0,82,315427,96,267965,0,0,0,0,16,71615,16,20497196,256,8060030,256,496887

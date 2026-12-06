@@ -218,7 +218,8 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     workspace_slot=None, workspace_slots=0, source_slot_stride=0,
                     prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0,
                     COLUMN_MAJOR_ROWS: tl.constexpr = 0, source_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
-                    SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0):
+                    SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0,
+                    secondary_output=None):
     pid, lanes = tl.program_id(0), tl.arange(0, block)
     if COLUMN_MAJOR_ROWS:
         token = tl.full((block,), 0, tl.int32) + pid % COLUMN_MAJOR_ROWS
@@ -297,7 +298,13 @@ def _combine_kernel(source, inverse, probabilities, output, total,
         if DONATE_RESIDUAL:
             tl.store(residual_base + residual_offset, acc, live)
     if not DONATE_RESIDUAL:
-        tl.store(output + token.to(tl.int64) * output_stride + column, acc, live)
+        output_row = token.to(tl.int64)
+        output_base = output
+        if secondary_output is not None:
+            second_output = token >= PRIMARY_ROWS
+            output_base = tl.where(second_output, secondary_output, output)
+            output_row = tl.where(second_output, output_row - PRIMARY_ROWS, output_row)
+        tl.store(output_base + output_row * output_stride + column, acc, live)
 
 
 @triton.jit

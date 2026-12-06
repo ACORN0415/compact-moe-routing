@@ -40,7 +40,7 @@ def summarize(path, raw_dir):
     if any(run[key] != expected for key, expected in (("profiled", "True"), ("same_shape_exact", "3"),
                                                      ("timed_reference_exact", "3"), ("profile_exact", "1"))):
         raise ValueError(f"Expected a verified profile of {path.name}")
-    kernels, streams = {}, {}
+    kernels, streams, signatures = {}, {}, {}
     with sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True) as db:
         ranges = db.execute("""
             SELECT n.start, n.end, n.globalTid, COALESCE(n.text, s.value)
@@ -57,28 +57,40 @@ def summarize(path, raw_dir):
                                                 run["offsets"].split("|")[1]) or stage in kernels:
                 raise ValueError(f"Unexpected launch label {label} in {path.name}")
             records = db.execute("""
-                SELECT k.start, k.end, k.deviceId, k.contextId, k.streamId, names.value
+                SELECT k.start, k.end, k.deviceId, k.contextId, k.streamId, names.value, signatures.value
                 FROM CUPTI_ACTIVITY_KIND_RUNTIME api
                 JOIN StringIds call ON call.id = api.nameId
                 JOIN CUPTI_ACTIVITY_KIND_KERNEL k ON k.correlationId = api.correlationId
                 JOIN StringIds names ON names.id = k.shortName
+                JOIN StringIds signatures ON signatures.id = k.demangledName
                 WHERE api.start >= ? AND api.end <= ? AND api.globalTid = ? AND call.value LIKE 'cudaGraphLaunch%'
                 ORDER BY k.start
             """, (begin, end, thread)).fetchall()
             if not records:
                 raise ValueError(f"No kernel intervals for {stage} in {path.name}")
             streams[stage], = {tuple(row[2:5]) for row in records}
-            kernels[stage] = [(begin, end, name) for begin, end, *_, name in records]
+            kernels[stage] = [(begin, end, name) for begin, end, _, _, _, name, _ in records]
+            signatures[stage] = [row[-1] for row in records]
     row = {"capture": path.stem, "model": run["model"], "policy": run["policy"], "cut": run["cut"]}
     if run["policy"].startswith("joint"):
         joint = kernels["joint"]
         row["span_ns"] = joint[-1][1] - joint[0][0]
         row["joint_stream"] = streams["joint"][2]
         packing = [(begin, end) for begin, end, name in joint if name == "_pack_routed_rows"]
-        if not packing:
+        if not packing and run["policy"] == "joint":
             raise ValueError(f"Missing joint expert input packing in {path.name}")
         row["joint_pack_calls"] = len(packing)
         row["joint_pack_ns"] = sum(end - begin for begin, end in packing)
+        for label, match in (
+            ("concat", lambda name, signature: "CatArrayBatchedCopy" in name),
+            ("fp16_add", lambda name, signature: "CUDAFunctor_add<c10::Half>" in signature),
+            ("fp16_scalar_mul", lambda name, signature: "AUnaryFunctor<c10::Half" in signature
+             and "MulFunctor<float>" in signature),
+        ):
+            selected = [(begin, end) for (begin, end, name), signature in zip(joint, signatures["joint"], strict=True)
+                        if match(name, signature)]
+            row[f"joint_{label}_calls"] = len(selected)
+            row[f"joint_{label}_ns"] = sum(end - begin for begin, end in selected)
     else:
         row.update(validate_handoff(path, run["policy"], kernels, streams))
     for stage, pairs in kernels.items():
@@ -88,8 +100,9 @@ def summarize(path, raw_dir):
         if raw_dir is not None:
             with gzip.open(raw_dir / f"{path.stem}-{stage}.csv.gz", "wt", newline="") as file:
                 writer = csv.writer(file, lineterminator="\n")
-                writer.writerow(("start_ns", "end_ns", "device", "context", "stream", "kernel"))
-                writer.writerows((begin, end, *streams[stage], name) for begin, end, name in pairs)
+                writer.writerow(("start_ns", "end_ns", "device", "context", "stream", "kernel", "signature"))
+                writer.writerows((begin, end, *streams[stage], name, signature)
+                                 for (begin, end, name), signature in zip(pairs, signatures[stage], strict=True))
     return row
 
 
