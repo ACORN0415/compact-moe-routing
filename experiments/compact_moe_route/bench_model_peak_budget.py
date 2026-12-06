@@ -37,13 +37,16 @@ class RouteOption:
 
 def full_route_donor(a, ids, probs, weights, width, block_m, *, scratch=None, pack_workspace=False,
                      scratch_parts=(True, True), indexed_scratch=None, fc1_block_n=None, route_store="sorted",
-                     indexed_scratch_lease=None):
-    """Consume the last-use RMSNorm output with private optional FP16 scratch."""
+                     indexed_scratch_lease=None, route=None):
+    """Consume the last-use RMSNorm output with optional FP16 scratch and prepared sorted routing."""
     up, down = weights
     scatter = route_store != "sorted"
     single_map = route_store == "single_map"
-    route = prepare_route(ids, down.shape[0], kernel_sort=True, index_layout="mixed",
-                          keep_assignments=scatter, _keep_inverse=not scatter, _keep_tokens=not single_map)
+    if route is None:
+        route = prepare_route(ids, down.shape[0], kernel_sort=True, index_layout="mixed",
+                              keep_assignments=scatter, _keep_inverse=not scatter, _keep_tokens=not single_map)
+    elif scatter:
+        raise ValueError("Prepared routing uses the sorted expert path")
     config = {"BLOCK_M": block_m}
     rows, hidden = a.shape
     assignments = rows * ids.shape[1]

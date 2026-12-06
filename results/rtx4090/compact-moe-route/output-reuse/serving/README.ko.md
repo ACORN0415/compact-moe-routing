@@ -1761,6 +1761,19 @@ OLMoE는 별도 프로세스의 두 입력군에서 각각 6.8%, 9.7% 빨랐다.
 
 재현에는 `bench_joint_route_checkpoint <model> <corpus> <output> --block 256`과 `bench_joint_route_model <model> <corpus> <output> --block 256 --offsets 135168 200704`를 사용한다.
 
+##### 활성값 패킹을 고정한 공동 프리필 라우팅 대조
+
+두 요청의 새 구간 512·256토큰을 공동 실행했다. 두 정책은 활성값·ID·확률 패킹과 FC1·FC2·병합, 잔차 계산이 같다. 새 정책은 두 원본 ID 주소에서 mixed 맵을 준비한다. 레이어당 최종 맵은 Granite 24,704 B, OLMoE 24,832 B로 동일하다. 별도 프로세스에서 측정한 Graph 할당·예약 피크도 모델별로 같았다. [상한·피크·정확성 원본](kv-suffix-reuse/joint-route-packed-profile.csv)
+
+| 모델 | Nsight 라우팅 준비 합산 ms | 병합 합산 ms | 두 별도 입력 묶음의 쌍별 지연 감소 |
+| --- | ---: | ---: | ---: |
+| Granite | 1.230→0.112 | 0.137→0.138 | 7.33%·7.25% |
+| OLMoE | 0.992→0.080 | 0.432→0.432 | 2.40%·10.89% |
+
+준비 시간은 기존 radix 정렬과 순열 커널, 또는 새 타일 정렬 커널의 합이다. 두 실행에 남는 라우터 top-k 정렬은 제외했다. 같은 프로세스에서 네 정책을 교차 재생했고, 각 입력 묶음은 두 WikiText 주소와 24쌍의 비교를 포함한다. Granite 새 경로는 각각 20·18쌍, OLMoE는 13·22쌍에서 빨랐다. OLMoE의 큰 변화에는 별도 Nsight 실행 간 FC1 시간 차이도 겹쳤다. 로짓·유효 KV·후속 디코드는 각 정책에서 비트 일치했다. [교차 재생 384개](kv-suffix-reuse/joint-route-packed-paired.csv) · [Nsight 단계별 집계](kv-suffix-reuse/joint-route-packed-nsight.csv) · [커널 이벤트](kv-suffix-reuse/joint-route-packed-kernels/)
+
+개별 실행은 `bench_kv_scratch_handoff --policy joint_routed_packed --joint-route-block 256`, 교차 재생은 `--policy joint --paired-packed-route --paired-joint-replays 12`를 사용한다. 입력 주소·패널·M 타일·상한은 원본에 있다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)

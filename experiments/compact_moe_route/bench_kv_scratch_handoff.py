@@ -19,6 +19,7 @@ from experiments.compact_moe_route.bench_paged_expert_scratch import planned_rou
 from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder, StepInputs, pack_routed_rows
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
 from experiments.compact_moe_route.joint_kv_workspace import combined_page_offsets, plan_joint_workspace
+from experiments.compact_moe_route.joint_route import prepare_joint_route
 from experiments.compact_moe_route.joint_virtual_experts import run_virtual_experts
 from experiments.compact_moe_route.workspace_output import workspace_sizes
 
@@ -27,7 +28,8 @@ KV_JOINT_POLICIES = ("joint_borrow", "joint_self")
 PAGED_JOINT_POLICIES = (*KV_JOINT_POLICIES, "joint_paged")
 VIRTUAL_COMPARISON = ("joint", "joint_virtual", "joint_virtual_residual")
 ROUTE_POLICIES = ("joint_routed_residual", "joint_routed_cat_residual")
-DIRECT_JOINT_POLICIES = (*VIRTUAL_COMPARISON, *ROUTE_POLICIES)
+VIRTUAL_POLICIES = (*VIRTUAL_COMPARISON[1:], *ROUTE_POLICIES)
+DIRECT_JOINT_POLICIES = ("joint", *VIRTUAL_POLICIES, "joint_routed_packed")
 JOINT_POLICIES = (*DIRECT_JOINT_POLICIES, "joint_flat", "joint_matched", "joint_pooled", *PAGED_JOINT_POLICIES)
 POLICIES = ("private", "private_ordered", "pool", "slab", "serial", *JOINT_POLICIES)
 
@@ -147,15 +149,17 @@ def main():
     parser.add_argument("--paired-joint-replays", type=int)
     parser.add_argument("--paired-seed", type=int, default=412)
     parser.add_argument("--paired-route", action="store_true")
+    parser.add_argument("--paired-packed-route", action="store_true")
     parser.add_argument("--paired-combine", action="store_true")
     parser.add_argument("--joint-route-block", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--joint-combine-block", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--joint-combine-order", choices=("token", "column"), default="token")
     args = parser.parse_args()
-    if (args.paired_route or args.paired_combine) and args.paired_joint_replays is None:
+    comparisons = (args.paired_route, args.paired_combine, args.paired_packed_route)
+    if any(comparisons) and args.paired_joint_replays is None:
         parser.error("Specify the number of interleaved replays for the comparison")
-    if args.paired_route and args.paired_combine:
-        parser.error("Choose either routing or combine as the comparison variable")
+    if sum(comparisons) > 1:
+        parser.error("Choose one paired comparison")
     if args.paired_joint_replays is not None and (
         args.paired_joint_replays < 1 or args.policy != "joint" or args.native_cap_mib is not None or args.nsight
     ):
@@ -291,7 +295,7 @@ def main():
                 first_output, second_output = run_virtual_experts(first_routed, second_routed, weights,
                                                                   args.panel_cols, args.block_m, **options)
             else:
-                first_output, second_output = run_packed_joint(index, first_routed, second_routed, weights)
+                first_output, second_output = run_packed_joint(index, first_routed, second_routed, weights, policy)
             decoder.finish_layer(layer, a, first_residual, first_output)
             decoder.finish_layer(layer, b, second_residual, second_output)
             del first_residual, second_residual, first_routed, second_routed, first_output, second_output
@@ -299,10 +303,14 @@ def main():
         second_logits = decoder.output(b, second, last_only=True)
         return first_logits, first.token, second_logits, second.token
 
-    def run_packed_joint(index, first_routed, second_routed, weights):
+    def run_packed_joint(index, first_routed, second_routed, weights, policy):
         packed = pack_routed_rows(first_routed, second_routed)
         if joint_plan is None:
-            full_route_donor(*packed, weights, args.panel_cols, args.block_m)
+            route = None
+            if policy == "joint_routed_packed":
+                route = prepare_joint_route(first_routed[1], second_routed[1], weights[0].shape[0],
+                                            block=args.joint_route_block)
+            full_route_donor(*packed, weights, args.panel_cols, args.block_m, route=route)
         else:
             window = joint_plan.windows[-1 if args.policy == "joint_flat" else index]
             for start in range(0, sum(args.suffixes), window.rows):
@@ -337,6 +345,8 @@ def main():
     restore(0)
     if args.paired_joint_replays is not None:
         policies = (*VIRTUAL_COMPARISON, "joint_routed_residual") if args.paired_route else VIRTUAL_COMPARISON
+        if args.paired_packed_route:
+            policies = ("joint", "joint_routed_packed", "joint_virtual_residual", "joint_routed_residual")
         execute = run_joint
         if args.paired_combine:
             policies = ("joint", "virtual_default", "virtual_tuned")
@@ -354,6 +364,10 @@ def main():
                 policy = row["policy"]
                 row["combine_block"] = args.joint_combine_block if policy == "virtual_tuned" else 256
                 row["combine_order"] = args.joint_combine_order if policy == "virtual_tuned" else "token"
+        if args.paired_packed_route:
+            for row in rows:
+                row.update(prefixes="|".join(map(str, args.prefixes)), suffixes="|".join(map(str, args.suffixes)),
+                           block_m=args.block_m, joint_route_block=args.joint_route_block)
         write_csv(args.output, rows)
         return
     second_elements = sum(workspace_sizes(args.suffixes[1], top_k, intermediate, hidden))
@@ -464,9 +478,9 @@ def main():
     write_csv(args.output, [{
         "model": cfg.model_type, "policy": args.policy, "cut": None if joint else cut, "panel_cols": args.panel_cols,
         "block_m": args.block_m, "prefixes": "|".join(map(str, args.prefixes)),
-        "joint_combine_block": args.joint_combine_block if args.policy in DIRECT_JOINT_POLICIES[1:] else None,
-        "joint_combine_order": args.joint_combine_order if args.policy in DIRECT_JOINT_POLICIES[1:] else None,
-        "joint_route_block": args.joint_route_block if args.policy in ROUTE_POLICIES else None,
+        "joint_combine_block": args.joint_combine_block if args.policy in VIRTUAL_POLICIES else None,
+        "joint_combine_order": args.joint_combine_order if args.policy in VIRTUAL_POLICIES else None,
+        "joint_route_block": args.joint_route_block if args.policy in (*ROUTE_POLICIES, "joint_routed_packed") else None,
         "suffixes": "|".join(map(str, args.suffixes)), "offsets": "|".join(map(str, args.offsets)),
         "native_cap_bytes": cap, "front_fc1_pages": None if joint else fc1_pages,
         "front_fc2_pages": None if joint else fc2_pages,
