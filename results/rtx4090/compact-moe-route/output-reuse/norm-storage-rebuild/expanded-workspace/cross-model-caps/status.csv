@@ -1,0 +1,11 @@
+checkpoint,policy,native_cap_mib,exit
+olmoe,slab_512,14044,0
+olmoe,prefix_1024,14044,0
+olmoe,slab_1024,14044,0
+olmoe,expanded_1024,14044,0
+olmoe,panel_rebuild_1024,14044,0
+granite,slab_512,2854,0
+granite,prefix_1024,2854,0
+granite,slab_1024,2854,0
+granite,expanded_1024,2854,0
+granite,panel_rebuild_1024,2854,0
