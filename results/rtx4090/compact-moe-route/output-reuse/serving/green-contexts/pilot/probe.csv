@@ -1,0 +1,11 @@
+case,capture,operations,request_decode,prefill,decode,observed_disjoint_and_exact,prefill_gpu_ms,decode_gpu_ms
+probe-driver-blas-32,driver,blas,32,96,32,True,0.03686400130391121,0.06451199948787689
+probe-driver-blas-64,driver,blas,64,64,64,True,0.03718400001525879,0.05939200147986412
+probe-driver-blas-96,driver,blas,96,32,96,True,0.039903998374938965,0.06272000074386597
+probe-driver-pointwise-32,driver,pointwise,32,96,32,True,0.03654399886727333,0.05907199904322624
+probe-driver-pointwise-64,driver,pointwise,64,64,64,True,0.03276799991726875,0.05350400134921074
+probe-driver-pointwise-96,driver,pointwise,96,32,96,True,0.03276799991726875,0.05427199974656105
+probe-driver-triton-32,driver,triton,32,96,32,True,0.158720001578331,0.17919999361038208
+probe-driver-triton-64,driver,triton,64,64,64,True,0.030719999223947525,0.050175998359918594
+probe-driver-triton-96,driver,triton,96,32,96,True,0.032575998455286026,0.05305600166320801
+probe-torch-green-blas-reset-32,torch-green,blas,32,96,32,True,0.0297279991209507,0.048128001391887665

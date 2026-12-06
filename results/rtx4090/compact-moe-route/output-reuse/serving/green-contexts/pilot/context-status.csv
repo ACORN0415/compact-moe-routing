@@ -1,0 +1,13 @@
+mode,operations,sms,exit
+torch-green,triton,32,139
+torch-green,pointwise,32,139
+torch-green,blas,32,139
+driver,triton,32,0
+driver,triton,64,0
+driver,triton,96,0
+driver,pointwise,32,0
+driver,pointwise,64,0
+driver,pointwise,96,0
+driver,blas,32,0
+driver,blas,64,0
+driver,blas,96,0
