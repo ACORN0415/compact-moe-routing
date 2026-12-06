@@ -3452,8 +3452,25 @@ With the GPU idle and the shared lock held, `--cuda --rank-spacing 256
 CUDA graph replay. It instruments the FC1 token map, the reverse
 rank map and the FP16 fused combine kernel. The tree builder still
 plans and serializes on the host. The preflight did not sustain
-six successive samples at or below 5%, so lookup timings and
-online preparation measurements remain pending.
+six successive samples at or below 5% during the correctness run.
+A later Qwen run met that threshold and measured 24 matched
+conditions. Online preparation measurements remain pending.
 
 [256-spacing CPU round trips](cutoff-local-alphabet-tree-256-cpu.csv) ·
 [256-spacing RTX 3080 verification](cutoff-local-alphabet-tree-256-cuda.csv)
+
+| Qwen layer 19, 16,384 slots per window | Median route bytes | FC1 token map (µs) | Reverse rank map (µs) | FP16 fused combine (µs) |
+|---|---:|---:|---:|---:|
+| EF16 | 148,480 | 7.38 | 7.14 | 88.26 |
+| Flat | 140,652 | 8.08 | 7.76 | 97.71 |
+| Tree, spacing 64 | 138,584 | 8.96 | 8.61 | 106.27 |
+| Tree, spacing 256 | 135,300 | 9.40 | 9.10 | 110.26 |
+
+The table takes the median across both offsets and both residue
+widths. All timed paths passed the same bitwise checks. At this
+layer and window size, wider sampling saved another 3,284 route
+bytes at the medians and increased fused combine time by 3.75%
+compared with the tree at spacing 64. These are single-run
+medians from randomized graph replay. The six preflight samples
+were 2%, 2%, 2%, 3%, 2% and 0%.
+[RTX 3080 Qwen lookup timings](cutoff-local-alphabet-tree-256-timing-qwen.csv)
