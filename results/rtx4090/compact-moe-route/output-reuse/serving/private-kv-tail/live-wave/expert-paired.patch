@@ -1,0 +1,255 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e4b8a14..4024d50 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -97 +97 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+@@ -140,0 +141,2 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++    if row_inv_rms is not None:
++        row_scale = tl.load(row_inv_rms + safe_rows, mask_m, 0)
+@@ -146,0 +149,4 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++        if row_inv_rms is not None:
++            gamma = tl.load(norm_gamma + k * BLOCK_K + rk, rk < k_left, 0).to(tl.float32)
++            rounded = (a.to(tl.float32) * row_scale[:, None]).to(tl.float16)
++            a = (rounded.to(tl.float32) * gamma[None, :]).to(tl.float16)
+@@ -282 +288 @@ def grouped_gemm_direct_kernel(
+-        PREFIX_COLUMNS: tl.constexpr = 0):
++        PREFIX_COLUMNS: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+@@ -323 +329,2 @@ def grouped_gemm_direct_kernel(
+-                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
++                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS,
++                   row_inv_rms=row_inv_rms, norm_gamma=norm_gamma)
+@@ -451 +458 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-                        token_assignment_top_k=1, _indexed_lease=None):
++                        token_assignment_top_k=1, _indexed_lease=None, source_norm=None):
+@@ -499,0 +507,10 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
++    row_inv_rms, norm_gamma = (None, None) if source_norm is None else source_norm
++    if source_norm is not None and (
++        not swiglu or token_ids is None or secondary_a is not None or _indexed_workspace is not None
++        or a.ndim != 2 or a.dtype != torch.float16 or (weight_scales is not None or activation_scales is not None)
++        or row_inv_rms.shape != (a.shape[0],) or norm_gamma.shape != (a.shape[1],)
++        or row_inv_rms.dtype != torch.float32 or norm_gamma.dtype != torch.float16
++        or row_inv_rms.device != a.device or norm_gamma.device != a.device
++        or not row_inv_rms.is_contiguous() or not norm_gamma.is_contiguous()
++    ):
++        raise ValueError("Expected FP16 gathered FC1 with a per-row FP32 inverse RMS and FP16 scale")
+@@ -558 +575 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-            output_assignment_rows=output_assignment_rows,
++            output_assignment_rows=output_assignment_rows, row_inv_rms=row_inv_rms, norm_gamma=norm_gamma,
+diff --git a/experiments/compact_moe_route/bench_paged_expert_scratch.py b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+index c6c51b3..dfcce9e 100644
+--- a/experiments/compact_moe_route/bench_paged_expert_scratch.py
++++ b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+@@ -21 +21 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-         input_slot=None, output_slot=None, page_stride=None):
++         input_slot=None, output_slot=None, page_stride=None, source_norm=None):
+@@ -30,0 +31 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
++    inverse_rms, gamma = source_norm if source_norm is not None else (None, None)
+@@ -41 +42 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-        PAGE_STRIDE=stride,
++        PAGE_STRIDE=stride, row_inv_rms=inverse_rms, norm_gamma=gamma,
+@@ -48 +49,2 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-                  activation_slot=None, panel_slot=None, specialize_page_tables=False, page_stride=None):
++                  activation_slot=None, panel_slot=None, specialize_page_tables=False, page_stride=None,
++                  source_norm=None):
+@@ -64 +66,2 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, page_stride=page_stride)
++         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, page_stride=page_stride,
++         source_norm=source_norm)
+diff --git a/experiments/compact_moe_route/bench_penultimate_tail_panel.py b/experiments/compact_moe_route/bench_penultimate_tail_panel.py
+new file mode 100644
+index 0000000..58f8b82
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_penultimate_tail_panel.py
+@@ -0,0 +1,190 @@
++"""Falsify guarded KV tail widening on a required resident-model expert layer."""
++
++import argparse
++from math import ceil
++from pathlib import Path
++from random import Random
++
++import torch
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
++from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
++from experiments.compact_moe_route.bench_model import ExpertPath, measure
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_paged_expert_scratch import planned_route
++from experiments.compact_moe_route.bench_private_tail_scratch import tail_offsets
++from experiments.compact_moe_route.bench_serving_workspace import prefill
++from experiments.compact_moe_route.bench_workspace import time_calls
++from experiments.compact_moe_route.joint_route import prepare_joint_route
++from moe_forward import moe_forward
++
++
++CASES = {
++    "conversation": (512, 829, (2732, 1451, 2110, 1397, 1943, 1397, 1211, 1258), 4),
++    "toolagent": (2560, 817, (1208, 2317, 1585, 1212, 2043, 1902), 5),
++    "power2": (1024, 1024, (515, 772, 1028, 1541, 645, 902, 1158, 1415), 5),
++}
++
++
++def inputs_for_layer(model, corpus, offset, prefix, suffix, layer):
++    prompt = prompt_batch(corpus, offset, prefix + suffix, 1)
++    state, _ = prefill(model, prompt[:, :prefix])
++    values = {}
++
++    def record_residual(_module, arguments):
++        values["residual"] = arguments[0].flatten(0, 1)
++
++    def record_route(_module, arguments):
++        values["route"] = arguments
++
++    hooks = [layer.post_attention_layernorm.register_forward_pre_hook(record_residual),
++             layer.mlp.experts.register_forward_pre_hook(record_route)]
++    try:
++        prefill(model, prompt[:, prefix:], cache=state.cache)
++    finally:
++        for hook in hooks:
++            hook.remove()
++    return values["residual"], *values["route"]
++
++
++def compare(residual, a, ids, probabilities, weights, norm, lengths, released, args):
++    up, down = weights
++    experts, intermediate, hidden = down.shape
++    tokens, top_k = ids.shape
++    unit = intermediate  # 1024 FP16 values for OLMoE, divisible by all panel widths used here.
++    plane_pitch = 16 * 128
++    planes = 2 * 16
++    reserved = (4 * 2**19 + planes * plane_pitch * 16 + ceil(tokens / 16) * planes * plane_pitch
++                + tokens * hidden)
++    control_offsets = list(range(0, reserved - unit + 1, unit))
++    loan_offsets = tail_offsets(lengths, block=16, guard=2, planes=planes * released, row_elements=128,
++                                unit=unit, first_offset=reserved)
++    elements = reserved + len(lengths) * planes * released * plane_pitch
++    backing = a.new_full((elements,), 19.5)
++    inverse = torch.rsqrt(residual.float().pow(2).mean(-1) + norm.variance_epsilon)
++    full_route = prepare_joint_route(ids, ids[:0], experts)
++    expected = moe_forward(a, up, down, ids, probabilities, route=full_route, fused_swiglu=True,
++                           config={"BLOCK_M": args.block_m})
++
++    variants = {}
++    for kind, offsets in (("control", control_offsets), ("tail", control_offsets + loan_offsets)):
++        for n in (512, 640, 768, 800, 832, 896, 960, tokens):
++            if n > tokens:
++                continue
++            for panel in (128, 256, 512, 1024):
++                # Every FC1 row fits a page. The short final stripe may widen independently.
++                if n * top_k * (intermediate + panel) > len(offsets) * unit:
++                    continue
++                spans = [(s, min(tokens, s+n)) for s in range(0, tokens, n)]
++                geometry = []
++                for first, stop in spans:
++                    count = (stop-first) * top_k
++                    free = len(offsets)*unit - count*intermediate
++                    can_full = count * hidden <= min(free, 4 * 2**19)
++                    widest = hidden if can_full else next(w for w in (1024, 512, 256, 128) if free >= count * w)
++                    columns = panel if stop-first == n else widest
++                    geometry.append((first, stop, columns, count*intermediate//unit, ceil(count*columns/unit)))
++                name = kind, n, panel
++                variants[name] = offsets, geometry
++
++    if args.paired_blocks:
++        control = ("control", tokens, 128)
++        tail = ("tail", tokens, 256)
++        variants = {control: variants[control], ("control_repeat", tokens, 128): variants[control],
++                    tail: variants[tail]}
++    graphs, memory, buffers = {}, {}, {}
++    for key, (offsets, geometry) in variants.items():
++        page_table = torch.tensor(offsets, device=a.device, dtype=torch.int32)
++        output = torch.empty_like(a)
++        buffers[key] = (page_table, output)
++
++        def run():
++            for first, stop, columns, activation_pages, panel_pages in geometry:
++                selected = ids[first:stop]
++                route = prepare_joint_route(selected, selected[:0], experts)
++                if columns == hidden:
++                    activation = page_table[panel_pages:panel_pages+activation_pages]
++                    panel_buffer = backing[:panel_pages*unit]
++                    panel_map = None
++                else:
++                    activation = page_table[:activation_pages]
++                    panel_buffer = backing
++                    panel_map = page_table[activation_pages:activation_pages+panel_pages]
++                planned_route(residual[first:stop], selected, probabilities[first:stop], weights,
++                              output[first:stop], backing, panel_buffer, columns, args.block_m, page_elements=unit,
++                              page_stride=1, activation_pages=activation, panel_pages=panel_map, route=route,
++                              source_norm=(inverse[first:stop], norm.weight))
++            return output
++
++        graph, _ = capture(run)
++        backing.fill_(19.5)
++        graph.replay()
++        assert_bitwise_equal(output, expected)
++        used = max(p+q for _, _, _, p, q in geometry)
++        protected = torch.ones(elements, device="cpu", dtype=torch.bool)
++        for offset in offsets[:used]:
++            protected[offset:offset+unit] = False
++        assert (backing[protected.to(a.device)] == 19.5).all().item()
++        if key[1] == tokens:
++            _, stats = measure(run, key[0], False, True)
++            memory[key] = stats["additional_peak_bytes"]
++        graphs[key] = graph
++
++    if args.paired_blocks:
++        timing = []
++        rng = Random(687)
++        start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
++        for block in range(args.paired_blocks):
++            order = list(graphs)
++            rng.shuffle(order)
++            for place, key in enumerate(order):
++                start.record()
++                graphs[key].replay()
++                end.record()
++                end.synchronize()
++                timing.append((key, start.elapsed_time(end)*1000, block, place))
++    else:
++        timing = [(key, us, None, None) for key, us in time_calls(graphs, 687).items()]
++
++    for (kind, n, panel), time, replay, order in timing:
++        offsets, geometry = variants[kind, n, panel]
++        yield dict(mode=kind, window=n, requested_panel=panel, expert_us=time, released_layers=released,
++                   tokens=tokens, block_m=args.block_m, replay=replay, order=order, exact=True, protected_exact=True,
++                   panel_geometry="|".join(str(c) for _, _, c, _, _ in geometry),
++                   windows=len(geometry), fc2_launches=sum(ceil(hidden/c) for _, _, c, _, _ in geometry),
++                   baseline_addressable_bytes=len(control_offsets)*unit*2,
++                   donated_addressable_bytes=len(loan_offsets)*unit*2, backing_bytes=elements*2,
++                   additional_peak_bytes=memory.get((kind,n,panel)))
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--paired-blocks", type=int, default=0)
++    parser.add_argument("--offsets", type=int, nargs=2, default=(163840, 232448))
++    parser.add_argument("--block-m", type=int, choices=(16, 32), default=16)
++    args = parser.parse_args()
++    model, corpus = load_inputs(args.model, args.corpus, max(args.offsets)+4096)
++    if (model.config.model_type, model.config.hidden_size, model.config.intermediate_size) != ("olmoe", 2048, 1024):
++        parser.error("Use the OLMoE-1B-7B configuration for these physical page fixtures")
++    ExpertPath(model, False)
++    layer = model.model.layers[-2]
++    weights = layer.mlp.experts.gate_up_proj.transpose(1,2), layer.mlp.experts.down_proj.transpose(1,2)
++    rows = []
++    for name,(prefix,suffix,lengths,released) in CASES.items():
++        if args.paired_blocks and name == "power2":
++            continue
++        for offset in args.offsets:
++            inputs = inputs_for_layer(model, corpus, offset, prefix, suffix, layer)
++            rows.extend(dict(case=name, offset=offset, cached_prefix=prefix, **row)
++                        for row in compare(*inputs, weights, layer.post_attention_layernorm, lengths, released, args))
++            print(name, offset, flush=True)
++    write_csv(args.output, rows)
++
++
++if __name__ == "__main__":
++    main()
