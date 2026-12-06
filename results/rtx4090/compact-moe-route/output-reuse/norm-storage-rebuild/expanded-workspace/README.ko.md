@@ -31,3 +31,16 @@ RTX 4090의 FP16 Granite 3.1 3B에서 기존 경로의 외부 예산을 4.5 MiB�
 CUTLASS와 PyTorch의 구현은 이미 정규화를 GEMM에서 계산하는 방식을 다룬다. FlashNorm은 정규화 가중치와 역 RMS의 계산 위치를 수학적으로 바꾼다. 여기서는 전체 크기로 실행한 원래 라우터와 FP16 반올림을 보존하면서 정규화 텐서와 실제 MoE 전문가 공간의 수명을 조정했다. [CUTLASS 예제 37](https://github.com/NVIDIA/cutlass/blob/main/examples/37_gemm_layernorm_gemm_fusion/gemm_with_layernorm.h) · [PyTorch의 Lazy Pre-Norm](https://pytorch.org/blog/towards-free-normalization-fusing-normalization-into-gemm-and-attention-kernels/) · [FlashNorm](https://arxiv.org/abs/2407.09577v5)
 
 `5d8267a`에서 `git apply --unidiff-zero experiment.patch` 후 `bench_retired_norm_model`을 실행한다. 공통 인수는 `--budget 4.5 --tiled-route --sweep-chunks 512 --donation-inplace --layer-scratch`이다. 작은 대조 스크리닝에는 4,096토큰에서 `--expanded-chunks 640 768 896 1024 1280 1408`, 8,192토큰에서 `--expanded-chunks 768 1024 1280 1536 1792 2048 2304`를 사용했다. 묶음 고정 비교에는 `--panel-rebuild-chunks N --expanded-chunks N --pair panel_rebuild_N expanded_N --paired-blocks 12 --validate-all-logits`를 추가한다. 상한에서는 경로당 `--only`와 원본 manifest의 묶음·`--control-budget`·`--native-cap-mib`를 사용한다.
+
+## Granite 3.0과 OLMoE의 4,096토큰 스크리닝
+
+같은 방식으로 Granite 3.0 1B와 OLMoE-1B-7B의 FP16 모델에서 외부 예산 4.5 MiB와 8.5 MiB를 각각 사용했다. 개발 입력 181248에서 두 모델 다 새 경로의 1,024토큰 묶음을 골랐다. 아래는 검증 입력 252928의 결과다.
+
+| 모델 | 누적 / 저장소 유지 복원 / 공간을 합친 FC1 지연 | 누적 → 공간을 합친 FC1의 eager 추가 피크 |
+|---|---:|---:|
+| Granite 3.0 1B | 67.080 / 65.881 / 62.337 ms | 59,851,264 → 59,851,264 B |
+| OLMoE-1B-7B | 239.262 / 238.552 / 168.966 ms | 153,141,760 → 153,158,144 B |
+
+두 모델에서 FC1 묶음이 레이어당 8→4로 바뀌었다. 모든 위치 logits와 전체 KV는 별도 eager 대조에 비트 일치했고, Graph의 마지막 위치 logits와 전체 KV가 A→B→A에서 비트 일치했다. 이 행은 외부 예산을 고정한 비교다. 경로별 전체 모델 상한 비교는 Granite 3.1의 결과와 구분하여 해석한다.
+
+`--tokens 4096 --offsets 181248 252928 --slab-chunks 512 --inline-slab-chunks 512 --validate-all-logits`를 전달했다. 후보 `--expanded-chunks`는 Granite 3.0에서 640·768·896·1,024·1,152, OLMoE에서 640·768·896·1,024·1,152·1,280이었다.
