@@ -1680,6 +1680,12 @@ Nsight에서 Granite의 같은 기하인 KV 재사용과 페이지 외부는 FC1
 
 새 입력에서 상한 내 실행 가능 여부는 재현됐다. 초기 검증에서 관측한 기존 공동 배치 대비 속도 이점은 새 입력 쌍마다 방향이 달랐다. 같은 기하의 외부 페이지와 외부 Graph 풀까지 프로파일하기 위해 별도로 14,160 MiB를 적용했다. 세 경로 모두 FC1 16회와 병합 66회였으며, 병합 합산 시간은 KV 임대 0.363 ms, 외부 페이지 0.359 ms, 외부 Graph 풀 0.351 ms였다. 이 캡처에서는 작업 공간 주소만 바꿨을 때 병합 시간 감소가 관측되지 않았다. 성공 구성은 모두 각 요청의 로짓·유효 KV·후속 디코드가 비트 일치했다. [11개 시도 원본](kv-suffix-reuse/joint-tight-repeat.csv) · [Nsight 집계](kv-suffix-reuse/joint-tight-repeat-nsight.csv) · [커널 이벤트](kv-suffix-reuse/joint-tight-repeat-kernels/)
 
+##### OLMoE 공동 배치의 할당기 설정 감도
+
+같은 입력 165,888·226,560과 같은 14,111 MiB 상한에서 설정을 바꿨다. 확장 세그먼트와 12 MiB 큰 세그먼트를 함께 적용하면 기존 공동 배치 44.76 ms, 한 요청 KV 43.93 ms, 두 요청 KV 46.35 ms, 같은 기하의 외부 Graph 풀 41.67 ms였다. 앞 세 경로의 Graph 예약 피크는 13,962 MiB, 외부 Graph 풀은 13,986 MiB였다. 큰 세그먼트만 12 MiB로 줄인 경우에는 네 경로 모두 Graph 구성 전 상주량 검사에서 상한을 넘었다.
+
+기본 설정에서 같은 기하의 외부 풀이 캡처에 실패하는 경계는 확장 세그먼트를 적용했을 때 유지되지 않았다. 성공한 일곱 실행의 로짓·유효 KV·후속 디코드는 비트 일치했다. 동일 모델과 상한에서 비교하려면 할당기 설정까지 고정해야 한다. [기본·대안 설정 시도 12개](kv-suffix-reuse/joint-tight-allocator-sensitivity.csv) · [PyTorch native 할당기 옵션](https://docs.pytorch.org/docs/2.14/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+
 ##### FC1 호출 수를 유지하며 FC2·병합 호출을 줄이는 묶음 선택
 
 공동 배치에서 한 레이어의 FC1 묶음 수가 같다면, 각 묶음의 행을 더 좁혀 FC2 패널 폭을 키울 수 있다. 두 요청의 KV 임대 가능 범위와 같은 외부 예산에서, 가능한 가장 큰 행 묶음을 먼저 고르는 규칙과 FC1 호출 수를 먼저 최소화한 뒤 FC2 호출을 최소화하는 규칙을 비교했다. Granite 6 MiB와 OLMoE 10 MiB의 외부 작업 공간 상한에서 같은 체크포인트, 입력 형상과 native 상한을 사용했다.
