@@ -1,0 +1,17 @@
+source,control,comparison,pairs,wins,median_reduction_pct,reference_chunks,candidate_chunks,reference_fc2_calls,candidate_fc2_calls,reference_merge_calls,candidate_merge_calls,absolute_delta_median_pct
+olmoe-smoke.csv,spill4,spill3_joint,8,7,23.993817,360|560|616|512,536|672|840,16,24,16,16,
+olmoe-smoke.csv,spill4_joint,spill3_joint,8,8,23.918703,304|544|600|600,536|672|840,16,24,11,16,
+olmoe-smoke.csv,tuned_terminal,spill3_joint,8,5,16.41757,512|512|512|512,536|672|840,17,24,12,16,
+olmoe-smoke.csv,tuned,spill3_joint,8,7,18.184201,512|512|512|512,536|672|840,17,24,17,16,
+olmoe-smoke.csv,spill4_matched,spill3_joint,8,7,22.578262,360|560|616|512,536|672|840,16,24,12,16,
+olmoe-smoke.csv,tuned_repeat,spill3_joint,8,6,18.293461,512|512|512|512,536|672|840,17,24,17,16,
+olmoe-smoke.csv,spill3,spill3_joint,8,6,7.11231,536|672|840,536|672|840,24,24,24,16,
+olmoe-smoke.csv,tuned,tuned_repeat,8,3,-4.956107,,,,,,,20.334886
+olmoe.csv,spill4,spill3_joint,96,96,20.227096,360|560|616|512,536|672|840,16,24,16,16,
+olmoe.csv,spill4_joint,spill3_joint,96,96,22.417389,304|544|600|600,536|672|840,16,24,11,16,
+olmoe.csv,tuned_terminal,spill3_joint,96,89,15.767866,512|512|512|512,536|672|840,17,24,12,16,
+olmoe.csv,tuned,spill3_joint,96,91,18.357641,512|512|512|512,536|672|840,17,24,17,16,
+olmoe.csv,spill4_matched,spill3_joint,96,95,18.770651,360|560|616|512,536|672|840,16,24,12,16,
+olmoe.csv,tuned_repeat,spill3_joint,96,86,16.081053,512|512|512|512,536|672|840,17,24,17,16,
+olmoe.csv,spill3,spill3_joint,96,53,2.039199,536|672|840,536|672|840,24,24,24,16,
+olmoe.csv,tuned,tuned_repeat,96,58,3.178408,,,,,,,9.130114

@@ -1,0 +1,3 @@
+scenario,budget_mib,old_chunk,blocks,burst,exit
+olmoe-smoke,8.5,512,4,4,0
+olmoe,8.5,512,16,8,0
