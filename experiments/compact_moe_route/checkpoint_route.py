@@ -116,9 +116,25 @@ def _adaptive_window_counts(ids, checkpoints, anchors, patches, patch_offsets, s
 
 
 @triton.jit
-def _allocate_patch_ranges(offsets, windows: tl.constexpr, capacity: tl.constexpr, block: tl.constexpr):
-    window = tl.arange(0, block)
-    candidates = tl.load(offsets + window + 1, window < windows, 0).to(tl.int32)
+def _patch_coverage(ids, checkpoints, curves, size: tl.constexpr, experts: tl.constexpr,
+                    top_k: tl.constexpr, tile_block: tl.constexpr):
+    window = tl.program_id(0)
+    tile = tl.arange(0, 32)
+    start = window * 512 + (tile // 8) * 128 + 64 + (tile % 8) * 8
+    slot = tl.arange(0, tile_block)
+    position = start[:, None] * top_k + slot[None, :]
+    valid = (slot[None, :] < 8 * top_k) & (position < size)
+    expert = tl.load(ids + position, valid, 0).to(tl.int32)
+    word = tl.load(checkpoints + window * experts + expert, valid, 0)
+    rank = ((word >> 26) & 31).to(tl.int32)
+    requirement = tl.where((word >> 31) != 0, tl.where(rank > 0, rank, 32), 0)
+    threshold = tl.max(requirement, 1)
+    complete = tl.histogram(threshold, 32, mask=(start * top_k < size) & (threshold < 32))
+    tl.store(curves + window * 32 + tile, tl.cumsum(complete, 0))
+
+
+@triton.jit
+def _quota_grants(candidates, capacity):
     assigned = candidates
     if tl.sum(candidates, 0) > capacity:
         # Find the highest common quota that fits the route-wide budget.
@@ -131,6 +147,56 @@ def _allocate_patch_ranges(offsets, windows: tl.constexpr, capacity: tl.constexp
         pending = candidates > quota
         position = tl.cumsum(pending.to(tl.int32))
         assigned += (pending & (position <= remaining)).to(tl.int32)
+    return assigned
+
+
+@triton.jit
+def _priced_grants(curve, candidates, capacity, block: tl.constexpr):
+    slots = tl.arange(0, 32)[None, :]
+    valid = slots <= candidates[:, None]
+    # Search for the lowest integer slot price with feasible aggregate demand.
+    low = tl.full((), 0, tl.int32)
+    high = tl.full((), 8193, tl.int32)
+    while low < high:
+        price = (low + high) // 2
+        grant = tl.argmax(tl.where(valid, 256 * curve - price * slots, -65536), 1)
+        fits = tl.sum(grant, 0) <= capacity
+        low = tl.where(fits, low, price + 1)
+        high = tl.where(fits, price, high)
+    grant = tl.argmax(tl.where(valid, 256 * curve - low * slots, -65536), 1)
+
+    # Spend residual slots on up to eight profitable upgrades, then fill fairly.
+    remaining = capacity - tl.sum(grant, 0)
+    step = tl.full((), 0, tl.int32)
+    improve = tl.full((), True, tl.int1)
+    while (remaining > 0) & (step < 8) & improve:
+        current = tl.gather(curve, grant[:, None], 1)
+        cost = slots - grant[:, None]
+        gain = curve - current
+        score = tl.where(valid & (cost > 0) & (cost <= remaining), 1024 * gain // tl.maximum(cost, 1), -1)
+        advantage, best = tl.max(score.reshape((block * 32,)), 0, return_indices=True)
+        improve = advantage > 0
+        if improve:
+            grant = tl.where(tl.arange(0, block) == best // 32, best % 32, grant)
+            remaining = capacity - tl.sum(grant, 0)
+        step += 1
+    return grant + _quota_grants(candidates - grant, remaining)
+
+
+@triton.jit
+def _allocate_patch_ranges(offsets, curves, windows: tl.constexpr, capacity: tl.constexpr, block: tl.constexpr):
+    window = tl.arange(0, block)
+    candidates = tl.load(offsets + window + 1, window < windows, 0).to(tl.int32)
+    assigned = _quota_grants(candidates, capacity)
+    if curves is not None:
+        if tl.sum(candidates, 0) > capacity:
+            slots = tl.arange(0, 32)
+            utility = tl.load(curves + window[:, None] * 32 + slots[None, :],
+                              window[:, None] < windows, 0).to(tl.int32)
+            priced = _priced_grants(utility, candidates, capacity, block)
+            baseline_saved = tl.sum(tl.gather(utility, assigned[:, None], 1).reshape((block,)), 0)
+            priced_saved = tl.sum(tl.gather(utility, priced[:, None], 1).reshape((block,)), 0)
+            assigned = tl.where(priced_saved > baseline_saved, priced, assigned)
     end = tl.cumsum(assigned)
     tl.store(offsets, 0)
     tl.store(offsets + window + 1, end, window < windows)
@@ -354,7 +420,7 @@ def _combine_checkpoints(source, ids, checkpoints, anchors, patches, patch_offse
 
 
 def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=False, promotion_limit=0,
-                        shared_patch_capacity=0, tile_aware=False):
+                        shared_patch_capacity=0, tile_aware=False, coverage_aware=False):
     """Store local ranks at internal token boundaries and the global expert ends."""
     if (ids.ndim != 2 or not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not 1 <= ids.shape[0] <= 65536 or not 1 <= ids.shape[1] <= min(32, experts)
@@ -368,8 +434,8 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
     if (not 0 <= shared_patch_capacity <= windows * min(31, experts)
             or (shared_patch_capacity and (not adaptive or promotion_limit))):
         raise ValueError("a shared patch table requires adaptive checkpoints and an exclusive, valid capacity")
-    if tile_aware and not shared_patch_capacity:
-        raise ValueError("tile-aware selection requires a shared patch table")
+    if (tile_aware or coverage_aware) and not shared_patch_capacity:
+        raise ValueError("tile-aware selection and coverage allocation require a shared patch table")
     shape = (windows if packed or adaptive else windows - 1, experts)
     dtype = torch.uint32 if adaptive else torch.uint64 if packed else torch.uint16
     checkpoints = torch.empty(shape, dtype=dtype, device=ids.device)
@@ -390,8 +456,14 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
                                                 ids.numel(), experts, top_k, expert_block,
                                                 triton.next_power_of_2(window_routes), promotion_limit, num_warps=8)
             if shared_patch_capacity:
-                _allocate_patch_ranges[(1,)](patch_offsets, windows, shared_patch_capacity,
+                coverage = None
+                if coverage_aware:
+                    coverage = torch.empty((windows, 32), dtype=torch.uint8, device=ids.device)
+                    _patch_coverage[(windows,)](ids, checkpoints, coverage, ids.numel(), experts, top_k,
+                                                triton.next_power_of_2(8 * top_k))
+                _allocate_patch_ranges[(1,)](patch_offsets, coverage, windows, shared_patch_capacity,
                                               triton.next_power_of_2(windows))
+                del coverage
                 _write_shared_patches[(windows,)](ids, checkpoints, patches, patch_offsets, ids.numel(),
                                                   experts, top_k, expert_block, triton.next_power_of_2(256 * top_k),
                                                   tile_aware, num_warps=8 if tile_aware else 4)

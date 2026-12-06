@@ -84,7 +84,54 @@ def shared_patch_offsets(requested, capacity):
     return np.r_[0, np.cumsum(assigned)]
 
 
-def check_adaptive_words(ids, route, *, tile_aware=False):
+def traffic_patch_curves(ids, wide, selected, valid):
+    """Count complete odd tiles at every traffic-ranked prefix."""
+    ranks = np.where(wide, 32, 0)
+    block, slot = np.nonzero(valid)
+    ranks[block, selected[block, slot]] = slot + 1
+    starts = (np.arange(64, 512, 128)[:, None] + np.arange(0, 64, 8)).ravel()
+    curves = np.empty((len(wide), 32), dtype=np.int32)
+    for i in range(len(wide)):
+        entries = ids[i * 512:(i + 1) * 512]
+        tokens = starts[starts < len(entries), None] + np.arange(8)
+        needed = ranks[i, entries[np.minimum(tokens, len(entries) - 1)]].max(axis=(1, 2))
+        curves[i] = (needed[:, None] <= np.arange(32)).sum(axis=0)
+    return curves
+
+
+def coverage_patch_offsets(requested, capacity, curves):
+    baseline = shared_patch_offsets(requested, capacity)
+    if requested.sum() <= capacity:
+        return baseline
+    slots = np.arange(32)
+    legal = slots <= requested[:, None]
+    low, high = 0, 8193
+    while low < high:
+        price = (low + high) // 2
+        grant = np.argmax(np.where(legal, 256 * curves - price * slots, -65536), axis=1)
+        if grant.sum() <= capacity:
+            high = price
+        else:
+            low = price + 1
+    grant = np.argmax(np.where(legal, 256 * curves - low * slots, -65536), axis=1)
+    for _ in range(8):
+        remaining = capacity - grant.sum()
+        if remaining == 0:
+            break
+        cost = slots - grant[:, None]
+        gain = curves - np.take_along_axis(curves, grant[:, None], axis=1)
+        score = np.where(legal & (cost > 0) & (cost <= remaining), 1024 * gain // np.maximum(cost, 1), -1)
+        winner = np.unravel_index(score.argmax(), score.shape)
+        if score[winner] <= 0:
+            break
+        grant[winner[0]] = winner[1]
+    grant += np.diff(shared_patch_offsets(requested - grant, capacity - grant.sum()))
+    predicted = curves[np.arange(len(curves)), grant].sum()
+    previous = curves[np.arange(len(curves)), np.diff(baseline)].sum()
+    return np.r_[0, np.cumsum(grant)] if predicted > previous else baseline
+
+
+def check_adaptive_words(ids, route, *, tile_aware=False, coverage_aware=False):
     """Check both stored widths and count the tiles that need a wider recount."""
     counts = checkpoint_segment_counts(ids, route.offsets.numel())
     totals = counts.sum(axis=1, dtype=np.uint64)
@@ -108,7 +155,11 @@ def check_adaptive_words(ids, route, *, tile_aware=False):
         selected = np.argsort(np.where(eligible, -score, 1), axis=1, kind="stable")[:, :limit]
         valid = np.take_along_axis(eligible, selected, axis=1)
         if shared:
-            expected_offsets = shared_patch_offsets(valid.sum(axis=1), route.patches.numel())
+            if coverage_aware:
+                curves = traffic_patch_curves(ids, wide, selected, valid)
+                expected_offsets = coverage_patch_offsets(valid.sum(axis=1), route.patches.numel(), curves)
+            else:
+                expected_offsets = shared_patch_offsets(valid.sum(axis=1), route.patches.numel())
             assigned = np.diff(expected_offsets)
             valid &= np.arange(limit)[None, :] < assigned[:, None]
             np.testing.assert_array_equal(route.patch_offsets.cpu().numpy(), expected_offsets)
@@ -149,7 +200,7 @@ def check_adaptive_words(ids, route, *, tile_aware=False):
                 promoted_entries=int(promoted.sum()), patch_slots=patch_slots, reranked_blocks=reranked)
 
 
-def check_route(ids, route, expected, *, tile_aware=False):
+def check_route(ids, route, expected, *, tile_aware=False, coverage_aware=False):
     select, rank = maps(ids, route)
     torch.testing.assert_close(route.offsets, expected[0], rtol=0, atol=0)
     torch.testing.assert_close(select(), expected[1], rtol=0, atol=0)
@@ -159,7 +210,7 @@ def check_route(ids, route, expected, *, tile_aware=False):
         windows = triton.cdiv(ids.shape[0], route.window_tokens)
         if route.anchors is not None:
             body = 6 * windows
-            stats = check_adaptive_words(ids.cpu().numpy(), route, tile_aware=tile_aware)
+            stats = check_adaptive_words(ids.cpu().numpy(), route, tile_aware=tile_aware, coverage_aware=coverage_aware)
         else:
             body = 8 * windows if route.packed else 2 * (windows - 1)
         patch_bytes = 4 * route.patches.numel() if route.patches is not None else 0
@@ -172,7 +223,7 @@ def check_route(ids, route, expected, *, tile_aware=False):
 
 
 def preparations(ids, experts, windows, packed_checkpoints=False, adaptive_checkpoints=False, promotion_divisors=(),
-                 shared_patch_divisors=(), tile_patch_divisors=()):
+                 shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=()):
     residue_words = triton.cdiv(ids.numel() * 2, 32)
     calls = {
         "mixed_arrays": partial(prepare_route, ids, experts, index_layout="mixed", kernel_sort=True),
@@ -186,31 +237,35 @@ def preparations(ids, experts, windows, packed_checkpoints=False, adaptive_check
     }
     layouts = checkpoint_layouts(experts, windows, packed=packed_checkpoints, adaptive=adaptive_checkpoints,
                                  promotion_divisors=promotion_divisors, shared_patch_divisors=shared_patch_divisors,
-                                 tile_patch_divisors=tile_patch_divisors, tokens=ids.shape[0])
+                                 tile_patch_divisors=tile_patch_divisors, coverage_patch_divisors=coverage_patch_divisors,
+                                 tokens=ids.shape[0])
     calls.update({f"checkpoint_{name}": partial(prepare_checkpoints, ids, experts, **opts) for name, opts in layouts})
     return calls
 
 
 def compare(ids, experts, windows, timing, packed_checkpoints=False, adaptive_checkpoints=False,
-            promotion_divisors=(), shared_patch_divisors=(), tile_patch_divisors=()):
+            promotion_divisors=(), shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=()):
     expected = stable_maps(ids, experts)
     calls = preparations(ids, experts, windows, packed_checkpoints, adaptive_checkpoints, promotion_divisors,
-                         shared_patch_divisors, tile_patch_divisors)
+                         shared_patch_divisors, tile_patch_divisors, coverage_patch_divisors)
     selects, ranks, rows = {}, {}, {}
     for name, prepare in calls.items():
         route = prepare()
         lookup = ids.to(torch.uint8) if name == "sampled_bidir" else ids
-        selects[name], ranks[name], stats = check_route(lookup, route, expected,
-                                                      tile_aware=name.startswith("checkpoint_tile_"))
+        coverage_aware = name.startswith("checkpoint_coverage_")
+        selects[name], ranks[name], stats = check_route(
+            lookup, route, expected, tile_aware=coverage_aware or name.startswith("checkpoint_tile_"),
+            coverage_aware=coverage_aware,
+        )
         dependency = lookup.nbytes if name in ("sampled_bidir", "borrowed_residue") or isinstance(route, CheckpointRoute) else 0
         rows[name] = dict(metadata_bytes=bytes_used(route), lookup_id_bytes=dependency,
                           prepare_peak_bytes=peak_bytes(prepare), maps_equal=True)
-        if adaptive_checkpoints or promotion_divisors or shared_patch_divisors or tile_patch_divisors:
+        if adaptive_checkpoints or promotion_divisors or shared_patch_divisors or tile_patch_divisors or coverage_patch_divisors:
             rows[name].update({key: stats.get(key) for key in
                                ("coarse_entries", "entries", "extra_recount_tiles", "combine_tiles", "recount_tokens")})
-        if promotion_divisors or shared_patch_divisors or tile_patch_divisors:
+        if promotion_divisors or shared_patch_divisors or tile_patch_divisors or coverage_patch_divisors:
             rows[name].update({key: stats.get(key) for key in ("promoted_entries", "patch_slots")})
-        if tile_patch_divisors:
+        if tile_patch_divisors or coverage_patch_divisors:
             rows[name]["reranked_blocks"] = stats.get("reranked_blocks")
     stages = (time_batched(calls, 41), time_batched(selects, 43), time_batched(ranks, 47)) if timing else None
     for name, row in rows.items():
@@ -219,7 +274,7 @@ def compare(ids, experts, windows, timing, packed_checkpoints=False, adaptive_ch
 
 
 def compare_combine(ids, experts, windows, hidden, packed_checkpoints=False, adaptive_checkpoints=False,
-                    promotion_divisors=(), shared_patch_divisors=(), tile_patch_divisors=()):
+                    promotion_divisors=(), shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=()):
     """Measure ordered combine in two independently interleaved passes."""
     device = ids.device
     rng = torch.Generator(device=device).manual_seed(17)
@@ -228,7 +283,8 @@ def compare_combine(ids, experts, windows, hidden, packed_checkpoints=False, ada
     expected = combine(values, stable_maps(ids, experts)[2], probs, token_tiles=True)
     calls, routes = {}, {}
     for name, prepare in preparations(ids, experts, windows, packed_checkpoints, adaptive_checkpoints,
-                                      promotion_divisors, shared_patch_divisors, tile_patch_divisors).items():
+                                      promotion_divisors, shared_patch_divisors, tile_patch_divisors,
+                                      coverage_patch_divisors).items():
         route = prepare()
         routes[name] = route
         if isinstance(route, CheckpointRoute):
@@ -259,7 +315,8 @@ def compare_combine(ids, experts, windows, hidden, packed_checkpoints=False, ada
 
 
 def graph_check(ids, experts, windows, fused_combine=False, packed_checkpoints=False, adaptive_checkpoints=False,
-                promotion_divisors=(), shared_patch_divisors=(), tile_patch_divisors=(), constant_variant=False):
+                promotion_divisors=(), shared_patch_divisors=(), tile_patch_divisors=(),
+                coverage_patch_divisors=(), constant_variant=False):
     """Build and consume each checkpoint layout as the capture input changes."""
     if constant_variant:
         variant = torch.arange(ids.shape[1], dtype=ids.dtype, device=ids.device).expand_as(ids).contiguous()
@@ -275,7 +332,8 @@ def graph_check(ids, experts, windows, fused_combine=False, packed_checkpoints=F
         reference.append((ends, selected, ranked, combine(values, ranked, probs, token_tiles=True)))
     layouts = checkpoint_layouts(experts, windows, packed=packed_checkpoints, adaptive=adaptive_checkpoints,
                                  promotion_divisors=promotion_divisors, shared_patch_divisors=shared_patch_divisors,
-                                 tile_patch_divisors=tile_patch_divisors, tokens=ids.shape[0])
+                                 tile_patch_divisors=tile_patch_divisors, coverage_patch_divisors=coverage_patch_divisors,
+                                 tokens=ids.shape[0])
     for name, opts in layouts:
         def replay():
             route = prepare_checkpoints(live, experts, **opts)
@@ -298,10 +356,10 @@ def graph_check(ids, experts, windows, fused_combine=False, packed_checkpoints=F
                 result["packed"] = opts.get("packed", False)
             if adaptive_checkpoints:
                 result["adaptive"] = opts.get("adaptive", False)
-            if promotion_divisors or shared_patch_divisors or tile_patch_divisors:
+            if promotion_divisors or shared_patch_divisors or tile_patch_divisors or coverage_patch_divisors:
                 result["layout"] = name
                 result["promotion_limit"] = opts.get("promotion_limit", 0)
-            if shared_patch_divisors or tile_patch_divisors:
+            if shared_patch_divisors or tile_patch_divisors or coverage_patch_divisors:
                 result["shared_patch_capacity"] = opts.get("shared_patch_capacity", 0)
                 result["used_patch_slots"] = int(observed[4].item()) if len(observed) == 5 else None
             yield result
@@ -323,6 +381,7 @@ def main():
     parser.add_argument("--promotion-divisors", type=int, nargs="+", choices=(8, 16, 32), default=())
     parser.add_argument("--shared-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
     parser.add_argument("--tile-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
+    parser.add_argument("--coverage-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
     args = parser.parse_args()
     if args.fused_combine and not args.graph:
         parser.error("--fused-combine requires --graph")
@@ -337,7 +396,8 @@ def main():
              (np.arange(513)[:, None] + np.arange(9)) % 25, 33),
             ("synthetic", "uint16_boundary", 0, 0, np.zeros((65536, 1), dtype=np.int32), 2),
         ))
-        if args.adaptive_checkpoints or args.promotion_divisors or args.shared_patch_divisors or args.tile_patch_divisors:
+        if (args.adaptive_checkpoints or args.promotion_divisors or args.shared_patch_divisors
+                or args.tile_patch_divisors or args.coverage_patch_divisors):
             bursts = (np.arange(1089)[:, None] // 64 % 4) * 8 + np.arange(8)
             cases.append(("synthetic", "alternating_expert_runs", 0, 0, bursts, 48))
     writer = None
@@ -346,17 +406,17 @@ def main():
         if args.graph:
             results = graph_check(ids, experts, args.windows, args.fused_combine, args.packed_checkpoints,
                                   args.adaptive_checkpoints, args.promotion_divisors, args.shared_patch_divisors,
-                                  args.tile_patch_divisors,
-                                  (args.shared_patch_divisors or args.tile_patch_divisors)
+                                  args.tile_patch_divisors, args.coverage_patch_divisors,
+                                  (args.shared_patch_divisors or args.tile_patch_divisors or args.coverage_patch_divisors)
                                   and sample == "alternating_expert_runs")
         elif args.combine_timing:
             results = compare_combine(ids, experts, args.windows, 2048 if model == "qwen" else 1024,
                                       args.packed_checkpoints, args.adaptive_checkpoints, args.promotion_divisors,
-                                      args.shared_patch_divisors, args.tile_patch_divisors)
+                                      args.shared_patch_divisors, args.tile_patch_divisors, args.coverage_patch_divisors)
         else:
             results = compare(ids, experts, args.windows, args.timing, args.packed_checkpoints,
                               args.adaptive_checkpoints, args.promotion_divisors, args.shared_patch_divisors,
-                              args.tile_patch_divisors)
+                              args.tile_patch_divisors, args.coverage_patch_divisors)
         for result in results:
             row = dict(model=model, sample=sample, offset=offset, layer=layer, tokens=len(ids), experts=experts, **result)
             if writer is None:

@@ -4647,3 +4647,101 @@ at 2,048 tokens and 1,746 bytes at 4,096 tokens. Fused combine
 removes 32,768 or 65,536 bytes of isolated peak allocation
 at those sizes.
 [Tile-aware checkpoints with Granite expert projections](token-window-checkpoint-tile-granite.csv)
+
+#### Allocate patches by their predicted tile coverage
+
+The shared arena can allocate slots using a coverage curve
+for each 512-token block. Each odd tile gives the largest
+traffic-ranked patch index among its coarse experts. Tiles
+with a coarse expert outside the ranked candidates cannot
+be saved by a traffic-ranked prefix. A histogram and cumulative
+sum give the number of complete tiles for every grant from
+zero to 31. The 32 one-byte counts per block are preparation
+workspace and disappear before the route is returned.
+
+When demand exceeds the arena, the allocator searches for
+the lowest integer price for which the sum of block grants
+fits. Each block maximizes `256 * complete_tiles - price *
+slots`, breaking ties toward the smaller grant. Up to eight
+residual upgrades prioritize additional complete tiles per
+slot. A common quota fills remaining capacity. The allocator
+keeps the previous common-quota grants unless the traffic
+curves predict a strict improvement. Within the chosen grants,
+the usual tile-aware selection can replace a traffic prefix
+if that saves more complete tiles.
+
+Choosing one patch grant per block under a route-wide budget
+is a multiple-choice knapsack problem. The GPU uses priced
+traffic prefixes and a bounded repair. The CPU oracle computes
+each block's exact tile-completion curve and combines them
+with a budget dynamic program.
+[A minimal algorithm for the multiple-choice knapsack problem](https://www.sciencedirect.com/science/article/pii/037722179500015I)
+
+The route retains the same serialized offsets and patch arena.
+Use `--coverage-patch-divisors 16` with `--tile-patch-divisors 16`
+to compare equal budgets. The CPU oracle also reports the
+route-wide optimum when run with `--route-oracle`.
+
+On the RTX 3080, each input retained the same metadata bytes,
+patch capacity and number of promoted entries as the tile-aware
+common-quota policy. Both stable maps and the expert ends matched
+the reference in all 312 comparisons across 24 inputs and 13
+layouts. The extra recount count never rose on these inputs.
+
+| Input | Routes | Median metadata bytes | Median prepare peak, bytes | Extra combine-tile recounts | Tokens scanned by recounts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen 12,288 tokens | 6 | 39,474 | 39,936 → 40,960 | 609 → 251 | 297,024 → 274,112 |
+| Granite 2,048 tokens | 6 | 938 | 2,560 → 3,072 | 760 → 637 | 91,648 → 83,776 |
+| Synthetic density sweep | 12 | 14,834 | 15,616 → 16,640 | 5,865 → 5,138 | 891,456 → 844,928 |
+
+[Coverage allocation map checks](token-window-checkpoint-coverage-maps.csv)
+
+With the 384-slot budget per Qwen route, the CPU oracle lowered
+the exact total from 579 with fixed block grants to 244 when
+slot grants can move between blocks. The GPU reaches the exact
+minimum on five of six Qwen captures. At layer 19, offset 256,
+it leaves 119 recounts against the exact 112. Exact tile
+selection with the GPU's grants also leaves 119, locating the
+gap in how slots are split between blocks. Before reranking,
+the GPU's grants leave 124 recounts with traffic prefixes, four
+above the traffic-prefix optimum. The guard compares the
+predicted traffic-prefix results, so the final recount count
+may rise relative to the prior tile-aware policy on unseen inputs.
+[Exact route-wide patch-selection comparison](token-window-checkpoint-coverage-oracle.csv)
+
+All 560 CUDA Graph replays matched the reference, including
+112 with coverage allocation. The 1,089-token bursty input
+alternates between nine and eight used slots under one capture.
+[Coverage allocation CUDA Graph replay](token-window-checkpoint-coverage-graph.csv)
+
+All 66 Qwen layer-19 rows matched FC1, FC2, combine and total
+output bitwise using real routing IDs and expert weights with
+seeded activations and probabilities. Coverage allocation and
+the common-quota tile policy had the same FC1, combine and total
+allocation peaks for the corresponding staged or fused path.
+[Coverage allocation with Qwen expert projections](token-window-checkpoint-coverage-qwen.csv)
+
+All 396 Granite rows matched the same four outputs bitwise.
+Coverage allocation used 938 and 1,746 metadata bytes at
+2,048 and 4,096 tokens, with prepare peaks of 3,072 and 3,584
+bytes. Relative to staging the inverse, fused combine reduced
+its peak by 32,768 and 65,536 bytes at the respective sizes.
+[Coverage allocation with Granite expert projections](token-window-checkpoint-coverage-granite.csv)
+
+The timing run stopped at the baseline check. In 45 consecutive
+samples with the display active and no compute process visible
+to WSL, overall utilization ranged from 7% to 24% and video
+decoder utilization from 8% to 15%. The byte and correctness
+comparisons above use untimed runs under the GPU research lock.
+
+```sh
+python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 128 512 --packed-checkpoints \
+  --adaptive-checkpoints --promotion-divisors 16 --shared-patch-divisors 16 \
+  --tile-patch-divisors 16 --coverage-patch-divisors 16
+python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine \
+  --adaptive-checkpoints --shared-patch-divisors 16 \
+  --tile-patch-divisors 16 --coverage-patch-divisors 16
+python -m experiments.compact_moe_route.bench_tile_patch_oracle QWEN_JSONL --divisor 16 --route-oracle
+```
