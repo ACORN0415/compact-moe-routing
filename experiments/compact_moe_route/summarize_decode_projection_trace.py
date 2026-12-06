@@ -58,7 +58,8 @@ def phase(kernel, geometry, decode):
 def summarize(database):
     with database.with_suffix(".csv").open(newline="") as handle:
         measured = list(csv.DictReader(handle))
-    verified = {(r["scenario"], r["policy"], r["offset"], r["order"], r["repeat"]): r for r in measured}
+    verified = {(r["scenario"], r["policy"], r["offset"], r["order"], r["repeat"], r["projection_policy"]): r
+                for r in measured}
     if len(verified) != len(measured) or not verified or any(r["exact"] != "True" for r in measured):
         raise ValueError(f"Expected unique, verified execution rows beside {database}")
     with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as db:
@@ -70,10 +71,17 @@ def summarize(database):
             ORDER BY n.start
         """).fetchall()
         steps = [r for r in ranges if r["label"].startswith("tail-stage/")]
+        methods = {r["projection_policy"] for r in measured}
         seen = set()
         for wave in (r for r in ranges if r["label"].startswith("tail-wave/")):
-            _, scenario, policy, offset, order, repeat = wave["label"].split("/")
-            key = scenario, policy, offset, order, repeat
+            _, scenario, policy, offset, order, repeat, *tag_method = wave["label"].split("/")
+            if len(tag_method) == 1:
+                method, = tag_method
+            elif not tag_method and len(methods) == 1:
+                method, = methods
+            else:
+                raise ValueError(f"Missing or ambiguous projection policy in {wave['label']}")
+            key = scenario, policy, offset, order, repeat, method
             selected = verified[key]
             geometry = MODELS[scenario]
             stages = {}
@@ -111,7 +119,6 @@ def summarize(database):
                 "decode_first_front": release, "decode_first_tail": geometry.layers - release,
                 "decode_second": geometry.layers,
             }
-            method = selected["projection_policy"]
             for stage, kernels in stages.items():
                 decode = stage in expected_layers
                 by_phase = {}

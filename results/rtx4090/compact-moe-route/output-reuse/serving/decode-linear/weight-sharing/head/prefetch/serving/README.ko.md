@@ -16,4 +16,6 @@ RTX 4090에서 기존 요청의 두 디코드 스텝과 새 요청 프리필을 
 - [OLMoE Conversation 교차](conversation-paired-15336.csv.gz) · [독립](conversation-prefetch8-15336.csv.gz)
 - [Granite 3.1 교차](granite31_toolagent-paired-7706.csv.gz) · [독립](granite31_toolagent-prefetch8-7706.csv.gz)
 
+[Nsight Systems 대조](nsight/README.ko.md)에는 두 8행 로드 정책의 실제 어휘층 커널과 같은 전문가 병합의 GPU 시간이 있다.
+
 `e14bbce`에 `git apply --unidiff-zero experiment.patch`를 적용하고 [기본 어휘 출력층 전체 모델 대조](../../serving/README.ko.md)와 같은 공통 인자를 사용한다. 교차 비교는 `--gemv-paired prefetch --share-decode-logits split`, 독립 실행은 `--decode-head-rows 8 --decode-head-load prefetch4_sync`을 사용한다.

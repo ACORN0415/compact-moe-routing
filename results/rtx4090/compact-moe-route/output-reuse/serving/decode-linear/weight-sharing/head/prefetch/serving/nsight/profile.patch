@@ -1,0 +1,21 @@
+--- a/experiments/compact_moe_route/bench_private_tail_wave.py
++++ b/experiments/compact_moe_route/bench_private_tail_wave.py
+@@ -282,7 +282,8 @@
+     if args.decode_gemv_library is not None and (args.attention_order != "weight" or
+                                                  torch.cuda.get_device_capability() != (8, 9)):
+         parser.error("Use the measured Ada reduction with weight-ordered attention")
+-    if args.gemv_paired and (args.decode_gemv_library is None or not args.dense_expert or args.nsight):
++    if args.gemv_paired and (args.decode_gemv_library is None or not args.dense_expert
++                             or (args.nsight and args.gemv_paired != "prefetch")):
+         parser.error("Pair exact GEMV paths with the dense prefill, or profile a single path")
+     if args.decode_head_rows is not None and (args.decode_gemv_library is None or args.gemv_paired):
+         parser.error("Select a head row count with the exact GEMV or use --gemv-paired head")
+@@ -599,7 +600,7 @@
+                 restore(address)
+                 replay_base_allocated, replay_base_reserved = apply_cap("replay")
+                 a = a_graphs[geometry(policy)]
+-                label = f"tail-wave/{args.scenario}/{policy}/{args.offsets[address]}/{order}/{block}"
++                label = f"tail-wave/{args.scenario}/{policy}/{args.offsets[address]}/{order}/{block}/{layout}"
+                 scope = torch.cuda.nvtx.range(label) if args.nsight else nullcontext()
+                 with scope:
+                     tokens, stats = run_wave(a, b_graphs[layout], streams, policy, order, profile=args.nsight)
