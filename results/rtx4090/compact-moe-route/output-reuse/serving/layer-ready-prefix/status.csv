@@ -1,0 +1,6 @@
+scenario,prefix,suffix,cut,cap_mib,exit
+granite-smoke,512,128,16,3840,0
+olmoe-smoke,512,128,8,15360,0
+granite-2048-512-16,2048,512,16,4096,0
+granite31-2048-512-16,2048,512,16,7680,0
+olmoe-2048-512-8,2048,512,8,16896,0
