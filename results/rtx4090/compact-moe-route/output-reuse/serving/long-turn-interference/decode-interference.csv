@@ -1,0 +1,13 @@
+capture,model,category,kernels,active_ns,control_ns,between_kernel_ns,prefill_active_overlap_ns,fc1_overlap_ns,fc2_overlap_ns,gap_fc1_overlap_ns,gap_fc2_overlap_ns
+granite-paired_overlap,granitemoe,fc1,8118,42918278,17639475,1375047,42575022,41834131,114944,1361321,95
+granite-paired_overlap,granitemoe,fc2,4689,25480792,10504902,1228841,25343852,154306,23569606,3743,1076569
+granite-paired_overlap,granitemoe,no_prefill,6437,16962666,19328914,330686,0,0,0,0,0
+granite-paired_overlap,granitemoe,other_prefill,15892,53515863,33195773,10145723,52829199,0,0,0,0
+granite31-paired_overlap,granitemoe,fc1,14670,89141994,41136715,5038612,88843167,87613876,196634,5019253,96
+granite31-paired_overlap,granitemoe,fc2,8252,53209718,26250360,5303654,52910850,216474,50279642,2528,5011338
+granite31-paired_overlap,granitemoe,no_prefill,258,533184,551330,16192,0,0,0,0,0
+granite31-paired_overlap,granitemoe,other_prefill,23412,97661934,64311300,73916126,93814400,0,0,0,0
+olmoe-paired_overlap,olmoe,fc1,11415,100350737,54086643,8303948,99941060,99695078,162302,8301353,0
+olmoe-paired_overlap,olmoe,fc2,5792,52900801,27307575,6370856,48626116,14775,45991482,926,6220234
+olmoe-paired_overlap,olmoe,no_prefill,186,387008,380030,11680,0,0,0,0,0
+olmoe-paired_overlap,olmoe,other_prefill,12879,71547392,53931629,18082669,66984314,0,0,0,0
