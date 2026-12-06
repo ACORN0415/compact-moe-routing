@@ -39,3 +39,5 @@ vLLM에는 softmax와 top-k를 융합하는 CUDA 구현이 있다. 이 실험의
 [융합 선택의 전체 모델 대조](fused-serving/README.ko.md)는 동시 실행에서 예약 피크와 단계별 GPU 시간, 토큰 공개 시간을 측정했다.
 
 `e14bbce`에서 `git apply --unidiff-zero experiment.patch`를 적용한다. [CUDA 라이브러리 빌드](../../head/prefetch/README.ko.md) 후 `bench_packed_router MODEL CORPUS OUTPUT --gemv-library LIBRARY`를 실행한다. 전체 모델은 [서빙 명령](../README.ko.md)에 `--gemv-paired router --decode-gemv-rows 2 --decode-gemv-tile 8 --share-decode-logits split --blocks 10 --offsets 122880 192512`를 지정한다. OLMoE는 `--decode-sms 32`를 사용한다. 프로파일은 `--blocks 1 --nsight`로 재실행한다. [상태](status.csv)
+
+[PyTorch RMSNorm 묶음화 수치 대조](expert-entry-batching/README.ko.md)에서는 동일한 수식의 정규화 호출을 묶으면 일부 FP16 활성값이 달라졌다.
