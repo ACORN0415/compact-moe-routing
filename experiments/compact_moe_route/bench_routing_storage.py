@@ -83,7 +83,7 @@ def _rank_map(ids, words, bases, destination, size: tl.constexpr, top_k: tl.cons
 
 
 def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promotion_divisors=(),
-                       shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(), tokens=None):
+                       shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(), exchange_patch_divisors=(), tokens=None):
     for window in windows:
         yield str(window), dict(window_tokens=window)
     if packed:
@@ -94,12 +94,13 @@ def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promot
         limit = min(31, triton.cdiv(experts, divisor))
         yield f"promoted_d{divisor}", dict(window_tokens=512, adaptive=True, promotion_limit=limit)
     for policy, divisors in (("shared", shared_patch_divisors), ("tile", tile_patch_divisors),
-                             ("coverage", coverage_patch_divisors)):
+                             ("coverage", coverage_patch_divisors), ("exchange", exchange_patch_divisors)):
         for divisor in divisors:
             blocks = triton.cdiv(tokens, 512)
             capacity = min(blocks * min(31, experts), triton.cdiv(blocks * experts, divisor))
             yield f"{policy}_d{divisor}", dict(window_tokens=512, adaptive=True, shared_patch_capacity=capacity,
-                                              tile_aware=policy != "shared", coverage_aware=policy == "coverage")
+                                              tile_aware=policy != "shared", coverage_aware=policy in ("coverage", "exchange"),
+                                              exchange_aware=policy == "exchange")
 
 
 def maps(ids, route, *, output_dtype=torch.int32):

@@ -1,0 +1,7 @@
+sample,offset,layer,tokens,experts,patch_slots,traffic_recounts,tile_recounts,minimum_recounts,search_nodes,route_minimum_recounts,route_search_nodes,coverage_traffic_recounts,minimum_traffic_recounts,coverage_tile_recounts,coverage_grants_minimum_recounts,exchange_recounts,minimum_dual_recounts
+combined,64,0,12288,256,384,0,0,0,24,0,49,0,0,0,0,0,0
+combined,64,19,12288,256,384,424,348,327,1061,132,11924,134,134,132,132,132,132
+combined,64,39,12288,256,384,0,0,0,24,0,2183,0,0,0,0,0,0
+combined,256,0,12288,256,384,0,0,0,24,0,52,0,0,0,0,0,0
+combined,256,19,12288,256,384,326,261,252,863,112,9927,124,120,119,119,112,112
+combined,256,39,12288,256,384,0,0,0,24,0,2077,0,0,0,0,0,0

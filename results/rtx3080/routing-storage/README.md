@@ -4745,3 +4745,65 @@ python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
   --tile-patch-divisors 16 --coverage-patch-divisors 16
 python -m experiments.compact_moe_route.bench_tile_patch_oracle QWEN_JSONL --divisor 16 --route-oracle
 ```
+
+#### Exchange patch slots between blocks
+
+For each grant, the new allocator scores the better of the
+traffic prefix and the existing tile-aware greedy prefix. Each
+greedy step chooses the same expert for a given prefix regardless
+of the final grant, so one pass evaluates all 31 steps. The block
+stores each pair of scores in a temporary 16-bit word.
+
+The allocator seeds the search with the previous traffic-based
+assignment and the priced assignment for the new curves. It
+keeps the one with more complete tiles. It then makes up to four
+strictly beneficial exchanges. Each step finds the best pair of
+distinct donor and receiver blocks over transfer sizes 1 through
+31. The search preserves the slot budget and per-block limits.
+The existing patch writer realizes the score by selecting the
+better expert prefix for the chosen grant. As a result, this
+policy can guarantee that the number of eight-token tile recounts
+does not rise relative to the previous allocator. That guarantee
+applies to the counted tiles and says nothing about latency.
+
+With a fixed block budget, selecting experts to complete the most
+tiles is a densest *k*-subhypergraph problem with tile multiplicity.
+The two prefixes restrict the sets considered per block. An exact
+dynamic program can optimize grants across those restricted sets.
+Bounded pair exchanges can miss improvements requiring several
+blocks to change together.
+[The Densest *k*-Subhypergraph Problem](https://drops.dagstuhl.de/entities/document/10.4230/LIPIcs.APPROX-RANDOM.2016.6)
+
+| Input | Median metadata bytes | Median prepare peak, bytes | Extra eight-token tile recounts | Tokens scanned by recounts |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen, six 12,288-token routes | 39,474 | 40,960 → 41,472 | 251 → 244 | 274,112 → 273,664 |
+| Granite, six 2,048-token routes | 938 | 3,072 → 3,072 | 637 → 635 | 83,776 → 83,648 |
+| Synthetic, 12 density cases | 14,834 | 16,640 → 17,152 | 5,138 → 4,820 | 844,928 → 824,576 |
+
+On the RTX 3080, all 336 route comparisons matched the stable
+maps and expert ends. The check independently reconstructed
+the patch offsets, anchor counts, checkpoint words and used patch
+payloads. The six Qwen exchange results matched the unrestricted
+CPU optimum at 384 slots per route, totaling 244 recounts. In
+the layer-19 capture at offset 256, three exchanges lower the
+recounts from 119 to 112.
+[Exchange map and allocation checks](token-window-checkpoint-exchange-maps.csv) ·
+[Qwen exchange and exact CPU bounds](token-window-checkpoint-exchange-oracle.csv)
+
+All 672 CUDA Graph replays matched the stable maps and combine
+reference, including 112 exchange replays. The changing bursty
+input used nine and eight slots on alternating replays.
+[Exchange CUDA Graph replay](token-window-checkpoint-exchange-graph.csv)
+
+All 70 Qwen layer-19 projection rows matched the four output
+stages bitwise, including the staged and fused exchange variants.
+[Exchange with Qwen expert projections](token-window-checkpoint-exchange-qwen.csv)
+
+All 420 Granite rows matched the same four stages bitwise. At
+2,048 and 4,096 tokens the exchange format occupied 938 and 1,746
+metadata bytes and the prepare peaks were 3,072 and 3,584 bytes.
+[Exchange with Granite expert projections](token-window-checkpoint-exchange-granite.csv)
+
+Add `--exchange-patch-divisors 16` to the coverage allocation
+commands to include the exchange variant. For the CPU comparison,
+run the oracle with `--exchange-oracle` in place of `--route-oracle`.

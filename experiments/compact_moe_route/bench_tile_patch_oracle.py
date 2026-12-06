@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from experiments.compact_moe_route.bench_checkpoint_route import (
-    checkpoint_segment_counts, coverage_patch_offsets, select_tile_patches, shared_patch_offsets,
+    checkpoint_segment_counts, coverage_patch_offsets, dual_patch_curves, select_tile_patches, shared_patch_offsets,
     traffic_patch_curves,
 )
 from experiments.compact_moe_route.bench_routing_storage import checkpoint_layouts
@@ -70,7 +70,7 @@ def maximum_route_tiles(curves, budget):
     return int(best[-1])
 
 
-def compare(ids, experts, divisor, *, route_oracle=False):
+def compare(ids, experts, divisor, *, route_oracle=False, exchange_oracle=False):
     counts = checkpoint_segment_counts(ids, experts).astype(np.int64)
     fine = counts[:, :7]
     wide = fine.max(axis=1) - 8 * np.minimum(fine.min(axis=1) // 8, 7) > 15
@@ -86,7 +86,7 @@ def compare(ids, experts, divisor, *, route_oracle=False):
     route_nodes = 0
     total_tiles = 0
     curves = []
-    if route_oracle:
+    if route_oracle or exchange_oracle:
         ranked = order[:, :min(31, experts)]
         valid = np.take_along_axis(eligible, ranked, axis=1)
         traffic_curves = traffic_patch_curves(ids, wide, ranked, valid)
@@ -107,7 +107,7 @@ def compare(ids, experts, divisor, *, route_oracle=False):
         exact, visits = maximum_complete_tiles(requirements, int(budget), greedy_complete)
         recounts += len(requirements) - np.array((base_complete, greedy_complete, exact))
         nodes += visits
-        if route_oracle:
+        if route_oracle or exchange_oracle:
             curve = []
             best = 0
             for slots in range(limits[i] + 1):
@@ -123,14 +123,19 @@ def compare(ids, experts, divisor, *, route_oracle=False):
             coverage_chosen = expert_mask(select_tile_patches(entries, wide[i], queries[i], coverage_baseline))
             coverage_complete += sum((mask & ~coverage_chosen) == 0 for mask in requirements)
     fixed = (capacity, *map(int, recounts), nodes)
-    if route_oracle:
+    if route_oracle or exchange_oracle:
         traffic_complete = traffic_curves[np.arange(len(limits)), coverage_grants].sum()
         traffic_maximum = maximum_route_tiles([curve[:limit + 1] for curve, limit in zip(traffic_curves, limits)],
                                               capacity)
         fixed_coverage_maximum = sum(curve[grant] for curve, grant in zip(curves, coverage_grants))
-        return (*fixed, total_tiles - maximum_route_tiles(curves, capacity), route_nodes + nodes,
-                total_tiles - traffic_complete, total_tiles - traffic_maximum,
-                total_tiles - coverage_complete, total_tiles - fixed_coverage_maximum)
+        fixed += (total_tiles - maximum_route_tiles(curves, capacity), route_nodes + nodes,
+                  total_tiles - traffic_complete, total_tiles - traffic_maximum,
+                  total_tiles - coverage_complete, total_tiles - fixed_coverage_maximum)
+        if exchange_oracle:
+            dual = dual_patch_curves(ids, wide, queries, limits, traffic_curves)
+            exchanged = np.diff(coverage_patch_offsets(limits, capacity, traffic_curves, dual))
+            dual_maximum = maximum_route_tiles([curve[:limit + 1] for curve, limit in zip(dual, limits)], capacity)
+            fixed += (total_tiles - int(dual[np.arange(len(limits)), exchanged].sum()), total_tiles - dual_maximum)
     return fixed
 
 
@@ -139,17 +144,20 @@ def main():
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--divisor", type=int, choices=(8, 12, 16, 24, 32), default=16)
     parser.add_argument("--route-oracle", action="store_true", help="Also optimize the grants across blocks")
+    parser.add_argument("--exchange-oracle", action="store_true", help="Compare slot exchange to optimal dual-prefix grants")
     args = parser.parse_args()
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("sample", "offset", "layer", "tokens", "experts", "patch_slots",
               "traffic_recounts", "tile_recounts", "minimum_recounts", "search_nodes")
-    if args.route_oracle:
+    if args.route_oracle or args.exchange_oracle:
         fields += ("route_minimum_recounts", "route_search_nodes", "coverage_traffic_recounts",
                    "minimum_traffic_recounts", "coverage_tile_recounts", "coverage_grants_minimum_recounts")
+    if args.exchange_oracle:
+        fields += ("exchange_recounts", "minimum_dual_recounts")
     writer.writerow(fields)
     for _, sample, offset, layer, ids, experts in qwen_cases(args.qwen_trace):
         if len(ids) == 12288:
-            row = compare(ids, experts, args.divisor, route_oracle=args.route_oracle)
+            row = compare(ids, experts, args.divisor, route_oracle=args.route_oracle, exchange_oracle=args.exchange_oracle)
             writer.writerow((sample, offset, layer, len(ids), experts, *row))
 
 
