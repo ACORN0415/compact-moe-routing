@@ -40,6 +40,8 @@ ROUTER_KERNELS = {
 
 def phase(kernel, geometry, decode, profile_router=False):
     name, demangled, grid_x = kernel["kernel"], kernel["demangled"], kernel["grid_x"]
+    if decode and profile_router and name == "fused_router_select":
+        return "router_fused_selection"
     if decode and profile_router and name in ROUTER_KERNELS:
         return ROUTER_KERNELS[name]
     if decode and name == "decode_gemv":
@@ -94,7 +96,7 @@ def summarize(database):
             selected = verified[key]
             geometry = MODELS[scenario]
             router_order = selected.get("router_order")
-            raw_phases = (KERNEL_PHASES | {"router_gemv", *ROUTER_KERNELS.values()}
+            raw_phases = (KERNEL_PHASES | {"router_gemv", "router_fused_selection", *ROUTER_KERNELS.values()}
                           if router_order else KERNEL_PHASES)
             stages = {}
             for begin, end, thread, label in steps:
@@ -160,7 +162,12 @@ def summarize(database):
                         selector_calls = layers * (geometry.requests if stage_router in ("singleton", "reordered") else 1)
                         if len(by_phase.get("router_gemv", [])) != projection_calls:
                             raise ValueError(f"Router projection launch count differs from {key} {stage}")
-                        if any(len(by_phase.get(name, [])) != selector_calls for name in ROUTER_KERNELS.values()):
+                        if stage_router.startswith("fused-"):
+                            if len(by_phase.get("router_fused_selection", [])) != layers or (
+                                any(name in by_phase for name in ROUTER_KERNELS.values())
+                            ):
+                                raise ValueError(f"Fused router launch count differs from {key} {stage}")
+                        elif any(len(by_phase.get(name, [])) != selector_calls for name in ROUTER_KERNELS.values()):
                             raise ValueError(f"Router selection launch count differs from {key} {stage}")
                 wall = max(k["end_ns"] for k in kernels) - min(k["begin_ns"] for k in kernels)
                 for name, durations in by_phase.items():
