@@ -13,3 +13,5 @@ Granite 3.0·3.1과 OLMoE의 실제 WikiText 프리필에서 512·2,048토큰의
 Read-ME와 ExpertFlow는 조건에 맞는 전문가를 공유하는 토큰을 다시 묶는다. 이 대조는 이미 결정된 실제 전문가 배정을 유지하며, 외부 공간과 줄어드는 출력 꼬리를 공유하는 고정 묶음에서 타일 수가 얼마나 달라지는지 측정했다. [Read-ME §4.2](https://papers.nips.cc/paper_files/paper/2024/file/d298cf34e4539f9134db7f38b42f69fe-Paper-Conference.pdf#page=6) · [ExpertFlow §3.3](https://arxiv.org/html/2410.17954v2#S3.SS3)
 
 저장소 루트에서 `PYTHONPATH=. python PATH/bench_prefill_affinity_oracle.py MODEL CORPUS OUTPUT.csv --budget-mib MIB --panel-cols COLUMNS`를 실행한다. Granite 3.0은 4.5 MiB·128열, Granite 3.1은 6.75 MiB·128열, OLMoE는 8.5 MiB·256열이다. [실험 코드](bench_prefill_affinity_oracle.py)
+
+[GPU 순위 계산·정렬과 실제 잔차 기록](gpu-order/README.ko.md)을 포함한 RTX 4090 레이어 대조를 추가했다.

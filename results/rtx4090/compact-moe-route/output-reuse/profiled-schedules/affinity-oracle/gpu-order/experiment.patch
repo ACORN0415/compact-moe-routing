@@ -1,0 +1,1006 @@
+diff --git a/experiments/compact_moe_route/bench_affinity_order_online.py b/experiments/compact_moe_route/bench_affinity_order_online.py
+new file mode 100644
+index 0000000..e6cbf0f
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_affinity_order_online.py
+@@ -0,0 +1,216 @@
++"""Time GPU affinity rank and sort with exact prefill workspace consumers."""
++
++import argparse
++import json
++from pathlib import Path
++from random import Random
++from statistics import median
++
++import numpy as np
++import torch
++import triton
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_checkpoint import capture_checkpoint, peak_bytes
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_prefill_affinity_gpu import _write_residual, check_bits
++from experiments.compact_moe_route.bench_prefill_affinity_oracle import counts_by_group
++from experiments.compact_moe_route.prefill_affinity_order import AffinityOrder
++from experiments.compact_moe_route.workspace_output import plan_workspace, round_allocation, run_output_workspace
++
++
++def expert_ranks(route, experts):
++    histogram = np.bincount(route.ravel(), minlength=experts)
++    return np.argsort(np.argsort(histogram, kind="stable"), kind="stable").astype(np.uint8)
++
++
++def cpu_order(route, rank):
++    bits = np.left_shift(np.uint64(1), rank[route].astype(np.uint64))
++    return np.argsort(np.bitwise_or.reduce(bits, axis=1), kind="stable").astype(np.uint16)
++
++
++def device(data, like):
++    start = torch.cuda.memory_allocated()
++    array = torch.from_numpy(data).to(like.device)
++    return array, torch.cuda.memory_allocated() - start
++
++
++def verify_planner(planner, gpu):
++    rng = np.random.default_rng(892)
++    count = 0
++    for tokens in (1, 511, 512, 513, 2047, 2048, 2049):
++        for experts in (32, 40, 64):
++            original = np.stack([rng.choice(experts, 8, replace=False) for _ in range(tokens)])
++            repeat = min(tokens // 2, 48)
++            original[:repeat] = np.arange(experts - 8, experts)
++            original[::2] = original[::2, ::-1].copy()
++            other = (original + 1) % experts
++            data, _ = device(original, gpu)
++            rank = expert_ranks(other, experts)
++            frozen, _ = device(rank, gpu)
++            out = gpu.new_full((tokens+4,), 65535, dtype=torch.uint16)
++            for ranks in (None, frozen):
++                graph, _ = capture(lambda: planner(data, experts, out[2:-2], ranks=ranks))
++                for fixture in (original, other, original):
++                    data.copy_(torch.from_numpy(fixture))
++                    out.fill_(65535)
++                    graph.replay()
++                    reference = cpu_order(fixture, expert_ranks(fixture, experts) if ranks is None else rank)
++                    assert np.array_equal(out[2:-2].cpu().numpy(), reference)
++                    guards = out.cpu().numpy()[[0, 1, tokens + 2, tokens + 3]]
++                    assert np.all(guards == 65535)
++                    count += 1
++    return count
++
++
++def measure_graphs(graphs, restore, samples, replays):
++    rng = Random(945)
++    keys = list(graphs)
++    for block in range(samples):
++        rng.shuffle(keys)
++        for name in keys:
++            events = []
++            for _ in range(replays):
++                if restore is not None:
++                    restore()
++                before, after = (torch.cuda.Event(enable_timing=True) for _ in range(2))
++                before.record()
++                graphs[name][0].replay()
++                after.record()
++                events.append((before, after))
++            events[-1][1].synchronize()
++            yield name, block, median(before.elapsed_time(after) * 1000 for before, after in events)
++
++
++def benchmark(planner, current, development, weights, scale, budget, columns, samples, replays, margin):
++    active, ids, probabilities, hf_output, seed_residual = current
++    a, ids, probs = active.clone(), ids.clone(), probabilities.clone()
++    residual = seed_residual.clone()
++    tokens, hidden = a.shape
++    experts, intermediate, _ = weights[1].shape
++    k = ids.shape[1]
++    reference_route = ids.cpu().numpy()
++    foreign_route = development[1].cpu().numpy()
++    frozen_rank = expert_ranks(foreign_route, experts)
++    rank_table, rank_bytes = device(frozen_rank, ids)
++    identity, map_bytes = device(np.arange(tokens, dtype=np.uint16), ids)
++    marker = max(round_allocation(2*tokens) + round_allocation(experts), map_bytes+rank_bytes)
++    shared_plan = plan_workspace(tokens, hidden, intermediate, experts, k, columns,
++                                 budget-margin-marker, reuse=True)
++    full_plan = plan_workspace(tokens, hidden, intermediate, experts, k, columns, budget-margin, reuse=True)
++    precomputed, _ = device(cpu_order(reference_route, expert_ranks(reference_route, experts)), ids)
++    dynamic_map = torch.empty_like(identity)
++    frozen_map = torch.empty_like(identity)
++    live = {"native_full": None, "native_matched": None, "identity": identity,
++            "precomputed": precomputed, "dynamic": dynamic_map, "frozen_rank": frozen_map}
++
++    def select(method):
++        order = live[method]
++        if method == "dynamic":
++            planner(ids, experts, order)
++        elif method == "frozen_rank":
++            planner(ids, experts, order, ranks=rank_table)
++        return order
++
++    def run(method, residual_epilogue):
++        order = select(method)
++        plan = full_plan if method == "native_full" else shared_plan
++        output = run_output_workspace(a, ids, probs, weights, plan, 16, token_order=order)
++        if not residual_epilogue:
++            return output
++        _write_residual[(triton.cdiv(output.numel(), 256),)](
++            output, residual, order, output.numel(), hidden, scale, 256,
++        )
++        return residual
++
++    def restore(seed=seed_residual):
++        residual.copy_(seed)
++
++    # Use the same live tensors through changed inputs and a poisoned map.
++    stage = capture(lambda: run("dynamic", True))
++    for fixture in (current, development, current):
++        for target, src in zip((a, ids, probs), fixture[:3], strict=True):
++            target.copy_(src)
++        raw = ids.cpu().numpy()
++        dynamic_map.fill_(65535)
++        expected = run("native_matched", False)
++        original = fixture[4]
++        pred = original + (expected * scale if scale != 1.0 else expected)
++        restore(original)
++        stage[0].replay()
++        check_bits(pred, residual)
++        assert np.array_equal(dynamic_map.cpu().numpy(), cpu_order(raw, expert_ranks(raw, experts)))
++    del stage, expected, pred
++
++    sorts = {name: capture(lambda name=name: select(name)) for name in ("dynamic", "frozen_rank")}
++    for name, block, micros in measure_graphs(sorts, None, samples, replays):
++        yield dict(method=name, stage="sort", block=block, gpu_us=micros, cap_met="",
++                   active_tiles="", observed_peak_bytes="", checkpoint_bit_mismatches="",
++                   chunks="", bitwise_equal="")
++    del sorts
++
++    for epilogue in (False, True):
++        restore()
++        control = run("native_full", epilogue).clone()
++        checkpoint_difference = int((control.view(torch.int16) != hf_output.view(torch.int16)).sum()) if not epilogue else ""
++        graphs = {name: capture(lambda name=name: run(name, epilogue)) for name in live}
++        measured = {}
++        for name, (graph, result) in graphs.items():
++            restore()
++            graph.replay()
++            mapping = live[name]
++            expected = control if epilogue or mapping is None else control.index_select(0, mapping.long())
++            check_bits(expected, result)
++            del expected
++            if name in ("dynamic", "frozen_rank"):
++                rank = expert_ranks(reference_route, experts) if name == "dynamic" else frozen_rank
++                assert np.array_equal(mapping.cpu().numpy(), cpu_order(reference_route, rank))
++            restore()
++            peak = peak_bytes(lambda: run(name, epilogue))
++            above = peak + (map_bytes if mapping is not None else 0) + (rank_bytes if name == "frozen_rank" else 0)
++            schedule = full_plan if name == "native_full" else shared_plan
++            order = np.arange(tokens) if mapping is None else mapping.cpu().numpy()
++            hist = counts_by_group(reference_route, order, [c.stop-c.start for c in schedule.chunks], experts)
++            tiles = int(((hist+15)//16).sum())
++            measured[name] = dict(cap_met=int(above <= budget), observed_peak_bytes=above,
++                                  active_tiles=tiles, checkpoint_bit_mismatches=checkpoint_difference,
++                                  chunks=len(schedule.chunks), bitwise_equal=1)
++        for name, block, micros in measure_graphs(graphs, restore if epilogue else None, samples, replays):
++            yield dict(method=name, stage="expert_and_residual" if epilogue else "expert",
++                       block=block, gpu_us=micros, **measured[name])
++
++
++@torch.inference_mode()
++def main():
++    cli = argparse.ArgumentParser(description=__doc__)
++    cli.add_argument("model", type=Path)
++    cli.add_argument("corpus", type=Path)
++    cli.add_argument("library", type=Path)
++    cli.add_argument("output", type=Path)
++    cli.add_argument("--budget-mib", type=float, required=True)
++    cli.add_argument("--panel-cols", type=int, required=True)
++    cli.add_argument("--planning-margin-mib", type=float, default=0.0)
++    cli.add_argument("--samples", type=int, default=8)
++    cli.add_argument("--replays", type=int, default=8)
++    args = cli.parse_args()
++    if args.planning_margin_mib < 0:
++        raise ValueError("Planning margin must be nonnegative")
++    torch.backends.cuda.matmul.allow_tf32 = False
++    model, weights, cases = capture_checkpoint(args.model, args.corpus, record_residual=True)
++    config = json.loads((args.model / "config.json").read_text())
++    scale = config["residual_multiplier"] if model == "granitemoe" else 1.0
++    planner = AffinityOrder(args.library)
++    checks = verify_planner(planner, next(iter(weights.values()))[0])
++    results = []
++    for layer, fixture in cases["validation", 2048].items():
++        other = cases["development", 2048][layer]
++        for row in benchmark(planner, fixture, other, weights[layer], scale, int(args.budget_mib*2**20),
++                             args.panel_cols, args.samples, args.replays, int(args.planning_margin_mib*2**20)):
++            results.append(dict(model=model, layer=layer, tokens=2048, budget_bytes=int(args.budget_mib*2**20),
++                                planning_margin_bytes=int(args.planning_margin_mib*2**20),
++                                sort_gate_replays=checks, integrated_gate_replays=3, **row))
++        write_csv(args.output, results)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_checkpoint.py b/experiments/compact_moe_route/bench_checkpoint.py
+index 8a404b6..a4b681b 100644
+--- a/experiments/compact_moe_route/bench_checkpoint.py
++++ b/experiments/compact_moe_route/bench_checkpoint.py
+@@ -21,7 +21,7 @@ WINDOWS = {"development": 0, "validation": 3072}
+ LENGTHS = (32, 128, 512, 2048)
+ 
+ 
+-def capture_checkpoint(model_path, corpus):
++def capture_checkpoint(model_path, corpus, *, record_residual=False):
+     tokenizer = AutoTokenizer.from_pretrained(model_path, local_files_only=True)
+     model = AutoModelForCausalLM.from_pretrained(
+         model_path, dtype=torch.float16, local_files_only=True,
+@@ -32,6 +32,7 @@ def capture_checkpoint(model_path, corpus):
+     indices = (0, len(layers) // 2, len(layers) - 1)
+     weights = {}
+     pending = {}
++    residuals = {}
+     hooks = []
+ 
+     def recorder(layer):
+@@ -39,9 +40,19 @@ def capture_checkpoint(model_path, corpus):
+             # These are the precise inputs to and output from HF's expert module.
+             a, ids, probabilities = inputs
+             pending[layer] = tuple(t.contiguous() for t in (a, ids, probabilities, output))
++            if record_residual:
++                pending[layer] += (residuals[layer],)
++        return record
++
++    def capture_residual(layer):
++        def record(_module, args):
++            hidden, = args
++            residuals[layer] = hidden.flatten(0, 1).contiguous()
+         return record
+ 
+     for layer in indices:
++        if record_residual:
++            hooks.append(layers[layer].post_attention_layernorm.register_forward_pre_hook(capture_residual(layer)))
+         experts = getattr(layers[layer], block_name).experts
+         weights[layer] = (experts.gate_up_proj.transpose(1, 2), experts.down_proj.transpose(1, 2))
+         hooks.append(experts.register_forward_hook(recorder(layer)))
+diff --git a/experiments/compact_moe_route/bench_prefill_affinity_gpu.py b/experiments/compact_moe_route/bench_prefill_affinity_gpu.py
+new file mode 100644
+index 0000000..02ff98f
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_prefill_affinity_gpu.py
+@@ -0,0 +1,186 @@
++"""Run the same capped FP16 prefill workspace with reordered token addresses."""
++
++import argparse
++import json
++from pathlib import Path
++from time import perf_counter
++
++import numpy as np
++import torch
++import triton
++import triton.language as tl
++from triton.language.extra.cuda import libdevice
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_checkpoint import capture_checkpoint, peak_bytes
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_output_workspace import time_graphs
++from experiments.compact_moe_route.bench_prefill_affinity_oracle import (
++    counts_by_group, greedy_affinity, independent_pairs, signature_order,
++)
++from experiments.compact_moe_route.workspace_output import plan_workspace, round_allocation, run_output_workspace
++
++
++@triton.jit
++def _write_residual(expert_output, residual, order, length, WIDTH: tl.constexpr,
++                    SCALE: tl.constexpr, BLOCK: tl.constexpr):
++    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
++    live = i < length
++    row, col = i // WIDTH, i % WIDTH
++    if order is not None:
++        row = tl.load(order + row, live, 0).to(tl.int32)
++    target = row * WIDTH + col
++    update = tl.load(expert_output + i, live, 0).to(tl.float32)
++    if SCALE != 1.0:
++        update = libdevice.mul_rn(update, SCALE).to(tl.float16).to(tl.float32)
++    earlier = tl.load(residual + target, live, 0).to(tl.float32)
++    tl.store(residual + target, earlier + update, live)
++
++
++def permutations(route, foreign, sizes, experts, tile):
++    labels = {
++        "identity": lambda: np.arange(len(route)),
++        "affinity": lambda: greedy_affinity(route, sizes, experts, tile),
++        "foreign": lambda: greedy_affinity(foreign, sizes, experts, tile),
++        "signature": lambda: signature_order(route, experts, True),
++        "independent_pairs": lambda: independent_pairs(route, sizes, experts, tile),
++    }
++    routines = {}
++    for name, solve in labels.items():
++        before = perf_counter()
++        ordering = solve()
++        cpu_ms = (perf_counter() - before) * 1000
++        assert np.array_equal(np.sort(ordering), np.arange(len(route)))
++        routines[name] = ordering, cpu_ms
++    return routines
++
++
++def check_bits(expected, actual):
++    assert torch.equal(expected.contiguous().view(torch.int16), actual.contiguous().view(torch.int16))
++
++
++def benchmark(inputs, alternate, weights, choices, plan, scale, native_budget, seed, samples, replays):
++    a, ids, probs = (x.clone() for x in inputs)
++    initial = inputs
++    tokens, hidden = a.shape
++    experts = weights[0].shape[0]
++    route = ids.cpu().numpy().astype(np.int32)
++    sizes = [chunk.stop - chunk.start for chunk in plan.chunks]
++    residual = a.clone()
++
++    def operation(mapping, integrated):
++        projection = run_output_workspace(a, ids, probs, weights, plan, BLOCK_M, token_order=mapping)
++        if not integrated:
++            return projection
++        residual.copy_(a)
++        _write_residual[(triton.cdiv(projection.numel(), 256),)](
++            projection, residual, mapping, projection.numel(), hidden, scale, 256,
++        )
++        return residual
++
++    maps, ram = {}, {}
++    for method, (permutation, _) in choices.items():
++        torch.cuda.synchronize()
++        base = torch.cuda.memory_allocated()
++        maps[method] = torch.from_numpy(permutation.astype(np.uint16)).to(a.device)
++        ram[method] = torch.cuda.memory_allocated() - base
++    maps["native"] = None
++    ram["native"] = 0
++    identity = torch.arange(tokens, device=a.device)
++    checked = 0
++
++    # Keep the compiled address table constant while inputs and the permutation change.
++    live_map = maps["identity"].clone()
++    audit_core = capture(lambda: operation(live_map, False))
++    audit_full = capture(lambda: operation(live_map, True))
++    for source, mode in ((initial, "affinity"), (alternate, "foreign"), (initial, "affinity")):
++        for target, new in zip((a, ids, probs), source, strict=True):
++            target.copy_(new)
++        live_map.copy_(maps[mode])
++        expected = operation(None, False)
++        reference_residual = a + (expected * scale if scale != 1.0 else expected)
++        audit_core[1].fill_(float("nan"))
++        audit_core[0].replay()
++        check_bits(expected.index_select(0, maps[mode].long()), audit_core[1])
++        residual.fill_(float("nan"))
++        audit_full[0].replay()
++        check_bits(reference_residual, audit_full[1])
++        checked += 1
++    del audit_core, audit_full, live_map, expected, reference_residual
++    torch.cuda.synchronize()
++
++    for integrated in (False, True):
++        target = operation(None, integrated)
++        if integrated:
++            target = target.clone()
++        graphs = {name: capture(lambda name=name: operation(maps[name], integrated)) for name in maps}
++        graphs["mapped_identity_repeat"] = graphs["identity"]
++        record = {}
++        for name, (graph, output) in graphs.items():
++            source = "identity" if name == "mapped_identity_repeat" else name
++            graph.replay()
++            predicted = target
++            if not integrated:
++                ordering = identity if maps[source] is None else maps[source].long()
++                predicted = target.index_select(0, ordering)
++            check_bits(predicted, output)
++            del predicted
++            extra = ram[source] + peak_bytes(lambda: operation(maps[source], integrated))
++            order, cpu_ms = choices.get(source, choices["identity"])
++            histogram = counts_by_group(route, order, sizes, experts)
++            tiles = int(((histogram + BLOCK_M - 1) // BLOCK_M).sum())
++            record[name] = dict(exact=True, changed_input_replays=checked, active_tiles=tiles, setup_cpu_ms=cpu_ms,
++                                map_bytes=ram[source], native_extra_peak_bytes=extra, cap_met=extra <= native_budget)
++        for block in range(samples):
++            elapsed = time_graphs(graphs, seed + block, 1, replays)
++            for name, latency in elapsed.items():
++                yield dict(integrated=int(integrated), method=name, block=block, gpu_us=latency, **record[name])
++
++
++BLOCK_M = 16
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--budget-mib", required=True, type=float)
++    parser.add_argument("--panel-cols", required=True, type=int)
++    parser.add_argument("--planning-margin-mib", type=float, default=0.0)
++    parser.add_argument("--size", type=int, default=2048)
++    parser.add_argument("--split", choices=("development", "validation"), default="validation")
++    parser.add_argument("--samples", type=int, default=8)
++    parser.add_argument("--replays", type=int, default=8)
++    args = parser.parse_args()
++    torch.backends.cuda.matmul.allow_tf32 = False
++    model, layers, cases = capture_checkpoint(args.model, args.corpus)
++    config = json.loads((args.model / "config.json").read_text())
++    scale = config["residual_multiplier"] if model == "granitemoe" else 1.0
++    opposite = "development" if args.split == "validation" else "validation"
++    native_limit = int(args.budget_mib * 2**20)
++    margin = int(args.planning_margin_mib * 2**20)
++    if margin < 0:
++        raise ValueError("Use a nonnegative planning margin")
++    results = []
++    for layer, (a, ids, probs, _) in cases[args.split, args.size].items():
++        inputs = a, ids, probs.contiguous()
++        alternate = tuple(t.contiguous() for t in cases[opposite, args.size][layer][:3])
++        up, down = layers[layer]
++        experts, intermediate, hidden = down.shape
++        bytes_reserved = round_allocation(2 * args.size)
++        plan = plan_workspace(args.size, hidden, intermediate, experts, ids.shape[1], args.panel_cols,
++                              native_limit - bytes_reserved - margin, reuse=True)
++        sizes = [chunk.stop - chunk.start for chunk in plan.chunks]
++        ordering = permutations(ids.cpu().numpy(), alternate[1].cpu().numpy(), sizes, experts, BLOCK_M)
++        for item in benchmark(inputs, alternate, (up, down), ordering, plan, scale, native_limit,
++                              3947 + layer, args.samples, args.replays):
++            results.append(dict(model=model, split=args.split, layer=layer, tokens=args.size,
++                                chunks=len(sizes), theoretical_bytes=plan.allocated_bytes+bytes_reserved,
++                                planning_margin_bytes=margin, budget_bytes=native_limit, **item))
++        write_csv(args.output, results)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_prefill_affinity_oracle.py b/experiments/compact_moe_route/bench_prefill_affinity_oracle.py
+new file mode 100644
+index 0000000..b3adf25
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_prefill_affinity_oracle.py
+@@ -0,0 +1,245 @@
++"""Measure the tile-count headroom of expert-affinity token grouping before runtime integration."""
++
++import argparse
++from itertools import accumulate
++from pathlib import Path
++from time import perf_counter
++
++import numpy as np
++import torch
++
++from experiments.compact_moe_route.bench_checkpoint import capture_checkpoint
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.workspace_output import plan_workspace, round_allocation
++
++
++def counts_by_group(route, order, sizes, experts):
++    starts = tuple(accumulate((0, *sizes)))
++    return np.stack([np.bincount(route[group].ravel(), minlength=experts)
++                     for group in (order[first:last] for first, last in zip(starts, starts[1:]))])
++
++
++def signature_order(route, experts, frequency_order=False):
++    if frequency_order:
++        histogram = np.bincount(route.ravel(), minlength=experts)
++        sorted_experts = np.argsort(histogram, kind="stable")
++        expert_order = np.argsort(sorted_experts, kind="stable")
++    else:
++        expert_order = np.arange(experts)
++    masks = np.bitwise_or.reduce(np.left_shift(np.uint64(1), expert_order[route].astype(np.uint64)), axis=1)
++    return np.argsort(masks, kind="stable")
++
++
++def greedy_affinity(route, sizes, experts, tile):
++    # Pick the next row that opens the fewest new expert tiles. Increment score
++    # for an expert exactly when its running count crosses a tile boundary.
++    tokens = len(route)
++    available = np.ones(tokens, dtype=np.bool_)
++    incidence = np.zeros((experts, tokens), dtype=np.bool_)
++    incidence[route.reshape(-1), np.repeat(np.arange(tokens), route.shape[1])] = True
++    permutation = np.empty(tokens, dtype=np.int32)
++    pos = 0
++    for size in sizes:
++        histogram = np.zeros(experts, dtype=np.int32)
++        incremental = np.full(tokens, route.shape[1], dtype=np.int16)
++        new_experts = incremental.copy()
++        for _ in range(size):
++            score = incremental * (route.shape[1] + 1) + new_experts
++            choice = int(np.argmin(np.where(available, score, 32767)))
++            selected_experts = route[choice]
++            permutation[pos] = choice
++            available[choice] = False
++            pos += 1
++            for expert in selected_experts:
++                count = histogram[expert]
++                if count == 0:
++                    new_experts[incidence[expert]] -= 1
++                histogram[expert] = count + 1
++                if count % tile == 0:
++                    incremental[incidence[expert]] -= 1
++                if (count + 1) % tile == 0:
++                    incremental[incidence[expert]] += 1
++    assert not available.any()
++    return permutation
++
++
++
++def pair_affinity(route, sizes, experts, tile, mirror):
++    """Choose a subset of disjoint, shape-known swaps while tracking tile counts."""
++    tokens = len(route)
++    order = np.arange(tokens)
++    rows = np.arange(tokens // 2)
++    peers = tokens - 1 - rows if mirror else rows + (tokens + 1) // 2
++    groups = np.repeat(np.arange(len(sizes)), sizes)
++    hist = counts_by_group(route, order, sizes, experts)
++    # One byte per expert and token for this CPU oracle, with no dense activation data.
++    incidence = np.zeros((tokens, experts), dtype=np.int8)
++    incidence[np.repeat(np.arange(tokens), route.shape[1]), route.reshape(-1)] = 1
++    swaps = 0
++    for left, right in zip(rows, peers, strict=True):
++        a, b = groups[left], groups[right]
++        if a == b:
++            continue
++        left_hist, right_hist = hist[a], hist[b]
++        change = incidence[right] - incidence[left]
++        old_tiles = np.sum((left_hist + tile - 1) // tile + (right_hist + tile - 1) // tile)
++        new_left, new_right = left_hist + change, right_hist - change
++        new_tiles = np.sum((new_left + tile - 1) // tile + (new_right + tile - 1) // tile)
++        if new_tiles < old_tiles:
++            hist[a], hist[b] = new_left, new_right
++            order[left], order[right] = right, left
++            swaps += 1
++    assert np.array_equal(order[order], np.arange(tokens))
++    assert np.array_equal(hist, counts_by_group(route, order, sizes, experts))
++    return order, swaps
++
++
++
++
++def independent_pairs(route, sizes, experts, tile):
++    """Propose pairs in parallel and accept the mask only after recounting all tiles."""
++    tokens = len(route)
++    order = np.arange(tokens)
++    left = np.arange(tokens // 2)
++    right = left + (tokens + 1) // 2
++    groups = np.repeat(np.arange(len(sizes)), sizes)
++    hist = counts_by_group(route, order, sizes, experts)
++    incidence = np.zeros((tokens, experts), dtype=np.int8)
++    incidence[np.repeat(np.arange(tokens), route.shape[1]), route.reshape(-1)] = 1
++    delta = incidence[right] - incidence[left]
++    before_left, before_right = hist[groups[left]], hist[groups[right]]
++    baseline = ((before_left + tile - 1) // tile + (before_right + tile - 1) // tile).sum(1)
++    optimistic = ((before_left + delta + tile - 1) // tile
++                  + (before_right - delta + tile - 1) // tile).sum(1)
++    use = (groups[left] != groups[right]) & (optimistic < baseline)
++    order[left[use]], order[right[use]] = right[use], left[use]
++    exact_counts = counts_by_group(route, order, sizes, experts)
++    if (((exact_counts + tile - 1) // tile).sum() < ((hist + tile - 1) // tile).sum()):
++        return order
++    return np.arange(tokens)
++
++
++
++def involutions(destinations):
++    tokens = len(destinations)
++    seen = np.zeros(tokens, dtype=np.bool_)
++    first = np.empty(tokens, dtype=np.int32)
++    second = np.empty_like(first)
++    max_cycle = 0
++    for begin in range(tokens):
++        if seen[begin]:
++            continue
++        cycle = []
++        node = begin
++        while not seen[node]:
++            seen[node] = True
++            cycle.append(node)
++            node = destinations[node]
++        assert node == begin
++        size = len(cycle)
++        max_cycle = max(max_cycle, size)
++        for position, row in enumerate(cycle):
++            first[row] = cycle[-position % size]
++            second[row] = cycle[(1 - position) % size]
++    identity = np.arange(tokens)
++    assert np.array_equal(first[first], identity) and np.array_equal(second[second], identity)
++    assert np.array_equal(second[first], destinations)
++    return first, second, max_cycle
++
++
++def candidate_rows(route, sizes, experts, hidden, intermediate, tile, seed, *, bit_only=False, foreign=None, work_per_chunk=None):
++    identity = np.arange(len(route))
++    methods = {
++        "contiguous": lambda: identity,
++        "mask": lambda: signature_order(route, experts),
++        "frequency_mask": lambda: signature_order(route, experts, True),
++        "greedy_affinity": lambda: greedy_affinity(route, sizes, experts, tile),
++    }
++    if bit_only:
++        methods = {"contiguous": methods["contiguous"]}
++    else:
++        for random_trial in range(8):
++            methods[f"random_{random_trial}"] = np.random.default_rng(seed + random_trial).permutation
++    methods["pair_halves"] = lambda: pair_affinity(route, sizes, experts, tile, False)[0]
++    methods["pair_mirror"] = lambda: pair_affinity(route, sizes, experts, tile, True)[0]
++    methods["pair_independent"] = lambda: independent_pairs(route, sizes, experts, tile)
++    if foreign is not None:
++        methods["pair_halves_foreign"] = lambda: pair_affinity(foreign, sizes, experts, tile, False)[0]
++        methods["pair_mirror_foreign"] = lambda: pair_affinity(foreign, sizes, experts, tile, True)[0]
++    lower_bound = ((np.bincount(route.ravel(), minlength=experts) + tile - 1) // tile).sum()
++    for name, solve in methods.items():
++        start = perf_counter()
++        order = solve(identity) if name.startswith("random_") else solve()
++        plan_ms = (perf_counter() - start) * 1000
++        assert np.array_equal(np.sort(order), identity)
++        counts = counts_by_group(route, order, sizes, experts)
++        tiles_by_chunk = ((counts + tile - 1) // tile).sum(axis=1)
++        active_tiles = int(tiles_by_chunk.sum())
++        weighted_work = int(tiles_by_chunk @ work_per_chunk) if work_per_chunk is not None else ""
++        expert_group_touches = int(np.count_nonzero(counts))
++        start = perf_counter()
++        first, second, max_cycle = involutions(order)
++        swap_plan_ms = (perf_counter() - start) * 1000
++        touches = int(np.count_nonzero(first != identity) + np.count_nonzero(second != identity))
++        yield dict(method=name, active_tiles=active_tiles, weighted_tile_work=weighted_work,
++                   unconstrained_tile_lower_bound=int(lower_bound),
++                   expert_group_touches=expert_group_touches,
++                   fc2_weight_bytes_if_no_cross_group_reuse=expert_group_touches*intermediate*hidden*2,
++                   permute_memory_traffic_bytes=touches * hidden * 4,
++                   max_cycle=max_cycle, swap_plan_ms=swap_plan_ms, token_plan_ms=plan_ms)
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--budget-mib", required=True, type=float)
++    parser.add_argument("--panel-cols", required=True, type=int)
++    args = parser.parse_args()
++    torch.backends.cuda.matmul.allow_tf32 = False
++    model, weights, cases = capture_checkpoint(args.model, args.corpus)
++    rows = []
++    for (split, tokens), layers in cases.items():
++        if tokens not in (512, 2048):
++            continue
++        for index, (_, decisions, _, _) in layers.items():
++            experts, intermediate, hidden = weights[index][1].shape
++            assert experts <= 64
++            route = decisions.cpu().numpy().astype(np.int32)
++            assert (route >= 0).all() and (route < experts).all()
++            assert np.all(np.diff(np.sort(route, axis=1), axis=1) != 0)
++            other = "validation" if split == "development" else "development"
++            foreign = cases[other, tokens][index][1].cpu().numpy().astype(np.int32)
++            budget = int(args.budget_mib * 2**20)
++            # Reserve the permutation and inverse before the shape-based plan.
++            # The measured epilogue would gather from the inverse while writing the live residual.
++            maps = 2 * round_allocation(2 * tokens)
++            bit_bytes = (tokens // 2 + 7) // 8
++            bits = round_allocation(bit_bytes)
++            for placement, metadata in (("external", 0), ("output_reuse", 0),
++                                        ("output_reuse_charged", maps), ("output_reuse_bits", bits)):
++                plan = plan_workspace(tokens, hidden, intermediate, experts, route.shape[1],
++                                      args.panel_cols, budget - metadata, reuse=placement != "external")
++                sizes = [chunk.stop - chunk.start for chunk in plan.chunks]
++                # Ceil separately for the last panel. FC1 has both the gate and up projections.
++                work = np.array([
++                    2 * ((intermediate + 127) // 128) * ((hidden + 31) // 32)
++                    + sum((min(chunk.panel_cols, hidden - start) + 127) // 128
++                          for start in range(0, hidden, chunk.panel_cols)) * ((intermediate + 31) // 32)
++                    for chunk in plan.chunks
++                ])
++                for tile in (16, 32):
++                    for r in candidate_rows(route, sizes, experts, hidden, intermediate, tile, 972 + index,
++                                             bit_only=placement == "output_reuse_bits",
++                                             foreign=foreign, work_per_chunk=work):
++                        rows.append(dict(model=model, split=split, tokens=tokens, layer=index, placement=placement,
++                                         block_m=tile, chunks=len(sizes), planned_peak_bytes=plan.allocated_bytes + metadata,
++                                         charged_map_bytes=metadata, residual_restore_map_bytes=maps, packed_swap_bits_bytes=bit_bytes,
++                                         standalone_restore_map_bytes=3 * round_allocation(2 * tokens), **r))
++            write_csv(args.output, rows)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/prefill_affinity_order.cu b/experiments/compact_moe_route/prefill_affinity_order.cu
+new file mode 100644
+index 0000000..f4d2ec7
+--- /dev/null
++++ b/experiments/compact_moe_route/prefill_affinity_order.cu
+@@ -0,0 +1,127 @@
++#include <cstdint>
++#include <cub/block/block_radix_sort.cuh>
++#include <cuda_runtime.h>
++
++namespace {
++
++constexpr int Threads = 256;
++constexpr int Warps = Threads / 32;
++constexpr int MaxExperts = 64;
++using Key = std::uint64_t;
++using Value = std::uint16_t;
++
++template<int Items, bool Dynamic>
++__global__ void sort_expert_signatures(const std::int64_t* ids, Value* permutation,
++                                       int tokens, int experts, int top_k,
++                                       const std::uint8_t* frozen_ranks) {
++    using Sort = cub::BlockRadixSort<Key, Threads, Items, Value>;
++    struct Histogram {
++        unsigned counts[Warps][MaxExperts];
++        unsigned totals[MaxExperts];
++        unsigned ranks[MaxExperts];
++    };
++    union Shared {
++        Histogram histogram;
++        typename Sort::TempStorage sort;
++    };
++    __shared__ Shared scratch;
++    const int thread = threadIdx.x;
++    auto& histogram = scratch.histogram;
++    if constexpr (Dynamic) {
++        for (int index = thread; index < Warps * MaxExperts; index += Threads) {
++            histogram.counts[index / MaxExperts][index % MaxExperts] = 0;
++        }
++        __syncthreads();
++        const int warp = thread / 32;
++        const int assignments = tokens * top_k;
++        for (int index = thread; index < assignments; index += Threads) {
++            const std::int64_t expert = ids[index];
++            if (expert >= 0 && expert < experts) {
++                atomicAdd(&histogram.counts[warp][expert], 1u);
++            }
++        }
++        __syncthreads();
++        if (thread < experts) {
++            unsigned total = 0;
++            #pragma unroll
++            for (int warp_id = 0; warp_id < Warps; ++warp_id) {
++                total += histogram.counts[warp_id][thread];
++            }
++            histogram.totals[thread] = total;
++        }
++        __syncthreads();
++        if (thread < experts) {
++            const unsigned score = histogram.totals[thread];
++            unsigned rank = 0;
++            for (int other = 0; other < experts; ++other) {
++                const unsigned candidate = histogram.totals[other];
++                rank += candidate < score || (candidate == score && other < thread);
++            }
++            histogram.ranks[thread] = rank;
++        }
++        __syncthreads();
++    }
++    Key keys[Items];
++    Value rows[Items];
++    #pragma unroll
++    for (int item = 0; item < Items; ++item) {
++        const int token = thread * Items + item;
++        rows[item] = token;
++        keys[item] = UINT64_MAX;
++        if (token < tokens) {
++            Key signature = 0;
++            for (int slot = 0; slot < top_k; ++slot) {
++                const std::int64_t expert = ids[token * top_k + slot];
++                if (expert >= 0 && expert < experts) {
++                    const unsigned rank = Dynamic ? histogram.ranks[expert] : frozen_ranks[expert];
++                    if (rank < experts) {
++                        signature |= Key{1} << rank;
++                    }
++                }
++            }
++            keys[item] = signature;
++        }
++    }
++    // Sorting reuses the histogram's shared memory after every rank read.
++    __syncthreads();
++    Sort(scratch.sort).Sort(keys, rows, 0, experts);
++    #pragma unroll
++    for (int item = 0; item < Items; ++item) {
++        const int output = thread * Items + item;
++        if (output < tokens) {
++            permutation[output] = rows[item];
++        }
++    }
++}
++
++template<int Items>
++void launch_order(const std::int64_t* ids, Value* permutation, int tokens, int experts, int top_k,
++                  const std::uint8_t* frozen_ranks, cudaStream_t stream) {
++    if (frozen_ranks) {
++        sort_expert_signatures<Items, false><<<1, Threads, 0, stream>>>(
++            ids, permutation, tokens, experts, top_k, frozen_ranks);
++    } else {
++        sort_expert_signatures<Items, true><<<1, Threads, 0, stream>>>(
++            ids, permutation, tokens, experts, top_k, nullptr);
++    }
++}
++
++}  // namespace
++
++extern "C" int launch_affinity_order(const std::int64_t* ids, Value* permutation, int tokens,
++                                     int experts, int top_k, const std::uint8_t* frozen_ranks, cudaStream_t stream) {
++    if (tokens < 1 || tokens > Threads * 16 || experts < 1 || experts > MaxExperts
++        || top_k < 1 || top_k > 16 || top_k > experts) {
++        return cudaErrorInvalidValue;
++    }
++    if (tokens <= Threads * 2) {
++        launch_order<2>(ids, permutation, tokens, experts, top_k, frozen_ranks, stream);
++    } else if (tokens <= Threads * 4) {
++        launch_order<4>(ids, permutation, tokens, experts, top_k, frozen_ranks, stream);
++    } else if (tokens <= Threads * 8) {
++        launch_order<8>(ids, permutation, tokens, experts, top_k, frozen_ranks, stream);
++    } else {
++        launch_order<16>(ids, permutation, tokens, experts, top_k, frozen_ranks, stream);
++    }
++    return cudaPeekAtLastError();
++}
+diff --git a/experiments/compact_moe_route/prefill_affinity_order.py b/experiments/compact_moe_route/prefill_affinity_order.py
+new file mode 100644
+index 0000000..a583fb3
+--- /dev/null
++++ b/experiments/compact_moe_route/prefill_affinity_order.py
+@@ -0,0 +1,36 @@
++"""Create a UInt16 schedule-to-input row map without a host round trip."""
++
++import ctypes
++from pathlib import Path
++
++import torch
++
++
++class AffinityOrder:
++    def __init__(self, library):
++        self.library = ctypes.CDLL(str(Path(library).resolve()))
++        self.launch = self.library.launch_affinity_order
++        pointer = ctypes.c_void_p
++        self.launch.argtypes = [pointer, pointer] + [ctypes.c_int] * 3 + [pointer, pointer]
++        self.launch.restype = ctypes.c_int
++
++    def __call__(self, ids, experts, output=None, *, ranks=None):
++        if ids.ndim != 2 or not ids.is_cuda or not ids.is_contiguous() or ids.dtype != torch.int64:
++            raise ValueError("Use a contiguous CUDA int64 top-k matrix")
++        tokens, top_k = ids.shape
++        if not (1 <= tokens <= 4096 and 1 <= top_k <= min(experts, 16) and experts <= 64):
++            raise ValueError("Unsupported token or expert count")
++        if ranks is not None and (ranks.shape != (experts,) or ranks.device != ids.device
++                                  or ranks.dtype != torch.uint8 or not ranks.is_contiguous()):
++            raise ValueError("Use a contiguous CUDA UInt8 frozen expert rank table")
++        if output is None:
++            output = ids.new_empty((tokens,), dtype=torch.uint16)
++        if (output.shape != (tokens,) or output.device != ids.device or output.dtype != torch.uint16
++                or not output.is_contiguous()):
++            raise ValueError("Use a contiguous CUDA UInt16 permutation output")
++        status = self.launch(ids.data_ptr(), output.data_ptr(), tokens, experts, top_k,
++                            None if ranks is None else ranks.data_ptr(),
++                            torch.cuda.current_stream(ids.device).cuda_stream)
++        if status:
++            raise RuntimeError(f"Affinity ordering failed to launch with CUDA status {status}")
++        return output
+diff --git a/experiments/compact_moe_route/workspace_output.py b/experiments/compact_moe_route/workspace_output.py
+index 3b68995..972759f 100644
+--- a/experiments/compact_moe_route/workspace_output.py
++++ b/experiments/compact_moe_route/workspace_output.py
+@@ -207,12 +207,15 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
+ @torch.no_grad()
+ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_input=False,
+                          external_scratch=None, fc1_block_n=None, route_store="sorted", route_prepare="existing",
+-                         panel_mode="planned", fc2_block_n=128):
++                         panel_mode="planned", fc2_block_n=128, token_order=None):
+     """Run on one CUDA stream with fixed-order combine and valid in-range IDs.
+ 
+     A donated input must be dead at the call boundary, with no live observers
+     or aliases to weights, probabilities or IDs. Return the input storage
+     after writing the result. Capture the input producer in a replayable graph.
++    token_order, when provided, is a CUDA UInt16 permutation from scheduled
++    rows to input rows. It keeps the output in scheduled order and must stay
++    live during the call. Use the original input ownership and sorted maps.
+     External scratch is caller-owned, writable on the same stream, and
+     cannot overlap live inputs, weights, route tensors, or the returned output.
+     """
+@@ -234,6 +237,12 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+         raise ValueError("Expected contiguous CUDA FP16 activations and top-k inputs")
+     if panel_mode not in ("planned", "continuous", "split_width", "matched_external") or fc2_block_n not in (64, 128):
+         raise ValueError("Expected a supported panel layout and FC2 column tile")
++    if token_order is not None and (
++        token_order.shape != (tokens,) or token_order.dtype != torch.uint16 or token_order.device != a.device
++        or not token_order.is_contiguous() or tokens > 65536 or donate_input
++        or route_store != "sorted" or route_prepare != "existing" or panel_mode != "planned"
++    ):
++        raise ValueError("A token order requires UInt16 sorted routing with a separate output")
+     layouts = [panel_layout(chunk, schedule, fc2_block_n, panel_mode) for chunk in schedule.chunks]
+     external_elements = panel_external_elements(schedule, layouts) if panel_mode == "matched_external" else schedule.external_elements
+     out = a if donate_input else a.new_empty((tokens, hidden))
+@@ -271,17 +280,19 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+             panels = [storages[arena][offset:offset + count * width].view(count, width)
+                       for arena, offset, width in layout]
+             panel_cols = sum(panel.shape[1] for panel in panels)
+-            chunk_ids = ids[start:stop]
++            chunk_order = None if token_order is None else token_order[start:stop]
++            chunk_ids = ids[start:stop] if chunk_order is None else ids
+             histogram_scratch = activation if route_prepare == "tiled_lent" else None
+             if route_prepare == "existing" or not _prepare_workspace_route(chunk_ids, route, histogram_scratch):
+                 _route_small[(1,)](
+                     chunk_ids, token_ids, offsets, None if scatter else positions,
+                     positions if scatter else None, count,
+                     experts, top_k, max(16, triton.next_power_of_2(count)),
+-                    max(2, triton.next_power_of_2(experts)),
++                    max(2, triton.next_power_of_2(experts)), source_tokens=chunk_order,
+                 )
+             gather = positions if single_map else token_ids
+-            grouped_gemm_direct(a[start:stop], up, offsets, out=activation, token_ids=gather[:count], swiglu=True,
++            chunk_input = a[start:stop] if chunk_order is None else a
++            grouped_gemm_direct(chunk_input, up, offsets, out=activation, token_ids=gather[:count], swiglu=True,
+                                 token_assignment_top_k=top_k if single_map else 1, config=up_config)
+             forward = positions[:count] if scatter else None
+             inverse = None if scatter else positions[:count]
+@@ -303,5 +314,12 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+                     source = prefix[:, :width]
+                     grouped_gemm_direct(activation, projection_weights, offsets, out=source, config=config,
+                                         output_assignment_rows=forward)
+-                    combine(source, inverse, probs[start:stop], out=destination)
++                    if chunk_order is None:
++                        combine(source, inverse, probs[start:stop], out=destination)
++                    else:
++                        _combine_kernel[(triton.cdiv(destination.numel(), 256),)](
++                            source, inverse, probs, destination, destination.numel(),
++                            source.stride(0), destination.stride(0), width, top_k, 256,
++                            probability_tokens=chunk_order,
++                        )
+     return out
+diff --git a/moe_forward.py b/moe_forward.py
+index 8be8e1b..d2d4670 100644
+--- a/moe_forward.py
++++ b/moe_forward.py
+@@ -57,16 +57,25 @@ def _tile_owner_metadata(owners, bounds, experts: tl.constexpr, expert_block: tl
+ def _route_small(ids, tokens, offsets, inverse, assignments, count,
+                  experts: tl.constexpr, top_k: tl.constexpr, block: tl.constexpr,
+                  expert_block: tl.constexpr, decode_ids=None, decode_mask=None, joint_offsets=None,
+-                 suffix: tl.constexpr = 0, tile_owners=None, tile_rows: tl.constexpr = 0, slots: tl.constexpr = 0):
++                 suffix: tl.constexpr = 0, tile_owners=None, tile_rows: tl.constexpr = 0, slots: tl.constexpr = 0,
++                 source_tokens=None):
+     row = tl.arange(0, block)
+-    expert = tl.load(ids + row, row < count, other=experts).to(tl.int32)
++    if source_tokens is None:
++        source = row
++    else:
++        mapped = tl.load(source_tokens + row // top_k, row < count, 0).to(tl.int32)
++        source = mapped * top_k + row % top_k
++    expert = tl.load(ids + source, row < count, other=experts).to(tl.int32)
+     valid_expert = (expert >= 0) & (expert < experts)
+     expert = tl.where(valid_expert, expert, experts)
+     # The assignment index breaks ties, preserving the stable expert order.
+     key = tl.sort(expert * block + row, descending=False)
+     permutation = key % block
+     if tokens is not None:
+-        tl.store(tokens + row, permutation // top_k, row < count)
++        original_token = permutation // top_k
++        if source_tokens is not None:
++            original_token = tl.load(source_tokens + original_token, row < count, 0).to(tl.int32)
++        tl.store(tokens + row, original_token, row < count)
+     if inverse is not None:
+         tl.store(inverse + permutation, row, row < count)
+     if assignments is not None:
+@@ -219,7 +228,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+                     prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0,
+                     COLUMN_MAJOR_ROWS: tl.constexpr = 0, source_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
+                     SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0,
+-                    secondary_output=None):
++                    secondary_output=None, probability_tokens=None):
+     pid, lanes = tl.program_id(0), tl.arange(0, block)
+     if COLUMN_MAJOR_ROWS:
+         token = tl.full((block,), 0, tl.int32) + pid % COLUMN_MAJOR_ROWS
+@@ -240,7 +249,10 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+         probability_start = tl.where(second, token - PRIMARY_ROWS, token) * top_k
+     else:
+         probability_base = probabilities
+-        probability_start = token * top_k
++        probability_token = token
++        if probability_tokens is not None:
++            probability_token = tl.load(probability_tokens + token, live, 0).to(tl.int32)
++        probability_start = probability_token * top_k
+     first_rows: tl.constexpr = PRIMARY_ROWS * top_k
+     if SOURCE_PAGE_PAIR:
+         page_stride: tl.constexpr = PAGE_STRIDE if PAGE_STRIDE else PAGE_ELEMENTS
