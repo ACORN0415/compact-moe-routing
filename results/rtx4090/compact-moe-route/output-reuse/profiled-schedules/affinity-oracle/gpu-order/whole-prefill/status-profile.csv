@@ -1,0 +1,13 @@
+scenario,stage,method,expert_cap_mib,native_cap_mib,exit
+olmoe,profile,all,8.5,,0
+olmoe,native_cap,native_full,8.5,13726,0
+olmoe,native_cap,retired_prefix,8.5,13726,1
+olmoe,native_cap,affinity,8.5,13726,0
+granite,profile,all,4.5,,0
+granite,native_cap,native_full,4.5,2732,1
+granite,native_cap,retired_prefix,4.5,2732,0
+granite,native_cap,affinity,4.5,2732,1
+granite31,profile,all,6.75,,0
+granite31,native_cap,native_full,6.75,6532,0
+granite31,native_cap,retired_prefix,6.75,6532,1
+granite31,native_cap,affinity,6.75,6532,0

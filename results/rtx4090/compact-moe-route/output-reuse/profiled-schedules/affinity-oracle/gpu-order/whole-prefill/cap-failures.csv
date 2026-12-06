@@ -1,0 +1,5 @@
+scenario,method,native_cap_mib,stage,operation,requested_mib
+olmoe,retired_prefix,13726,graph_capture,RMSNorm mean inputs,16.0
+granite,native_full,2732,graph_capture,RMSNorm mean inputs,20.0
+granite,affinity,2732,graph_capture,RMSNorm mean inputs,20.0
+granite31,retired_prefix,6532,graph_capture,RMSNorm mean inputs,12.0

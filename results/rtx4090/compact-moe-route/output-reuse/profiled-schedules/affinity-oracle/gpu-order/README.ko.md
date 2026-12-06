@@ -17,3 +17,5 @@
 ExpertFlow는 GPU에 올린 전문가와 예측한 경로를 이용해 토큰을 재배치하고, Read-ME는 전문가 활성화 패턴이 닮은 토큰끼리 묶는다. 여기서 검증한 범위는 GPU 한 장에 가중치가 상주할 때, 메모리 상한이 정한 묶음 경계를 유지하면서 실제 top-k로 순서를 즉석에서 만들고 미기록 출력 재사용에 직접 연결하는 방식이다. [ExpertFlow](https://arxiv.org/html/2410.17954v2#S3.SS3) · [Read-ME](https://papers.nips.cc/paper_files/paper/2024/file/d298cf34e4539f9134db7f38b42f69fe-Paper-Conference.pdf#page=6)
 
 `fc50157`에서 패치를 적용한다. CUDA 12.6의 `nvcc -O3 -arch=sm_89 -shared -Xcompiler=-fPIC`로 `experiments/compact_moe_route/prefill_affinity_order.cu`를 빌드한다. `bench_prefill_affinity_gpu`와 `bench_affinity_order_online`에 모델 경로, WikiText parquet, 출력 CSV와 표의 예산을 넘긴다. 온라인 실험에는 공유 라이브러리 경로도 필요하다. 패널 폭은 Granite 3.0·3.1에서 128열, OLMoE에서 256열이다. [고정 계획 실행 상태](status-fixed.csv) · [온라인 실행 상태](status-online.csv)
+
+[모델 전체 프리필과 독립 예약 상한](whole-prefill/README.ko.md)에서 기존 정규화 공간 재사용까지 비교했다.
