@@ -4304,3 +4304,83 @@ reference outputs bitwise. Packed metadata is 1,152 bytes at
 removes the 32,768-byte or 65,536-byte staged inverse
 allocation from the isolated combine peak.
 [Packed checkpoints with Granite expert projections](token-window-checkpoint-packed-granite.csv)
+
+#### Switch between 64- and 128-token checkpoints per expert
+
+Each 512-token block keeps a 16-bit starting count and a
+32-bit word per expert. For the 64-token layout, the word
+contains seven 4-bit count offsets, a 3-bit reference in
+multiples of eight, and a zero mode bit. The reference is
+the minimum of the first seven counts rounded down to a
+multiple of eight and capped at 56. This also represents
+fully populated segments with count 64.
+
+If any offset exceeds 15, the mode bit selects three 9-bit
+prefix counts at 128, 256, and 384 tokens. When a tile in an
+odd 64-token segment routes to at least one such expert, it
+recounts the preceding 64 tokens for the experts in that
+mode. The current segment's prefix recount is shared. Both
+modes write fixed-size words, and the builder reuses the
+anchor allocation to hold block totals before the scan.
+Total route storage is `6E ceil(T/512) + 4E` bytes.
+
+Frame-of-reference codecs encode small differences from a
+local base and can use patches for larger differences. Here
+the tagged word changes the sampling interval for that
+expert. The original router IDs supply the omitted detail
+when the decoder needs it.
+[Super-Scalar RAM-CPU Cache Compression](https://db.cs.uni-tuebingen.de/teaching/ws2526/databases-inside-and-out/papers/5_compression.pdf)
+
+Use `--adaptive-checkpoints` in the map and graph benchmarks
+or with either expert-block benchmark. It can be combined
+with `--packed-checkpoints` and `--checkpoint-fused`.
+
+| Input | Packed 64-token metadata (B) | Adaptive metadata (B) | Adaptive prepare peak (B) | Coarse entries | Tiles with an extra recount |
+|---|---:|---:|---:|---:|---:|
+| Qwen, 12,288 tokens | 50,176 | 37,888 | 37,888 | 1,533 / 36,864 | 3,646 / 9,216 |
+| Granite, 2,048 tokens | 1,152 | 896 | 1,536 | 285 / 768 | 768 / 1,536 |
+
+Memory figures are medians over the six captures per model.
+Tile counts use eight tokens per tile and are reported per
+column group. Qwen layer 0 needs an extra recount on 280 or
+304 of 1,536 tiles, depending on the trace offset. Both layer
+19 captures need it on all 768 odd-segment tiles. Granite's
+captures also need it on every odd-segment tile. Its logical
+recount therefore matches the flat 128-token checkpoint path.
+The uniform inputs with 128 to 256 experts use the fine layout
+throughout. The clustered inputs at those sizes have at least
+one coarse expert in every odd-segment tile.
+
+An offline Qwen check allowed any integer reference by
+classifying only count spans above 15 as coarse. This still
+gave an extra recount on all 1,536 odd-segment tiles across
+the two layer-19 captures. At layer 0 the same check reduced
+the count from 584 to 213. Finer reference quantization alone
+therefore has different effects across these layers.
+
+All 240 map comparisons matched expert ends and both stable
+maps. The CPU reference also matched the adaptive mode words
+and anchors in all 24 adaptive cases.
+[Adaptive checkpoint map and allocation checks](token-window-checkpoint-adaptive-maps.csv)
+
+All 560 CUDA Graph replays matched the stable reference,
+including 112 adaptive replays. The changing-ID cases include
+an unaligned top-9 tail, empty experts, 65,536 tokens assigned
+to one expert, and 64-token bursts that force coarse entries.
+[Adaptive checkpoints under CUDA Graph replay](token-window-checkpoint-adaptive-graph.csv)
+
+All 54 Qwen layer-19 rows matched FC1, FC2, isolated combine
+and the complete routed block bitwise. The replay uses actual
+route IDs and checkpoint weights with seeded synthetic
+activations and routing probabilities. Source layout and
+ordered accumulation match the previous checkpoint comparison.
+Fused adaptive combine uses 393,216 fewer peak bytes than
+the staged adaptive combine.
+[Adaptive checkpoints with Qwen expert projections](token-window-checkpoint-adaptive-qwen.csv)
+
+All 324 Granite expert-block rows matched the four reference
+outputs bitwise. Adaptive metadata uses 896 bytes at 2,048
+tokens and 1,664 bytes at 4,096 tokens. The isolated fuse
+removes 32,768 or 65,536 bytes of staged inverse allocation
+at the two sizes.
+[Adaptive checkpoints with Granite expert projections](token-window-checkpoint-adaptive-granite.csv)
