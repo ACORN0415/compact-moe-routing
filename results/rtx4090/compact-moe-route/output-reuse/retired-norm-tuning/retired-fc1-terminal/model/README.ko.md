@@ -17,3 +17,5 @@ RTX 4090의 FP16 Granite 3.0·3.1과 OLMoE에서 2,048토큰 프리필의 모든
 Granite 두 모델의 native 예약 피크에서는 같은 행 분할의 두 저장 방식 간격이 생기지 않았다. 12 MiB expandable 설정의 OLMoE는 비제한 측정에서 같은 행 분할의 예약 피크 차이가 있었지만, 13,584 MiB를 실제로 강제한 실험에서는 세 방식 모두 캡처에 실패했다. 예약 상한 결과는 해당 할당기와 입력으로 한정한다.
 
 `bench_retired_norm_model MODEL CORPUS OUTPUT --tokens 2048 --tiled-route --sweep-chunks 512 --terminal-fc1`에 OLMoE의 `--budget 8.5`와 `--only prefix_512_terminal`을 준다. 별도 버퍼는 `--only prefix_512_terminal_disjoint`, 원래 열은 `--only prefix_512`다. 독립 상한 시험은 `--native-cap-mib 13710 --offsets 186368 266240`을 추가한다. Granite의 설정은 `--sweep-chunks 568 --budget 4.5`다.
+
+[새 입력과 역순 실행](native/held-out/README.ko.md)에서 13,710 MiB의 두 저장 방식 차이를 다시 확인했다.
