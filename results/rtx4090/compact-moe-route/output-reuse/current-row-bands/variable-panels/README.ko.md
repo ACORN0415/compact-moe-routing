@@ -13,3 +13,5 @@
 입력 소유권을 넘긴 경우 호출은 Granite 3.0 34→30, Granite 3.1 24→16, OLMoE 36→27이었다. 실제 피크를 맞춘 쌍별 지연 중앙값은 각각 −1.92%, +0.36%, +0.10%였다. 즉시 다음 패널을 쓰기 때문에 같은 폭의 FC2 타일 수와 순차 메모리 경계는 유지되지만, 주소 계산과 메모리 접근 패턴은 바뀐다. 호출 수의 감소는 세 모델에서 실측했고 이 레이어 비교에서 전체 지연은 방향이 일정하지 않았다.
 
 `d29f987`에서 패치를 적용한 뒤 `bench_current_row_workspace --variable-panels`를 사용한다. `--budget-mib`와 `--donate-mib`는 Granite 3.0 4.5, Granite 3.1 6.75, OLMoE 8.5다. `--panel-cols`는 Granite에서 128, OLMoE에서 256을 사용한다. [상태](status.csv)
+
+[병합 커널 Nsight와 128·512토큰 프리필](profiles-and-small-prefixes/README.ko.md)을 추가했다.

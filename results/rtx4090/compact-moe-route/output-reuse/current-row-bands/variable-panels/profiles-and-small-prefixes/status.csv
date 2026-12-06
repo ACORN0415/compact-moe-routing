@@ -1,0 +1,7 @@
+scenario,tokens,cap_mib,panel_cols,exit
+olmoe,512,2.5,256,0
+olmoe,128,0.8,128,0
+granite,512,1.25,128,0
+granite,128,0.40,128,0
+granite31,512,1.90,128,0
+granite31,128,0.60,128,0
