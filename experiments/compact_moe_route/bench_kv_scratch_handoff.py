@@ -91,6 +91,7 @@ def main():
     parser.add_argument("--panel-cols", type=int, choices=(128, 256, 512, 1024, 2048), default=256)
     parser.add_argument("--policy", choices=POLICIES, required=True)
     parser.add_argument("--joint-scratch-mib", type=float, default=8)
+    parser.add_argument("--joint-window-priority", choices=("rows", "launches"), default="rows")
     parser.add_argument("--native-cap-mib", type=int)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--nsight", action="store_true")
@@ -126,7 +127,8 @@ def main():
     if joint_flat:
         joint_plan = plan_joint_workspace(layers, heads, dim, hidden, intermediate, top_k, args.suffixes,
                                           args.panel_cols, int(args.joint_scratch_mib * 2**19),
-                                          include_peer=args.policy != "joint_self")
+                                          include_peer=args.policy != "joint_self",
+                                          window_priority=args.joint_window_priority)
         space = torch.empty(sum(map(prod, shapes)), device=model.device, dtype=model.dtype)
         buffers = tuple(branch.view(shape) for branch, shape in zip(space.split(tuple(map(prod, shapes))), shapes, strict=True))
         offset_type = torch.int32 if space.numel() <= torch.iinfo(torch.int32).max else torch.int64
@@ -369,6 +371,7 @@ def main():
             if args.policy == "joint" else None
         ),
         "joint_scratch_budget_bytes": int(args.joint_scratch_mib * 2**20) if joint_flat else None,
+        "joint_window_priority": args.joint_window_priority if joint_flat else None,
         "joint_windows": (
             "|".join(f"{w.rows}x{w.cols}" for w in (
                 [joint_plan.windows[-1]] * layers if args.policy == "joint_flat" else joint_plan.windows

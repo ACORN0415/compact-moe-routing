@@ -30,7 +30,7 @@ class JointSchedule:
     workspace_elements: int
 
 
-def plan_joint_workspace(layers, heads, dim, hidden, intermediate, top_k, suffixes, min_panel, scratch, *, include_peer=True):
+def plan_joint_workspace(layers, heads, dim, hidden, intermediate, top_k, suffixes, min_panel, scratch, *, include_peer=True, window_priority="rows"):
     rows = sum(suffixes)
     if min_panel < 1 or hidden % min_panel:
         raise ValueError("The minimum panel width must divide the hidden dimension")
@@ -39,17 +39,25 @@ def plan_joint_workspace(layers, heads, dim, hidden, intermediate, top_k, suffix
         widths += (min(hidden, 2 * widths[-1]),)
     widths = tuple(width for width in reversed(widths) if hidden % width == 0)
     counts = sorted({min(rows, count) for count in (rows, 512, 384, 256, 192, 128, 96, 64, 32, 16, 1)}, reverse=True)
-    fallback = None
-    for count in counts:
-        for width in widths:
-            needed = sum(workspace_sizes(count, top_k, intermediate, width))
-            if needed <= scratch:
-                fallback = ExpertWindow(count, width)
-                break
-        if fallback is not None:
-            break
+    if window_priority not in ("rows", "launches"):
+        raise ValueError("Choose row or launch priority")
+    options = [
+        (ExpertWindow(count, width), workspace_sizes(count, top_k, intermediate, width))
+        for count in counts for width in widths
+    ]
+
+    def priority(option):
+        window, sizes = option
+        if window_priority == "rows":
+            return -window.rows, -window.cols
+        chunks = ceil_div(rows, window.rows)
+        return chunks, chunks * ceil_div(hidden, window.cols), sum(sizes), -window.rows
+
+    options.sort(key=priority)
+    fallback, sizes = next(((window, sizes) for window, sizes in options if sum(sizes) <= scratch), (None, ()))
     if fallback is None:
         raise ValueError("External space must fit one expert row window")
+    needed = sum(sizes)
     alignment = lcm(intermediate, hidden)
     a, b = (length * dim // alignment for length in suffixes)
     page = gcd(a, b) * alignment
@@ -58,12 +66,10 @@ def plan_joint_workspace(layers, heads, dim, hidden, intermediate, top_k, suffix
     donors = suffixes if include_peer else suffixes[:1]
     per_layer = 2 * heads * sum((suffix * dim) // page for suffix in donors)
     borrowed = []
-    for count in counts:
-        for width in widths:
-            if (count, width) <= (fallback.rows, fallback.cols):
-                break
-            sizes = workspace_sizes(count, top_k, intermediate, width)
-            borrowed.append(ExpertWindow(count, width, *(ceil_div(size, page) for size in sizes)))
+    for window, sizes in options:
+        if window == fallback:
+            break
+        borrowed.append(ExpertWindow(window.rows, window.cols, *(ceil_div(size, page) for size in sizes)))
     windows = tuple(
         next((window for window in borrowed if window.pages <= (layers - layer - 1) * per_layer), fallback)
         for layer in range(layers)

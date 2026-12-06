@@ -1,0 +1,5 @@
+capture,model,policy,cut,span_ns,joint_stream,joint_pack_calls,joint_pack_ns,joint_indexed_kv_write_calls,joint_indexed_kv_write_ns,joint_route_metadata_calls,joint_route_metadata_ns,joint_fc1_calls,joint_fc1_ns,joint_fc2_calls,joint_fc2_ns,joint_combine_calls,joint_combine_ns
+granite-profile-launches,granitemoe,joint_borrow,,21934401,13,24,46019,0,0,29,94656,29,4309940,56,2069988,56,187394
+granite-profile-rows,granitemoe,joint_borrow,,26151495,13,24,46464,0,0,29,93538,29,4656473,76,2141771,76,212098
+olmoe-profile-launches,olmoe,joint_borrow,,45470019,13,16,43104,0,0,19,76801,19,21404719,38,8945514,38,332322
+olmoe-profile-rows,olmoe,joint_borrow,,52623278,13,16,48000,0,0,19,76160,19,23283784,58,10192045,58,354544

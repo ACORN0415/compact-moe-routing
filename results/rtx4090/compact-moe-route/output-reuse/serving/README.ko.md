@@ -1667,6 +1667,19 @@ Nsight에서 Granite의 같은 기하인 KV 재사용과 페이지 외부는 FC1
 
 새 입력에서 상한 내 실행 가능 여부는 재현됐다. 초기 검증에서 관측한 기존 공동 배치 대비 속도 이점은 새 입력 쌍마다 방향이 달랐다. 같은 기하의 외부 페이지와 외부 Graph 풀까지 프로파일하기 위해 별도로 14,160 MiB를 적용했다. 세 경로 모두 FC1 16회와 병합 66회였으며, 병합 합산 시간은 KV 임대 0.363 ms, 외부 페이지 0.359 ms, 외부 Graph 풀 0.351 ms였다. 이 캡처에서는 작업 공간 주소만 바꿨을 때 병합 시간 감소가 관측되지 않았다. 성공 구성은 모두 각 요청의 로짓·유효 KV·후속 디코드가 비트 일치했다. [11개 시도 원본](kv-suffix-reuse/joint-tight-repeat.csv) · [Nsight 집계](kv-suffix-reuse/joint-tight-repeat-nsight.csv) · [커널 이벤트](kv-suffix-reuse/joint-tight-repeat-kernels/)
 
+##### FC1 호출 수를 유지하며 FC2·병합 호출을 줄이는 묶음 선택
+
+공동 배치에서 한 레이어의 FC1 묶음 수가 같다면, 각 묶음의 행을 더 좁혀 FC2 패널 폭을 키울 수 있다. 두 요청의 KV 임대 가능 범위와 같은 외부 예산에서, 가능한 가장 큰 행 묶음을 먼저 고르는 규칙과 FC1 호출 수를 먼저 최소화한 뒤 FC2 호출을 최소화하는 규칙을 비교했다. Granite 6 MiB와 OLMoE 10 MiB의 외부 작업 공간 상한에서 같은 체크포인트, 입력 형상과 native 상한을 사용했다.
+
+| 모델 | 마지막 레이어 행×열 | Nsight FC1 호출 | Nsight 병합 호출 · 합산 ms | 별도 입력 두 요청 완료 ms |
+| --- | --- | ---: | --- | ---: |
+| Granite | 512×256→384×512 | 29→29 | 76→56 · 0.212→0.187 | 21.55→21.71 |
+| OLMoE | 512×256→384×512 | 19→19 | 58→38 · 0.355→0.332 | 49.98→50.90 |
+
+OLMoE의 외부 slab은 10→9 MiB로 줄었고, 모델별 Graph 예약 피크는 그대로였다. 두 모델의 Nsight 병합 합산 시간은 줄었으며 프로파일 없는 별도 입력의 두 요청 완료시간은 소폭 늘었다. 12개 구성의 로짓·유효 KV 및 후속 디코드는 모두 비트 일치했다. [개발·검증·프로파일 원본](kv-suffix-reuse/joint-window-priority.csv) · [Nsight 단계](kv-suffix-reuse/joint-window-nsight.csv) · [커널 원본](kv-suffix-reuse/joint-window-kernels/)
+
+재현에는 `bench_kv_scratch_handoff --policy joint_borrow --panel-cols 128 --joint-window-priority rows|launches`를 사용한다. 개발의 입력 오프셋은 116,736·197,632, 별도 입력은 161,792·230,400이다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)
