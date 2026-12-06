@@ -1,0 +1,550 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index 6851f0ffc827700ec678d5d79f10da504d1bf511..1e0e689fdc942e8a179adb5d7a2c560576aac27a 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -94,7 +94,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+                prefix_c=None, decode_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0, PREFIX_COLUMNS: tl.constexpr = 0,
+                output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
+                input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, secondary_c=None, PRIMARY_OUTPUT_ROWS: tl.constexpr = 0):
+     rows = row_start + tl.arange(0, BLOCK_M)
+     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+     rk = tl.arange(0, BLOCK_K)
+@@ -176,6 +176,11 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+     if output_pages is not None:
+         row_base = _page_row_address(c_ptr, output_pages, out_rows, stride_cm, mask_m, PAGE_ELEMENTS, PAGE_STRIDE)
+         c_ptrs = row_base[:, None] + cols[None, :] * stride_cn
++    elif secondary_c is not None:
++        second = out_rows >= PRIMARY_OUTPUT_ROWS
++        out_base = tl.where(second, secondary_c, c_ptr)
++        local_rows = tl.where(second, out_rows - PRIMARY_OUTPUT_ROWS, out_rows)
++        c_ptrs = out_base[:, None] + local_rows[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
+     elif prefix_c is not None and pid_n * BLOCK_N < PREFIX_COLUMNS:
+         decode_row = out_rows >= PREFIX_ASSIGNMENTS
+         out_base = tl.where(decode_row, decode_c, prefix_c)
+@@ -279,7 +284,8 @@ def grouped_gemm_direct_kernel(
+         output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
+         input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None,
+         PAGE_STRIDE: tl.constexpr = 0, prefix_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0,
+-        PREFIX_COLUMNS: tl.constexpr = 0, SORTED_ROW_START: tl.constexpr = 0):
++        PREFIX_COLUMNS: tl.constexpr = 0, SORTED_ROW_START: tl.constexpr = 0,
++        secondary_c=None, PRIMARY_OUTPUT_ROWS: tl.constexpr = 0):
+     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
+     if tile_owners is None:
+         e_idx = tl.arange(0, BLOCK_E)
+@@ -320,7 +326,8 @@ def grouped_gemm_direct_kernel(
+                    output_assignment_rows=output_assignment_rows, TOKEN_ASSIGNMENT_TOP_K=TOKEN_ASSIGNMENT_TOP_K,
+                    input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=PAGE_ELEMENTS,
+                    PAGE_STRIDE=PAGE_STRIDE, prefix_c=prefix_c, decode_c=prefix_c,
+-                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
++                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS,
++                   secondary_c=secondary_c, PRIMARY_OUTPUT_ROWS=PRIMARY_OUTPUT_ROWS)
+ 
+ 
+ @triton.jit
+diff --git a/experiments/compact_moe_route/bench_retired_norm_model.py b/experiments/compact_moe_route/bench_retired_norm_model.py
+index 676c704fca08a0609dd7b3f3d887f203ffb9a792..81f971fa3942d595583c9a1447f26ce5784dd652 100644
+--- a/experiments/compact_moe_route/bench_retired_norm_model.py
++++ b/experiments/compact_moe_route/bench_retired_norm_model.py
+@@ -18,6 +18,9 @@ from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseD
+ from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+ from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
+ from experiments.compact_moe_route.workspace_retired_fc1 import terminal_band
++from experiments.compact_moe_route.workspace_split_fc1 import (
++    LoanPlan, count_calls, equal_storage, execute_fc1_loans, plan_fc1_loans,
++)
+ from experiments.compact_moe_route.workspace_output import Schedule as OutputSchedule
+ from experiments.compact_moe_route.workspace_output import plan_workspace, round_allocation, run_output_workspace
+ 
+@@ -40,7 +43,7 @@ def paired_samples(graphs, blocks, restore, burst):
+ 
+ 
+ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, native_cap, tiled_route,
+-            paired_blocks, paired_burst):
++            paired_blocks, paired_burst, equal_arena, equal_maps, layer_scratch):
+     config = model.config
+     layers = config.num_hidden_layers
+     hidden, heads = config.hidden_size, config.num_key_value_heads
+@@ -66,21 +69,35 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+     if any(not any(bands) for bands in terminal_by_mode.values()):
+         raise ValueError("A terminal schedule requires at least one feasible reused FC1 tail")
+ 
++    private_spill_sizes = {
++        name: max(((w.end - w.first) * config.num_experts_per_tok - w.primary) * decoder.layers[0][2][1].shape[1]
++                  for w in plan.windows)
++        for name, plan in schedules.items() if name.removesuffix("_repeat").endswith("_external_spill")
++    }
++
+     def forward(plan, mode=None):
+         state = Cohort(prompt, bind_cache(backing, 0))
+         if plan is None:
+             return prefill(model, prompt, cache=state.cache)
+-        scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
+-        spare = (torch.empty(spare_sizes[mode], device=model.device, dtype=model.dtype)
+-                 if mode in spare_sizes else None)
++        def allocate():
++            scratch = torch.empty(max(plan.external_elements, equal_arena), device=model.device, dtype=model.dtype)
++            additional = max(spare_sizes.get(mode, 0), private_spill_sizes.get(mode, 0))
++            spare = torch.empty(additional, device=model.device, dtype=model.dtype) if additional else None
++            return scratch, spare
++
++        if not layer_scratch:
++            scratch, spare = allocate()
+         direct_donation = isinstance(plan, OutputSchedule)
+         if not direct_donation:
+-            maps = (torch.empty(plan.route_capacity, device=model.device, dtype=torch.uint16),
++            capacity = max(plan.route_capacity, equal_maps)
++            maps = (torch.empty(capacity, device=model.device, dtype=torch.uint16),
+                     torch.empty(experts, device=model.device, dtype=torch.int32),
+-                    torch.empty(plan.route_capacity, device=model.device, dtype=torch.uint16))
++                    torch.empty(capacity, device=model.device, dtype=torch.uint16))
+         inputs = decoder.inputs(state)
+         for layer, block, weights in decoder.layers:
+             residual, (activation, ids, probs) = decoder.route(layer, block, inputs)
++            if layer_scratch:
++                scratch, spare = allocate()
+             if direct_donation:
+                 expert_output = run_output_workspace(
+                     activation, ids, probs, weights, plan, block_m, donate_input=True, external_scratch=scratch,
+@@ -88,6 +105,11 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                 )
+                 decoder.finish_layer(layer, inputs, residual, expert_output)
+                 del expert_output
++            elif isinstance(plan, LoanPlan):
++                scale = layer.residual_multiplier if decoder.granite else 1.0
++                inputs.hidden = execute_fc1_loans(activation, ids, probs, weights, residual.view(-1, hidden),
++                                                  plan.windows, scale, scratch, maps,
++                                                  private_spill=spare).view_as(residual)
+             else:
+                 scale = layer.residual_multiplier if decoder.granite else 1.0
+                 inputs.hidden = run_retired_norm(activation, ids, probs, weights, residual.view(-1, hidden),
+@@ -96,6 +118,8 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                                                   terminal_bands=terminal_by_mode.get(mode),
+                                                   disjoint_terminal=spare).view_as(residual)
+             del activation, ids, probs, residual
++            if layer_scratch:
++                del scratch, spare
+         logits = decoder.output(inputs, state, last_only=True)
+         return state, logits
+ 
+@@ -139,13 +163,22 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+     def observation(mode, address, elapsed, replay_peak):
+         plan = schedules[mode]
+         sizes, widths, meta, loans = plan_geometry(plan)
+-        bands = terminal_by_mode.get(mode, (None for _ in widths))
+-        gathers = sum(ceil(hidden / w) if band is None else band.column // w + 1
+-                      for w, band in zip(widths, bands, strict=True))
++        bands = terminal_by_mode.get(mode, (None,) * len(widths))
++        if isinstance(plan, LoanPlan):
++            calls = [count_calls(w, hidden) for w in plan.windows]
++            projections, gathers = (sum(v) for v in zip(*calls, strict=True))
++        else:
++            projections = sum(ceil(hidden / w) if band is None else band.column // w + len(band.stops)
++                              for w, band in zip(widths, bands, strict=True))
++            gathers = sum(ceil(hidden / w) if band is None else band.column // w + 1
++                          for w, band in zip(widths, bands, strict=True))
+         return dict(address=address, mode=mode, whole_prefill_us=elapsed, tokens_per_s=tokens * 1e6 / elapsed,
+                     layer_peak_estimate_bytes=plan.allocated_bytes + round_allocation(2 * spare_sizes.get(mode, 0)),
+                     metadata_allocation_bytes=meta, terminal_disjoint_bytes=2 * spare_sizes.get(mode, 0),
+-                    external_scratch_bytes=plan.external_elements * 2,
++                    private_spill_bytes=2 * private_spill_sizes.get(mode, 0), layer_scratch=layer_scratch,
++                    external_scratch_bytes=max(plan.external_elements, equal_arena) * 2,
++                    matched_route_capacity=equal_maps, fc1_launches_per_layer=len(sizes),
++                    fc2_launches_per_layer=projections,
+                     tokens_per_chunk="|".join(map(str, sizes)),
+                     panel_cols="|".join(map(str, widths)),
+                     combine_launches_per_layer=gathers, paired_burst=paired_burst,
+@@ -185,9 +218,12 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+         with capture_range(True):
+             for mode, plan in schedules.items():
+                 sizes, widths, _, _ = plan_geometry(plan)
+-                bands = terminal_by_mode.get(mode, (None for _ in widths))
+-                panels = sum(ceil(hidden / w) if band is None else band.column // w + 1
+-                             for w, band in zip(widths, bands, strict=True))
++                if isinstance(plan, LoanPlan):
++                    panels = sum(count_calls(w, hidden)[1] for w in plan.windows)
++                else:
++                    bands = terminal_by_mode.get(mode, (None,) * len(widths))
++                    panels = sum(ceil(hidden / w) if band is None else band.column // w + 1
++                                 for w, band in zip(widths, bands, strict=True))
+                 label = f"output-workspace/{config.model_type}/validation/{tokens}/769/0/{mode}/{len(sizes)}/{panels}p/{layers}"
+                 graph, _ = graphs[mode]
+                 with torch.cuda.nvtx.range(label):
+@@ -196,6 +232,9 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+ 
+ 
+ def plan_geometry(plan):
++    if isinstance(plan, LoanPlan):
++        return ([step.end-step.first for step in plan.windows], [step.width for step in plan.windows],
++                plan.metadata_bytes, sum(step.panel_in_norm for step in plan.windows))
+     if isinstance(plan, OutputSchedule):
+         return ([chunk.stop - chunk.start for chunk in plan.chunks], [chunk.panel_cols for chunk in plan.chunks],
+                 plan.allocated_bytes - round_allocation(2 * plan.external_elements), 0)
+@@ -227,6 +266,10 @@ def main():
+     parser.add_argument("--paired-burst", type=int, default=1)
+     parser.add_argument("--terminal-fc1", action="store_true", help="Add terminal FC2 bands to the prefix schedules")
+     parser.add_argument("--native-cap-mib", type=int)
++    parser.add_argument("--spill-three", nargs=3, type=int)
++    parser.add_argument("--spill-windows", nargs="+", type=int)
++    parser.add_argument("--layer-scratch", action="store_true")
++    parser.add_argument("--no-spill-three-budget", type=float, help="Independent external budget for the no-spill matched-window control")
+     args = parser.parse_args()
+     if (min(args.tokens, args.samples, args.replays, args.paired_burst) < 1 or min(args.offsets) < 0
+             or abs(args.offsets[1] - args.offsets[0]) < args.tokens):
+@@ -263,6 +306,38 @@ def main():
+         prefix_schedules = {name: plan for name, plan in schedules.items() if name.startswith("prefix")}
+         schedules.update({name + "_terminal": plan for name, plan in prefix_schedules.items()})
+         schedules.update({name + "_terminal_disjoint": plan for name, plan in prefix_schedules.items()})
++    equal_arena, equal_maps = 0, 0
++    spill_sizes = args.spill_windows if args.spill_windows is not None else args.spill_three
++    if spill_sizes:
++        max_chunk = max(spill_sizes)
++        equal_maps = max_chunk * config.num_experts_per_tok
++        if not args.tiled_route or args.block_m != 16 or equal_maps > 8192:
++            parser.error("Split FC1 loans require tiled routing and Block M=16 within 8192 assignments")
++        equal_arena, metadata = equal_storage(intermediate, experts, config.num_experts_per_tok, budget, max_chunk)
++        geometry = (args.tokens, hidden, intermediate, config.num_experts_per_tok)
++        sizes = tuple(spill_sizes)
++        count = len(sizes)
++        name = f"spill{count}"
++        next_name = f"spill{count + 1}"
++        ordinary = plan_fc1_loans(*geometry, equal_arena, max_chunk, count + 1)
++        ordinary_sizes = tuple(w.end-w.first for w in ordinary)
++        schedules[name] = LoanPlan(plan_fc1_loans(*geometry, equal_arena, max_chunk, count, fixed=sizes),
++                                   equal_arena, metadata, equal_maps)
++        schedules[name+"_joint"] = LoanPlan(
++            plan_fc1_loans(*geometry, equal_arena, max_chunk, count, fixed=sizes, terminal=True),
++            equal_arena, metadata, equal_maps)
++        schedules[name+"_external_spill"] = schedules[name+"_joint"]
++        schedules[next_name] = LoanPlan(ordinary, equal_arena, metadata, equal_maps)
++        schedules[next_name+"_joint"] = LoanPlan(
++            plan_fc1_loans(*geometry, equal_arena, max_chunk, count + 1, fixed=ordinary_sizes, terminal=True),
++            equal_arena, metadata, equal_maps)
++        if args.no_spill_three_budget is not None:
++            private_arena, private_metadata = equal_storage(
++                intermediate, experts, config.num_experts_per_tok,
++                int(args.no_spill_three_budget * 2**20), max_chunk)
++            schedules[f"external{count}"] = LoanPlan(
++                plan_fc1_loans(*geometry, private_arena, max_chunk, count, enabled=False),
++                private_arena, private_metadata, equal_maps)
+     if args.only is not None:
+         if args.only not in schedules:
+             parser.error("Select one of the supplied schedule names")
+@@ -276,7 +351,8 @@ def main():
+     rows = [dict(model=config.model_type, offset=args.offsets[row["address"]], expert_cap_bytes=budget,
+                  block_m=args.block_m, **row)
+             for row in compare(model, prompts, schedules, args.block_m, args.samples, args.replays, args.nsight, native_cap,
+-                               args.tiled_route, args.paired_blocks if args.pair else 0, args.paired_burst)]
++                               args.tiled_route, args.paired_blocks if args.pair else 0, args.paired_burst,
++                               equal_arena, equal_maps, args.layer_scratch)]
+     write_csv(args.output, rows)
+ 
+ 
+diff --git a/experiments/compact_moe_route/workspace_retired_fc1.py b/experiments/compact_moe_route/workspace_retired_fc1.py
+index 781d5fa1362fd4aaeedab607bb3af916d1cad582..2088d51f86c6043c1e2136f8192396e7b08e8886 100644
+--- a/experiments/compact_moe_route/workspace_retired_fc1.py
++++ b/experiments/compact_moe_route/workspace_retired_fc1.py
+@@ -21,9 +21,10 @@ class TerminalBand:
+         return self.stops[0]
+ 
+ 
+-def terminal_band(rows, intermediate, hidden, panel_cols, block_m, block_n):
++def terminal_band(rows, intermediate, hidden, panel_cols, block_m, block_n, *, retired_rows=None):
+     """Keep the original number of FC2 launches or reduce it at the same storage bound."""
+     ordinary = triton.cdiv(hidden, panel_cols)
++    retired_rows = rows if retired_rows is None else retired_rows
+     capacity = rows * panel_cols
+     best = None
+     for column in range(0, hidden, panel_cols):
+@@ -37,7 +38,7 @@ def terminal_band(rows, intermediate, hidden, panel_cols, block_m, block_n):
+         stops = [first]
+         retired = first
+         while retired < rows:
+-            limit = first + retired * intermediate // width
++            limit = first + min(retired, retired_rows) * intermediate // width
+             bound = rows if limit >= rows else limit // block_m * block_m
+             if bound <= retired:
+                 break
+@@ -54,25 +55,34 @@ def terminal_band(rows, intermediate, hidden, panel_cols, block_m, block_n):
+     return best[1]
+ 
+ 
+-def _project_rows(activation, weights, offsets, output, first, end, block_m, block_n):
++def _project_rows(activation, weights, offsets, output, first, end, block_m, block_n, spill=None):
+     rows = end - first
+     experts, intermediate, width = weights.shape
+     slots = num_row_slots(rows, experts, block_m)
+-    source = activation[first:end]
++    primary_rows = activation.shape[0]
++    secondary = None
++    if spill is not None and first >= primary_rows:
++        source = spill[first - primary_rows:end - primary_rows]
++    else:
++        source = activation[first:end]
++        if spill is not None and end > primary_rows:
++            secondary = spill[:end - primary_rows]
+     cfg = DEFAULT_CONFIG
+     grouped_gemm_direct_kernel[(slots * triton.cdiv(width, block_n),)](
+         source, weights, output, offsets, rows, width, intermediate, experts, slots,
+         *source.stride(), *weights.stride(), *output.stride(),
+         BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=cfg["BLOCK_K"],
+         BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=cfg["GROUP_M"],
+-        SORTED_ROW_START=first, num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
++        SORTED_ROW_START=first, secondary_a=secondary, PRIMARY_ROWS=source.shape[0],
++        num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+     )
+ 
+ 
+ def finish_band(activation, weights, offsets, inverse, probabilities, residual, panel_storage, band,
+-                panel_cols, block_m, block_n, scale, *, disjoint_storage=None, audit=False):
++                panel_cols, block_m, block_n, scale, *, disjoint_storage=None, audit=False, spill=None):
+     """Use only FC1 bytes outside the current input span, with one combine after all writes."""
+-    rows, intermediate = activation.shape
++    primary_rows, intermediate = activation.shape
++    rows = primary_rows + (spill.shape[0] if spill is not None else 0)
+     width = band.width
+     first_rows = band.first_rows
+     first_output = panel_storage[:first_rows * width].view(first_rows, width)
+@@ -81,22 +91,28 @@ def finish_band(activation, weights, offsets, inverse, probabilities, residual,
+     weights = weights[..., band.column:]
+     if audit:
+         expected = activation.new_empty((rows, width))
++        if spill is None:
++            expected_input = activation
++        else:
++            import torch
++
++            expected_input = torch.cat((activation, spill), dim=0)
+         reference_panel = activation.new_empty((rows, panel_cols))
+         config = {"BLOCK_M": block_m, "BLOCK_N": block_n}
+         for column in range(0, width, panel_cols):
+             stop = min(width, column + panel_cols)
+             panel = reference_panel[:, :stop - column]
+-            grouped_gemm_direct(activation, weights[..., column:stop], offsets, out=panel, config=config)
++            grouped_gemm_direct(expected_input, weights[..., column:stop], offsets, out=panel, config=config)
+             expected[:, column:stop].copy_(panel)
+     first = 0
+     for stop in band.stops:
+         if first == 0:
+             destination = first_output
+         else:
+-            if disjoint_storage is None and (stop - first_rows) * width > first * intermediate:
++            if disjoint_storage is None and (stop - first_rows) * width > min(first, primary_rows) * intermediate:
+                 raise AssertionError("FC2 writes must end before the current FC1 input span")
+             destination = suffix_output[first - first_rows:stop - first_rows]
+-        _project_rows(activation, weights, offsets, destination, first, stop, block_m, block_n)
++        _project_rows(activation, weights, offsets, destination, first, stop, block_m, block_n, spill)
+         first = stop
+     if audit:
+         from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
+diff --git a/experiments/compact_moe_route/workspace_split_fc1.py b/experiments/compact_moe_route/workspace_split_fc1.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c61a814d848b0f1a043cdb38d23267d69aa75d8c
+--- /dev/null
++++ b/experiments/compact_moe_route/workspace_split_fc1.py
+@@ -0,0 +1,204 @@
++"""Plan FC1 loans in older normalization rows and FC2 loans in retired FC1 rows."""
++
++from dataclasses import dataclass
++from functools import lru_cache
++from itertools import accumulate
++
++import torch
++import triton
++
++from experiments.claude_grouped_gemm.grouped_gemm import (
++    DEFAULT_CONFIG, grouped_gemm_direct, grouped_gemm_direct_kernel, num_row_slots,
++)
++from experiments.compact_moe_route.joint_route import _prepare_workspace_route
++from experiments.compact_moe_route.workspace_output import round_allocation
++from experiments.compact_moe_route.workspace_retired_fc1 import _project_rows, finish_band, terminal_band
++from moe_forward import _combine_kernel, _route_small, Route
++
++
++@dataclass(frozen=True)
++class Window:
++    first: int
++    end: int
++    width: int
++    primary: int
++    panel_in_norm: bool
++    terminal: object | None
++
++@dataclass(frozen=True)
++class LoanPlan:
++    windows: tuple[Window, ...]
++    external_elements: int
++    metadata_bytes: int
++    route_capacity: int
++
++    @property
++    def allocated_bytes(self):
++        return 2 * self.external_elements + self.metadata_bytes
++
++
++def count_calls(window, hidden):
++    band = window.terminal
++    if band is None:
++        count = triton.cdiv(hidden, window.width)
++        return count, count
++    return band.column // window.width + len(band.stops), band.column // window.width + 1
++
++
++def equal_storage(intermediate, experts, fanout, budget, max_chunk):
++    maps = 2 * round_allocation(max_chunk * fanout * 2) + round_allocation(experts * 4)
++    capacity = (budget - maps) // 512 * 256
++    if capacity < intermediate * fanout:
++        raise ValueError("The budget cannot hold a single routed token")
++    return capacity, maps
++
++
++def plan_fc1_loans(tokens, hidden, intermediate, fanout, arena, max_chunk, windows,
++                   *, terminal=False, enabled=True, token_tile=8, fixed=None):
++    """Choose fixed boundaries by counting prefill and merge launches on an aligned grid."""
++    panel_tile = 128
++    block_m = 16
++    if tokens % token_tile or windows < 1:
++        raise ValueError("Use a whole number of token tiles and windows")
++
++    @lru_cache(maxsize=None)
++    def choose(first, end):
++        rows = (end - first) * fanout
++        primary = min(rows, arena // intermediate)
++        borrowed = (rows - primary) * intermediate
++        if (borrowed and not enabled) or borrowed > first * hidden:
++            return None
++        new_norm = end * hidden - borrowed
++        external = arena - primary * intermediate
++        norm_width = new_norm // (rows * panel_tile) * panel_tile
++        external_width = external // (rows * panel_tile) * panel_tile
++        width = min(hidden, max(norm_width, external_width))
++        if not width:
++            return None
++        band = (terminal_band(rows, intermediate, hidden, width, block_m, panel_tile, retired_rows=primary)
++                if terminal else None)
++        return Window(first, end, width, primary, norm_width >= external_width, band)
++
++    if fixed is not None:
++        if len(fixed) != windows or sum(fixed) != tokens or any(not 0 < n <= max_chunk for n in fixed):
++            raise ValueError("Fixed sizes must cover the input and fit the route buffers")
++        bounds = (0, *accumulate(fixed))
++        plan = tuple(choose(a, b) for a, b in zip(bounds, bounds[1:]))
++        if not all(plan):
++            raise ValueError("The fixed boundaries cannot fit the workspace")
++        return plan
++
++    @lru_cache(maxsize=None)
++    def best(first, left):
++        if left == 0:
++            return ((0, 0), ()) if first == tokens else None
++        low = max(first + token_tile, tokens - (left - 1) * max_chunk)
++        low = triton.cdiv(low, token_tile) * token_tile
++        high = min(first + max_chunk, tokens - (left - 1) * token_tile)
++        candidates = []
++        for end in range(low, high + 1, token_tile):
++            step = choose(first, end)
++            if step is None:
++                continue
++            remaining = best(end, left - 1)
++            if remaining is not None:
++                (fc2_tail, merge_tail), tail = remaining
++                fc2, merge = count_calls(step, hidden)
++                candidates.append(((fc2 + fc2_tail, merge + merge_tail), (step, *tail)))
++        if not candidates:
++            return None
++        return min(candidates, key=lambda x: (sum(x[0]), x[0], -x[1][0].end))
++
++    result = best(0, windows)
++    if result is None:
++        raise ValueError("This number of windows does not fit")
++    return result[1]
++
++
++def _project_fc1(a, weights, offsets, primary, donor, rows, token_ids):
++    experts, hidden, doubled = weights.shape
++    intermediate = doubled // 2
++    config = DEFAULT_CONFIG
++    block_m, block_n = 16, config["BLOCK_N"]
++    slots = num_row_slots(rows, experts, block_m)
++    grouped_gemm_direct_kernel[(slots * triton.cdiv(intermediate, block_n),)](
++        a, weights, primary, offsets, rows, intermediate, hidden, experts, slots,
++        *a.stride(), *weights.stride(), *primary.stride(),
++        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=config["BLOCK_K"],
++        BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=config["GROUP_M"],
++        token_ids=token_ids, input_rows=a.shape[0], SWIGLU=True,
++        secondary_c=donor, PRIMARY_OUTPUT_ROWS=primary.shape[0],
++        num_warps=config["num_warps"], num_stages=config["num_stages"],
++    )
++
++
++def execute_fc1_loans(a, ids, probs, weights, residual, plan, scale, external, maps, *,
++                      audit=False, private_spill=None):
++    from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
++
++    up, down = weights
++    experts, intermediate, hidden = down.shape
++    fanout = ids.shape[-1]
++    tokens, offsets, inverse = maps
++    route = Route(tokens, offsets, inverse)
++    norm = a.view(-1)
++    for step in plan:
++        first, end = step.first, step.end
++        rows = (end - first) * fanout
++        primary_cells = step.primary * intermediate
++        borrowed = (rows - step.primary) * intermediate
++        if borrowed > first * hidden:
++            raise AssertionError("FC1 spill overlaps unread normalization input")
++        activation = external[:primary_cells].view(step.primary, intermediate)
++        spill_source = norm if private_spill is None else private_spill
++        spill = spill_source[:borrowed].view(rows - step.primary, intermediate) if borrowed else None
++        panel_cells = rows * step.width
++        if step.panel_in_norm:
++            if borrowed + panel_cells > end * hidden:
++                raise AssertionError("FC2 panel reaches live normalization input")
++            panel_storage = norm[borrowed:borrowed + panel_cells]
++        else:
++            panel_storage = external[primary_cells:primary_cells + panel_cells]
++        panel = panel_storage.view(rows, step.width)
++        selected_ids = ids[first:end]
++        if not _prepare_workspace_route(selected_ids, route, activation):
++            if rows > 4096:
++                raise RuntimeError("The shape requires tiled route preparation")
++            _route_small[(1,)](selected_ids, tokens, offsets, inverse, None, rows, experts, fanout,
++                               max(16, triton.next_power_of_2(rows)), max(2, triton.next_power_of_2(experts)))
++        normalized = a[first:end]
++        if audit:
++            untouched_fc1 = a[first:].clone()
++            untouched_fc2 = a[end:].clone()
++            oracle = grouped_gemm_direct(normalized, up, offsets, token_ids=tokens[:rows], swiglu=True,
++                                         config={"BLOCK_M": 16})
++        _project_fc1(normalized, up, offsets, activation, spill, rows, tokens[:rows])
++        if audit:
++            assert_bitwise_equal(a[first:], untouched_fc1)
++            assert_bitwise_equal(activation, oracle[:step.primary])
++            if spill is not None:
++                assert_bitwise_equal(spill, oracle[step.primary:])
++        stop = step.terminal.column if step.terminal is not None else hidden
++        for col in range(0, stop, step.width):
++            end_col = min(stop, col + step.width)
++            source = panel[:, :end_col - col]
++            down_slice = down[..., col:end_col]
++            _project_rows(activation, down_slice, offsets, source, 0, rows, 16, 128, spill)
++            if audit:
++                expected = oracle.new_empty((rows, step.width))[:, :end_col - col]
++                grouped_gemm_direct(oracle, down_slice, offsets, out=expected, config={"BLOCK_M": 16})
++                assert_bitwise_equal(source, expected)
++            destination = residual[first:end, col:end_col]
++            count = destination.numel()
++            _combine_kernel[(triton.cdiv(count, 256),)](
++                source, inverse[:rows], probs[first:end], destination, count,
++                source.stride(0), destination.stride(0), end_col - col, fanout, 256,
++                residual=destination, RESIDUAL_SCALE=scale, RESIDUAL_STRIDE=destination.stride(0),
++                DONATE_RESIDUAL=True,
++            )
++        if step.terminal is not None:
++            finish_band(activation, down, offsets, inverse[:rows], probs[first:end], residual[first:end],
++                        panel_storage, step.terminal, step.width, 16, 128, scale, spill=spill, audit=audit)
++        if audit:
++            assert_bitwise_equal(a[end:], untouched_fc2)
++    return residual
