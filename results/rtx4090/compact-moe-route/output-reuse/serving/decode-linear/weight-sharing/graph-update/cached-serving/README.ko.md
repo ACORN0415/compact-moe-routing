@@ -18,6 +18,8 @@ RTX 4090에서 같은 PyTorch 캡처를 사용해 두 디코드 정책을 실행
 
 복제 경로는 변경된 각 단계에 드라이버 실행 객체 두 개를 추가한다. 검색 및 캐시 대비 재생 구간의 NVML 피크가 각각 158, 216, 372 MiB 올랐다. NVML은 외부에서 약 15 ms 간격으로 관측한 프로세스 트리의 합이며 재생 구간은 작업 사이 준비를 포함한다. 첫 두 구간에서 같은 수준이었던 프로세스 전체 피크에는 복제 전 검증이 포함된다. Conversation 캐시의 프로세스 전체 피크는 준비 전 20 MiB 높았다. Granite 3.1의 설정 상한은 7,706 MiB였다. [메모리 원본](memory.csv) · [샘플과 재생 경계](nvml-samples.csv.gz) · [단계 시각](phases.csv)
 
+[수정본 하나씩 추가하는 별도 측정](clone-residency/README.ko.md)에서 수정본의 NVML 증가분은 세 조건에서 각각 78, 108, 186 MiB였다.
+
 캐시 경로에서 갱신 CPU 시간을 차감한 두 번째 동시 요청의 지연 개선 중앙값은 OLMoE ToolAgent 4.841 ms(28/40), Conversation 1.805 ms(27/40), Granite 3.1 2.376 ms(23/40)였다. 같은 정책 A/A 차감 후 중앙값은 각각 −2.095, +0.396, −2.501 ms다. 복제 경로의 해당 개선 중앙값은 +0.939, +0.809, +0.737 ms였고, A/A는 +0.074, −0.392, +0.292 ms였다. 전략마다 별도 프로세스에서 실행했으므로 수치에는 프로세스 간 변동이 포함된다. 같은 전략의 요청별 대조와 같은 구간의 장치 피크를 함께 기록했다. [대응 지연과 A/A](paired-summary.csv)
 
 `e14bbce`에서 `git apply --unidiff-zero experiment.patch`를 적용한다. [빌드와 입력](../../README.ko.md)을 사용하고 `bench_private_tail_wave`에 `--retarget-gemv head` 또는 `--retarget-gemv attention`과 `--phase-log PHASES.csv --graph-edit-strategy scan|cached|clone`을 전달한다. 매 실행은 `--blocks 1 --offsets 122880 192512`로 시작하고, 원본은 시나리오·디코드 SM·전략·투영·메모리 상한을 파일명에 기록한다. CUDA 실행 객체 원본의 플래그는 복제본에 동일하게 적용했다. [실험 패치](experiment.patch) · [CUDA Driver API](https://docs.nvidia.com/cuda/archive/12.6.2/cuda-driver-api/group__CUDA__GRAPH.html)

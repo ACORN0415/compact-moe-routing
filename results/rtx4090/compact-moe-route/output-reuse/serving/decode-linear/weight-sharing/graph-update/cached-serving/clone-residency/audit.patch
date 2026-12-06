@@ -1,0 +1,35 @@
+--- a/experiments/compact_moe_route/bench_private_tail_wave.py
++++ b/experiments/compact_moe_route/bench_private_tail_wave.py
+@@ -12 +12 @@
+-from time import perf_counter, perf_counter_ns
++from time import perf_counter, perf_counter_ns, sleep
+@@ -257,0 +258,2 @@
++    parser.add_argument("--clone-staged-audit", action="store_true",
++                        help="Sample steady memory before either clone, after one clone and after both")
+@@ -287,0 +290,2 @@
++    if args.clone_staged_audit and (args.graph_edit_strategy != "clone" or args.phase_log is None):
++        parser.error("The clone audit needs clone replay and a phase log")
+@@ -546,5 +550,6 @@
+-            if args.graph_edit_strategy == "clone":
+-                for layout in comparisons:
+-                    variant = layout == ("rows2" if args.retarget_gemv == "attention" else f"rows{args.decode_gemv_rows}-head4")
+-                    baseline_clone = layout.endswith("_repeat")
+-                    lane = []
++        if args.graph_edit_strategy == "clone":
++            for layout in comparisons:
++                variant = layout == ("rows2" if args.retarget_gemv == "attention" else f"rows{args.decode_gemv_rows}-head4")
++                baseline_clone = layout.endswith("_repeat")
++                lane = []
++                with decode_scope():
+@@ -557 +562,10 @@
+-                    clone_replays[layout] = lane
++                clone_replays[layout] = lane
++                if args.clone_staged_audit:
++                    restore(0)
++                    run_wave(a_graphs[geometry(policies[0])], lane, streams, policies[0], "decode_first")
++                    torch.cuda.empty_cache()
++                    phase = ("original_and_two_clones" if baseline_clone else
++                             "original_and_one_clone" if variant else "original_only")
++                    mark_phase(f"{phase}_start")
++                    sleep(0.2)
++                    mark_phase(f"{phase}_end")
