@@ -87,6 +87,8 @@ Nsight의 전체 프리필 병합 시간은 Granite 2.685–2.687→2.551–2.55
 
 레이어 재현은 `bench_output_workspace --split-panel-ablation --fc2-block-n 64|128`에 원본의 적응형 후보를 준다. 전체 모델은 Granite `--split-panel-base adaptive16 --fc2-block-n 64`, OLMoE `--split-panel-base adaptive32 --fc2-block-n 128`을 사용한다.
 
+별도 두 입력에서 CUDA Graph를 같은 프로세스에 캡처하고 무작위 순서로 각각 12쌍을 재생했다. 연속 폭 대비 분리 패널의 쌍별 지연 감소는 Granite −3.54%·+2.41%, OLMoE −0.07%·−0.42%였다. 같은 연속 경로를 다시 캡처한 A/A 차이는 Granite +0.46%·−1.95%, OLMoE +0.61%·−1.00%였다. Eager에서 관측한 Granite 개선은 이 Graph 반복에서 재현되지 않았다. 두 입력 A→B→A의 전체 최종 위치 로짓·토큰·KV는 무제한 실행과 비트 일치했다. 재현에는 `bench_split_panel_graph`와 원본의 적응형 후보·열 타일·예산을 사용한다. [교차 재생 192개](panel-width-split-graph.csv)
+
 ## Nsight Systems 병합 커널 측정
 
 RTX 4090에서 같은 2,048토큰 프리필을 Nsight Systems 2024.4.2로 재실행했다. 모델당 독립 캡처 2회에 WikiText 구간 2개와 구간당 무작위 순서 반복 4회를 넣었다. 각 요청을 동기화된 NVTX 범위로 표시하고, 모든 전문가 레이어에서 실행된 `_combine_kernel`의 GPU 실행 시간을 더했다. 이 합계에는 CPU 런치 시간, 커널 사이의 대기 시간, FC2가 포함되지 않는다. 각 요청의 병합 호출 수가 레이어 수 × 토큰 묶음 수 × FC2 패널 수와 일치하는지 확인했다. 모든 정책에서 마지막 FP16 로짓은 무제한 경로와 비트 단위로 일치했다.
