@@ -1,0 +1,7 @@
+scenario,tokens,budget_mib,panel_cols,seed,exit
+granite31,128,0.60,128,1931,0
+olmoe,128,0.80,128,1931,0
+granite31,512,1.90,128,1931,0
+olmoe,512,2.50,256,1931,0
+granite31,128,0.60,128,2719,0
+olmoe,128,0.80,128,2719,0
