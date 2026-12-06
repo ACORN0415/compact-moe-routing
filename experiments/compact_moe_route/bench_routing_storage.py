@@ -16,6 +16,7 @@ from experiments.compact_moe_route.bench_checkpoint import peak_bytes
 from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bitmap_route import BitmapRoute, _rank, prepare_bitmap, prepare_packed_inverse, prepare_rank_payload
 from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank, _list_select, prepare_bucket_list
+from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, expand_checkpoints
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute, expand_packed_inverse
 from experiments.compact_moe_route.plane_route import PlaneRoute, expand_planes
 from experiments.compact_moe_route.quotient_route import QuotientRoute, expand_quotients
@@ -86,7 +87,13 @@ def maps(ids, route, *, output_dtype=torch.int32):
     block = 128
     grid = (triton.cdiv(size, block),)
     output = torch.empty(size, dtype=output_dtype, device=ids.device)
-    if isinstance(route, PackedInverseRoute):
+    if isinstance(route, CheckpointRoute):
+        def select():
+            return expand_checkpoints(ids, route, output, expert_order=True)
+
+        def rank():
+            return expand_checkpoints(ids, route, output, expert_order=False)
+    elif isinstance(route, PackedInverseRoute):
         def select():
             return expand_packed_inverse(route, output, ids.shape[1], expert_order=True)
 

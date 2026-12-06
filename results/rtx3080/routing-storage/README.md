@@ -4071,3 +4071,96 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
   --tree-windows 2048 16384 --tree-cutoff smallest --tree-implicit-offsets \
   --tree-budget-bits 6.95 --quotient-bits 2 --bitmap-cutoffs 4 --allocation-only
 ```
+
+#### Token-window checkpoints without slot codes
+
+Given the original token-by-slot expert IDs, the stable global row of
+a slot is its expert's global start plus the number of earlier slots
+assigned to that expert. Store only that expert-local count at each
+internal boundary of a fixed-size token window. The count before the
+first window is zero and the final counts follow from the expert ends.
+For `T` tokens, `E` experts and `W` tokens per window, the route
+occupies `2E(ceil(T/W)-1) + 4E` bytes. This excludes the original ID
+tensor, which both lookups need.
+
+The online builder writes nonfinal window counts directly into the
+checkpoint allocation and puts the last window's counts in the
+expert-ends allocation. It scans both in place. At lookup, a tile
+recounts the prefix of its window before the tile and stably groups
+the tile's slots by expert. Adding each slot's within-tile rank to
+the expert start, the checkpoint and the recounted prefix gives
+its global row. The same computation scatters tokens into FC1 order
+or writes rows into token-slot order. Combine uses the latter map
+with the ordered reduction. The maps are temporary. The format is
+allocated by shape and uses the original ID buffer throughout the
+graph.
+
+Sampled rank indexes over a retained input and local ranks from a
+stable GPU multisplit are established techniques. The route here
+uses a retained top-k tensor as the ordered input and keeps only the
+expert totals at fixed token boundaries. In the earlier relative
+forecast in section 7, checkpoints support prediction alongside
+per-slot codes and cutoffs. This layout uses the checkpoints for
+exact batched rank reconstruction and makes map generation part of
+lookup. The 16-bit checkpoint field assumes at most one assignment
+per expert per token and at most 65,536 tokens, with the final count
+stored via the 32-bit expert ends.
+[Succinct indexes over original data](https://arxiv.org/abs/1108.2157) ·
+[GPU Multisplit](https://arxiv.org/abs/1701.01189)
+
+| Format | Qwen 12,288 metadata (B) | Qwen prepare peak (B) | Granite 2,048 metadata (B) | Granite prepare peak (B) |
+|---|---:|---:|---:|---:|
+| Mixed-width maps | 590,848 | 3,187,200 | 65,664 | 539,136 |
+| Sampled bidirectional bitmap | 443,392 | 444,416 | 8,832 | 9,216 |
+| Rounded cutoffs | 160,768 | 210,944 | 19,072 | 20,992 |
+| Elias–Fano cutoffs, interval 16 | 148,480 | 198,656 | 17,024 | 18,944 |
+| Borrowed ID and residue fallback | 50,180 | 90,112 | 6,532 | 13,824 |
+| Checkpoints every 128 tokens | 49,664 | 49,664 | 1,088 | 1,536 |
+| Checkpoints every 256 tokens | 25,088 | 25,088 | 576 | 1,024 |
+| Checkpoints every 512 tokens | 12,800 | 12,800 | 320 | 1,024 |
+
+Medians use six routing captures per model. Each checkpoint row
+and the residue fallback also read the original 393,216-byte
+Qwen or 65,536-byte Granite int32 ID tensor in the map benchmark.
+The sampled bitmap uses a compact copy at lookup. The comparison
+checks both maps against stable sort in all 216 rows, including
+uniform and clustered inputs spanning 16 to 256 experts.
+[Routing maps and preparation allocations](token-window-checkpoint-maps.csv)
+
+All 432 CUDA Graph replays matched the stable reference ends, maps
+and FP16 combine while the input IDs changed. The checks include
+a single token, an unaligned top-9 partial window, empty experts,
+and 65,536 assignments to one expert.
+[Changing inputs under CUDA Graph replay](token-window-checkpoint-graph.csv)
+
+In both Qwen layer-19 replays, FC1, FC2, isolated combine and the
+full routed block matched bitwise. All 42 comparison rows use the
+same checkpoint weights and seeded synthetic activations and
+probabilities. Staging the inverse for combine adds 393,216 bytes
+to the isolated combine peak compared with the bounded tree.
+At 512 tokens per window, the whole block peaks 123,904 bytes
+lower because its persistent route allocation is smaller.
+[Qwen checkpoint verification](token-window-checkpoint-qwen.csv)
+
+All 252 Granite rows matched the same four outputs bitwise on
+the checkpoint's real activations and weights. At 512 tokens per
+window the route uses 320 or 576 bytes at the two input sizes.
+At 4,096 tokens the preparation peak falls from 44,032 to 1,024
+bytes against the bounded tree, and the isolated combine peak
+rises by 65,536 bytes for the staged map. The whole routed
+block peaks 32,768 bytes lower.
+[Granite checkpoint verification](token-window-checkpoint-granite.csv)
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route \
+  QWEN_JSONL --granite GRANITE_MODEL WIKITEXT_PARQUET > checkpoint-maps.csv
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route \
+  QWEN_JSONL --granite GRANITE_MODEL WIKITEXT_PARQUET --graph > checkpoint-graph.csv
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_qwen_tree_layer \
+  QWEN_JSONL QWEN_EXPERT_TENSOR_CACHE --sizes 12288 --implicit-offsets --tree-budget-bits 9 \
+  --checkpoint-windows 64 128 256 512 > checkpoint-qwen.csv
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_bitmap \
+  GRANITE_MODEL WIKITEXT_PARQUET checkpoint-granite.csv --sizes 2048 4096 \
+  --tree-windows 2048 16384 --tree-cutoff smallest --tree-implicit-offsets --tree-budget-bits 6.95 \
+  --checkpoint-windows 64 128 256 512 --quotient-bits 2 --bitmap-cutoffs 4 --allocation-only
+```

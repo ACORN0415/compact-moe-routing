@@ -23,6 +23,7 @@ from experiments.compact_moe_route.bitmap_route import (
     prepare_rank_payload,
 )
 from experiments.compact_moe_route.bitmap_upstream import upstream_input, upstream_route
+from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, prepare_checkpoints
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
 from experiments.compact_moe_route.plane_route import PlaneRoute, prepare_planes
 from experiments.compact_moe_route.quotient_route import QuotientRoute
@@ -37,7 +38,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(),
             local_cutoffs=(), staged_local_rank=False, local_combine_blocks=(), local_combine_reuse=(),
             ef_bidirectional=False, ef_low_split=False, tree_windows=(), tree_rank_bits=2, tree_cutoff="ef16",
-            allocation_only=False, tree_implicit_offsets=False, tree_budget_bits=None):
+            allocation_only=False, tree_implicit_offsets=False, tree_budget_bits=None, checkpoint_windows=()):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -58,6 +59,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         preparations[f"windowed_inverse_{window}"] = (
             lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
         )
+    for window in checkpoint_windows:
+        preparations[f"checkpoint_{window}"] = partial(prepare_checkpoints, ids, experts, window_tokens=window)
     preparations.update(quotient_preparations(
         ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast,
         quotient_slot, quotient_relative, rounded_cutoffs, ef_cutoffs, bitmap_cutoffs, local_cutoffs,
@@ -142,14 +145,15 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         for name in ("bitmap_slot_output_n1024", "bitmap_slot_major", "bitmap_slot_major_n1024"):
             preparations[name] = default_gather
     coded_bench = bool(rank_codes or ticket_tiles or inverse_only or packed_inverse
-                       or plane_groups or windowed_inverse or quotient_bits or tree_windows)
+                       or plane_groups or windowed_inverse or quotient_bits or tree_windows or checkpoint_windows)
     lookup_ids = ids.to(torch.uint8) if coded_bench else ids
     routes = {name: fn() for name, fn in preparations.items()}
     check_equal(routes["stable_sort"], routes["bitmap_materialized"])
     if upstream:
         check_equal(routes["stable_sort"], routes["triton_upstream"])
     for route in routes.values():
-        if (isinstance(route, (RankPayloadRoute, BucketListRoute, TicketRoute, PackedInverseRoute, PlaneRoute, QuotientRoute))
+        if (isinstance(route, (RankPayloadRoute, BucketListRoute, TicketRoute, PackedInverseRoute, PlaneRoute,
+                              QuotientRoute, CheckpointRoute))
                 or isinstance(route, Route) and route.tokens is None):
             select, rank = maps(ids, route)
             reference = routes["stable_sort"]
@@ -158,7 +162,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             torch.testing.assert_close(rank(), reference.inverse.flatten().to(torch.int32), rtol=0, atol=0)
 
     def fc1(name, route):
-        if (name.endswith("_staged_select") or isinstance(route, (TicketRoute, PackedInverseRoute, PlaneRoute, QuotientRoute))
+        if (name.endswith("_staged_select")
+                or isinstance(route, (TicketRoute, PackedInverseRoute, PlaneRoute, QuotientRoute, CheckpointRoute))
                 or isinstance(route, Route) and route.tokens is None):
             tokens = maps(ids, route, output_dtype=routes["stable_sort"].tokens.dtype)[0]()
             return grouped_gemm_direct(a, up, route.offsets, token_ids=tokens, swiglu=swiglu)
@@ -187,7 +192,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             block, tiles = combine_tiles[name]
             return combine_bitmap(source, None, probs, route, block=block, column_tiles=tiles,
                                   schedule="parallel_ranks")
-        if name.endswith("_staged_rank"):
+        if name.endswith("_staged_rank") or isinstance(route, CheckpointRoute):
             inverse = maps(ids, route, output_dtype=routes["stable_sort"].inverse.dtype)[1]()
             return combine(source, inverse, probs, token_tiles=True)
         if name.endswith("_tile_output"):
@@ -280,10 +285,10 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
                           reference_rel_l2_vs_hf=hf_l2)
             if tree_cutoff != "ef16":
                 result["tree_cutoff"] = backend
-            if tree_budget_bits is not None:
-                result["borrowed_router_id_bytes"] = (
-                    ids.nbytes if isinstance(route, QuotientRoute) and route.uses_router_ids else 0
-                )
+    if tree_budget_bits is not None or checkpoint_windows:
+        for name, route in routes.items():
+            borrowed = isinstance(route, CheckpointRoute) or isinstance(route, QuotientRoute) and route.uses_router_ids
+            results[name]["borrowed_router_id_bytes"] = ids.nbytes if borrowed else 0
     if coded_bench:
         for name, route in routes.items():
             result = results[name]
@@ -377,6 +382,7 @@ def main():
     parser.add_argument("--tree-cutoff", choices=("ef16", "bitmap4", "smallest"), default="ef16")
     parser.add_argument("--tree-implicit-offsets", action="store_true", help="Use packed tree window and branch descriptors")
     parser.add_argument("--tree-budget-bits", type=float, help="Reserve this many assignment bits per slot")
+    parser.add_argument("--checkpoint-windows", type=int, nargs="+", choices=(32, 64, 128, 256, 512), default=())
     parser.add_argument("--allocation-only", action="store_true", help="Check outputs and allocator peaks without timing")
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
@@ -412,7 +418,8 @@ def main():
                                         tree_cutoff=args.tree_cutoff,
                                         allocation_only=args.allocation_only,
                                         tree_implicit_offsets=args.tree_implicit_offsets,
-                                        tree_budget_bits=args.tree_budget_bits):
+                                        tree_budget_bits=args.tree_budget_bits,
+                                        checkpoint_windows=args.checkpoint_windows):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

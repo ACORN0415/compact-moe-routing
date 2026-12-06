@@ -19,6 +19,21 @@ def _max_pair(left, right):
 
 
 @triton.jit
+def _stable_tile_order(ids, start, size: tl.constexpr, experts: tl.constexpr,
+                       tile_routes: tl.constexpr, tile_block: tl.constexpr):
+    local = tl.arange(0, tile_block)
+    index = start + local
+    selected = tl.load(ids + index, (local < tile_routes) & (index < size), experts).to(tl.int32)
+    order = tl.sort(selected * tile_block + local, descending=False)
+    expert = order // tile_block
+    slot = order % tile_block
+    previous = tl.gather(expert, tl.maximum(local - 1, 0), 0)
+    run_start = tl.where((local == 0) | (previous != expert), local, 0)
+    before = tl.associative_scan(run_start, 0, _max_pair)
+    return expert, slot, local - before
+
+
+@triton.jit
 def _checkpoint_counts(ids, checkpoints, size: tl.constexpr, experts: tl.constexpr,
                        window_routes: tl.constexpr, windows: tl.constexpr,
                        expert_block: tl.constexpr, window_block: tl.constexpr):
@@ -99,17 +114,8 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
     if tile == 0:
         tl.store(ends + e, final, e < experts)
 
-    local = tl.arange(0, tile_block)
-    index = tile * tile_routes + local
-    valid = (local < tile_routes) & (index < size)
-    selected = tl.load(ids + index, valid, experts).to(tl.int32)
-    expert_order = tl.sort(selected * tile_block + local, descending=False)
-    expert = expert_order // tile_block
-    slot = expert_order % tile_block
-    previous = tl.gather(expert, tl.maximum(local - 1, 0), 0)
-    run_start = tl.where((local == 0) | (previous != expert), local, 0)
-    before = tl.associative_scan(run_start, 0, _max_pair)
-    row = tl.gather(base, tl.minimum(expert, experts - 1), 0) + local - before
+    expert, slot, occurrence = _stable_tile_order(ids, tile * tile_routes, size, experts, tile_routes, tile_block)
+    row = tl.gather(base, tl.minimum(expert, experts - 1), 0) + occurrence
     if rank_bits:
         boundary = (expert < experts) & (row > 0) & ((row & ((1 << rank_bits) - 1)) == 0)
         cutoff_index = (row >> rank_bits) - 1
