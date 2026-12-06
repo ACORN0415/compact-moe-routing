@@ -4564,3 +4564,86 @@ outputs bitwise. Shared D12 uses 950 metadata bytes at
 removes 32,768 or 65,536 bytes from the isolated combine peak
 at those sizes.
 [Shared checkpoints with Granite expert projections](token-window-checkpoint-shared-granite.csv)
+
+#### Select patches by complete eight-token tiles
+
+An odd eight-token combine tile requires a recount if any
+coarse expert it touches lacks a patch. The selection problem
+for one block can be expressed as a hypergraph with experts
+as vertices and tiles as hyperedges. A tile is covered when
+the selected experts include its entire coarse-expert set.
+[The Densest k-Subhypergraph Problem](https://arxiv.org/abs/1605.04284)
+
+The tile-aware policy keeps the shared arena's existing
+per-block grants. For each oversubscribed block it builds
+the odd tiles' coarse-expert sets, then greedily selects
+experts for the granted slots. A tile with `m` still-missing
+experts contributes `floor(65536 / m^2)` to each of their
+scores. Odd-segment assignment count and then expert number
+break ties. The kernel counts complete tiles again after
+selection and keeps traffic-ranked patches unless the new
+set eliminates strictly more recounts. A block skips the
+greedy loop if traffic ranking already covers every tile or
+if no coarse set fits its grant.
+
+The policy uses the same serialized descriptors, patch arena,
+offsets and combine as the shared route. It adds an odd-tile
+histogram and potentially several ranking iterations during
+preparation. Its recount comparison targets eight-token tiles.
+Other supported tile sizes still decode exactly.
+
+Use `--shared-patch-divisors 16 --tile-patch-divisors 16` to
+compare the two policies at an equal storage budget.
+
+| Input | Extra recount tiles, traffic rank | Extra recount tiles, tile rank | Tokens recounted, traffic rank | Tokens recounted, tile rank |
+|---|---:|---:|---:|---:|
+| Qwen, six captures | 750 | 609 | 306,048 | 297,024 |
+| Granite, six captures | 760 | 760 | 91,648 | 91,648 |
+| Uniform and clustered synthetic, 12 captures | 5,948 | 5,865 | 896,768 | 891,456 |
+
+The counts are per output column group. The tile-aware
+encoder changed the patch set in 26 Qwen blocks and 28
+synthetic blocks. The changed Qwen tiles remove 18.8% of
+extra recounts and 2.9% of all recount tokens. Every paired
+route retained the same metadata bytes and preparation
+allocator peak. The Qwen medians were 39,474 and 39,936
+bytes respectively, and the Granite medians were 938 and
+2,560 bytes. All 288 route comparisons reconstructed both
+stable maps and expert ends, including independent checks
+of the tile policy's descriptors and used patches.
+[Tile-aware map and allocation checks](token-window-checkpoint-tile-maps.csv)
+
+The CPU oracle branches on one expert at a time. It drops
+tiles that cannot be completed with the remaining budget
+and stops searching a branch when its feasible tile count
+cannot beat the incumbent. With the same per-block grants,
+the exact minimum across the six Qwen captures is 579
+extra recounts. Traffic ranking leaves 750 and the GPU
+policy leaves 609. The oracle holds the allocator's block
+grants fixed.
+[Exact per-block patch-selection comparison](token-window-checkpoint-tile-oracle.csv)
+
+```sh
+python -m experiments.compact_moe_route.bench_tile_patch_oracle QWEN_JSONL --divisor 16
+```
+
+All 448 CUDA Graph replays matched the stable reference,
+including 112 with tile-aware selection. The inputs vary
+between replays and include an unaligned top-k tail and a
+65,536-token all-to-one case. The bursty fixture alternates
+between using nine and eight patch slots in one capture.
+[Tile-aware checkpoint CUDA Graph replay](token-window-checkpoint-tile-graph.csv)
+
+All 62 Qwen layer-19 rows matched FC1, FC2, combine and
+complete output bitwise with real expert weights and routing
+IDs and seeded activations and probabilities. Fused tile-aware
+combine removes the 393,216-byte staged inverse from the
+isolated combine peak.
+[Tile-aware checkpoints with Qwen expert projections](token-window-checkpoint-tile-qwen.csv)
+
+All 372 Granite expert-block rows matched the four reference
+outputs bitwise. The tile-aware route uses 938 metadata bytes
+at 2,048 tokens and 1,746 bytes at 4,096 tokens. Fused combine
+removes 32,768 or 65,536 bytes of isolated peak allocation
+at those sizes.
+[Tile-aware checkpoints with Granite expert projections](token-window-checkpoint-tile-granite.csv)

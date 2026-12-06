@@ -100,11 +100,13 @@ def main():
     parser.add_argument("--adaptive-checkpoints", action="store_true")
     parser.add_argument("--promotion-divisors", type=int, nargs="+", choices=(8, 16, 32), default=())
     parser.add_argument("--shared-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
+    parser.add_argument("--tile-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
     args = parser.parse_args()
     if args.tree_budget_bits is not None and not math.isfinite(args.tree_budget_bits):
         parser.error("--tree-budget-bits requires a finite budget")
     if args.checkpoint_fused and not (args.checkpoint_windows or args.packed_checkpoints or
-                                     args.adaptive_checkpoints or args.promotion_divisors or args.shared_patch_divisors):
+                                     args.adaptive_checkpoints or args.promotion_divisors or args.shared_patch_divisors
+                                     or args.tile_patch_divisors):
         parser.error("--checkpoint-fused requires a checkpoint layout")
     if args.fetch_only:
         args.tensor_cache.mkdir(parents=True, exist_ok=True)
@@ -129,7 +131,7 @@ def main():
                                 checkpoint_windows=args.checkpoint_windows, checkpoint_fused=args.checkpoint_fused,
                                 packed_checkpoints=args.packed_checkpoints, adaptive_checkpoints=args.adaptive_checkpoints,
                                 promotion_divisors=args.promotion_divisors,
-                                shared_patch_divisors=args.shared_patch_divisors):
+                                shared_patch_divisors=args.shared_patch_divisors, tile_patch_divisors=args.tile_patch_divisors):
             row = {"model": "qwen3.6", "sample": topic, "offset": offset, "tokens": len(ids),
                    "layer": layer, "experts": experts, "activation_input": "synthetic", **measured}
             if writer is None:

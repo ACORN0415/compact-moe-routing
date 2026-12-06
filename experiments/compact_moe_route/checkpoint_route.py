@@ -137,17 +137,56 @@ def _allocate_patch_ranges(offsets, windows: tl.constexpr, capacity: tl.constexp
 
 
 @triton.jit
+def _tile_patch_indices(ids, window, coarse, baseline, assigned, size: tl.constexpr,
+                        top_k: tl.constexpr, expert_block: tl.constexpr, even_block: tl.constexpr):
+    local = tl.arange(0, even_block)
+    segment = local // (64 * top_k)
+    position = window * 512 * top_k + local + (segment + 1) * (64 * top_k)
+    valid = (local < 256 * top_k) & (position < size)
+    routed = tl.load(ids + position, valid, 0).to(tl.int32)
+    tile = local // (8 * top_k)
+    counts = tl.histogram(tile * expert_block + routed, 32 * expert_block, mask=valid).reshape((32, expert_block))
+    present = (counts > 0) & coarse[None, :]
+    queries = tl.sum(counts, 0)
+    remaining = tl.sum(present.to(tl.int32), 1)
+    baseline_recounts = tl.sum((tl.sum((present & (baseline[None, :] == 0)).to(tl.int32), 1) != 0).to(tl.int32))
+
+    expert = tl.arange(0, expert_block)
+    best = baseline
+    if (baseline_recounts > 0) & (tl.min(tl.where(remaining > 0, remaining, 257), 0) <= assigned):
+        indices = tl.full((expert_block,), 0, tl.int32)
+        for slot in range(assigned):
+            missing = tl.maximum(remaining, 1)
+            weight = 65536 // (missing * missing)
+            score = tl.sum(tl.where(present, weight[:, None], 0), 0)
+            available = coarse & (queries > 0) & (indices == 0)
+            winner = tl.argmax(tl.where(available, score * 512 + queries, -1), 0)
+            chosen = expert == winner
+            indices = tl.where(chosen, slot + 1, indices)
+            remaining -= tl.sum((present & chosen[None, :]).to(tl.int32), 1)
+        greedy_recounts = tl.sum((remaining != 0).to(tl.int32))
+        best = tl.where(greedy_recounts < baseline_recounts, indices, baseline)
+    return best
+
+
+@triton.jit
 def _write_shared_patches(ids, checkpoints, patches, offsets, size: tl.constexpr, experts: tl.constexpr,
-                          top_k: tl.constexpr, expert_block: tl.constexpr, even_block: tl.constexpr):
+                          top_k: tl.constexpr, expert_block: tl.constexpr, even_block: tl.constexpr,
+                          tile_aware: tl.constexpr):
     window = tl.program_id(0)
     begin = tl.load(offsets + window).to(tl.int32)
     assigned = tl.load(offsets + window + 1).to(tl.int32) - begin
     expert = tl.arange(0, expert_block)
     address = checkpoints + window * experts + expert
     word = tl.load(address, expert < experts, 0)
-    coarse = (word >> 31) != 0
-    index = ((word >> 26) & 31).to(tl.int32)
-    tl.store(address, word & 0x83ffffff, (expert < experts) & coarse & (index > assigned))
+    coarse = (expert < experts) & ((word >> 31) != 0)
+    original = ((word >> 26) & 31).to(tl.int32)
+    index = tl.where(coarse & (original <= assigned), original, 0)
+    if tile_aware:
+        if (assigned > 0) & (tl.sum(coarse.to(tl.int32), 0) > assigned):
+            index = _tile_patch_indices(ids, window, coarse, index, assigned, size, top_k, expert_block, even_block)
+    word = (word & 0x83ffffff) | (index.to(tl.uint32) << 26)
+    tl.store(address, word, coarse & (index != original))
     if assigned > 0:
         # Recover only the four even segments needed by the admitted patches.
         local = tl.arange(0, even_block)
@@ -158,7 +197,7 @@ def _write_shared_patches(ids, checkpoints, patches, offsets, size: tl.constexpr
         counts = tl.histogram(pair * expert_block + routed, 4 * expert_block, mask=valid)
         shifts = 7 * tl.arange(0, 4)[:, None]
         patch = tl.reduce_or(counts.reshape((4, expert_block)).to(tl.uint32) << shifts, 0)
-        active = (expert < experts) & coarse & (index > 0) & (index <= assigned)
+        active = coarse & (index > 0)
         tl.store(patches + begin + index - 1, patch, active)
 
 
@@ -315,7 +354,7 @@ def _combine_checkpoints(source, ids, checkpoints, anchors, patches, patch_offse
 
 
 def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=False, promotion_limit=0,
-                        shared_patch_capacity=0):
+                        shared_patch_capacity=0, tile_aware=False):
     """Store local ranks at internal token boundaries and the global expert ends."""
     if (ids.ndim != 2 or not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not 1 <= ids.shape[0] <= 65536 or not 1 <= ids.shape[1] <= min(32, experts)
@@ -329,6 +368,8 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
     if (not 0 <= shared_patch_capacity <= windows * min(31, experts)
             or (shared_patch_capacity and (not adaptive or promotion_limit))):
         raise ValueError("a shared patch table requires adaptive checkpoints and an exclusive, valid capacity")
+    if tile_aware and not shared_patch_capacity:
+        raise ValueError("tile-aware selection requires a shared patch table")
     shape = (windows if packed or adaptive else windows - 1, experts)
     dtype = torch.uint32 if adaptive else torch.uint64 if packed else torch.uint16
     checkpoints = torch.empty(shape, dtype=dtype, device=ids.device)
@@ -352,7 +393,8 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
                 _allocate_patch_ranges[(1,)](patch_offsets, windows, shared_patch_capacity,
                                               triton.next_power_of_2(windows))
                 _write_shared_patches[(windows,)](ids, checkpoints, patches, patch_offsets, ids.numel(),
-                                                  experts, top_k, expert_block, triton.next_power_of_2(256 * top_k))
+                                                  experts, top_k, expert_block, triton.next_power_of_2(256 * top_k),
+                                                  tile_aware, num_warps=8 if tile_aware else 4)
             _scan_block_counts[(experts,)](anchors, ends, experts, windows, triton.next_power_of_2(windows), False)
         elif packed:
             _packed_window_counts[(windows,)](ids, checkpoints, ids.numel(), experts, top_k,

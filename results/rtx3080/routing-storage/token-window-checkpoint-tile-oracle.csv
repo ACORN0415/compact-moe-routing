@@ -1,0 +1,7 @@
+sample,offset,layer,tokens,experts,patch_slots,traffic_recounts,tile_recounts,minimum_recounts,search_nodes
+combined,64,0,12288,256,384,0,0,0,24
+combined,64,19,12288,256,384,424,348,327,1061
+combined,64,39,12288,256,384,0,0,0,24
+combined,256,0,12288,256,384,0,0,0,24
+combined,256,19,12288,256,384,326,261,252,863
+combined,256,39,12288,256,384,0,0,0,24

@@ -42,7 +42,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             ef_bidirectional=False, ef_low_split=False, tree_windows=(), tree_rank_bits=2, tree_cutoff="ef16",
             allocation_only=False, tree_implicit_offsets=False, tree_budget_bits=None, checkpoint_windows=(),
             checkpoint_fused=False, packed_checkpoints=False, adaptive_checkpoints=False, promotion_divisors=(),
-            shared_patch_divisors=()):
+            shared_patch_divisors=(), tile_patch_divisors=()):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -64,10 +64,11 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
         )
     has_checkpoints = bool(checkpoint_windows or packed_checkpoints or adaptive_checkpoints
-                           or promotion_divisors or shared_patch_divisors)
+                           or promotion_divisors or shared_patch_divisors or tile_patch_divisors)
     for layout, opts in checkpoint_layouts(experts, checkpoint_windows, packed=packed_checkpoints,
                                           adaptive=adaptive_checkpoints, promotion_divisors=promotion_divisors,
-                                          shared_patch_divisors=shared_patch_divisors, tokens=ids.shape[0]):
+                                          shared_patch_divisors=shared_patch_divisors,
+                                          tile_patch_divisors=tile_patch_divisors, tokens=ids.shape[0]):
         prep = partial(prepare_checkpoints, ids, experts, **opts)
         preparations[f"checkpoint_{layout}"] = prep
         if checkpoint_fused:
@@ -402,6 +403,7 @@ def main():
     parser.add_argument("--adaptive-checkpoints", action="store_true")
     parser.add_argument("--promotion-divisors", type=int, nargs="+", choices=(8, 16, 32), default=())
     parser.add_argument("--shared-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
+    parser.add_argument("--tile-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
     parser.add_argument("--allocation-only", action="store_true", help="Check outputs and allocator peaks without timing")
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
@@ -411,7 +413,8 @@ def main():
     if args.tree_budget_bits is not None and (not args.tree_windows or not math.isfinite(args.tree_budget_bits)):
         parser.error("--tree-budget-bits requires a finite budget and --tree-windows")
     if args.checkpoint_fused and not (args.checkpoint_windows or args.packed_checkpoints or
-                                     args.adaptive_checkpoints or args.promotion_divisors or args.shared_patch_divisors):
+                                     args.adaptive_checkpoints or args.promotion_divisors or args.shared_patch_divisors
+                                     or args.tile_patch_divisors):
         parser.error("--checkpoint-fused requires a checkpoint layout")
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus, args.sizes)
@@ -444,7 +447,8 @@ def main():
                                         checkpoint_windows=args.checkpoint_windows, checkpoint_fused=args.checkpoint_fused,
                                         packed_checkpoints=args.packed_checkpoints, adaptive_checkpoints=args.adaptive_checkpoints,
                                         promotion_divisors=args.promotion_divisors,
-                                        shared_patch_divisors=args.shared_patch_divisors):
+                                        shared_patch_divisors=args.shared_patch_divisors,
+                                        tile_patch_divisors=args.tile_patch_divisors):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
