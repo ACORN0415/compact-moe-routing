@@ -1,0 +1,17 @@
+scenario,stage,cap_mib,exit
+synthetic,alias-gate,0,0
+granite_conversation,previous-exact-gate,3508,0
+granite_conversation,waves,3508,0
+granite_conversation,profile,3508,0
+granite_conversation,single-capture-fresh,3508,0
+granite_conversation,single-capture-both,3508,0
+toolagent,previous-exact-gate,15186,0
+toolagent,waves,15186,0
+toolagent,profile,15186,0
+toolagent,single-capture-fresh,15186,0
+toolagent,single-capture-both,15186,0
+granite31_toolagent,previous-exact-gate,7706,0
+granite31_toolagent,waves,7706,0
+granite31_toolagent,profile,7706,0
+granite31_toolagent,single-capture-fresh,7706,0
+granite31_toolagent,single-capture-both,7706,0

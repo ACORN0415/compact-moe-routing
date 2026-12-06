@@ -1,0 +1,13 @@
+hidden_width,batch,case,exact,rejected_aliases
+1024,8,fresh,3,
+1024,8,residual,3,
+1024,8,both,3,
+1024,8,invalid,,4
+1536,8,fresh,3,
+1536,8,residual,3,
+1536,8,both,3,
+1536,8,invalid,,4
+2048,6,fresh,3,
+2048,6,residual,3,
+2048,6,both,3,
+2048,6,invalid,,4

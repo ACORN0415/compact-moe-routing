@@ -45,3 +45,5 @@ vLLM에는 softmax와 top-k를 융합하는 CUDA 구현이 있다. 이 실험의
 [요청별 FP32 합산을 보존하는 잔차·RMSNorm](expert-entry-exact/README.ko.md)은 라우터와 전문가 앞의 활성값을 정확하게 유지하며 두 번째 토큰 공개를 단축했다.
 
 [UInt8 전문가 ID의 폭 대조](expert-id-width/README.ko.md)는 같은 선택기와 슬롯 전문가에서 논리 크기 70% 절감과 동일한 모델 피크를 기록했다.
+
+[디코드 출력 두 버퍼의 재사용](expert-entry-banks/README.ko.md)은 같은 연산에서 주소만 바꾸고 독립 캡처로 피크를 비교했다.
