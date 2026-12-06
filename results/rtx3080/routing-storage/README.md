@@ -3963,3 +3963,21 @@ show a preparation peak increase for the shape-selected cutoff.
 
 [Packed-offset CPU checks](cutoff-local-alphabet-tree-implicit-cpu.csv) ·
 [Packed-offset GPU construction and allocation checks](cutoff-local-alphabet-tree-implicit-plan.csv)
+
+All 128 bounded fused CUDA Graph replays matched their expected
+payloads, maps and FP16 combine. Used bytes fell in 42 replays
+and tied in the rest. The largest difference was 952 bytes.
+The reserved bytes matched the previous format for every replay.
+
+The same four expert-block stages matched the mixed-width
+reference in 180 Granite comparisons and 30 Qwen comparisons.
+At 16,384 slots, the Granite tree saved 20 and 40 resident bytes
+at 2,048 and 4,096 tokens. Its allocator peaks were unchanged at
+those medians. On Qwen layer 19 at 12,288 tokens, using the same
+checkpoint weights and seeded inputs, the 2,048-slot tree reduced
+preparation and full-block peak by 768 bytes. The 16,384-slot
+tree reduced both by 512 bytes.
+
+[Packed-offset graph replay](cutoff-local-alphabet-tree-implicit-graph.csv) ·
+[Granite checkpoint check](cutoff-local-alphabet-tree-implicit-granite.csv) ·
+[Qwen checkpoint check](cutoff-local-alphabet-tree-implicit-qwen.csv)
