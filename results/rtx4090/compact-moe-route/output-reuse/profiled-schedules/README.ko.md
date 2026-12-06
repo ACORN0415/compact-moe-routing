@@ -21,8 +21,21 @@ Granite 512토큰에서 PyTorch native allocator의 최대 요청 바이트와 �
 
 같은 비용표를 유지하고 계획 한도에서 1 MiB를 제하면 두 실측 비용 경로는 동일한 일정과 3,666,432 B 피크를 선택했다. 한도를 같은 방식으로 줄인 기존 비용 일정은 3,658,240 B였다. 검증 여섯 쌍에서 실측 비용 경로가 모두 빨랐고, 쌍별 중앙값은 16.85% 감소했다. 여유분을 주기 전의 작은 경계 경로보다 10.87% 느렸다. 엄격한 추가 할당 한도를 만족한 결과이며, 1 MiB 여유분과 일정 수치는 Granite 512토큰 조건에서 관측했다. 96개 출력은 모두 FP16 기준과 비트 일치했다. [할당 감사 원본](granite-512-allocator-guard.csv)
 
+### 외부 작업 공간의 할당 블록
+
+Granite 검증 레이어 0·12·23에서 4.5 MiB 계획 한도와 0–1 MiB 여유분을 사용했다. 출력, 외부 작업 공간, 토큰 ID, 역위치, 누적 오프셋이 함께 살아 있는 시점의 PyTorch 할당 스냅샷을 읽었다. 각 구성의 다섯 블록 크기 합은 60개 실행에서 관측한 추가 할당 피크와 정확히 같았다.
+
+| Native 설정 · 여유분 없음 | 기존 비용 일정, 요청 → 실제 추가 할당 B | 실측 비용 일정, 요청 → 실제 추가 할당 B |
+| --- | ---: | ---: |
+| 기본 | 4,715,008→5,259,776 | 4,211,200→5,259,776 |
+| `expandable_segments:True` | 4,715,008→4,715,008 | 4,211,200→4,211,200 |
+
+기본 설정에서 외부 작업 공간 요청은 각각 3,649,536 B와 3,145,728 B였다. 둘 다 직전까지 비활성이던 4,194,304 B 블록의 시작 주소를 받아 블록 전체 크기가 할당량에 반영됐다. 0.25 MiB 여유분에서는 같은 차이가 남았고, 0.5 MiB부터 세 레이어 모두 계획 바이트와 피크가 일치했다. 확장 세그먼트 설정에서는 30개 조건 모두 일치했다. 오프셋 128 B는 두 설정에서 512 B 블록을 사용하며 계획에도 그 단위를 반영했다. 이 계측의 대상은 한 레이어의 eager 추가 할당이다. 전체 모델의 Graph 예약량은 앞의 native 상한 실험에서 별도로 측정했다. 모든 전문가 출력은 FP16 기준과 비트 일치했다. [블록별 원본](granite-512-allocator-blocks.csv) · [PyTorch v2.14.1 블록 분할 기준](https://github.com/pytorch/pytorch/blob/v2.14.1/c10/cuda/CUDACachingAllocator.cpp#L3435-L3452)
+
 ## 재현
 
 별도 작업 트리의 `cc8fc7c`에 [실험 패치](profiled-schedules.patch)를 `git apply --unidiff-zero`로 적용한다. `bench_profiled_workspace <model> <corpus> <output>`으로 개발 비용표를 만든다. 같은 진입점에 `--costs <calibration.csv> --budget-mib 4.5|8.5 --seed 947|953`을 지정해 검증한다. 메모리 감사에는 `--isolate-memory --sizes 512`를 더했다. 두 모델에서 패널 최소 폭 128, M 타일 16을 유지했다. [Granite 비용표](granite-calibration.csv) · [OLMoE 비용표](olmoe-calibration.csv)
 
 요청·할당 감사에는 위 패치에 이어 [계측 패치](allocator-audit.patch)를 `git apply --unidiff-zero`로 적용한다. Granite의 두 시드에 `--sizes 512 --isolate-memory --planning-margin-mib 0|1`을 지정했다.
+
+블록 감사에는 `cc8fc7c`에서 [실험 패치](profiled-schedules.patch)와 [블록 계측 패치](allocator-block-probe.patch)를 순서대로 `git apply --unidiff-zero`로 적용한다. 그 작업 트리를 모듈 경로에 두고 [블록 감사 스크립트](audit_allocator_blocks.py)에 모델·코퍼스·Granite 개발 비용표·출력 경로를 전달한다. 서로 다른 프로세스에서 `PYTORCH_ALLOC_CONF=backend:native`와 `backend:native,expandable_segments:True`를 설정하고 각각 `--allocator-label default`와 `expandable`을 사용했다.

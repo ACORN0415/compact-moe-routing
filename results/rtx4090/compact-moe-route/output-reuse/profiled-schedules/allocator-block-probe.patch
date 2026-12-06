@@ -1,0 +1,10 @@
+diff --git a/experiments/compact_moe_route/workspace_output.py b/experiments/compact_moe_route/workspace_output.py
+index 794fb67..c57276c 100644
+--- a/experiments/compact_moe_route/workspace_output.py
++++ b/experiments/compact_moe_route/workspace_output.py
+@@ -155 +185 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+-                         external_scratch=None, fc1_block_n=None, route_store="sorted"):
++                         external_scratch=None, fc1_block_n=None, route_store="sorted", allocation_probe=None):
+@@ -194,0 +225,2 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
++    if allocation_probe is not None:
++        allocation_probe(output=out, external=external, token_ids=token_ids, inverse=positions, offsets=offsets)
