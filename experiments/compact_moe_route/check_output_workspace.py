@@ -7,7 +7,7 @@ import torch
 
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, peak_bytes
-from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace
+from experiments.compact_moe_route.workspace_output import Chunk, Schedule, panel_layout, plan_workspace, run_output_workspace
 from moe_forward import moe_forward
 
 
@@ -128,7 +128,42 @@ def check_cuda():
     print("Bitwise changed-input graph replay, partial panels and measured-cap checks passed")
 
 
+@torch.inference_mode()
+def check_split_panel():
+    tokens, hidden, intermediate, experts, top_k = 128, 464, 64, 8, 8
+    chunks = (Chunk(0, 32, True, True, 64), Chunk(32, 64, True, False, 64),
+              Chunk(64, 96, False, False, 64), Chunk(96, 128, False, False, 64))
+    schedule = Schedule((tokens, hidden, intermediate, experts, top_k), chunks, 64, 32768, 188928)
+    width = panel_layout(chunks[0], schedule, 64, "split_width")
+    assert tuple(part[2] for part in width) == (64, 128)
+    assert hidden % sum(part[2] for part in width) == 80
+    opts = {"device": "cuda", "dtype": torch.float16}
+    a = torch.randn(tokens, hidden, **opts) * 0.1
+    up = torch.randn(experts, hidden, 2 * intermediate, **opts) * 0.1
+    down = torch.randn(experts, intermediate, hidden, **opts) * 0.1
+    ids = torch.rand(tokens, experts, device="cuda").topk(top_k).indices
+    probs = torch.rand(tokens, top_k, **opts)
+    guard = torch.full((schedule.external_elements + 128,), 37.0, **opts)
+
+    def split():
+        return run_output_workspace(a, ids, probs, (up, down), schedule, 16, panel_mode="split_width",
+                                    fc2_block_n=64, external_scratch=guard[:schedule.external_elements])
+
+    graph, output = capture(split)
+    original = a.clone(), ids.clone(), probs.clone()
+    alternate = a.neg(), ids.flip(1), torch.rand_like(probs)
+    for fixture in (original, alternate, original):
+        for dest, src in zip((a, ids, probs), fixture, strict=True):
+            dest.copy_(src)
+        graph.replay()
+        expected = run_output_workspace(a, ids, probs, (up, down), schedule, 16, fc2_block_n=64)
+        assert_bitwise_equal(output, expected)
+        assert (guard[schedule.external_elements:] == 37.0).all().item()
+    print("Disjoint FC2 addresses, changed routes, short suffix and adjacent guards passed")
+
+
 if __name__ == "__main__":
     check_planner()
     check_variable_panels()
     check_cuda()
+    check_split_panel()

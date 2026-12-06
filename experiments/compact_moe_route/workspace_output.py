@@ -5,9 +5,11 @@ from dataclasses import dataclass, replace
 import torch
 import triton
 
-from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
+from experiments.claude_grouped_gemm.grouped_gemm import (
+    DEFAULT_CONFIG, grouped_gemm_direct, grouped_gemm_direct_kernel, num_row_slots,
+)
 from experiments.compact_moe_route.joint_route import _prepare_workspace_route
-from moe_forward import _route_small, combine, Route
+from moe_forward import _combine_kernel, _route_small, combine, Route
 
 
 @dataclass(frozen=True)
@@ -42,6 +44,57 @@ def align(elements):
 def workspace_sizes(count, top_k, intermediate, panel_cols):
     assignments = count * top_k
     return align(assignments * intermediate), assignments * panel_cols
+
+
+def panel_layout(chunk, schedule, block_n, mode):
+    """Keep FC1 fixed and choose column ranges from the two remaining arenas."""
+    tokens, hidden, intermediate, _, fanout = schedule.shape
+    rows = (chunk.stop - chunk.start) * fanout
+    activation = align(rows * intermediate)
+    capacities = (schedule.external_elements, 0 if schedule.donate_input else (tokens - chunk.stop) * hidden)
+    offsets = tuple(activation if chunk.activation_in_output == bool(i) else 0 for i in range(2))
+    original = int(chunk.panel_in_output)
+    baseline = ((original, offsets[original], chunk.panel_cols),)
+    if mode == "planned":
+        return baseline
+    possible = tuple(min(hidden, (capacity - offset) // (rows * block_n) * block_n)
+                     for capacity, offset in zip(capacities, offsets, strict=True))
+    selected = max((original, 1 - original), key=possible.__getitem__)
+    width = possible[selected]
+    if width >= chunk.panel_cols:
+        baseline = ((selected, offsets[selected], width),)
+    if mode == "continuous" or min(possible) <= 0:
+        return baseline
+    first = possible[1]
+    last = min(possible[0], hidden - first)
+    if last <= 0 or triton.cdiv(hidden, first + last) >= triton.cdiv(hidden, baseline[0][2]):
+        return baseline
+    if mode == "matched_external":
+        return ((0, offsets[0], first + last),)
+    return ((1, offsets[1], first), (0, offsets[0], last))
+
+
+def panel_external_elements(schedule, layouts):
+    top_k = schedule.shape[-1]
+    widths = (offset + width * (chunk.stop - chunk.start) * top_k
+              for chunk, layout in zip(schedule.chunks, layouts, strict=True)
+              for arena, offset, width in layout if arena == 0)
+    return max(schedule.external_elements, max(widths, default=0))
+
+
+def _project_split(activation, weights, offsets, prefix, suffix, block_m, block_n):
+    cfg = DEFAULT_CONFIG
+    rows, intermediate = activation.shape
+    experts, _, cols = weights.shape
+    slots = num_row_slots(rows, experts, block_m)
+    grouped_gemm_direct_kernel[(slots * triton.cdiv(cols, block_n),)](
+        activation, weights, suffix, offsets, rows, cols, intermediate, experts, slots,
+        *activation.stride(), *weights.stride(), *suffix.stride(),
+        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=cfg["BLOCK_K"],
+        BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=cfg["GROUP_M"], prefix_c=prefix,
+        PREFIX_ASSIGNMENTS=rows, PREFIX_COLUMNS=prefix.shape[1],
+        num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
+    )
 
 
 def placements(start, count, tokens, hidden, intermediate, top_k, panel_cols, reuse):
@@ -153,7 +206,8 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
 
 @torch.no_grad()
 def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_input=False,
-                         external_scratch=None, fc1_block_n=None, route_store="sorted", route_prepare="existing"):
+                         external_scratch=None, fc1_block_n=None, route_store="sorted", route_prepare="existing",
+                         panel_mode="planned", fc2_block_n=128):
     """Run on one CUDA stream with fixed-order combine and valid in-range IDs.
 
     A donated input must be dead at the call boundary, with no live observers
@@ -178,13 +232,17 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
             or any(t.device != a.device for t in (ids, probs, up, down))
             or schedule.shape != (tokens, hidden, intermediate, experts, top_k)):
         raise ValueError("Expected contiguous CUDA FP16 activations and top-k inputs")
+    if panel_mode not in ("planned", "continuous", "split_width", "matched_external") or fc2_block_n not in (64, 128):
+        raise ValueError("Expected a supported panel layout and FC2 column tile")
+    layouts = [panel_layout(chunk, schedule, fc2_block_n, panel_mode) for chunk in schedule.chunks]
+    external_elements = panel_external_elements(schedule, layouts) if panel_mode == "matched_external" else schedule.external_elements
     out = a if donate_input else a.new_empty((tokens, hidden))
     if external_scratch is None:
-        external = a.new_empty(schedule.external_elements)
+        external = a.new_empty(external_elements)
     else:
         if not (external_scratch.ndim == 1 and external_scratch.is_contiguous()
                 and external_scratch.device == a.device and external_scratch.dtype == a.dtype
-                and external_scratch.numel() >= schedule.external_elements):
+                and external_scratch.numel() >= external_elements):
             raise ValueError("External scratch must be a large enough contiguous FP16 vector")
         external = external_scratch
     route_capacity = min(tokens, 4096 // top_k) * top_k
@@ -192,25 +250,27 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
     single_map = route_store == "single_map"
     if route_prepare not in ("existing", "tiled_private", "tiled_lent") or (scatter and route_prepare != "existing"):
         raise ValueError("Tiled preparation requires sorted routing maps")
+    if scatter and panel_mode != "planned":
+        raise ValueError("Split-width panels require sorted routes")
     token_ids = None if single_map else torch.empty(route_capacity, device=a.device, dtype=torch.uint16)
     positions = torch.empty(route_capacity, device=a.device, dtype=torch.uint16)
     offsets = torch.empty(experts, device=a.device, dtype=torch.int32)
     route = Route(tokens=token_ids, offsets=offsets, inverse=positions)
-    config = {"BLOCK_M": block_m}
-    up_config = config if fc1_block_n is None else {**config, "BLOCK_N": fc1_block_n}
+    config = {"BLOCK_M": block_m, "BLOCK_N": fc2_block_n}
+    up_config = {"BLOCK_M": block_m, "BLOCK_N": DEFAULT_CONFIG["BLOCK_N"] if fc1_block_n is None else fc1_block_n}
 
     with torch.cuda.device(a.device):
-        for chunk in schedule.chunks:
+        for chunk, layout in zip(schedule.chunks, layouts, strict=True):
             start, stop = chunk.start, chunk.stop
             count = (stop - start) * top_k
-            panel_cols = chunk.panel_cols
             # The current combine destination and every completed row are outside the scratch views.
             tail = out.view(-1)[stop * hidden:]
             act_storage = tail if chunk.activation_in_output else external
-            panel_storage = tail if chunk.panel_in_output else external
             activation = act_storage[:count * intermediate].view(count, intermediate)
-            panel_offset = align(count * intermediate) if act_storage is panel_storage else 0
-            panel = panel_storage[panel_offset:panel_offset + count * panel_cols].view(count, panel_cols)
+            storages = external, tail
+            panels = [storages[arena][offset:offset + count * width].view(count, width)
+                      for arena, offset, width in layout]
+            panel_cols = sum(panel.shape[1] for panel in panels)
             chunk_ids = ids[start:stop]
             histogram_scratch = activation if route_prepare == "tiled_lent" else None
             if route_prepare == "existing" or not _prepare_workspace_route(chunk_ids, route, histogram_scratch):
@@ -227,8 +287,21 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
             inverse = None if scatter else positions[:count]
             for col in range(0, hidden, panel_cols):
                 end = min(col + panel_cols, hidden)
-                source = panel[:, :end - col]
-                grouped_gemm_direct(activation, down[..., col:end], offsets, out=source, config=config,
-                                    output_assignment_rows=forward)
-                combine(source, inverse, probs[start:stop], out=out[start:stop, col:end])
+                width = end - col
+                destination = out[start:stop, col:end]
+                projection_weights = down[..., col:end]
+                prefix = panels[0]
+                if len(panels) == 2 and width > prefix.shape[1]:
+                    suffix = panels[1]
+                    _project_split(activation, projection_weights, offsets, prefix, suffix, block_m, fc2_block_n)
+                    _combine_kernel[(triton.cdiv(destination.numel(), 256),)](
+                        suffix, inverse, probs[start:stop], destination, destination.numel(),
+                        suffix.stride(0), destination.stride(0), width, top_k, 256, PRIMARY_ROWS=stop - start,
+                        prefix_source=prefix, decode_source=prefix, PREFIX_COLUMNS=prefix.shape[1],
+                    )
+                else:
+                    source = prefix[:, :width]
+                    grouped_gemm_direct(activation, projection_weights, offsets, out=source, config=config,
+                                        output_assignment_rows=forward)
+                    combine(source, inverse, probs[start:stop], out=destination)
     return out

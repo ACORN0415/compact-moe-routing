@@ -14,7 +14,9 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from experiments.compact_moe_route.bench_checkpoint import WINDOWS, assert_bitwise_equal
 from experiments.compact_moe_route.bench_model import ExpertPath, measure
 from experiments.compact_moe_route.bench_output_workspace import make_plan, parse_candidate
-from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace
+from experiments.compact_moe_route.workspace_output import (
+    panel_external_elements, panel_layout, plan_workspace, round_allocation, run_output_workspace,
+)
 from moe_forward import moe_forward
 
 
@@ -22,6 +24,8 @@ class OutputWorkspaceExperts(ExpertPath):
     schedule = None
     block_m = 32
     route_prepare = "existing"
+    panel_mode = "planned"
+    fc2_block_n = 128
 
     def make_forward(self, experts):
         up = experts.gate_up_proj.transpose(1, 2)
@@ -34,7 +38,8 @@ class OutputWorkspaceExperts(ExpertPath):
             # The pinned Granite and OLMoE blocks pass the dead RMSNorm output
             # after routing, with the decoder residual in separate storage.
             return run_output_workspace(a, ids, probs, (up, down), self.schedule, self.block_m,
-                                        donate_input=self.schedule.donate_input, route_prepare=self.route_prepare)
+                                        donate_input=self.schedule.donate_input, route_prepare=self.route_prepare,
+                                        panel_mode=self.panel_mode, fc2_block_n=self.fc2_block_n)
 
         return forward
 
@@ -65,6 +70,8 @@ def main():
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--nsight", action="store_true", help="Capture warmed prefill NVTX ranges")
     parser.add_argument("--route-ablation", action="store_true", help="Compare sorted route preparation with identical reuse")
+    parser.add_argument("--split-panel-base", metavar="POLICY", help="Compare panel layouts on this candidate's fixed chunks")
+    parser.add_argument("--fc2-block-n", type=int, choices=(64, 128), default=128)
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
@@ -84,6 +91,8 @@ def main():
     policies = {policy for policy, _, _ in candidates}
     if not {"fixed", "reuse"} <= policies or len(policies) != len(candidates):
         parser.error("--candidates needs fixed and reuse configurations and one entry per policy")
+    if args.split_panel_base is not None and args.split_panel_base not in policies:
+        parser.error("Provide the panel layout's base schedule among the candidate policies")
     schedules = {
         policy: (make_plan(shape, (policy, width, m), budget), width, m)
         for policy, width, m in candidates
@@ -92,6 +101,12 @@ def main():
     route_options = {"reuse_tiled_private": "tiled_private", "reuse_tiled_lent": "tiled_lent"}
     if args.route_ablation:
         schedules.update({policy: schedules["reuse"] for policy in route_options})
+    panel_options = {}
+    if args.split_panel_base is not None:
+        panel_options = {f"{args.split_panel_base}_{mode}": mode
+                         for mode in ("continuous", "split_width", "matched_external")}
+        schedules.update({policy: schedules[args.split_panel_base] for policy in panel_options})
+    path.fc2_block_n = args.fc2_block_n
     if "donate" in schedules:
         donated, width, block_m = schedules["donate"]
         schedules["donate_preserve"] = (
@@ -110,10 +125,12 @@ def main():
 
     def warmup(prefill):
         path.route_prepare = "existing"
+        path.panel_mode = "planned"
         path.schedule, _, path.block_m = schedules["uncapped"]
         expected = prefill().logits.cpu()
         for policy, (path.schedule, _, path.block_m) in schedules.items():
             path.route_prepare = route_options.get(policy, "existing")
+            path.panel_mode = panel_options.get(policy, "planned")
             assert_bitwise_equal(prefill().logits.cpu(), expected)
         return expected
 
@@ -149,7 +166,17 @@ def main():
                 for policy in order:
                     path.schedule, width, path.block_m = schedules[policy]
                     path.route_prepare = route_options.get(policy, "existing")
-                    panel_widths = [chunk.panel_cols for chunk in path.schedule.chunks] if path.schedule else [hidden]
+                    path.panel_mode = panel_options.get(policy, "planned")
+                    predicted = external = disjoint = None
+                    panel_widths = [hidden]
+                    if path.schedule:
+                        layouts = [panel_layout(chunk, path.schedule, path.fc2_block_n, path.panel_mode)
+                                   for chunk in path.schedule.chunks]
+                        external = panel_external_elements(path.schedule, layouts)
+                        original = round_allocation(2 * path.schedule.external_elements)
+                        predicted = path.schedule.allocated_bytes - original + round_allocation(2 * external)
+                        disjoint = sum(len(layout) == 2 for layout in layouts)
+                        panel_widths = [sum(part[2] for part in layout) for layout in layouts]
                     chunk_count = len(panel_widths)
                     panels = sum(ceil(hidden / cols) for cols in panel_widths)
                     label = (f"output-workspace/{config.model_type}/{split}/{args.tokens}/{args.seed}/"
@@ -160,9 +187,9 @@ def main():
                     row = {"model": config.model_type, "split": split, "tokens": args.tokens,
                            "seed": args.seed, "repeat": repeat,
                            "trial": "nsight" if args.nsight else ("memory" if memory else "timing"),
-                           "policy": policy, "expert_cap_bytes": (
-                               budget if path.schedule and path.schedule.allocated_bytes <= budget else None
-                           ),
+                           "policy": policy, "expert_cap_bytes": budget if predicted is not None and predicted <= budget else None,
+                           "predicted_expert_peak_bytes": predicted, "expert_external_bytes": None if external is None else 2 * external,
+                           "disjoint_panels": disjoint, "fc2_block_n": path.fc2_block_n if path.schedule else None,
                            "chunk_count": chunk_count, "combine_launches_per_layer": panels,
                            "panel_cols": width, "block_m": path.block_m, "bitwise_equal": True,
                            "all_positions_bitwise_equal": True if policy == "donate" else None, **stats,

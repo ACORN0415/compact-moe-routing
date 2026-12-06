@@ -11,7 +11,9 @@ import triton
 
 from experiments.compact_moe_route.bench import capture
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, peak_bytes
-from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace
+from experiments.compact_moe_route.workspace_output import (
+    panel_external_elements, panel_layout, plan_workspace, round_allocation, run_output_workspace,
+)
 from moe_forward import moe_forward
 
 
@@ -32,7 +34,8 @@ def time_graphs(graphs, seed, samples, replays):
     return {key: statistics.median(values) for key, values in elapsed.items()}
 
 
-def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablation, route_ablation=False):
+def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablation, route_ablation=False,
+            split_panel_ablation=False, fc2_block_n=128):
     a, ids, probs = inputs[:3]
     up, down = weights
     tokens, hidden = a.shape
@@ -50,11 +53,17 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
         plans = {}
         route_modes = {"reuse_tiled_private": "tiled_private", "reuse_tiled_lent": "tiled_lent"}
         calls = {}
+        panel_modes = {}
         for policy, width, block_m in candidates:
             plan = make_plan(shape, (policy, width, block_m), budget)
             plans[policy, width, block_m] = plan
             if policy == "reuse" and route_ablation:
                 plans.update({(label, width, block_m): plan for label in route_modes})
+            if split_panel_ablation:
+                for mode in ("continuous", "split_width", "matched_external"):
+                    key = (f"{policy}_{mode}", width, block_m)
+                    panel_modes[key] = mode
+                    plans[key] = plan
             if policy != "fixed" and ablation:
                 if policy == "donate":
                     label = "donate_preserve"
@@ -64,11 +73,13 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
                     *shape, width, budget, reuse=False, fixed_schedule=plan,
                 )
         for key, plan in plans.items():
-            def call(plan=plan, block_m=key[2], route_prepare=route_modes.get(key[0], "existing")):
+            def call(plan=plan, block_m=key[2], route_prepare=route_modes.get(key[0], "existing"),
+                     panel_mode=panel_modes.get(key, "planned")):
                 # Run the input producer again on each donated replay.
                 source = donor.copy_(a) if plan.donate_input else a
                 return run_output_workspace(source, ids, probs, weights, plan, block_m,
-                                            donate_input=plan.donate_input, route_prepare=route_prepare)
+                                            donate_input=plan.donate_input, route_prepare=route_prepare,
+                                            panel_mode=panel_mode, fc2_block_n=fc2_block_n)
 
             calls[key] = call
         graphs = {}
@@ -89,16 +100,23 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
         for (policy, width, block_m), plan in plans.items():
             key = (policy, width, block_m)
             chunk_sizes = [part.stop - part.start for part in plan.chunks]
+            panel_mode = panel_modes.get(key, "planned")
+            layouts = [panel_layout(chunk, plan, fc2_block_n, panel_mode) for chunk in plan.chunks]
+            logical_widths = [sum(part[2] for part in layout) for layout in layouts]
+            external = panel_external_elements(plan, layouts)
+            predicted = plan.allocated_bytes - round_allocation(2 * plan.external_elements) + round_allocation(2 * external)
             yield {
                 "budget_bytes": budget, "policy": policy, "panel_cols": width, "block_m": block_m,
                 "seed": seed, "chunk_count": len(plan.chunks),
                 "chunk_sizes": "/".join(map(str, chunk_sizes)),
-                "chunk_panel_cols": "/".join(str(part.panel_cols) for part in plan.chunks),
-                "combine_launches": sum(triton.cdiv(hidden, part.panel_cols) for part in plan.chunks),
+                "chunk_panel_cols": "/".join(map(str, logical_widths)),
+                "combine_launches": sum(triton.cdiv(hidden, cols) for cols in logical_widths),
+                "fc2_block_n": fc2_block_n,
+                "disjoint_panels": sum(len(layout) == 2 for layout in layouts) if panel_mode == "split_width" else 0,
                 "activation_reuse_chunks": sum(part.activation_in_output for part in plan.chunks),
                 "panel_reuse_chunks": sum(part.panel_in_output for part in plan.chunks),
-                "external_scratch_bytes": 2 * plan.external_elements,
-                "predicted_peak_bytes": plan.allocated_bytes, "measured_peak_bytes": peak[key],
+                "external_scratch_bytes": 2 * external,
+                "predicted_peak_bytes": predicted, "measured_peak_bytes": peak[key],
                 "warm_peak_bytes": warm_peak[key],
                 "fits_budget": max(peak[key], warm_peak[key]) <= budget,
                 "gpu_us": results[key], "bitwise_equal": True,
@@ -136,6 +154,8 @@ def main():
     parser.add_argument("--replays", type=int, default=4)
     parser.add_argument("--ablation", action="store_true")
     parser.add_argument("--route-ablation", action="store_true")
+    parser.add_argument("--split-panel-ablation", action="store_true")
+    parser.add_argument("--fc2-block-n", type=int, choices=(64, 128), default=128)
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -152,7 +172,8 @@ def main():
                 continue
             for layer, inputs in layers.items():
                 for result in compare(inputs, weights[layer], budgets, candidates, args.samples,
-                                      args.replays, args.seed, args.ablation, args.route_ablation):
+                                      args.replays, args.seed, args.ablation, args.route_ablation,
+                                      args.split_panel_ablation, args.fc2_block_n):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **result}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys())

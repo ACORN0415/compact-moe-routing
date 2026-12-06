@@ -278,7 +278,8 @@ def grouped_gemm_direct_kernel(
         workspace_slot=None, workspace_slots=0, input_slot_stride=0, output_slot_stride=0,
         output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
         input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None,
-        PAGE_STRIDE: tl.constexpr = 0):
+        PAGE_STRIDE: tl.constexpr = 0, prefix_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0,
+        PREFIX_COLUMNS: tl.constexpr = 0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     if tile_owners is None:
         e_idx = tl.arange(0, BLOCK_E)
@@ -318,7 +319,8 @@ def grouped_gemm_direct_kernel(
                    output_tokens=output_tokens, secondary_a=secondary_a, PRIMARY_ROWS=PRIMARY_ROWS,
                    output_assignment_rows=output_assignment_rows, TOKEN_ASSIGNMENT_TOP_K=TOKEN_ASSIGNMENT_TOP_K,
                    input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=PAGE_ELEMENTS,
-                   PAGE_STRIDE=PAGE_STRIDE)
+                   PAGE_STRIDE=PAGE_STRIDE, prefix_c=prefix_c, decode_c=prefix_c,
+                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
 
 
 @triton.jit

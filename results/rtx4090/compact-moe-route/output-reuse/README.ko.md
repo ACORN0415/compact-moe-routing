@@ -71,6 +71,22 @@ RTX 4090, driver 560.28.03, PyTorch 2.14.1+cu126, Triton 3.8.0, Transformers 5.2
 
 동일 패널과 토큰 묶음에서 두 스트림은 Granite 세 레이어 중 한 곳에서 1.2% 빨랐고 한 곳에서 19.0% 느렸다. OLMoE는 0.2–2.7% 빨랐다. 폭 확대는 Granite 세 레이어에서, OLMoE에서는 세 레이어 중 두 곳에서 이 교차 실행보다 빨랐다. 모든 비교가 예산 이내였고 FP16 출력은 비트 일치했다. 재현은 `9def53c`에 `git apply --unidiff-zero`로 패치를 적용한 뒤 `bench_output_workspace --panel-ablation --split validation`과 원본의 일정·타일·예산을 사용한다. [레이어 원본 30개](panel-overlap.csv) · [실험 패치](panel-overlap.patch)
 
+## 미기록 출력과 외부 공간에 하나의 FC2 패널 배치
+
+FC1의 묶음과 위치를 고정한 뒤, 미기록 출력과 외부 공간에서 각각 열 타일을 몇 개 담을 수 있는지 계산한다. 두 영역을 합쳐 FC2·병합 호출을 줄일 수 있을 때만 한 논리 패널을 나눠 쓴다. 한 FC2가 두 주소에 FP16으로 쓰고 한 병합이 읽는다. 연속 대조는 두 공간 중 한 곳에서 가능한 가장 넓은 열 타일 배치를 선택한다. 같은 논리 폭을 별도의 연속 외부 패널로 실행하는 대조에서는 외부 arena만 필요한 만큼 늘린다. 주소를 나누는 커널은 앞서 정규화 입력 일부를 재사용한 구현에서 가져왔다. [정규화 버퍼 대조](serving/README.ko.md#fc1이-읽은-정규화-버퍼에-fc2-패널의-앞-열-배치)
+
+| 모델 · FC2 열 타일 · 레이어 예산 | 레이어당 연속 → 분리 FC2·병합 호출 수 | 연속·분리의 레이어 추가 피크 | 같은 폭의 연속 외부 피크 |
+| --- | ---: | ---: | ---: |
+| Granite · 64 · 4.5 MiB | 80→73 | 4,717,056 B | 5,258,752 B |
+| OLMoE · 128 · 8.5 MiB · 초기 256열 | 106→98 | 8,905,216 B | 10,502,656 B |
+| OLMoE · 128 · 8.5 MiB · 초기 128열 | 131→129 | 8,905,216 B | 10,502,656 B |
+
+2,048토큰 실제 모델 프리필에서 연속 폭 대비 전체 CUDA 지연의 쌍별 감소 중앙값은 Granite 8.45%·10.39%, OLMoE −0.24%·1.32%였다. 각 모델에서 세 경로의 전체 할당·예약 피크는 같았다. 이 측정은 PyTorch eager 실행이라 GPU 커널 사이의 제출 공백을 포함한다. 두 모델의 마지막 로짓은 모두 비트 일치했고, 별도 CUDA Graph 검사는 바뀐 입력과 짧은 마지막 패널 및 외부 공간의 보호 구간을 검증했다. [레이어 72개](panel-width-split-layer.csv) · [전체 모델 168개](panel-width-split-model.csv)
+
+Nsight의 전체 프리필 병합 시간은 Granite 2.685–2.687→2.551–2.554 ms, OLMoE 2.410–2.415→2.336–2.344 ms였다. FC2 커널 시간 합은 Granite에서 늘고 OLMoE에서 줄었다. Nsight 결과만으로 Granite의 전체 eager 지연 감소가 커널 실행 시간만큼 빨라졌다고 해석할 수 없다. [단계별 Nsight 집계](panel-width-split-nsight.csv) · [프로파일 실행 원본 36개](panel-width-split-profile.csv)
+
+레이어 재현은 `bench_output_workspace --split-panel-ablation --fc2-block-n 64|128`에 원본의 적응형 후보를 준다. 전체 모델은 Granite `--split-panel-base adaptive16 --fc2-block-n 64`, OLMoE `--split-panel-base adaptive32 --fc2-block-n 128`을 사용한다.
+
 ## Nsight Systems 병합 커널 측정
 
 RTX 4090에서 같은 2,048토큰 프리필을 Nsight Systems 2024.4.2로 재실행했다. 모델당 독립 캡처 2회에 WikiText 구간 2개와 구간당 무작위 순서 반복 4회를 넣었다. 각 요청을 동기화된 NVTX 범위로 표시하고, 모든 전문가 레이어에서 실행된 `_combine_kernel`의 GPU 실행 시간을 더했다. 이 합계에는 CPU 런치 시간, 커널 사이의 대기 시간, FC2가 포함되지 않는다. 각 요청의 병합 호출 수가 레이어 수 × 토큰 묶음 수 × FC2 패널 수와 일치하는지 확인했다. 모든 정책에서 마지막 FP16 로짓은 무제한 경로와 비트 단위로 일치했다.
