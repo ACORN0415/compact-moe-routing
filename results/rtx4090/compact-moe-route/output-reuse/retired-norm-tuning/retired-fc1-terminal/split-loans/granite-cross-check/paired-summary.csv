@@ -1,0 +1,15 @@
+model,method,pairs,wins,median_latency_reduction_pct,median_abs_delta_pct,fc1_calls,fc2_calls,combine_calls,eager_additional_peak_bytes
+granite,spill3,96,62,1.590194,7.660652,3,24,24,4719104
+granite,spill3_joint,96,61,2.150385,9.977189,3,24,16,4719104
+granite,spill4,96,26,-7.308707,9.195346,4,16,16,4719104
+granite,spill4_joint,96,28,-5.722556,7.013331,4,16,12,4719104
+granite,spill4_matched,96,30,-5.803038,7.67346,4,16,12,4719104
+granite,tuned_repeat,96,50,0.035299,7.621512,4,17,17,4719104
+granite,tuned_terminal,96,55,0.38522,7.187605,4,17,12,4719104
+granite31,spill3,96,66,3.822003,13.240645,3,24,24,4719104
+granite31,spill3_joint,96,62,4.694181,13.208794,3,24,19,4719104
+granite31,spill4,96,42,-0.974041,13.764548,4,15,15,4719104
+granite31,spill4_joint,96,41,-1.076147,13.736713,4,15,14,4719104
+granite31,spill4_matched,96,35,-0.916239,10.346989,4,15,14,4719104
+granite31,tuned_repeat,96,56,0.447811,12.340311,4,21,21,4719104
+granite31,tuned_terminal,96,60,0.453778,14.262611,4,21,18,4719104

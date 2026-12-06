@@ -1,0 +1,3 @@
+scenario,budget_mib,old_chunk,window_a,window_b,window_c,exit
+granite,4.5,568,496,688,864,0
+granite31,4.5,568,496,664,888,0
