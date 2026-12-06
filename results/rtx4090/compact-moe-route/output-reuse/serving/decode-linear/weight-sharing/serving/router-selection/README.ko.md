@@ -26,4 +26,6 @@ Nsight Systems가 두 디코드 스텝에서 캡처한 커널 시간 합의 중�
 
 vLLM에는 softmax와 top-k를 융합하는 CUDA 구현이 있다. 이 실험의 비교 대상은 세 FP16 체크포인트에서 원래의 singleton GEMV 결과와 PyTorch의 전문가 슬롯 순서를 그대로 재현하는 묶음 선택이다. CUDA top-k의 동률 동작은 검증한 PyTorch 구성과 입력에서 확인했다. [vLLM 0.34.0](https://github.com/vllm-project/vllm/blob/v0.34.0/csrc/moe/topk_softmax_kernels.cu) · [PyTorch topk](https://docs.pytorch.org/docs/stable/generated/torch.topk.html)
 
+[같은 선택에서 투영만 바꾼 대조](projection-controls/README.ko.md)는 직접 행 쓰기, 32레인 CUDA 경로와 cuBLAS 포인터 배열을 비교했다.
+
 `e14bbce`에서 `git apply --unidiff-zero experiment.patch`를 적용한다. [CUDA 라이브러리 빌드](../../head/prefetch/README.ko.md) 후 `bench_packed_router MODEL CORPUS OUTPUT --gemv-library LIBRARY`를 실행한다. 전체 모델은 [서빙 명령](../README.ko.md)에 `--gemv-paired router --decode-gemv-rows 2 --decode-gemv-tile 8 --share-decode-logits split --blocks 10 --offsets 122880 192512`를 지정한다. OLMoE는 `--decode-sms 32`를 사용한다. 프로파일은 `--blocks 1 --nsight`로 재실행한다. [상태](status.csv)

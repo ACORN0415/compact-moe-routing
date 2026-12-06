@@ -1,0 +1,4 @@
+scenario,native_cap_bytes,native_capture_reserved_bytes,native_replay_reserved_bytes,nvml_full_process_peak_bytes
+granite_conversation,3678404608,3621781504,3621781504,4542431232
+granite31_toolagent,8080326656,7941914624,7941914624,8992587776
+toolagent,15923675136,15923675136,15923675136,17068720128
