@@ -1,0 +1,10 @@
+model,mode,native_cap_mib,setting,exit_code,status,failure_stage,graph_peak_reserved_bytes,graph_peak_allocated_bytes,replay_peak_reserved_bytes,offset_186368_prefill_us,offset_245760_prefill_us,same_shape_exact_replays,allocator
+granite31,prefix,6532,default,0,ok,,6849298432,6814733824,6847201280,79626.2092590332,79088.12713623047,3,backend:native
+granite31,matched,6532,default,1,oom,graph_construction,,,,,,0,backend:native
+granite31,local,6532,default,0,ok,,6849298432,6814733824,6847201280,84115.83709716797,84630.52749633789,3,backend:native
+granite31,external_456,6532,default,0,ok,,6849298432,6815207936,6847201280,92285.94970703125,90632.17544555664,3,backend:native
+granite31,prefix,6532,expand12,1,oom,graph_construction,,,,,,0,"backend:native,expandable_segments:True,large_segment_size_mb:12"
+granite31,matched,6532,expand12,0,ok,,6843006976,6810548736,6840909824,81766.91055297852,78729.59899902344,3,"backend:native,expandable_segments:True,large_segment_size_mb:12"
+granite31,local,6532,expand12,1,oom,graph_construction,,,,,,0,"backend:native,expandable_segments:True,large_segment_size_mb:12"
+granite31,external_456,6532,expand12,1,oom,graph_construction,,,,,,0,"backend:native,expandable_segments:True,large_segment_size_mb:12"
+granite31,matched,6542,default,0,ok,,6859784192,6821025280,6857687040,77711.36093139648,80506.36672973633,3,backend:native
