@@ -18,3 +18,5 @@
 `e14bbce`에서 `git apply --unidiff-zero experiment.patch`를 적용하고 [커널을 빌드한다](../README.ko.md). `bench_private_tail_wave MODEL CORPUS OUTPUT --scenario SCENARIO --policy control --dense-expert --native-cap-mib CAP --blocks 8 --offsets 131072 176128`에 SM 분할은 `--decode-sms 32`를 추가한다. `SCENARIO/CAP` 쌍은 `granite_conversation/3508`, `granite31_toolagent/7706`, `toolagent/15186`이다. 가중치 순서는 `--attention-order weight`를 추가하고, 커스텀 경로는 가중치 순서에 더해 `--decode-gemv-library LIBRARY --decode-gemv-tile 8 --decode-gemv-rows 1` 또는 `2`를 사용한다.
 
 [후속 실험](paired/README.ko.md)은 같은 프로세스에서 호출 순서를 섞고 같은 Graph의 A/A 변동도 측정했다.
+
+[Nsight Systems 단계별 측정](nsight/README.ko.md)은 Q/K/V/O, 어휘 투영, 전문가 투영과 병합의 시간을 각각 기록했다.

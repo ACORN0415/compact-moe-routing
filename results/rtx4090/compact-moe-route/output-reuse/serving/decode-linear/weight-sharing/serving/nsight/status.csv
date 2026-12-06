@@ -1,0 +1,13 @@
+scenario,projection,cap_mib,exit
+toolagent,request,15186,0
+toolagent,weight,15186,0
+toolagent,rows1,15186,0
+toolagent,rows2,15186,0
+granite_conversation,request,3508,0
+granite_conversation,weight,3508,0
+granite_conversation,rows1,3508,0
+granite_conversation,rows2,3508,0
+granite31_toolagent,request,7706,0
+granite31_toolagent,weight,7706,0
+granite31_toolagent,rows1,7706,0
+granite31_toolagent,rows2,7706,0
