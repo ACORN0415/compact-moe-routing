@@ -1,0 +1,7 @@
+model,mode,native_cap_mib,setting,exit_code,run,allocator,status,stage,exact_replays,graph_peak_reserved_bytes,graph_peak_allocated_bytes,avg_prefill_us
+olmoe,prefix,13726,expand12,0,olmoe-prefix-expand12,"backend:native,expandable_segments:True,large_segment_size_mb:12",ok,complete,3,14256439296,14217470464,121731.80770874023
+granite,prefix,2732,expand12,1,granite-prefix-expand12,"backend:native,expandable_segments:True,large_segment_size_mb:12",oom,graph_construction,0,,,
+granite31,prefix,6934,default,0,granite31-prefix-default,backend:native,ok,complete,3,6849298432,6814733824,78233.43276977539
+olmoe,matched,13726,expand12,0,olmoe-matched-expand12,"backend:native,expandable_segments:True,large_segment_size_mb:12",ok,complete,3,14256439296,14225859072,120810.19973754883
+granite,matched,2732,expand12,1,granite-matched-expand12,"backend:native,expandable_segments:True,large_segment_size_mb:12",oom,graph_construction,0,,,
+granite31,matched,6934,default,0,granite31-matched-default,backend:native,ok,complete,3,6859784192,6821025280,78619.90356445312
