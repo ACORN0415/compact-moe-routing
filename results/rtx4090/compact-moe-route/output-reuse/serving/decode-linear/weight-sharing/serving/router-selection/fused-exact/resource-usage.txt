@@ -1,0 +1,41 @@
+
+Fatbin elf code:
+================
+arch = sm_89
+code version = [1,7]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:0
+
+Fatbin elf code:
+================
+arch = sm_89
+code version = [1,7]
+host = linux
+compile_size = 64bit
+
+Resource usage:
+ Common:
+  GLOBAL:0
+ Function _ZN58_GLOBAL__N__ffd708ab_25_exact_router_selection_cu_9ceec7b519fused_router_selectILb0ELb0EEEvPK6__halfPlPS1_i:
+  REG:19 STACK:0 SHARED:64 LOCAL:0 CONSTANT[0]:380 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN58_GLOBAL__N__ffd708ab_25_exact_router_selection_cu_9ceec7b519fused_router_selectILb0ELb1EEEvPK6__halfPlPS1_i:
+  REG:19 STACK:0 SHARED:64 LOCAL:0 CONSTANT[0]:380 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN58_GLOBAL__N__ffd708ab_25_exact_router_selection_cu_9ceec7b519fused_router_selectILb1ELb0EEEvPK6__halfPlPS1_i:
+  REG:20 STACK:0 SHARED:64 LOCAL:0 CONSTANT[0]:380 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN58_GLOBAL__N__ffd708ab_25_exact_router_selection_cu_9ceec7b519fused_router_selectILb1ELb1EEEvPK6__halfPlPS1_i:
+  REG:22 STACK:0 SHARED:64 LOCAL:0 CONSTANT[0]:380 TEXTURE:0 SURFACE:0 SAMPLER:0
+ Function _ZN58_GLOBAL__N__ffd708ab_25_exact_router_selection_cu_9ceec7b520record_normalizationEPK6__halfPf:
+  REG:18 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:368 TEXTURE:0 SURFACE:0 SAMPLER:0
+
+Fatbin ptx code:
+================
+arch = sm_89
+code version = [8,5]
+host = linux
+compile_size = 64bit
+compressed
+ptxasOptions =

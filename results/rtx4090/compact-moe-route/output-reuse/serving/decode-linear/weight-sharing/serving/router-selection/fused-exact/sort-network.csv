@@ -1,0 +1,4 @@
+case,compare_stages,explicit_order_patterns,exact_order_patterns
+padded,15,65536,65536
+short,12,65536,65536
+ordinary_k8,6,65536,21424

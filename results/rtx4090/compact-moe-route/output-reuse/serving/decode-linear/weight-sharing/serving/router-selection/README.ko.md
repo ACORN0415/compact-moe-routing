@@ -34,4 +34,6 @@ vLLM에는 softmax와 top-k를 융합하는 CUDA 구현이 있다. 이 실험의
 
 [주소표를 재사용하는 전체 Graph cuBLAS 대조](vendor-projection/README.ko.md)는 같은 입력 배치에서 커스텀 투영과 vendor 투영을 비교했다.
 
+[한 워프의 정확한 융합 선택기](fused-exact/README.ko.md)는 순서가 있는 전문가 ID와 FP16 확률을 맞추며 선택 구간을 단축했다.
+
 `e14bbce`에서 `git apply --unidiff-zero experiment.patch`를 적용한다. [CUDA 라이브러리 빌드](../../head/prefetch/README.ko.md) 후 `bench_packed_router MODEL CORPUS OUTPUT --gemv-library LIBRARY`를 실행한다. 전체 모델은 [서빙 명령](../README.ko.md)에 `--gemv-paired router --decode-gemv-rows 2 --decode-gemv-tile 8 --share-decode-logits split --blocks 10 --offsets 122880 192512`를 지정한다. OLMoE는 `--decode-sms 32`를 사용한다. 프로파일은 `--blocks 1 --nsight`로 재실행한다. [상태](status.csv)

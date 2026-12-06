@@ -1,0 +1,9 @@
+case,elements,exact_fp32_elements
+fp16_bit_patterns,262144,262144
+subnormal_fp16_scores,262144,262144
+quantized_ties,262144,262144
+normal_0.25,262144,262144
+normal_1.0,262144,262144
+normal_6.0,262144,262144
+normal_24.0,262144,262144
+nonfinite,512,512
