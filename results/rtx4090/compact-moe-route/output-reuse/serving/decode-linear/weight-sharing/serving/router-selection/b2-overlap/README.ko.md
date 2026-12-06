@@ -20,4 +20,6 @@ Nsight의 B2 라우터 top-k·정렬·softmax 시간 합 중앙값은 Granite 3.
 
 Detent는 배치에 따라 커널을 바꿔도 비트가 일치하도록 선택 규칙을 고정하며, 조율 비용 모델은 한 스트림에서 연산이 겹치지 않는 조건을 사용한다. 이 대조는 같은 FP16 경로에서 두 스트림의 겹침을 명시적으로 바꾸어, 개별 커널의 단축이 새 요청과 기존 토큰의 공개 시각에 미치는 영향을 기록했다. [Detent](https://arxiv.org/html/2611.10611v1#S6)
 
+[OLMoE의 64 SM 재실행과 전체 SM 대조](olmoe-repeat/README.ko.md)는 두 번째 토큰의 GPU 실행과 CPU 공개를 다시 비교한다.
+
 `e14bbce`에서 `git apply --unidiff-zero experiment.patch`를 적용한다. [이전 실행 명령](../README.ko.md)에서 `--gemv-paired router-b2 --share-decode-logits split --blocks 8 --offsets 142336 236544`를 사용한다. OLMoE의 `--decode-sms 32`는 시드 919와 947, 64 SM은 시드 947이었다. Granite는 전체 SM에서 시드 919를 사용했다. [실행 상태](status.csv)
