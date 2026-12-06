@@ -1,0 +1,364 @@
+diff --git a/experiments/compact_moe_route/bench_retired_norm_model.py b/experiments/compact_moe_route/bench_retired_norm_model.py
+index d28c8ad099c8d32cf9b7808d6e33318f75873850..ce06e961bc51404eb973f7dbd5cecd1dfc184fea 100644
+--- a/experiments/compact_moe_route/bench_retired_norm_model.py
++++ b/experiments/compact_moe_route/bench_retired_norm_model.py
+@@ -54,7 +54,7 @@ def paired_samples(graphs, blocks, restore, burst, live):
+ 
+ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, native_cap, tiled_route,
+             paired_blocks, paired_burst, equal_arena, equal_maps, layer_scratch, live, verify_expert_tiles,
+-            reference, process_cap):
++            reference, process_cap, layer_route_maps):
+     config = model.config
+     layers = config.num_hidden_layers
+     hidden, heads = config.hidden_size, config.num_key_value_heads
+@@ -102,11 +102,14 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+         if not layer_scratch:
+             scratch, spare = allocate()
+         direct_donation = isinstance(plan, OutputSchedule)
+-        if not direct_donation:
++        def allocate_maps():
+             capacity = max(plan.route_capacity, equal_maps)
+-            maps = (torch.empty(capacity, device=model.device, dtype=torch.uint16),
++            return (torch.empty(capacity, device=model.device, dtype=torch.uint16),
+                     torch.empty(experts, device=model.device, dtype=torch.int32),
+                     torch.empty(capacity, device=model.device, dtype=torch.uint16))
++
++        if not direct_donation and not layer_route_maps:
++            maps = allocate_maps()
+         inputs = decoder.inputs(state)
+         layout = mode.removesuffix("_repeat")
+         dual_reuse = layout.endswith("_attention_reuse")
+@@ -144,6 +147,8 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                 released = {p for p in (old_hidden_ptr, old_attention_ptr) if p is not None}
+                 address_audit[mode] = (retired.data_ptr() in released,
+                                        scratch.data_ptr() in released if dual_fresh else None)
++            if layer_route_maps and not direct_donation:
++                maps = allocate_maps()
+             if direct_donation:
+                 expert_output = run_output_workspace(
+                     activation, ids, probs, weights, plan, block_m, donate_input=True, external_scratch=scratch,
+@@ -167,6 +172,8 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+             del activation, ids, probs, residual, retired, panel
+             if layer_scratch:
+                 del scratch, spare
++            if layer_route_maps and not direct_donation:
++                del maps
+         logits = decoder.output(inputs, state, last_only=True)
+         return state, logits
+ 
+@@ -364,6 +371,10 @@ def main():
+     parser.add_argument("--process-cap-mib", type=int, help="Enforce a native cap from before checkpoint load")
+     parser.add_argument("--oracle", type=Path, help="Use isolated precomputed logits and KV digests")
+     parser.add_argument("--write-oracle", action="store_true", help="Write only the untimed reference to OUTPUT")
++    parser.add_argument("--qk-norm", choices=("k-compact", "k-out", "k-inplace", "qk-out", "qk-inplace"))
++    parser.add_argument("--layer-route-maps", action="store_true", help="Allocate the maps after each layer routes")
++    parser.add_argument("--exact-qk-norm-library", type=Path)
++    parser.add_argument("--audit-qk-norm", action="store_true")
+     parser.add_argument("--live-decode-steps", type=int, default=0)
+     parser.add_argument("--live-prefix", type=int, default=768)
+     parser.add_argument("--live-offsets", nargs=2, type=int, default=(102400, 151552))
+@@ -381,6 +392,11 @@ def main():
+     if args.pair and (args.only or args.native_cap_mib or args.nsight
+                       or args.pair[0] == args.pair[1] or args.paired_blocks < 1):
+         parser.error("Pair two distinct modes without an individual cap or profiling")
++    needs_norm_library = bool(args.qk_norm and not args.qk_norm.endswith("-compact"))
++    if (needs_norm_library != bool(args.exact_qk_norm_library)
++            or args.qk_norm and args.write_oracle
++            or args.audit_qk_norm and (not args.qk_norm or args.process_cap_mib or args.native_cap_mib or args.nsight)):
++        parser.error("Select the Q/K kernel and library together, with reference and element audits in uncapped runs")
+     length = max(args.offsets) + args.tokens
+     if args.live_decode_steps < 0:
+         parser.error("The decode step count must be nonnegative")
+@@ -405,6 +421,10 @@ def main():
+         parser.error("Generate the standalone oracle in an uncapped untimed process")
+     model, corpus = load_inputs(args.model, args.corpus, length)
+     config = model.config
++    norm_audits = {}
++    if args.qk_norm:
++        from experiments.compact_moe_route.prefill_qk_storage import install_qk_norm
++        norm_audits = install_qk_norm(model, args.exact_qk_norm_library, args.qk_norm, audit=args.audit_qk_norm)
+     native_cap = None if args.native_cap_mib is None else args.native_cap_mib * 2**20
+     if native_cap is not None and (args.only is None or args.nsight or torch.cuda.get_allocator_backend() != "native"
+                                   or not 0 < native_cap <= torch.cuda.mem_get_info()[1]):
+@@ -567,8 +587,13 @@ def main():
+             for row in compare(model, prompts, schedules, args.block_m, args.samples, args.replays, args.nsight, native_cap,
+                                args.tiled_route, args.paired_blocks if args.pair else 0, args.paired_burst,
+                                equal_arena, equal_maps, args.layer_scratch, live, args.verify_expert_tiles,
+-                               reference, process_cap)]
+-    write_csv(args.output, rows)
++                               reference, process_cap, args.layer_route_maps)]
++    checked = sum(norm_audits.values())
++    expected = config.num_hidden_layers * (2 if args.qk_norm and args.qk_norm.startswith("qk-") else 1)
++    if args.audit_qk_norm and checked != expected:
++        raise AssertionError(f"Expected {expected} projected row checks, found {checked}")
++    write_csv(args.output, [dict(qk_norm=args.qk_norm or "torch", qk_projection_checks=checked,
++                                 layer_route_maps=args.layer_route_maps, **r) for r in rows])
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/experiments/compact_moe_route/exact_prefill_norm.cu b/experiments/compact_moe_route/exact_prefill_norm.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..244c815b57fc4eee977968bc4c817a1b4d38ee7c
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_prefill_norm.cu
+@@ -0,0 +1,113 @@
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <cstddef>
++
++namespace {
++
++struct alignas(8) Half4 {
++    __half value[4];
++};
++
++template<int Hidden, int Warps, bool AddResidual>
++__global__ void exact_prefill_norm(const Half4* input, const Half4* attention, const Half4* weight,
++                                   Half4* residual, Half4* norm, float* inverse, int rows,
++                                   float residual_scale, float epsilon) {
++    const int row = blockIdx.x * Warps + threadIdx.x / 32;
++    if (row >= rows) {
++        return;
++    }
++    constexpr int Width = Hidden / 4;
++    constexpr int Packs = Width / 32;
++    const int lane = threadIdx.x % 32;
++    const std::size_t row_offset = static_cast<std::size_t>(row) * Width;
++    Half4 saved[Packs];
++    float accumulation[4] = {};
++    // The contiguous FP32 PyTorch reduction for these prompt rows uses
++    // four independent accumulators per thread and one warp per row.
++    #pragma unroll
++    for (int pack = 0; pack < Packs; ++pack) {
++        const std::size_t index = row_offset + pack * 32 + lane;
++        Half4 values = input[index];
++        if constexpr (AddResidual) {
++            const Half4 update = attention[index];
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const __half scaled = __float2half_rn(__fmul_rn(residual_scale, __half2float(update.value[i])));
++                values.value[i] = __hadd_rn(values.value[i], scaled);
++            }
++            residual[index] = values;
++        }
++        saved[pack] = values;
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float value = __half2float(values.value[i]);
++            accumulation[i] = __fadd_rn(accumulation[i], __fmul_rn(value, value));
++        }
++    }
++    float total = __fadd_rn(__fadd_rn(__fadd_rn(accumulation[0], accumulation[1]), accumulation[2]), accumulation[3]);
++    #pragma unroll
++    for (int step = 16; step > 0; step /= 2) {
++        total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, step));
++    }
++    float scale = 0.0f;
++    if (lane == 0) {
++        const float mean = __fmul_rn(total, 1.0f / Hidden);
++        scale = rsqrtf(__fadd_rn(mean, epsilon));
++        if (inverse) {
++            inverse[row] = scale;
++        }
++    }
++    scale = __shfl_sync(0xffffffffu, scale, 0);
++    #pragma unroll
++    for (int pack = 0; pack < Packs; ++pack) {
++        const int column = pack * 32 + lane;
++        const Half4 gamma = weight[column];
++        Half4 values;
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const __half scaled = __float2half_rn(__fmul_rn(__half2float(saved[pack].value[i]), scale));
++            values.value[i] = __hmul_rn(gamma.value[i], scaled);
++        }
++        norm[row_offset + column] = values;
++    }
++}
++
++template<int Hidden, int Warps>
++void dispatch(const Half4* input, const Half4* attention, const Half4* weight, Half4* residual, Half4* norm,
++              float* inverse, int rows, float residual_scale, float epsilon, cudaStream_t stream) {
++    const int blocks = 1 + (rows - 1) / Warps;
++    if (attention) {
++        exact_prefill_norm<Hidden, Warps, true><<<blocks, Warps * 32, 0, stream>>>(
++            input, attention, weight, residual, norm, inverse, rows, residual_scale, epsilon);
++    } else {
++        exact_prefill_norm<Hidden, Warps, false><<<blocks, Warps * 32, 0, stream>>>(
++            input, nullptr, weight, nullptr, norm, inverse, rows, 1.0f, epsilon);
++    }
++}
++
++template<int Hidden>
++void launch(const Half4* input, const Half4* attention, const Half4* weight, Half4* residual, Half4* norm,
++            float* inverse, int rows, int warps, float residual_scale, float epsilon, cudaStream_t stream) {
++    if (warps == 4) {
++        dispatch<Hidden, 4>(input, attention, weight, residual, norm, inverse, rows, residual_scale, epsilon, stream);
++    } else {
++        dispatch<Hidden, 8>(input, attention, weight, residual, norm, inverse, rows, residual_scale, epsilon, stream);
++    }
++}
++
++}  // namespace
++
++extern "C" int launch_exact_prefill_norm(const Half4* input, const Half4* attention, const Half4* weight,
++                                          Half4* residual, Half4* norm, float* inverse, int rows, int hidden,
++                                          int warps, float scale, float epsilon, cudaStream_t stream) {
++    if (rows < 16 || (warps != 4 && warps != 8) || (attention && !residual)) {
++        return cudaErrorInvalidValue;
++    }
++    switch (hidden) {
++        case 1024: launch<1024>(input, attention, weight, residual, norm, inverse, rows, warps, scale, epsilon, stream); break;
++        case 1536: launch<1536>(input, attention, weight, residual, norm, inverse, rows, warps, scale, epsilon, stream); break;
++        case 2048: launch<2048>(input, attention, weight, residual, norm, inverse, rows, warps, scale, epsilon, stream); break;
++        default: return cudaErrorInvalidValue;
++    }
++    return cudaPeekAtLastError();
++}
+diff --git a/experiments/compact_moe_route/exact_prefill_norm.py b/experiments/compact_moe_route/exact_prefill_norm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..1778ca97f6b0f7e691c18c852a106210e3e913c9
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_prefill_norm.py
+@@ -0,0 +1,90 @@
++"""Pin PyTorch's contiguous FP32 prompt reduction without a dense FP32 buffer."""
++
++import ctypes
++from math import isfinite
++from pathlib import Path
++
++import torch
++
++
++class ExactPrefillNorm:
++    def __init__(self, library):
++        self.library = ctypes.CDLL(str(Path(library).resolve()))
++        self.launch = self.library.launch_exact_prefill_norm
++        ptr = ctypes.c_void_p
++        self.launch.argtypes = [ptr] * 6 + [ctypes.c_int] * 3 + [ctypes.c_float] * 2 + [ptr]
++        self.launch.restype = ctypes.c_int
++
++    def __call__(self, value, weight, epsilon, *, attention=None, scale=1.0, donate=False,
++                 audit=False, warps=4, projection_inplace=False):
++        hidden = value.shape[-1]
++        rows = value.numel() // hidden
++        if (not value.is_cuda or not value.is_contiguous() or value.dtype != torch.float16
++                or not 16 <= rows < 2**31 or hidden not in (1024, 1536, 2048)
++                or weight.shape != (hidden,) or warps not in (4, 8)
++                or not (isfinite(scale) and isfinite(epsilon) and epsilon > 0)):
++            raise ValueError("Expected finite parameters and aligned contiguous FP16 prompt rows")
++        if attention is not None and (attention.shape != value.shape
++                                      or value.untyped_storage().data_ptr() == attention.untyped_storage().data_ptr()):
++            raise ValueError("Expected distinct state and attention storage with equal shape")
++        if any(item.device != value.device or item.dtype != value.dtype or item.data_ptr() % 8
++               or not item.is_contiguous() for item in (value, weight, attention) if item is not None):
++            raise ValueError("Expected matching aligned CUDA FP16 operands")
++        if donate and (attention is None or not torch.is_inference_mode_enabled()
++                       or value.requires_grad or attention.requires_grad
++                       or weight.untyped_storage().data_ptr() in
++                       (value.untyped_storage().data_ptr(), attention.untyped_storage().data_ptr())):
++            raise ValueError("Only donate exclusive attention and state storage in inference mode")
++        if projection_inplace and (
++            attention is not None or donate or not torch.is_inference_mode_enabled()
++            or value.requires_grad or weight.untyped_storage().data_ptr() == value.untyped_storage().data_ptr()
++        ):
++            raise ValueError("Use an owned inference projection for in-place normalization")
++        residual = None
++        if attention is not None:
++            residual = value if donate else torch.empty_like(value)
++        normalized = attention if donate else value if projection_inplace else torch.empty_like(value)
++        inverse = value.new_empty((rows,), dtype=torch.float32) if audit else None
++
++        def pointer(tensor):
++            return tensor.data_ptr() if tensor is not None else None
++
++        with torch.cuda.device(value.device):
++            code = self.launch(*map(pointer, (value, attention, weight, residual, normalized, inverse)),
++                               rows, hidden, warps, scale, epsilon, torch.cuda.current_stream().cuda_stream)
++        if code:
++            raise RuntimeError(f"Exact prefill RMSNorm failed to launch with CUDA status {code}")
++        return residual, normalized, inverse
++
++
++def compact_norm(value, weight, epsilon):
++    work = value.float()
++    work.square_()
++    inverse = (work.mean(-1, keepdim=True) + epsilon).rsqrt()
++    work.copy_(value).mul_(inverse)
++    return weight * work.to(value.dtype), inverse
++
++
++def striped_compact_norm(value, weight, epsilon, scratch):
++    """Run the same ATen row reduction using one reusable FP32 stripe."""
++    hidden = value.shape[-1]
++    flat = value.view(-1, hidden)
++    out = torch.empty_like(flat)
++    stripe = scratch.shape[0]
++    if (scratch.ndim != 2 or scratch.shape[1] != hidden or scratch.device != value.device
++            or scratch.dtype != torch.float32 or not scratch.is_contiguous()
++            or stripe < 16 or flat.shape[0] < 16):
++        raise ValueError("Expected a contiguous FP32 stripe for prompt rows")
++    for start in range(0, flat.shape[0], stripe):
++        remaining = flat.shape[0] - start
++        # A short final stripe would select PyTorch's singleton reduction geometry.
++        if remaining < 16:
++            raise ValueError("Choose a stripe size that leaves at least 16 rows in the last stripe")
++        data = flat[start:start+stripe]
++        work = scratch[:data.shape[0]]
++        dest = out[start:start+stripe]
++        work.copy_(data).square_()
++        inverse = work.mean(-1, keepdim=True).add_(epsilon).rsqrt_()
++        work.copy_(data).mul_(inverse)
++        dest.copy_(work).mul_(weight)
++    return out.view_as(value)
+diff --git a/experiments/compact_moe_route/prefill_qk_storage.py b/experiments/compact_moe_route/prefill_qk_storage.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e69535f6e31815a3ec62168995e0c124396d0d96
+--- /dev/null
++++ b/experiments/compact_moe_route/prefill_qk_storage.py
+@@ -0,0 +1,45 @@
++"""Replace RMSNorm only on OLMoE's owned Q/K projection outputs during prefill."""
++
++from functools import wraps
++
++import torch
++
++from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
++from experiments.compact_moe_route.exact_prefill_norm import ExactPrefillNorm, compact_norm
++
++
++def install_qk_norm(model, library, mode, *, audit=False):
++    if model.config.model_type != "olmoe":
++        raise ValueError("The owned projection contract is specific to OLMoE attention")
++    use_compact = mode.endswith("-compact")
++    driver = None if use_compact else ExactPrefillNorm(library)
++    inplace = mode.endswith("-inplace")
++    projections = ("q", "k") if mode.startswith("qk-") else ("k",)
++    checks = {}
++
++    def replace(module, key):
++        if module.weight.shape != (2048,):
++            raise ValueError("Expected a full-width 2048-column Q or K projection")
++        original = module.forward
++
++        @wraps(original)
++        def forward(value):
++            if (value.ndim != 3 or value.shape[1] < 16 or not value.is_contiguous() or
++                    value.dtype != torch.float16 or not value.is_cuda or not torch.is_inference_mode_enabled()):
++                return original(value)
++            expected = original(value) if audit and key not in checks else None
++            if use_compact:
++                normalized, _ = compact_norm(value, module.weight, module.variance_epsilon)
++            else:
++                _, normalized, _ = driver(value, module.weight, module.variance_epsilon, projection_inplace=inplace)
++            if expected is not None:
++                assert_bitwise_equal(normalized, expected)
++                checks[key] = 1
++            return normalized
++
++        module.forward = forward
++
++    for index, layer in enumerate(model.model.layers):
++        for projection in projections:
++            replace(getattr(layer.self_attn, f"{projection}_norm"), (index, projection))
++    return checks

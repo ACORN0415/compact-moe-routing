@@ -1,0 +1,48 @@
+phase,cap_mib,mode,norm,exit,failure_stage,site,allocator_segment_request_mib,file,line,operation
+cap,13696,hidden2_attention_reuse,k-compact,1,graph_construction,compact_k_cast_or_product,20.00,experiments/compact_moe_route/exact_prefill_norm.py,65,"return weight * work.to(value.dtype), inverse"
+cap,13696,hidden2_attention_reuse,k-out,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13696,hidden2_attention_reuse,k-inplace,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13696,hidden2_attention_reuse,qk-out,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13696,hidden2_attention_reuse,qk-inplace,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13696,hidden2_attention_release,k-compact,1,graph_construction,compact_k_cast_or_product,20.00,experiments/compact_moe_route/exact_prefill_norm.py,65,"return weight * work.to(value.dtype), inverse"
+cap,13696,hidden2_attention_release,k-out,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13696,hidden2_attention_release,k-inplace,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13696,hidden2_attention_release,qk-out,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13696,hidden2_attention_release,qk-inplace,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13696,external3,k-compact,1,graph_construction,compact_k_cast_or_product,20.00,experiments/compact_moe_route/exact_prefill_norm.py,65,"return weight * work.to(value.dtype), inverse"
+cap,13696,external3,k-out,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13696,external3,k-inplace,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13696,external3,qk-out,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13696,external3,qk-inplace,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13686,hidden2_attention_reuse,k-compact,1,graph_construction,compact_k_cast_or_product,20.00,experiments/compact_moe_route/exact_prefill_norm.py,65,"return weight * work.to(value.dtype), inverse"
+cap,13686,hidden2_attention_reuse,k-out,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13686,hidden2_attention_reuse,k-inplace,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13686,hidden2_attention_reuse,qk-out,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13686,hidden2_attention_reuse,qk-inplace,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13686,hidden2_attention_release,k-compact,1,graph_construction,compact_k_cast_or_product,20.00,experiments/compact_moe_route/exact_prefill_norm.py,65,"return weight * work.to(value.dtype), inverse"
+cap,13686,hidden2_attention_release,k-out,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13686,hidden2_attention_release,k-inplace,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13686,hidden2_attention_release,qk-out,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13686,hidden2_attention_release,qk-inplace,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13686,external3,k-compact,1,graph_construction,compact_k_cast_or_product,20.00,experiments/compact_moe_route/exact_prefill_norm.py,65,"return weight * work.to(value.dtype), inverse"
+cap,13686,external3,k-out,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13686,external3,k-inplace,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13686,external3,qk-out,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13686,external3,qk-inplace,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13698,hidden2_attention_reuse,k-compact,1,graph_construction,compact_k_cast_or_product,20.00,experiments/compact_moe_route/exact_prefill_norm.py,65,"return weight * work.to(value.dtype), inverse"
+cap,13698,hidden2_attention_reuse,k-out,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13698,hidden2_attention_reuse,k-inplace,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13698,hidden2_attention_reuse,qk-out,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13698,hidden2_attention_reuse,qk-inplace,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13698,hidden2_attention_release,k-compact,1,graph_construction,compact_k_cast_or_product,20.00,experiments/compact_moe_route/exact_prefill_norm.py,65,"return weight * work.to(value.dtype), inverse"
+cap,13698,hidden2_attention_release,k-out,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13698,hidden2_attention_release,k-inplace,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13698,hidden2_attention_release,qk-out,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13698,hidden2_attention_release,qk-inplace,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13698,external3,k-compact,1,graph_construction,compact_k_cast_or_product,20.00,experiments/compact_moe_route/exact_prefill_norm.py,65,"return weight * work.to(value.dtype), inverse"
+cap,13698,external3,k-out,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13698,external3,k-inplace,1,graph_construction,rope_rotate_half,20.00,transformers/models/olmoe/modeling_olmoe.py,130,"return torch.cat((-x2, x1), dim=-1)"
+cap,13698,external3,qk-out,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+cap,13698,external3,qk-inplace,1,graph_construction,rope_product_or_sum,20.00,transformers/models/olmoe/modeling_olmoe.py,154,q_embed = (q * cos) + (rotate_half(q) * sin)
+layer-maps,13696,hidden2_attention_reuse,torch,1,graph_construction,stock_k_rms_square,16.00,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+layer-maps,13696,external3,torch,1,graph_construction,stock_k_rms_square,16.00,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"

@@ -45,6 +45,7 @@ OLMoE 2,048토큰에서는 체크포인트를 로드하기 전부터 PyTorch nat
 
 두 요청이 동시에 실행되는 경우와 Nsight 타임라인은 [동시 실행 검증](live/README.ko.md)에 있다.
 같은 맵 용량에서 실제 요청 도착을 재생한 결과는 [Azure 도착 예비 실험](azure/README.ko.md)에 있다.
+같은 커널 구성의 새 버퍼 대조와 Q/K 정규화의 전체 메모리 상한 실험은 [저장 공간 대조](qk-storage/README.ko.md)에 있다.
 
 OpenXLA는 텐서 수명을 기준으로 버퍼를 배정한다. Ostinato는 프리필용 공간을 디코드 전문가 가중치에 빌려준다. Tideway는 프리필과 디코드 사이에 가중치와 활성값을 위한 VRAM 구획을 바꾼다. 이 실험에서는 같은 레이어의 잔차 합산 뒤에 확보된 두 FP16 텐서에서 FC1 행 분할과 FC2 패널의 크기를 결정한다. [OpenXLA](https://openxla.org/xla/hlo_to_thunks#buffer_assignment) · [Ostinato §3.4](https://arxiv.org/html/2611.11533v2#S3.SS4) · [Tideway §4.2](https://arxiv.org/html/2611.14848v1#S4.SS2)
 
