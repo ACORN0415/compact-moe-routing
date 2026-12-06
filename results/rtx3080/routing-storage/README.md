@@ -3474,3 +3474,42 @@ compared with the tree at spacing 64. These are single-run
 medians from randomized graph replay. The six preflight samples
 were 2%, 2%, 2%, 3%, 2% and 0%.
 [RTX 3080 Qwen lookup timings](cutoff-local-alphabet-tree-256-timing-qwen.csv)
+
+#### Shorter tree descriptors
+
+An eight-byte window descriptor holds only the root and
+dictionary offsets. Ordinary windows use the expert width
+already in the route. A 12-byte branch descriptor holds the
+child offsets and combines the branch tag with the assignment
+count. A four-byte leaf descriptor holds the code width and
+the local dictionary offset. The same bitmaps and rank samples
+follow the shorter branch descriptor.
+
+At spacing 256, all 128 CPU and 128 CUDA rows used at most as
+many route bytes as the original descriptors and preserved
+both stable maps. CUDA fused combine also matched bit for bit.
+The serializer prices each descriptor by its actual width
+before choosing the tree or ordinary packed codes.
+
+| CUDA input, depth two | Slots per window | Cases reduced vs. original descriptors | Best additional saving (B) |
+|---|---:|---:|---:|
+| Qwen | 2,048 | 8 of 12 | 2,336 |
+| Qwen | 16,384 | 12 of 12 | 312 |
+| Granite | 2,048 | 0 of 6 | 0 |
+| Granite | 16,384 | 4 of 6 | 52 |
+| Synthetic | 2,048 | 5 of 12 | 1,856 |
+| Synthetic | 16,384 | 1 of 12 | 312 |
+
+Total savings over the flat alphabet reached 3,184 bytes at
+2,048 slots and 5,920 bytes at 16,384 slots on Qwen. Granite
+reached 248 bytes at 16,384 slots. The table excludes the mixed
+Qwen partial-window check, which was also bit-exact.
+
+Add `--compact` to the correctness or timing commands to select
+these descriptors. The timing comparison then includes both
+descriptor layouts at spacing 256. The dedicated timing preflight
+observed 10–29% GPU utilization over 75 samples, leaving the
+lookup-time difference for the shorter descriptors unmeasured.
+
+[Short descriptor CPU verification](cutoff-local-alphabet-tree-compact-cpu.csv) ·
+[Short descriptor RTX 3080 verification](cutoff-local-alphabet-tree-compact-cuda.csv)

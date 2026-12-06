@@ -63,19 +63,24 @@ def bounded_alphabet_assignment(arena, index, valid, bits: tl.constexpr, rank_bi
 
 
 @triton.jit
-def tree_alphabet_assignment(words, index, valid, rank_bits: tl.constexpr, window: tl.constexpr,
-                             words_per_sample: tl.constexpr):
-    header = words + 4 * (index // window)
+def tree_alphabet_assignment(words, index, valid, bits: tl.constexpr, rank_bits: tl.constexpr,
+                             window: tl.constexpr, words_per_sample: tl.constexpr, compact: tl.constexpr):
+    header = words + (2 if compact else 4) * (index // window)
     dictionary = tl.load(header + 1, valid, 0).to(tl.int32)
     indexed = valid & (dictionary != 0)
     node = tl.load(header, valid, 0).to(tl.int32)
     local = index % window
     for _ in tl.static_range(2):
-        branch = indexed & (tl.load(words + node, indexed, 0) != 0)
+        descriptor = tl.load(words + node, indexed, 0)
+        if compact:
+            branch = indexed & ((descriptor >> 31) != 0)
+            count = (descriptor & 0x7fffffff).to(tl.int32)
+        else:
+            branch = indexed & (descriptor != 0)
+            count = tl.load(words + node + 3, branch, 0).to(tl.int32)
         left = tl.load(words + node + 1, branch, 0).to(tl.int32)
         right = tl.load(words + node + 2, branch, 0).to(tl.int32)
-        count = tl.load(words + node + 3, branch, 0).to(tl.int32)
-        bitmap = words + node + 4
+        bitmap = words + node + (3 if compact else 4)
         word = local // 64
         lane = local % 64
         lo = tl.load(bitmap + 2 * word, branch, 0).to(tl.uint64)
@@ -100,13 +105,18 @@ def tree_alphabet_assignment(words, index, valid, rank_bits: tl.constexpr, windo
         second = ((mask >> lane) & 1) != 0
         local = tl.where(branch, tl.where(second, prefix, local - prefix), local)
         node = tl.where(branch, tl.where(second, right, left), node)
-    raw_width = tl.load(header + 2, valid & ~indexed, 0).to(tl.int32)
-    leaf_width = tl.load(words + node + 1, indexed, 0).to(tl.int32)
-    label_base = tl.load(words + node + 2, indexed, 0).to(tl.int32)
+    if compact:
+        raw_width = bits - rank_bits
+        leaf = tl.load(words + node, indexed, 0)
+        leaf_width, label_base = (leaf & 255).to(tl.int32), (leaf >> 8).to(tl.int32)
+    else:
+        raw_width = tl.load(header + 2, valid & ~indexed, 0).to(tl.int32)
+        leaf_width = tl.load(words + node + 1, indexed, 0).to(tl.int32)
+        label_base = tl.load(words + node + 2, indexed, 0).to(tl.int32)
     width = tl.where(indexed, leaf_width, raw_width) + rank_bits
     position = width * local
     shift = position % 32
-    address = words + node + tl.where(indexed, 4, 0) + position // 32
+    address = words + node + tl.where(indexed, 1 if compact else 4, 0) + position // 32
     lower = tl.load(address, valid, 0)
     upper = tl.load(address + 1, valid & (shift + width > 32), 0)
     value = tl.inline_asm_elementwise(
