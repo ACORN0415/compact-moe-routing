@@ -29,8 +29,9 @@ class Selector:
         return ids, probabilities
 
     def normalized(self, scores):
-        if scores.shape[1] != 64:
-            raise ValueError("Use OLMoE's 64-expert FP16 logits")
+        if (scores.ndim != 2 or scores.shape[1] != 64 or not scores.is_cuda
+                or scores.dtype != torch.float16 or not scores.is_contiguous()):
+            raise ValueError("Use a contiguous matrix of OLMoE's 64-expert CUDA FP16 scores")
         output = scores.new_empty(scores.shape, dtype=torch.float32)
         stream = torch.cuda.current_stream(scores.device).cuda_stream
         status = self.normalize(scores.data_ptr(), output.data_ptr(), len(scores), stream)

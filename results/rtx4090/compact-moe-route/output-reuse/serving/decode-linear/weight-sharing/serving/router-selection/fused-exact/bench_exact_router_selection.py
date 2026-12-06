@@ -164,8 +164,10 @@ def main():
     write(args.output.with_suffix(".exact.csv"), correctness)
     write(args.output.with_suffix(".normalized.csv"), normalized)
     args.output.with_suffix(".mismatches.json").write_text(json.dumps(diagnostics, separators=(",",":"))+"\n")
-    if any(r["case"] != "nonfinite" and r["exact_both"] != r["rows"] for r in correctness):
-        raise RuntimeError("Finite selector verification failed; see exact rows and mismatch records")
+    if any(r["exact_both"] != r["rows"] for r in correctness):
+        raise RuntimeError("Selector verification failed; see exact rows and mismatch records")
+    if any(r["exact_fp32_elements"] != r["elements"] for r in normalized):
+        raise RuntimeError("FP32 normalization verification failed; see the normalization results")
     for record in fixtures:
         if record["case"] != "real":
             continue

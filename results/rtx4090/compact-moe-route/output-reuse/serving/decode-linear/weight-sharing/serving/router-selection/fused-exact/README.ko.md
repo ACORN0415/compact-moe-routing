@@ -14,4 +14,6 @@ FP32 softmax는 같은 워프의 비교·누적 순서와 마지막 나눗셈을
 
 같은 PyTorch 2.14.1·CUDA 12.6 프로세스에서 64회씩 Graph를 재생해 GPU 시간의 중앙값을 계산했다. 측정 범위는 점수를 읽은 뒤 ID와 확률을 쓰는 구간이다. 12단계 변형에서 추가 시간 단축은 관측하지 못했다. [모든 폭의 시간](timing-summary.csv) · [타이밍 원본](timing.csv.gz) · [컴파일 자원](resource-usage.txt)
 
+Transformer Engine도 softmax를 top-k의 전후에 두는 융합 선택을 제공한다. 여기서 고정한 수치 조건은 체크포인트별 softmax 위치와 함께, 지정한 PyTorch CUDA 버전의 32자리 네트워크가 만드는 동률 순서와 원래 FP16 확률 비트까지 재현하는 것이다. [Transformer Engine 라우터](https://docs.nvidia.com/deeplearning/transformer-engine/features/mixture_of_experts/mixture_of_experts.html#router) · [실제 점수의 vLLM 대조](../vllm-selector/README.ko.md)
+
 이 디렉터리에서 `nvcc -O3 -arch=sm_89 -std=c++17 --shared -Xcompiler=-fPIC exact_router_selection.cu -o exact_router_selection.so`로 빌드한다. `python bench_exact_router_selection.py exact_router_selection.so FIXTURE.json.gz OUTPUT.csv`에 [저장된 모델별 점수](../projection-controls/README.ko.md)를 전달한다. CPU 정렬 대조는 `python verify_sort_network.py`로 실행한다. [검증 상태](status.csv)
