@@ -12,4 +12,4 @@ RTX 4090에서 FP16 Granite 3.0 체크포인트와 새 WikiText 입력 두 개�
 
 Granite 3.1의 별도 512토큰 레이어 실험에서는 각 측정 전 allocator 캐시를 비운 뒤에도 두 가변 폭 방식에서 추가 할당 피크가 2,515,456 B였다. 앞서 관측한 따뜻한 allocator의 값도 같으며 실험의 설정 상한 1,992,294 B를 초과했다. 이 조건의 계획상 상한을 실측 보장으로 사용하지 않는다. [레이어 원본](granite31-512.fresh.csv) · [실행 상태](status-fresh.csv)
 
-부모 폴더의 실험 패치를 적용하고 `bench_current_row_model`의 128·512토큰 설정에 `--offsets 122880 254976 --repeats 16 --burst 8 --seed 1931`을 사용한다. 128토큰에 `--seed 2719`도 실행한다.
+부모 폴더의 실험 패치를 적용하고 `bench_current_row_model`의 128·512토큰 설정에 `--offsets 122880 254976 --blocks 16 --burst 8 --seed 1931`을 사용한다. 128토큰에 `--seed 2719`도 실행한다.
