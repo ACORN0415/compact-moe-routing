@@ -1,0 +1,7 @@
+scenario,budget_mib,chunk,limit_mib,mode,exit,outcome,incumbent_kv_backing_bytes,graph_peak_reserved_bytes,replay_peak_reserved_bytes,graph_peak_allocated_bytes,peak_allocated_bytes,last_cap_stage,requested
+olmoe,8.5,512,none,columns,0,exact,101711872,14503903232,14503903232,14320614912,14311993856,,
+olmoe,8.5,512,none,retired,0,exact,101711872,14503903232,14503903232,14320614912,14311993856,,
+olmoe,8.5,512,none,disjoint,0,exact,101711872,14508097536,14508097536,14326906368,14318285312,,
+olmoe,8.5,512,13832,disjoint,1,oom,,,,,,graph_construction,16.00 MiB
+olmoe,8.5,512,13832,retired,0,exact,101711872,14503903232,14503903232,14320614912,14311993856,,
+olmoe,8.5,512,13832,columns,0,exact,101711872,14503903232,14503903232,14320614912,14311993856,,

@@ -16,31 +16,38 @@ from experiments.compact_moe_route.bench_output_workspace import time_graphs
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+from experiments.compact_moe_route.retired_fc1_live import LiveDecode
 from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
 from experiments.compact_moe_route.workspace_retired_fc1 import terminal_band
 from experiments.compact_moe_route.workspace_output import Schedule as OutputSchedule
 from experiments.compact_moe_route.workspace_output import plan_workspace, round_allocation, run_output_workspace
 
 
-def paired_samples(graphs, blocks, restore, burst):
+def paired_samples(graphs, blocks, restore, burst, live):
     rng = Random(697)
     start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     for block in range(blocks):
         for address in (block % 2, 1 - block % 2):
+            if live is not None:
+                live.restore(address)
             order = list(graphs)
             rng.shuffle(order)
             for position, mode in enumerate(order):
                 restore(address)
-                start.record()
-                for _ in range(burst):
-                    graphs[mode][0].replay()
-                end.record()
-                end.synchronize()
-                yield address, mode, start.elapsed_time(end) * 1000 / burst, block, position
+                if live is not None:
+                    wave = live.sample(graphs[mode][0], address, burst)
+                    yield address, mode, wave["prefill_ms"] * 1000, block, position, wave
+                else:
+                    start.record()
+                    for _ in range(burst):
+                        graphs[mode][0].replay()
+                    end.record()
+                    end.synchronize()
+                    yield address, mode, start.elapsed_time(end) * 1000 / burst, block, position, {}
 
 
 def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, native_cap, tiled_route,
-            paired_blocks, paired_burst):
+            paired_blocks, paired_burst, live):
     config = model.config
     layers = config.num_hidden_layers
     hidden, heads = config.hidden_size, config.num_key_value_heads
@@ -136,7 +143,7 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
     finally:
         if native_cap is not None:
             torch.cuda.set_per_process_memory_fraction(1.0)
-    def observation(mode, address, elapsed, replay_peak):
+    def observation(mode, address, elapsed, replay_peak, wave):
         plan = schedules[mode]
         sizes, widths, meta, loans = plan_geometry(plan)
         bands = terminal_by_mode.get(mode, (None for _ in widths))
@@ -153,35 +160,54 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
                     native_cap_bytes=native_cap, graph_peak_allocated_bytes=construction_peak[0],
                     graph_peak_reserved_bytes=construction_peak[1], replay_peak_allocated_bytes=replay_peak[0],
                     replay_peak_reserved_bytes=replay_peak[1], tiled_route=tiled_route,
-                    logits_and_kv_exact=True, profiled=profile, **memory[mode])
+                    logits_and_kv_exact=True, profiled=profile,
+                    incumbent_decode_exact=True if live else "",
+                    incumbent_kv_backing_bytes=live.backing.nbytes if live else 0,
+                    incumbent_decode_steps=live.steps if live else 0, **wave, **memory[mode])
 
     for replay, address in enumerate((0, 1, 0)):
         restore(address)
         expected = prefill_digest(*forward(None))
         for graph, output in graphs.values():
             restore(address)
-            graph.replay()
+            if live is None:
+                graph.replay()
+            else:
+                live.restore(address)
+                live.one_wave(graph, address)
+                live.verify(address)
             assert prefill_digest(*output) == expected
         if replay == 2 or paired_blocks:
             continue
+        if live is not None:
+            live.restore(address)
         apply_cap("timed_replay")
         try:
-            times = time_graphs(graphs, 769 + address, samples, replays)
+            if live is None:
+                times = {name: (time, {}) for name, time
+                         in time_graphs(graphs, 769 + address, samples, replays).items()}
+            else:
+                waves = {name: live.sample(graph, address, samples * replays)
+                         for name, (graph, _) in graphs.items()}
+                times = {name: (wave["prefill_ms"] * 1000, wave) for name, wave in waves.items()}
             replay_peak = measured_peaks()
         finally:
             if native_cap is not None:
                 torch.cuda.set_per_process_memory_fraction(1.0)
         for mode in schedules:
-            yield observation(mode, address, times[mode], replay_peak)
+            elapsed, wave = times[mode]
+            yield observation(mode, address, elapsed, replay_peak, wave)
 
     if paired_blocks:
         apply_cap("paired_replay")
-        measurements = list(paired_samples(graphs, paired_blocks, restore, paired_burst))
+        measurements = list(paired_samples(graphs, paired_blocks, restore, paired_burst, live))
         replay_peak = measured_peaks()
-        for address, mode, elapsed, block, position in measurements:
-            yield dict(**observation(mode, address, elapsed, replay_peak), replay_block=block, order_in_block=position)
+        for address, mode, elapsed, block, position, wave in measurements:
+            yield dict(**observation(mode, address, elapsed, replay_peak, wave), replay_block=block, order_in_block=position)
     if profile:
         restore(1)
+        if live is not None:
+            live.restore(1)
         with capture_range(True):
             for mode, plan in schedules.items():
                 sizes, widths, _, _ = plan_geometry(plan)
@@ -191,8 +217,11 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
                 label = f"output-workspace/{config.model_type}/validation/{tokens}/769/0/{mode}/{len(sizes)}/{panels}p/{layers}"
                 graph, _ = graphs[mode]
                 with torch.cuda.nvtx.range(label):
-                    graph.replay()
-                    torch.cuda.synchronize()
+                    if live is None:
+                        graph.replay()
+                        torch.cuda.synchronize()
+                    else:
+                        live.one_wave(graph, 1)
 
 
 def plan_geometry(plan):
@@ -227,6 +256,9 @@ def main():
     parser.add_argument("--paired-burst", type=int, default=1)
     parser.add_argument("--terminal-fc1", action="store_true", help="Add terminal FC2 bands to the prefix schedules")
     parser.add_argument("--native-cap-mib", type=int)
+    parser.add_argument("--live-decode-steps", type=int, default=0)
+    parser.add_argument("--live-prefix", type=int, default=768)
+    parser.add_argument("--live-offsets", nargs=2, type=int, default=(102400, 151552))
     args = parser.parse_args()
     if (min(args.tokens, args.samples, args.replays, args.paired_burst) < 1 or min(args.offsets) < 0
             or abs(args.offsets[1] - args.offsets[0]) < args.tokens):
@@ -234,13 +266,22 @@ def main():
     if args.pair and (args.only or args.native_cap_mib or args.nsight
                       or args.pair[0] == args.pair[1] or args.paired_blocks < 1):
         parser.error("Pair two distinct modes without an individual cap or profiling")
-    model, corpus = load_inputs(args.model, args.corpus, max(args.offsets) + args.tokens)
+    length = max(args.offsets) + args.tokens
+    if args.live_decode_steps < 0:
+        parser.error("The decode step count must be nonnegative")
+    if args.live_decode_steps:
+        if (args.live_prefix < 1 or min(args.live_offsets) < 0
+                or abs(args.live_offsets[1] - args.live_offsets[0]) < args.live_prefix):
+            parser.error("Use two separate incumbent prompt windows")
+        length = max(length, max(args.live_offsets) + args.live_prefix)
+    model, corpus = load_inputs(args.model, args.corpus, length)
     config = model.config
     native_cap = None if args.native_cap_mib is None else args.native_cap_mib * 2**20
     if native_cap is not None and (args.only is None or args.nsight or torch.cuda.get_allocator_backend() != "native"
                                   or not 0 < native_cap <= torch.cuda.mem_get_info()[1]):
         parser.error("Use one mode on the native allocator for a nonprofiled reservation cap")
-    if args.tokens > config.max_position_embeddings:
+    if (args.tokens > config.max_position_embeddings or args.live_decode_steps
+            and args.live_prefix + args.live_decode_steps > config.max_position_embeddings):
         parser.error("The prompts must fit the checkpoint context")
     ExpertPath(model, False)
     decoder = LayerwiseDecoder(model, args.block_m)
@@ -273,10 +314,14 @@ def main():
             parser.error("Select two of the supplied schedule names")
         schedules = {local: schedules[local], f"{local}_repeat": schedules[local], candidate: schedules[candidate]}
     prompts = [prompt_batch(corpus, offset, args.tokens, 1) for offset in args.offsets]
+    live = None
+    if args.live_decode_steps:
+        incumbent_prompts = [prompt_batch(corpus, offset, args.live_prefix, 1) for offset in args.live_offsets]
+        live = LiveDecode(model, incumbent_prompts, args.live_decode_steps)
     rows = [dict(model=config.model_type, offset=args.offsets[row["address"]], expert_cap_bytes=budget,
                  block_m=args.block_m, **row)
             for row in compare(model, prompts, schedules, args.block_m, args.samples, args.replays, args.nsight, native_cap,
-                               args.tiled_route, args.paired_blocks if args.pair else 0, args.paired_burst)]
+                               args.tiled_route, args.paired_blocks if args.pair else 0, args.paired_burst, live)]
     write_csv(args.output, rows)
 
 

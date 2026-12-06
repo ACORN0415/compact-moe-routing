@@ -1,0 +1,16 @@
+scenario,metric,pairs,wins,saved_ms_median,aa_absolute_median_ms,graph_peak_reserved_bytes
+granite-none-paired.csv,prefill_ms,24,14,0.301831,1.896071,3021996032
+granite-none-paired.csv,first_decode_ms,24,9,-0.327864,0.46644,3021996032
+granite-none-paired.csv,decode_complete_ms,24,14,0.306129,1.825799,3021996032
+granite-none-paired.csv,decode_max_gap_ms,24,12,0.040448,1.104312,3021996032
+granite-none-paired.csv,joint_ms,24,14,0.306129,1.825799,3021996032
+granite31-none-paired.csv,prefill_ms,24,17,1.106441,1.826542,7075790848
+granite31-none-paired.csv,first_decode_ms,24,12,-0.080832,1.661944,7075790848
+granite31-none-paired.csv,decode_complete_ms,24,16,1.292,2.629328,7075790848
+granite31-none-paired.csv,decode_max_gap_ms,24,15,0.119296,0.558336,7075790848
+granite31-none-paired.csv,joint_ms,24,17,1.106441,1.826542,7075790848
+olmoe-none-paired.csv,prefill_ms,24,12,-0.010918,1.579525,14692646912
+olmoe-none-paired.csv,first_decode_ms,24,10,-1.582137,2.391296,14692646912
+olmoe-none-paired.csv,decode_complete_ms,24,9,-0.506226,0.912554,14692646912
+olmoe-none-paired.csv,decode_max_gap_ms,24,11,-0.198654,0.537601,14692646912
+olmoe-none-paired.csv,joint_ms,24,12,-0.010918,1.579525,14692646912

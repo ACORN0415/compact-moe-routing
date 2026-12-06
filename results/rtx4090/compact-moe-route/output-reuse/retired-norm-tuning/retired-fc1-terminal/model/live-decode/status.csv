@@ -1,0 +1,10 @@
+scenario,budget_mib,chunk,limit_mib,mode,exit
+granite,4.5,568,none,paired,0
+olmoe,8.5,512,none,columns,0
+olmoe,8.5,512,none,retired,0
+olmoe,8.5,512,none,disjoint,0
+olmoe,8.5,512,13832,disjoint,1
+olmoe,8.5,512,13832,retired,0
+olmoe,8.5,512,13832,columns,0
+olmoe,8.5,512,none,paired,0
+granite31,4.5,568,none,paired,0
