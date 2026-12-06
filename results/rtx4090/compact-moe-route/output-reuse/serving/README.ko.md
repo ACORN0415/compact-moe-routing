@@ -1447,6 +1447,29 @@ Granite는 예약·할당 피크가 두 경로에서 같았고, 쌍별 지연은
 
 26회에서 동일 분할의 독립 기준에 대해 모든 새 위치의 eager 로짓, A→B→A의 로짓·토큰·전체 KV 및 후속 디코드가 비트 일치했다. 임대 시점의 미기록 영역에서도 대여 범위 밖이 보존됐다.
 
+### 기존 요청 4·8개와 캐시가 있는 새 요청 두 개
+
+프리픽스가 서로 다른 기존 요청에서 첫 토큰의 CPU 공개를 확인한 뒤, 기존 요청마다 디코드 네 번과 새 turn 두 개를 실행했다. 두 새 요청은 각각 2,048토큰 KV를 이미 보유하고, 512토큰 두 묶음을 추가한다. 둘째 요청은 시작 후 Granite 8 ms, OLMoE 22 ms에 실행 가능해진다. 디코드는 위치별 CUDA Graph와 독립 KV를 쓰고, 프리필과 별도 Graph 풀에 둔다. 같은 개발 설정에서 외부 경로는 128열·6/8 MiB, 다음 묶음을 빌리는 경로는 Granite 512열·6 MiB와 OLMoE 256열·4 MiB를 사용했다. [38개 실행 및 요청별 시각](kv-suffix-reuse/turn-wave.csv)
+
+검증은 별도 WikiText 입력 두 개와 기존 요청 8개로 고정했다. native 상한은 Granite 3,416 MiB, OLMoE 15,306 MiB였다. 두 묶음 조건에서 외부와 재사용의 Graph 예약 피크는 Granite 3,328 MiB, OLMoE 15,218 MiB였고, 재생 피크는 각각 동일하게 3,330 MiB와 15,220 MiB였다. Graph 할당 피크는 Granite에서 동일했고 OLMoE에서 재사용이 4 MiB 낮았다.
+
+| 모델 · 제출 순서 | 두 새 요청의 CPU 첫 토큰 ms, 외부 → 재사용 | 기존 요청 최장 CPU 토큰 간격 ms | 전체 완료 ms | 토큰/s |
+| --- | --- | ---: | ---: | ---: |
+| Granite · 디코드 한 번 우선 | 51.23/92.48 → 46.96/90.91 | 52.52→52.26 | 141.28→141.76 | 240.7→239.8 |
+| Granite · 묶음 경계 | 46.19/112.29 → 45.97/112.47 | 38.07→38.97 | 139.12→139.89 | 244.4→243.0 |
+| Granite · 스트림 겹침 | 37.17/72.43 → 36.64/72.82 | 29.76→32.76 | 103.15→111.04 | 329.7→306.2 |
+| OLMoE · 디코드 한 번 우선 | 150.03/276.74 → 114.12/204.09 | 150.68→113.54 | 370.37→295.46 | 91.8→115.1 |
+| OLMoE · 묶음 경계 | 153.22/319.39 → 112.34/236.37 | 97.77→80.05 | 376.81→295.82 | 90.2→114.9 |
+| OLMoE · 스트림 겹침 | 168.76/300.93 → 107.39/198.51 | 76.16→79.24 | 322.93→253.24 | 105.3→134.3 |
+
+8개 기존 요청에서 OLMoE는 세 순서 모두의 새 turn과 전체 완료가 빨랐다. 겹침 조건에서 기존 요청의 최장 간격은 3.08 ms 늘었다. 한 번에 1,024토큰을 추가하는 별도 대조에서는 OLMoE의 자체 KV 재사용을 적용해 모든 디코드를 우선하면 최장 간격이 38.14 ms였고 첫 새 요청은 198.42 ms에 공개됐다. 디코드를 한 번만 우선하면 각각 97.10 ms와 94.22 ms였다. Granite의 두 묶음에서 일관된 전체 완료 개선은 없었고, 겹침에서는 외부 경로가 빨랐다.
+
+두 모델의 Nsight에서 CUDA Graph 런치 식별자로 프리필과 디코드 커널을 연결했다. GPU 커널 구간 교집합은 외부 → 재사용 순으로 Granite 67.71→65.78 ms, OLMoE 251.00→169.71 ms였다. 프리필의 병합 커널 합계는 Granite 1.847→0.879 ms, OLMoE 5.987→2.369 ms였다. 이 대조는 패널 폭과 묶음 크기를 함께 바꾸므로 배치 위치만의 병합 효과와 구분된다. [Nsight 집계](kv-suffix-reuse/turn-wave-nsight.csv) · [커널 이벤트](kv-suffix-reuse/turn-wave-kernels/)
+
+검증용 A→B→A의 단계별 FP16 로짓·토큰과 요청별 최종 KV는 각각 같은 묶음 형상의 독립 실행과 비트 일치했다. 시간 실행에서도 요청별 CPU 토큰열을 별도로 확인했다. 표는 두 입력의 반복별 중앙값에 같은 가중치를 적용했다. 고정 스케줄과 프로세스 내 CPU 공개를 측정했으며, 요청별 도착·제출 시각은 원본에 남겼다.
+
+FlashDecoding++Next는 촘촘한 활성값 버퍼 일부를 디코드 KV에 넘기고, KV와 활성값을 통합 공간의 반대쪽에서 할당했다. Ostinato는 최대 프리필에 예약한 공간을 디코드 중 cold expert 가중치 슬롯으로 사용한다. 여기서는 기존 접두부를 그대로 둔 채 곧 KV가 들어갈 헤드별 토큰 범위를 잠시 쓰고, 레이어별 FC1·FC2의 묶음과 위치를 조정한다. [FlashDecoding++Next §V](https://doi.org/10.1109/TC.2025.3585339) · [Ostinato §3.4](https://arxiv.org/html/2611.11533v2#S3.SS4)
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)
@@ -1673,3 +1696,5 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 두 KV 영역 대조는 같은 묶음 진입점의 `--policy choose_band|split_operands|two_bands`를 사용했다. `--nsight`를 추가해 CUDA profiler API 범위로 캡처하고, `summarize_kv_turn_chunks`에 실행 CSV와 같은 이름의 SQLite를 넘겼다.
 
 운영 트레이스 분석은 위 Mooncake 리비전의 `conversation_trace.jsonl`과 `toolagent_trace.jsonl`을 같은 디렉터리에 두고 `python -m experiments.compact_moe_route.analyze_cached_append_trace <trace-dir> <output-dir>`로 생성했다. 파일의 SHA-256은 각각 `b8cbb061a85206d729d91cdc2981f43c9e0d99209dce588d3af5f7934408b9df`, `48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71`이다.
+
+혼합 요청 실험은 `bench_kv_turn_wave`에 원본의 접두부·묶음·오프셋·기존 요청 길이와 둘째 요청 도착 시각을 지정했다. `--schedule ready_first|boundary|overlap|drain_decode_first`와 `--policy external|chunk_local|future_tokens`를 교차했다. 상한 열이 있는 실행은 `--native-cap-mib`에 환산한 값을 지정했고, Nsight는 `--nsight`와 `summarize_kv_turn_wave`를 사용했다.
