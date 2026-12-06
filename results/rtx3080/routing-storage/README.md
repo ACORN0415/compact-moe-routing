@@ -3345,3 +3345,55 @@ correctness. The benchmark's eager and graph timing modes remain
 available once the GPU is quiet.
 
 [Fixed-capacity allocation and lookup checks](cutoff-local-alphabet-bounded-allocation.csv)
+
+### Two-level frequency partitions for slot assignments
+
+Within a window, sort active experts by assignment frequency. Split the
+ordered dictionary at a boundary where one side has a power-of-two
+alphabet size. At each branch, a bitmap selects the child and a 16-bit
+population sample for each 64 assignments supports rank in either child.
+The leaf packs its local expert code with the row residue and uses the
+window dictionary to recover the expert. The planner compares the
+serialized cost at depths zero through two. The costs include the
+dictionary, node descriptors, rank samples and word padding. It can fall
+back to ordinary packed codes for individual windows or the entire route.
+
+Frequency-based alphabet partitioning and bitmap rank traversal have
+precedent. This experiment applies them to fixed slot order with the
+row residue packed into each leaf and the same Elias–Fano cutoff
+stream for both encodings. The planner runs offline on the CPU. The
+CUDA lookup can read up to two branch bitmaps and their rank samples
+before reading the leaf code and dictionary.
+[Alphabet partitioning](https://arxiv.org/abs/0911.4981) ·
+[Wavelet trees and bitmap rank](https://arxiv.org/abs/1405.1220)
+
+| Qwen route, 12,288 tokens, 16,384 slots per window, residue 2 | Flat route (B) | Depth-two route (B) | Savings (B) |
+|---|---:|---:|---:|
+| Layer 19, offset 64 | 140,628 | 138,308 | 2,320 |
+| Layer 19, offset 256 | 140,672 | 138,860 | 1,812 |
+| Layer 39, offset 64 | 146,468 | 145,516 | 952 |
+| Layer 39, offset 256 | 146,428 | 145,452 | 976 |
+
+At 16,384 slots the depth-two format saved 940–2,324 bytes in
+eight of the twelve Qwen offset, layer and residue combinations.
+The four layer 0 combinations tied. Granite and synthetic cases
+tied at this window size. At 2,048 slots, the tree won no cases.
+One level alone also won no cases at either window size.
+
+All 120 CPU comparisons preserved both stable maps. All 120 RTX 3080
+comparisons preserved both maps and matched materialized fused combine
+bit for bit at width 128 in FP16. The CPU CSV counts assignment and
+directory bytes. The CUDA CSV counts the complete route, including the
+common cutoff and select data. CUDA and CPU each capture their own Granite
+routes. The GPU quietness check did not pass, so the CUDA results cover
+bytes and correctness. Preparation time and peak, FC1 timing and fused
+combine timing remain unmeasured for this prototype.
+
+Run `python -m experiments.compact_moe_route.bench_alphabet_tree QWEN_TRACE
+--granite MODEL CORPUS --density-sweep`. Add `--cuda` under the shared
+RTX 3080 lock for the CUDA lookup checks. Add `--mixed-tail` to include
+the 6,157-token route that checked two ordinary windows and two
+two-level windows, including an ordinary final window of 104 slots.
+
+[CPU comparisons](cutoff-local-alphabet-tree-cpu.csv) ·
+[RTX 3080 correctness and route bytes](cutoff-local-alphabet-tree-cuda.csv)

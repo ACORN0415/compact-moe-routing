@@ -60,3 +60,49 @@ def bounded_alphabet_assignment(arena, index, valid, bits: tl.constexpr, rank_bi
         code = _unpack_row(arena + 1, index, valid, bits)
         expert, residue = code >> rank_bits, code & ((1 << rank_bits) - 1)
     return expert, residue
+
+
+@triton.jit
+def tree_alphabet_assignment(words, index, valid, rank_bits: tl.constexpr, window: tl.constexpr):
+    header = words + 4 * (index // window)
+    dictionary = tl.load(header + 1, valid, 0).to(tl.int32)
+    indexed = valid & (dictionary != 0)
+    node = tl.load(header, valid, 0).to(tl.int32)
+    local = index % window
+    for _ in tl.static_range(2):
+        branch = indexed & (tl.load(words + node, indexed, 0) != 0)
+        left = tl.load(words + node + 1, branch, 0).to(tl.int32)
+        right = tl.load(words + node + 2, branch, 0).to(tl.int32)
+        count = tl.load(words + node + 3, branch, 0).to(tl.int32)
+        bitmap = words + node + 4
+        word = local // 64
+        lane = local % 64
+        lo = tl.load(bitmap + 2 * word, branch, 0).to(tl.uint64)
+        hi = tl.load(bitmap + 2 * word + 1, branch, 0).to(tl.uint64)
+        mask = lo | (hi << 32)
+        prior = tl.load(bitmap + 2 * tl.cdiv(count, 64) + word // 2, branch, 0)
+        prefix = ((prior >> (16 * (word % 2))) & 65535).to(tl.int32)
+        prefix += tl.inline_asm_elementwise(
+            "popc.b64 $0, $1;", "=r,l", (mask & ((tl.full(index.shape, 1, tl.uint64) << lane) - 1),),
+            dtype=tl.int32, is_pure=True, pack=1,
+        )
+        second = ((mask >> lane) & 1) != 0
+        local = tl.where(branch, tl.where(second, prefix, local - prefix), local)
+        node = tl.where(branch, tl.where(second, right, left), node)
+    raw_width = tl.load(header + 2, valid & ~indexed, 0).to(tl.int32)
+    leaf_width = tl.load(words + node + 1, indexed, 0).to(tl.int32)
+    label_base = tl.load(words + node + 2, indexed, 0).to(tl.int32)
+    width = tl.where(indexed, leaf_width, raw_width) + rank_bits
+    position = width * local
+    shift = position % 32
+    address = words + node + tl.where(indexed, 4, 0) + position // 32
+    lower = tl.load(address, valid, 0)
+    upper = tl.load(address + 1, valid & (shift + width > 32), 0)
+    value = tl.inline_asm_elementwise(
+        "shf.r.wrap.b32 $0, $1, $2, $3;", "=r,r,r,r", (lower, upper, shift),
+        dtype=tl.uint32, is_pure=True, pack=1,
+    )
+    expert_code = ((value & ((1 << width) - 1)) >> rank_bits).to(tl.int32)
+    labels = words.to(tl.pointer_type(tl.uint8))
+    decoded = tl.load(labels + dictionary + label_base + expert_code, indexed, 0)
+    return tl.where(indexed, decoded.to(tl.int32), expert_code), (value & ((1 << rank_bits) - 1)).to(tl.int32)
