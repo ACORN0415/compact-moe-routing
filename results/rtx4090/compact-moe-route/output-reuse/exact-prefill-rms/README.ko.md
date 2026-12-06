@@ -27,3 +27,5 @@ RTX 4090에서 WikiText-2의 별도 프롬프트 두 개, 2,048토큰으로 Gran
 ExactLoop는 루프 모델에서 PyTorch 축소 순서와 반올림을 재현했고, FlashInfer는 잔차와 RMSNorm을 융합한다. 여기서는 지정한 FP16 프롬프트 축소를 한 warp에서 구현하고, 원래 PyTorch와 한 작업 텐서를 재사용하는 대조를 모두 같은 전문가 정책으로 검증했다. [ExactLoop §4.2](https://arxiv.org/html/2611.05150v1#S4.SS2) · [FlashInfer 잔차 정규화](https://docs.flashinfer.ai/generated/flashinfer.norm.fused_add_rmsnorm.html)
 
 `203f149`에 패치를 적용한다. CUDA 12.6의 `nvcc -O3 -arch=sm_89 --fmad=false -shared -Xcompiler=-fPIC`로 `exact_prefill_norm.cu`를 빌드한다. `bench_exact_prefill_norm`은 라이브러리와 출력 CSV를 받는다. `bench_exact_prefill_norm_model`에는 체크포인트, WikiText parquet, 라이브러리, 출력 CSV, `--budget-mib 4.5|8.5 --chunk 568|512`를 전달한다. 초기 방법은 `--keep-activation-reference`를 지정한다. 독립 예약 상한은 `--only METHOD --native-cap-mib MIB`, 프로파일은 `--blocks 1 --nsight`를 사용한다.
+
+[4,096·8,192토큰 모델 전체 대조](long-prefill/README.ko.md)에서 프롬프트 길이와 예약 상한을 바꿔 재검증했다.
