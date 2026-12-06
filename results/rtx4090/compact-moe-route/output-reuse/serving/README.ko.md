@@ -1504,6 +1504,23 @@ Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레�
 
 4K에 맞는 conversation 요청의 첫 블록 해시는 모두 같았다. Tool/agent의 첫 블록 해시는 세 개였다. 짧은 접두부 적중 빈도는 이 트레이스의 공통 접두부에 영향을 받으며, 특정 사용자의 대화 턴이나 실제 GPU에 남아 있던 KV를 식별할 수 없다. 표의 마지막 열은 Granite 6 MiB와 OLMoE 8 MiB에서 정적 계획을 비교한 값이다. 새 구간의 토큰 내용, GPU 실행 시간과 서비스 처리량은 트레이스에 포함되지 않는다.
 
+#### 운영 트레이스의 길이를 적용한 RTX 4090 실행
+
+캐시 지연 200 ms 시나리오의 대표 행에서 접두부와 새 구간 길이를 가져왔다. Mooncake는 토큰 내용을 제공하지 않으므로 두 WikiText 입력을 그 길이로 잘라 실제 Granite·OLMoE FP16 체크포인트에 입력했다. 두 경로의 FC2 패널은 256열이며, 외부 scratch는 Granite 6 MiB, OLMoE 8 MiB로 고정했다. 두 입력 각각의 CUDA Graph 재생 중앙값을 같은 비중으로 합쳤다. [GPU 실행 24개](kv-suffix-reuse/mooncake-shape-replay.csv)
+
+| 모델 · 트레이스 · 기존 + 추가 토큰 | 같은 scratch의 외부 → KV 재사용 ms | 같은 묶음을 외부에서 실행한 ms |
+| --- | ---: | ---: |
+| Granite · Conversation · 512 + 390 | 10.01→9.68 | 9.69 |
+| Granite · Conversation · 512 + 1,778 | 39.46→26.98 | 25.97 |
+| Granite · Tool/agent · 1,024 + 69 | 8.93→8.94 | 8.96 |
+| Granite · Tool/agent · 2,560 + 600 | 19.42→17.56 | 17.42 |
+| OLMoE · Conversation · 512 + 390 | 29.59→29.00 | 31.38 |
+| OLMoE · Conversation · 512 + 1,866 | 149.18→85.87 | 85.89 |
+| OLMoE · Tool/agent · 1,024 + 82 | 24.08→24.37 | 25.33 |
+| OLMoE · Tool/agent · 2,560 + 598 | 68.30→41.01 | 41.41 |
+
+같은 scratch의 두 경로는 모든 길이에서 추가 할당 피크와 Graph 할당·예약 피크가 각각 같았다. 1,778·1,866토큰을 추가하는 조건에서 지연이 31.6%와 42.4% 줄었다. 같은 큰 묶음을 외부에서 실행하면 지연은 비슷했고, Graph 예약 피크가 Granite 28 MiB, OLMoE 60 MiB 늘었다. 69·82토큰 조건의 지연은 각각 0.02 ms와 0.29 ms 늘었다. 모든 실행에서 전 위치 FP16 로짓과 A→B→A의 마지막 로짓, KV와 후속 8토큰이 동일 형상 기준과 비트 일치했다.
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1719,3 +1736,5 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 혼합 요청 실험은 `bench_kv_turn_wave`에 원본의 접두부·묶음·오프셋·기존 요청 길이와 둘째 요청 도착 시각을 지정했다. `--schedule ready_first|boundary|overlap|drain_decode_first`와 `--policy external|chunk_local|future_tokens`를 교차했다. 상한 열이 있는 실행은 `--native-cap-mib`에 환산한 값을 지정했고, Nsight는 `--nsight`와 `summarize_kv_turn_wave`를 사용했다.
 
 요청 간 임대에는 `bench_kv_turn_wave --chunks 512 512 --peer-chunks 128 --second-arrival-ms 0 --panel-cols 256`과 원본의 정밀값을 썼다. 비교는 `--policy future_tokens|peer_final|peer_external`이며, 뒤 요청을 먼저 실행하는 행은 `--append-order second_then_first --schedule ready_first`를 지정했다.
+
+운영 트레이스 대표 길이 GPU 실행은 `bench_kv_suffix_reuse`에 원본의 소스 행에서 얻은 접두부 및 추가 길이와 CSV의 WikiText 오프셋을 지정했다. 256열 패널과 Granite 6 MiB, OLMoE 8 MiB scratch에서 `external_same_scratch|borrow|external_same_chunks`를 교차했다.
