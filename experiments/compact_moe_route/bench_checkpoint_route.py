@@ -15,9 +15,9 @@ from experiments.compact_moe_route.bench import bytes_used, capture
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
 from experiments.compact_moe_route.bench_routing_storage import maps, time_batched
 from experiments.compact_moe_route.bench_sparse_cutoffs import count_sample_density_cases
-from experiments.compact_moe_route.bitmap_route import prepare_bitmap
+from experiments.compact_moe_route.bitmap_route import combine_bitmap, prepare_bitmap
 from experiments.compact_moe_route.check_cutoffs import granite_cases, qwen_cases
-from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, prepare_checkpoints
+from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, combine_checkpoints, prepare_checkpoints
 from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
 from moe_forward import combine, prepare_route
 
@@ -42,8 +42,7 @@ def check_route(ids, route, expected):
     return select, rank
 
 
-def compare(ids, experts, windows, timing):
-    expected = stable_maps(ids, experts)
+def preparations(ids, experts, windows):
     residue_words = triton.cdiv(ids.numel() * 2, 32)
     calls = {
         "mixed_arrays": partial(prepare_route, ids, experts, index_layout="mixed", kernel_sort=True),
@@ -57,6 +56,12 @@ def compare(ids, experts, windows, timing):
     }
     calls.update({f"checkpoint_{window}": partial(prepare_checkpoints, ids, experts, window_tokens=window)
                   for window in windows})
+    return calls
+
+
+def compare(ids, experts, windows, timing):
+    expected = stable_maps(ids, experts)
+    calls = preparations(ids, experts, windows)
     selects, ranks, rows = {}, {}, {}
     for name, prepare in calls.items():
         route = prepare()
@@ -71,7 +76,45 @@ def compare(ids, experts, windows, timing):
         yield dict(method=name, **row, select_us=select_us, rank_us=rank_us, prepare_us=prepare_us)
 
 
-def graph_check(ids, experts, windows):
+def compare_combine(ids, experts, windows, hidden):
+    """Measure ordered combine in two independently interleaved passes."""
+    device = ids.device
+    rng = torch.Generator(device=device).manual_seed(17)
+    values = torch.randn((ids.numel(), hidden), device=device, dtype=torch.float16, generator=rng)
+    probs = torch.rand(ids.shape, device=device, dtype=torch.float16, generator=rng)
+    expected = combine(values, stable_maps(ids, experts)[2], probs, token_tiles=True)
+    calls, routes = {}, {}
+    for name, prepare in preparations(ids, experts, windows).items():
+        route = prepare()
+        routes[name] = route
+        if isinstance(route, CheckpointRoute):
+            def staged(route=route):
+                _, rank = maps(ids, route)
+                return combine(values, rank(), probs, token_tiles=True)
+
+            fused = name.replace("checkpoint_", "checkpoint_fused_", 1)
+            routes[fused] = route
+            calls[name] = staged
+            calls[fused] = partial(combine_checkpoints, values, ids, probs, route)
+        elif name == "mixed_arrays":
+            calls[name] = partial(combine, values, route.inverse, probs, token_tiles=True)
+        elif name == "sampled_bidir":
+            calls[name] = partial(combine_bitmap, values, ids.to(torch.uint8), probs, route)
+        else:
+            lookup = ids if route.uses_router_ids else None
+            calls[name] = partial(combine_bitmap, values, lookup, probs, route, schedule="parallel_ranks")
+    peaks = {}
+    for name, call in calls.items():
+        torch.testing.assert_close(call().view(torch.int16), expected.view(torch.int16), rtol=0, atol=0)
+        peaks[name] = peak_bytes(call)
+    first = time_batched(calls, 41, repeats=8)
+    second = time_batched(calls, 83, repeats=8)
+    for name in calls:
+        yield dict(method=name, hidden=hidden, metadata_bytes=bytes_used(routes[name]),
+                   combine_peak_bytes=peaks[name], combine_us_1=first[name], combine_us_2=second[name])
+
+
+def graph_check(ids, experts, windows, fused_combine=False):
     """Build and consume each checkpoint layout as the capture input changes."""
     variant = ((ids.flip((0,)) + 1) % experts).contiguous()
     live = ids.clone()
@@ -88,7 +131,9 @@ def graph_check(ids, experts, windows):
             select, rank = maps(live, route)
             selected = select().clone()
             ranked = rank()
-            return route.offsets, selected, ranked, combine(values, ranked, probs, token_tiles=True)
+            mixed = (combine_checkpoints(values, live, probs, route) if fused_combine
+                     else combine(values, ranked, probs, token_tiles=True))
+            return route.offsets, selected, ranked, mixed
 
         graph, observed = capture(replay)
         for replay_index, i in enumerate((0, 1, 0, 1), start=1):
@@ -108,7 +153,11 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--timing", action="store_true")
     mode.add_argument("--graph", action="store_true")
+    mode.add_argument("--combine-timing", action="store_true")
+    parser.add_argument("--fused-combine", action="store_true", help="Use fused combine in graph validation")
     args = parser.parse_args()
+    if args.fused_combine and not args.graph:
+        parser.error("--fused-combine requires --graph")
     cases = [case for case in qwen_cases(args.qwen_trace) if len(case[-2]) == 12288]
     if args.granite:
         cases.extend(granite_cases(*args.granite, device="cuda"))
@@ -125,7 +174,9 @@ def main():
         ids = torch.as_tensor(array.copy(), device="cuda", dtype=torch.int32)
         if args.graph:
             results = (dict(window=window, replay=replay, variant=variant, exact=exact)
-                       for window, replay, variant, exact in graph_check(ids, experts, args.windows))
+                       for window, replay, variant, exact in graph_check(ids, experts, args.windows, args.fused_combine))
+        elif args.combine_timing:
+            results = compare_combine(ids, experts, args.windows, 2048 if model == "qwen" else 1024)
         else:
             results = compare(ids, experts, args.windows, args.timing)
         for result in results:

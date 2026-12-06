@@ -23,7 +23,7 @@ from experiments.compact_moe_route.bitmap_route import (
     prepare_rank_payload,
 )
 from experiments.compact_moe_route.bitmap_upstream import upstream_input, upstream_route
-from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, prepare_checkpoints
+from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, combine_checkpoints, prepare_checkpoints
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute
 from experiments.compact_moe_route.plane_route import PlaneRoute, prepare_planes
 from experiments.compact_moe_route.quotient_route import QuotientRoute
@@ -38,7 +38,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(),
             local_cutoffs=(), staged_local_rank=False, local_combine_blocks=(), local_combine_reuse=(),
             ef_bidirectional=False, ef_low_split=False, tree_windows=(), tree_rank_bits=2, tree_cutoff="ef16",
-            allocation_only=False, tree_implicit_offsets=False, tree_budget_bits=None, checkpoint_windows=()):
+            allocation_only=False, tree_implicit_offsets=False, tree_budget_bits=None, checkpoint_windows=(),
+            checkpoint_fused=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -60,7 +61,10 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
         )
     for window in checkpoint_windows:
-        preparations[f"checkpoint_{window}"] = partial(prepare_checkpoints, ids, experts, window_tokens=window)
+        prep = partial(prepare_checkpoints, ids, experts, window_tokens=window)
+        preparations[f"checkpoint_{window}"] = prep
+        if checkpoint_fused:
+            preparations[f"checkpoint_fused_{window}"] = prep
     preparations.update(quotient_preparations(
         ids, experts, quotient_bits, quotient_directory, quotient_leaf, quotient_forecast,
         quotient_slot, quotient_relative, rounded_cutoffs, ef_cutoffs, bitmap_cutoffs, local_cutoffs,
@@ -192,6 +196,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             block, tiles = combine_tiles[name]
             return combine_bitmap(source, None, probs, route, block=block, column_tiles=tiles,
                                   schedule="parallel_ranks")
+        if name.startswith("checkpoint_fused_"):
+            return combine_checkpoints(source, ids, probs, route)
         if name.endswith("_staged_rank") or isinstance(route, CheckpointRoute):
             inverse = maps(ids, route, output_dtype=routes["stable_sort"].inverse.dtype)[1]()
             return combine(source, inverse, probs, token_tiles=True)
@@ -383,6 +389,7 @@ def main():
     parser.add_argument("--tree-implicit-offsets", action="store_true", help="Use packed tree window and branch descriptors")
     parser.add_argument("--tree-budget-bits", type=float, help="Reserve this many assignment bits per slot")
     parser.add_argument("--checkpoint-windows", type=int, nargs="+", choices=(32, 64, 128, 256, 512), default=())
+    parser.add_argument("--checkpoint-fused", action="store_true")
     parser.add_argument("--allocation-only", action="store_true", help="Check outputs and allocator peaks without timing")
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
@@ -391,6 +398,8 @@ def main():
         parser.error("--ef-low-split requires --ef-cutoffs 8 or 16 and --quotient-bits")
     if args.tree_budget_bits is not None and (not args.tree_windows or not math.isfinite(args.tree_budget_bits)):
         parser.error("--tree-budget-bits requires a finite budget and --tree-windows")
+    if args.checkpoint_fused and not args.checkpoint_windows:
+        parser.error("--checkpoint-fused requires --checkpoint-windows")
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus, args.sizes)
     torch.cuda.empty_cache()
@@ -419,7 +428,7 @@ def main():
                                         allocation_only=args.allocation_only,
                                         tree_implicit_offsets=args.tree_implicit_offsets,
                                         tree_budget_bits=args.tree_budget_bits,
-                                        checkpoint_windows=args.checkpoint_windows):
+                                        checkpoint_windows=args.checkpoint_windows, checkpoint_fused=args.checkpoint_fused):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

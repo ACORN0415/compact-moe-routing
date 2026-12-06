@@ -4164,3 +4164,49 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
   --tree-windows 2048 16384 --tree-cutoff smallest --tree-implicit-offsets --tree-budget-bits 6.95 \
   --checkpoint-windows 64 128 256 512 --quotient-bits 2 --bitmap-cutoffs 4 --allocation-only
 ```
+
+#### Reconstruct ranks inside ordered combine
+
+One program handles eight tokens and up to four 128-column tiles.
+It loads the applicable checkpoint, recounts the assignments
+between the checkpoint and the program's first token, and gets the
+local stable ranks by grouping the program's slots by expert.
+A second local sort puts the resulting rows back in slot order.
+The program reuses those rows across its output columns and
+accumulates contributions in slot order using FP32 FMA. Combine
+allocates only its output. FC1 still materializes its token map.
+
+ScatterMoE fuses reordering with expert computation to avoid
+intermediate copies. The checkpoint combine applies that
+principle after FC2 and reconstructs the row indices from
+counts and the caller's original IDs. Longer windows increase
+the number of original slots that each program may recount.
+Programs covering different column ranges can recount the same
+prefix independently. In a complete 512-token window, the
+64 eight-token programs together recount 31.5 window lengths
+of IDs per column group, before their local sorts.
+[ScatterMoE](https://arxiv.org/abs/2403.08245)
+
+Use `--checkpoint-fused` together with `--checkpoint-windows`
+in the Qwen and Granite expert-block commands above to include
+the fused variant. For changing-ID graph verification add
+`--fused-combine` to the graph command.
+
+The fused combine matched the stable reference in all 432 graph
+replays. The separate smoke check also matched FP16 and BF16
+bitwise across four top-k shapes and three checkpoint widths,
+with nonuniform weights and a partial output tile.
+[Fused combine under CUDA Graph replay](token-window-checkpoint-fused-graph.csv)
+
+All 50 Qwen checkpoint comparison rows matched bitwise through
+FC1, FC2, isolated combine and the full routed block. Fusing
+combine reduced the isolated peak from 50,724,864 to 50,331,648
+bytes at all four tested window widths. The paired whole-block
+peaks were equal.
+[Qwen fused checkpoint verification](token-window-checkpoint-fused-qwen.csv)
+
+All 300 Granite checkpoint rows matched the four reference
+outputs bitwise. Isolated combine peak fell by 32,768 bytes at
+2,048 tokens and 65,536 bytes at 4,096 tokens, across all four
+checkpoint widths. The paired whole-block peaks were equal.
+[Granite fused checkpoint verification](token-window-checkpoint-fused-granite.csv)
