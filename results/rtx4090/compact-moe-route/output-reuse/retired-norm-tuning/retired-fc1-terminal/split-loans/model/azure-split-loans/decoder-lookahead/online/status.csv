@@ -1,0 +1,7 @@
+trial,offset,arm,timed,exact,host_exact
+0,114688,external+one_extra,timed,ok,True
+0,114688,external+observe,timed,ok,True
+0,114688,external+one_extra_after,timed,ok,True
+0,114688,external,timed,ok,True
+0,114688,joint+one_extra,timed,ok,True
+0,114688,joint,timed,ok,True

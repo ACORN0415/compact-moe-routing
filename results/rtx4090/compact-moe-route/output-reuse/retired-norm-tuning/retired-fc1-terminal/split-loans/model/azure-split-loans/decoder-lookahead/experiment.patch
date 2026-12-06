@@ -1,0 +1,408 @@
+diff --git a/experiments/compact_moe_route/bench_kv_graph_indexed.py b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+index 1d3da1f93d33b33b3212ad5677a416aa07560369..ff8ad0e8276b6b966dd593d8c54913c06c1f3c65 100644
+--- a/experiments/compact_moe_route/bench_kv_graph_indexed.py
++++ b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+@@ -195,7 +195,8 @@ def verify_continuations(model, retained, requests, history, expected, steps, st
+ 
+ def replay_with_decode(model, target, local_slot, prompt, length, peer, survivors, *,
+                        order, lead_count=0, overflow_index=None, group_decode=None, publish_arrival=None,
+-                       publish_decode=None):
++                       publish_decode=None, lookahead=None, publish_followup=None, join_followup=False,
++                       followup_timing=None):
+     start = torch.cuda.Event(enable_timing=True)
+     prefill_ready = torch.cuda.Event(enable_timing=True)
+     survivor_ready = [torch.cuda.Event(enable_timing=True) for _ in survivors]
+@@ -240,10 +241,36 @@ def replay_with_decode(model, target, local_slot, prompt, length, peer, survivor
+     if order == "decode_first":
+         target.stream.wait_event(survivor_ready[-1])
+         arrival = launch_prefill()
++    last_decode = survivor_ready[-1]
++    followup_start = None
++    if lookahead is not None:
++        last_decode.synchronize()
++        followup = lookahead(prefill_ready.query())
++        if followup:
++            last_decode = torch.cuda.Event(enable_timing=True)
++            followup_start = torch.cuda.Event(enable_timing=True)
++            with torch.cuda.stream(peer):
++                if join_followup:
++                    peer.wait_event(prefill_ready)
++                followup_start.record()
++                if group_decode is not None and len(followup) > 1:
++                    advanced = group_decode(followup)
++                else:
++                    advanced = []
++                    for index, state in followup:
++                        logits = advance(model, state)
++                        advanced.append((index, state.token, logits))
++                last_decode.record()
++                if publish_followup is not None:
++                    publish_followup(advanced)
++            decoded.extend(advanced)
+     main_stream.wait_event(prefill_ready)
+-    main_stream.wait_event(survivor_ready[-1])
++    main_stream.wait_event(last_decode)
+     main_stream.synchronize()
+     del prior_tokens
++    if followup_start is not None and followup_timing is not None:
++        followup_timing.update(start_gpu_ms=start.elapsed_time(followup_start),
++                               end_gpu_ms=start.elapsed_time(last_decode))
+     return (arrival, decoded, 1000 * (perf_counter() - tick), start.elapsed_time(prefill_ready),
+             [start.elapsed_time(ready) for ready in survivor_ready])
+ 
+@@ -301,6 +328,7 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+     admission_times = [None] * len(prompts)
+     incumbents_at_admission = [None] * len(prompts)
+     specialist_waves = []
++    lookahead_actions = []
+     first_times = [None] * len(prompts)
+     completion_times = [None] * len(prompts)
+     blocking_delivery = args.cpu_delivery and delivery is None
+@@ -323,6 +351,7 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+     decode_profiled = False
+     rounds = []
+     scheduled_rounds = args.queue_replay
++    recorded_lookahead = args.recorded_lookahead
+     decode_stream = streams[0]
+     whole = isinstance(kv, WholeKVStorage)
+     page_layers = isinstance(kv, LayerPageStorage)
+@@ -374,8 +403,8 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+     def publish_arrival(logical, token):
+         delivery.publish([(logical, 0, token)])
+ 
+-    def publish_decode(decoded):
+-        delivery.publish([(active[slot].logical, active[slot].decoded_steps + 1, token)
++    def publish_decode(decoded, advance_by=1):
++        delivery.publish([(active[slot].logical, active[slot].decoded_steps + advance_by, token)
+                           for slot, token, _ in decoded])
+ 
+     torch.cuda.synchronize()
+@@ -419,6 +448,8 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+                 raise RuntimeError("Recorded admission is incompatible with the request capacity")
+             can_admit = admit
+         rounds.append("A" if can_admit else "D")
++        lookahead_actions.append(0)
++        followup_decoded = []
+         if can_admit:
+             logical = next_request
+             admission_times[logical] = now - arrivals[logical]
+@@ -465,17 +496,45 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+             if active and args.survivor_decode != "none":
+                 peer = streams[1 - slot % args.lanes]
+                 survivors = [(i, request.state) for i, request in active.items()]
++                specialist_overlap = args.queue_expert_prefill and size == ELIGIBLE_TOKENS
++                lookahead = None
++                probe = {}
++                if specialist_overlap and args.queue_lookahead and len(survivors) <= 3:
++                    eligible = [
++                        (i, request.state) for i, request in active.items()
++                        if request.decoded_steps + 2 < output_lengths[request.logical]
++                    ]
++
++                    def lookahead(prefill_is_ready):
++                        probe.update(prefill_ready=prefill_is_ready,
++                                     eligible=[(active[i].logical, active[i].decoded_steps + 2) for i, _ in eligible])
++                        should_issue = (bool(recorded_lookahead[len(rounds) - 1]) if recorded_lookahead is not None
++                                        else args.queue_lookahead != "observe" and not prefill_is_ready
++                                        and bool(eligible))
++                        if should_issue and not eligible:
++                            raise RuntimeError("Recorded continuation would exceed the request token quota")
++                        lookahead_actions[-1] = int(should_issue)
++                        return eligible if should_issue else []
++
++                followup_timing = {}
+                 (first, state), decoded, wave_ms, prefill_ms, decode_ms = replay_with_decode(
+                     model, owner, local, prompts[logical], size, peer, survivors,
+                     order=args.survivor_decode, overflow_index=overflow, group_decode=group_decode,
+                     publish_arrival=(lambda token: publish_arrival(logical, token)) if publish_in_producer else None,
+                     publish_decode=publish_decode if publish_in_producer else None,
++                    lookahead=lookahead, join_followup=args.queue_lookahead == "one_extra_after",
++                    followup_timing=followup_timing,
++                    publish_followup=(lambda tokens: publish_decode(tokens, 2)) if publish_in_producer else None,
+                 )
+-                if args.queue_expert_prefill and size == ELIGIBLE_TOKENS:
++                decoded, followup_decoded = decoded[:len(survivors)], decoded[len(survivors):]
++                if specialist_overlap:
+                     specialist_waves.append(dict(
+                         request=logical, wave_ms=wave_ms, prefill_gpu_ms=prefill_ms, decode_gpu_ms=decode_ms,
++                        followup_timing=followup_timing, probe=probe,
+                         decoded=[(active[slot].logical, active[slot].decoded_steps + 1)
+                                  for slot, _, _ in decoded],
++                        followup=[(active[slot].logical, active[slot].decoded_steps + 2)
++                                  for slot, _, _ in followup_decoded],
+                     ))
+             else:
+                 first, state = owner.replay(local, prompts[logical], size, overflow)
+@@ -522,6 +581,9 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+             decode_widths[len(decoded)] += 1
+             if can_admit:
+                 admission_decode_widths[len(decoded)] += 1
++        if followup_decoded:
++            decode_widths[len(followup_decoded)] += 1
++            admission_decode_widths[len(followup_decoded)] += 1
+         if args.queue_host_delivery == "pinned_round":
+             if can_admit:
+                 publish_arrival(logical, state.token)
+@@ -537,7 +599,7 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+                 delivery_times[request_index].append(delivered - arrivals[request_index])
+             if can_admit:
+                 first_times[logical] = delivery_times[logical][0]
+-        for slot, token, logits in decoded:
++        for slot, token, logits in chain(decoded, followup_decoded):
+             request = active[slot]
+             request.decoded_steps += 1
+             decode_calls += 1
+@@ -568,6 +630,12 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+     mark_queue_phase(f"{phase}_end", args.phase_log)
+     if decode_calls != sum(output_lengths) - len(prompts):
+         raise RuntimeError("Some queued requests did not complete their fixed output workload")
++    members = json.dumps([[wave["request"], wave["decoded"], wave["followup"]] for wave in specialist_waves],
++                         separators=(",", ":"))
++    if args.recorded_lookahead_members is not None and members != args.recorded_lookahead_members:
++        raise RuntimeError("The replay changed the recorded decode membership")
++    if recorded_lookahead is not None and lookahead_actions != recorded_lookahead:
++        raise RuntimeError("The replay did not execute the recorded lookahead")
+     if scheduled_rounds is not None and rounds != list(scheduled_rounds):
+         raise RuntimeError("The queue completed before the recorded schedule ended")
+     row = {"queue_requests": len(prompts), "queue_prompt_tokens": sum(lengths), "queue_decode_calls": decode_calls,
+@@ -606,6 +674,8 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+                     "queue_admission_each_ms": "|".join(map(str, admission_times)),
+                     "queue_incumbents_at_admission": json.dumps(incumbents_at_admission, separators=(",", ":")),
+                     "queue_specialist_waves": json.dumps(specialist_waves, separators=(",", ":")),
++                    "queue_lookahead_actions": "".join(map(str, lookahead_actions)),
++                    "queue_lookahead_members": members,
+                     "queue_first_ready_each_ms": "|".join(map(str, first_times)),
+                     "queue_completion_each_ms": "|".join(map(str, completion_times)), "status": "timed"})
+         if sequences is not None:
+@@ -710,6 +780,8 @@ def run(runtime):
+                         help="Output tokens for each queued request, including its prefill token")
+     parser.add_argument("--queue-arrival-ms", type=float, nargs="+",
+                         help="FIFO release times from the start of the queue benchmark")
++    parser.add_argument("--queue-matched-replay", type=Path,
++                        help="Time an early or fenced followup using one recorded admission ledger")
+     parser.add_argument("--queue-replay", type=Path,
+                         help="Verify output using the admission/decode order of a timed CSV run")
+     parser.add_argument("--decode-router-selection", choices=("batched", "shared", "fused"),
+@@ -719,6 +791,7 @@ def run(runtime):
+     parser.add_argument("--decode-exact-singleton-norms", action="store_true")
+     parser.add_argument("--prefill-norm-library", type=Path)
+     parser.add_argument("--prefill-exact-rope", action="store_true")
++    parser.add_argument("--queue-lookahead", choices=("observe", "one_extra", "one_extra_after"))
+     parser.add_argument("--queue-expert-prefill", choices=PLANS,
+                         help="Use a fixed specialist schedule at exactly 2048 tokens")
+     parser.add_argument("--queue-whole-spill", action="store_true",
+@@ -810,12 +883,36 @@ def run(runtime):
+     if args.queue_expert_prefill and (not args.complete_queue or not page_layers or args.block_m != 16
+                                       or ELIGIBLE_TOKENS not in lengths):
+         parser.error("Use the 2048-token specialist with the layer-page queue and Block M=16")
++    args.recorded_lookahead = None
++    args.recorded_lookahead_members = None
++    if args.queue_lookahead and (not args.queue_expert_prefill or args.survivor_decode != "overlap"
++                                 or args.timed_queue and args.queue_host_delivery != "pinned_stream"):
++        parser.error("Lookahead requires overlapping specialist prefill and pinned stream delivery")
++    if args.queue_matched_replay is not None:
++        if args.queue_replay is not None or args.queue_lookahead not in ("one_extra", "one_extra_after"):
++            parser.error("Use the matched ledger with one of the two followup timings")
++        args.queue_replay = args.queue_matched_replay
+     if args.queue_replay is not None:
+-        if not args.complete_queue or args.timed_queue or args.queue_arrival_ms is not None:
+-            parser.error("Verify a recorded schedule independently of arrival timers")
++        if (not args.complete_queue or args.queue_arrival_ms is not None
++                or args.timed_queue != (args.queue_matched_replay is not None)):
++            parser.error("Replay the recorded work independently of arrival timers")
+         with args.queue_replay.open(newline="") as file:
+             timed = next(csv.DictReader(file))
+         args.queue_replay = timed["queue_rounds"]
++        source_lookahead = timed.get("queue_lookahead", "")
++        if args.queue_matched_replay is not None:
++            if source_lookahead not in ("one_extra", "one_extra_after"):
++                parser.error("A matched ledger must contain recorded followup decisions")
++        elif source_lookahead != (args.queue_lookahead or ""):
++            parser.error("Recorded schedule must use the same lookahead policy")
++        if args.queue_lookahead:
++            args.recorded_lookahead = [int(decision) for decision in timed["queue_lookahead_actions"]]
++            args.recorded_lookahead_members = timed["queue_lookahead_members"]
++            if len(args.recorded_lookahead) != len(args.queue_replay) or any(
++                decision not in (0, 1) or decision and marker != "A"
++                for decision, marker in zip(args.recorded_lookahead, args.queue_replay)
++            ):
++                parser.error("Recorded lookahead must identify admission rounds")
+         if (timed["status"] != "timed" or int(timed["offset"]) != args.offset
+                 or timed["checkpoint"] != args.model.name or int(timed["cap_mib"]) != args.cap_mib
+                 or int(timed["requested_slots"]) != args.slots or timed["kv_overflow"] != args.kv_overflow
+@@ -905,6 +1002,8 @@ def run(runtime):
+            "prefill_exact_norm": args.prefill_norm_library is not None,
+            "prefill_exact_rope": args.prefill_exact_rope,
+            "queue_expert_prefill": args.queue_expert_prefill,
++           "queue_lookahead": args.queue_lookahead,
++           "queue_matched_timing": args.queue_matched_replay is not None,
+            "service_rate": args.service_rate,
+            "replacements": len(victims), "retire_sequence": "|".join(map(str, victims)),
+            "prompt_lengths": "|".join(map(str, lengths)), "arrival_tokens": "|".join(map(str, lengths[args.slots:])),
+diff --git a/run_split_expert_queue.py b/run_split_expert_queue.py
+index c5ea59f4c6cb503bb7a970fafc111bcaa5cf50f0..ea9e0fbe9d730dfdf36a7372e68e343450d9c71b 100644
+--- a/run_split_expert_queue.py
++++ b/run_split_expert_queue.py
+@@ -44,6 +44,7 @@ def main():
+     parser.add_argument("data", type=Path)
+     parser.add_argument("output", type=Path)
+     parser.add_argument("--trace-archive", type=Path)
++    parser.add_argument("--ledger-dir", type=Path)
+     parser.add_argument("--offsets", type=int, nargs="+", default=[204800, 114688])
+     parser.add_argument("--trials", type=int, default=5)
+     parser.add_argument("--arms", nargs="+", default=["terminal", "joint", "external", "matched_external_spill",
+@@ -86,12 +87,19 @@ def main():
+                 for arm in order:
+                     stem = args.output / f"{trial}-{offset}-{arm}"
+                     prefix = [str(args.data / "olmoe-input"), str(corpus)]
+-                    plan = [*common, "--queue-expert-prefill", arm.removesuffix("_repeat")]
++                    expert, _, lookahead = arm.partition("+")
++                    plan = [*common, "--queue-expert-prefill", expert.removesuffix("_repeat")]
++                    if lookahead:
++                        plan.extend(["--queue-lookahead", lookahead])
+                     measured = stem.with_suffix(".csv")
++                    if args.ledger_dir is None:
++                        delivery = ["--queue-arrival-ms", *old["queue_arrival_ms"].split("|")]
++                    else:
++                        ledger = args.ledger_dir / f"0-{offset}-{expert}+one_extra.csv"
++                        delivery = ["--queue-matched-replay", str(ledger)]
+                     timed = run([*prefix, str(measured), *plan, "--timed-queue", "--cpu-delivery",
+                                  "--queue-host-delivery", "pinned_stream", "--queue-warmup",
+-                                 "--queue-warmup-all-ready", "--queue-arrival-ms",
+-                                 *old["queue_arrival_ms"].split("|")], measured, stem.with_suffix(".log"))
++                                 "--queue-warmup-all-ready", *delivery], measured, stem.with_suffix(".log"))
+                     exact, host_exact = "skipped", False
+                     if timed == "timed":
+                         result = stem.with_suffix(".exact.csv")
+diff --git a/summarize_lookahead.py b/summarize_lookahead.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..890de39946a0689eb63685a05f46d04b6bb856e4
+--- /dev/null
++++ b/summarize_lookahead.py
+@@ -0,0 +1,126 @@
++"""Compare GPU phase boundaries and CPU token delivery for decode lookahead."""
++
++import argparse
++import csv
++import gzip
++import json
++from collections import defaultdict
++from pathlib import Path
++from statistics import median
++
++
++def read(path):
++    with path.open(newline="") as file:
++        return list(csv.DictReader(file))
++
++
++def write(path, rows):
++    if not rows:
++        return
++    opener = gzip.open if path.suffix == ".gz" else open
++    with opener(path, "wt", newline="") as file:
++        writer = csv.DictWriter(file, dict.fromkeys(k for row in rows for k in row), lineterminator="\n")
++        writer.writeheader()
++        writer.writerows(rows)
++
++
++def summarize(source, output):
++    output.mkdir(parents=True, exist_ok=True)
++    raw, observations, events = [], [], []
++    matched = defaultdict(dict)
++    for row in read(source / "status.csv"):
++        if (row["timed"], row["exact"], row["host_exact"]) != ("timed", "ok", "True"):
++            raise ValueError(f"Invalid lookahead observation: {row}")
++        identity = {k: row[k] for k in ("trial", "offset", "arm")}
++        stem = source / "-".join(identity.values())
++        timed, = read(stem.with_suffix(".csv"))
++        exact, = read(stem.with_suffix(".exact.csv"))
++        cpu = json.loads(timed["queue_cpu_delivery_each_ms"])
++        if int(exact["queue_completions_exact"]) != len(cpu) or int(exact["queue_prefills_exact"]) != len(cpu):
++            raise ValueError(f"Exact replay did not cover every request: {stem}")
++        cap = int(timed["cap_mib"]) * 2**20
++        if any(int(r[k]) > cap for r in (timed, exact) for k in ("setup_peak_reserved_bytes", "peak_reserved_bytes")):
++            raise ValueError(f"Native allocator cap exceeded: {stem}")
++        for phase, data in (("timed", timed), ("exact", exact)):
++            raw.append(dict(**identity, phase=phase, **{k: v for k, v in data.items() if k != "offset"}))
++        arrivals = timed["queue_arrival_ms"]
++        matched_timing = timed["queue_matched_timing"] == "True"
++        if matched_timing == bool(arrivals):
++            raise ValueError(f"Matched timing should use an all-ready frozen admission ledger: {stem}")
++        lengths = list(map(int, timed["prompt_lengths"].split("|")))
++        eligible = [i for i, n in enumerate(lengths) if n == 2048]
++        waves = json.loads(timed["queue_specialist_waves"])
++        followup = [wave for wave in waves if wave["followup"]]
++        observations.append(dict(
++            **identity, matched_timing=matched_timing, requests=len(cpu),
++            eligible=len(eligible), probes=sum(bool(wave["probe"]) for wave in waves),
++            pending_probes=sum(wave["probe"].get("prefill_ready") is False for wave in waves),
++            followup_rounds=len(followup), followup_tokens=sum(len(wave["followup"]) for wave in followup),
++            queue_wall_ms=float(timed["queue_wall_ms"]), output_tps=float(timed["queue_output_tokens_per_s"]),
++            newcomer_ttft_median_ms=median(cpu[i][0] for i in eligible),
++            newcomer_first_gap_median_ms=median(cpu[i][1] - cpu[i][0] for i in eligible),
++            allocated_bytes=int(timed["peak_allocated_bytes"]), reserved_bytes=int(timed["peak_reserved_bytes"]),
++        ))
++        for wave in waves:
++            request = wave["request"]
++            prefill = float(wave["prefill_gpu_ms"])
++            timing = wave["followup_timing"]
++            members = wave["followup"]
++            if bool(timing) != bool(members):
++                raise ValueError(f"Followup timing and token list disagree: {stem}")
++            overlap = max(0.0, min(timing["end_gpu_ms"], prefill) - timing["start_gpu_ms"]) if timing else 0.0
++            info = dict(**identity, request=request, width=len(wave["decoded"]), followup=len(members),
++                        prefill_gpu_ms=prefill, first_round_end_gpu_ms=wave["decode_gpu_ms"][-1],
++                        followup_start_gpu_ms=timing.get("start_gpu_ms"), followup_end_gpu_ms=timing.get("end_gpu_ms"),
++                        followup_prefill_overlap_ms=overlap, cpu_first_ms=cpu[request][0],
++                        cpu_second_gap_ms=cpu[request][1]-cpu[request][0], probe=wave["probe"].get("prefill_ready"),
++                        membership=json.dumps(members, separators=(",", ":")))
++            events.append(info)
++            expert, _, arm = row["arm"].partition("+")
++            if matched_timing and arm:
++                q = matched[row["offset"], row["trial"], expert]
++                ledger = timed["queue_rounds"], timed["queue_lookahead_actions"], timed["queue_lookahead_members"]
++                q.setdefault(arm, (ledger, []))[1].append(
++                    (info, [(i, step, cpu[i][step], cpu[i][step]-cpu[i][step-1]) for i, step in members])
++                )
++    pairs, token_pairs = [], []
++    for (offset, trial, expert), group in sorted(matched.items()):
++        if set(group) != {"one_extra_after", "one_extra"}:
++            raise ValueError(f"Missing early or fenced arm for {offset}/{trial}/{expert}")
++        control_ledger, control = group["one_extra_after"]
++        candidate_ledger, candidate = group["one_extra"]
++        if control_ledger != candidate_ledger:
++            raise ValueError(f"Early and fenced arms used different admissions or membership for {offset}/{trial}/{expert}")
++        for (a, a_tokens), (b, b_tokens) in zip(control, candidate, strict=True):
++            if a["request"] != b["request"] or a["membership"] != b["membership"]:
++                raise ValueError("The matched policy changed covered requests or followup tokens")
++            if not b["followup"]:
++                continue
++            ident = dict(offset=offset, trial=trial, expert=expert, request=a["request"], width=a["width"])
++            pairs.append(dict(**ident, followup=a["followup"],
++                              control_completion_gpu_ms=a["followup_end_gpu_ms"],
++                              early_completion_gpu_ms=b["followup_end_gpu_ms"],
++                              early_overlap_ms=b["followup_prefill_overlap_ms"],
++                              change_prefill_gpu_ms=b["prefill_gpu_ms"]-a["prefill_gpu_ms"],
++                              change_newcomer_first_cpu_ms=b["cpu_first_ms"]-a["cpu_first_ms"],
++                              change_newcomer_first_gap_ms=b["cpu_second_gap_ms"]-a["cpu_second_gap_ms"]))
++            for (i, step, first, gap_a), (_, _, second, gap_b) in zip(a_tokens, b_tokens, strict=True):
++                token_pairs.append(dict(**ident, incumbent=i, token_index=step, change_cpu_delivery_ms=second-first,
++                                        change_cpu_gap_ms=gap_b-gap_a))
++    write(output / "raw.csv.gz", raw)
++    write(output / "runs.csv", observations)
++    write(output / "waves.csv", events)
++    write(output / "matched_waves.csv", pairs)
++    write(output / "matched_tokens.csv", token_pairs)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("source", type=Path)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    summarize(args.source, args.output)
++
++
++if __name__ == "__main__":
++    main()
