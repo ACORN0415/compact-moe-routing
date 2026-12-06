@@ -1,0 +1,6 @@
+scenario,tokens,budget_mib,panel_cols,cap_mib,blocks,exit
+granite-smoke,128,0.40,128,3500,4,0
+granite-128,128,0.40,128,3500,16,0
+granite-512,512,1.25,128,3600,16,0
+granite31-128,128,0.60,128,7200,16,0
+olmoe-128,128,0.80,128,15000,16,0
