@@ -1,0 +1,103 @@
+"""Check centered tree construction and lookup as routing changes under CUDA Graph replay."""
+
+import argparse
+import csv
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from experiments.compact_moe_route.alphabet_tree_builder import prepare_alphabet_tree
+from experiments.compact_moe_route.bench import bytes_used
+from experiments.compact_moe_route.bench_alphabet_tree import check_tree, words_for
+from experiments.compact_moe_route.bench_routing_storage import maps
+from experiments.compact_moe_route.bench_sparse_cutoffs import count_sample_density_cases
+from experiments.compact_moe_route.bitmap_route import combine_bitmap
+from experiments.compact_moe_route.check_cutoffs import granite_cases, qwen_cases
+from moe_forward import combine
+
+
+def uniform_like(ids, experts):
+    return (np.arange(ids.size, dtype=np.int32) % experts).reshape(ids.shape)
+
+
+def check_graph(ids, experts, bits, window):
+    plain = uniform_like(ids, experts)
+    payloads = [check_tree(a, experts, bits, window, 2, 256, compact=True, centered=True) for a in (plain, ids)]
+    if any(payloads[0][1][1:]):
+        raise AssertionError("uniform control must use the ordinary route")
+    arrays = [torch.as_tensor(a.copy(), device="cuda", dtype=torch.int32) for a in (plain, ids)]
+    x = arrays[0].clone()
+    source = torch.empty((x.numel(), 128), device=x.device, dtype=torch.float16)
+    source.normal_(generator=torch.Generator(device=x.device).manual_seed(47))
+    probs = torch.full_like(x, 1 / x.shape[1], dtype=torch.float16)
+    references = []
+    for a in arrays:
+        order = torch.argsort(a.flatten(), stable=True)
+        ranks = torch.argsort(order).int()
+        references.append(((order // a.shape[-1]).int(), ranks, combine(source, ranks, probs, token_tiles=True)))
+
+    def emit():
+        route = prepare_alphabet_tree(x, experts, rank_bits=bits, window=window, bounded=True)
+        select, rank = maps(x, route)
+        tokens = select().clone()
+        ranks = rank().clone()
+        fused = combine_bitmap(source, None, probs, route, block=128, schedule="parallel_ranks")
+        return route, tokens, ranks, fused
+
+    # Warm both device branches before capture without recording time.
+    for a in arrays:
+        x.copy_(a)
+        emit()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        route, tokens, ranks, fused = emit()
+    reserve = 4 * (1 + words_for(x.numel(), (experts - 1).bit_length() + bits))
+    assert route.words.nbytes == reserve
+    for replay, variant in enumerate((0, 1, 0, 1), 1):
+        x.copy_(arrays[variant])
+        graph.replay()
+        payload, modes = payloads[variant]
+        mode = "tree" if any(modes[1:]) else "plain"
+        header = len(payload) if mode == "tree" else 0
+        used = 4 + payload.nbytes
+        packed = route.words.cpu().numpy()
+        assert packed[0] == header
+        np.testing.assert_array_equal(packed[1:1 + len(payload)], payload)
+        assert not np.any(packed[1 + len(payload):])
+        for observed, expected in zip((tokens, ranks, fused), references[variant]):
+            torch.testing.assert_close(observed, expected, rtol=0, atol=0)
+        shared = bytes_used(route) - reserve
+        yield replay, "trace" if variant else "uniform_control", mode, reserve + shared, used + shared, True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("qwen_trace", type=Path)
+    parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
+    args = parser.parse_args()
+    qwen = {layer: ids for _, _, offset, layer, ids, _ in qwen_cases(args.qwen_trace)
+            if offset == 64 and len(ids) == 12288}
+    mixed = np.concatenate((qwen[0][:2048], qwen[19][:4096], qwen[0][2048:2061]))
+    cases = [("qwen_layer19", qwen[19], 256, (2, 3)), ("qwen_mixed_tail", mixed, 256, (2, 3))]
+    for _, sample, _, _, ids, experts in count_sample_density_cases():
+        if sample in ("uniform_64_experts", "clustered_64_experts"):
+            cases.append((sample, ids, experts, (2,)))
+    if args.granite:
+        for _, sample, offset, layer, ids, experts in granite_cases(*args.granite, device="cuda"):
+            cases.append((f"granite_{sample}_{offset}_layer{layer}", ids, experts, (2,)))
+
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    writer.writerow(("case", "tokens", "top_k", "experts", "rank_bits", "window", "replay", "input", "mode",
+                     "reserved_route_bytes", "used_route_bytes", "exact"))
+    for name, ids, experts, widths in cases:
+        for bits in widths:
+            for window in (2048, 16384):
+                for result in check_graph(ids, experts, bits, window):
+                    writer.writerow((name, *ids.shape, experts, bits, window, *result))
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

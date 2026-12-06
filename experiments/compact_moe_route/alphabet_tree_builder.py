@@ -169,20 +169,30 @@ def _code(source, ids, index, valid, expert_bits: tl.constexpr, rank_bits: tl.co
 
 
 @triton.jit
-def _emit(source, ids, words, prefix, labels, inverse, windows, offsets, size: tl.constexpr,
+def _emit(source, ids, words, prefix, labels, inverse, windows, offsets, totals, size: tl.constexpr,
           window: tl.constexpr, alphabet: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr,
-          separate: tl.constexpr):
+          separate: tl.constexpr, bounded: tl.constexpr):
     group, node = tl.program_id(0), tl.program_id(1)
     plan = windows + 5 * group
     active = tl.load(plan + 1)
     start = tl.load(offsets + group)
+    if bounded:
+        compressed = tl.load(totals + 1) != 0
+        used = tl.load(totals)
+        # The first word selects the format and records the tree body length when recoded.
+        tl.store(words, tl.where(compressed, used, 0), (group == 0) & (node == 0))
+        words += 1
+        active = tl.where(compressed, active, 0)
+        start = tl.where(compressed, start, group * (window * (expert_bits + rank_bits) // 32))
+    else:
+        compressed = True
     local = tl.arange(0, window)
     index = group * window + local
     valid = index < size
     if active == 0:
         if node == 0:
-            tl.store(words + 2 * group, start)
-            tl.store(words + 2 * group + 1, 0)
+            tl.store(words + 2 * group, start, compressed)
+            tl.store(words + 2 * group + 1, 0, compressed)
             code = _code(source, ids, index, valid, expert_bits, rank_bits, separate)
             _pack(words, start, local, expert_bits + rank_bits, code, valid)
     else:
@@ -246,8 +256,8 @@ def _emit(source, ids, words, prefix, labels, inverse, windows, offsets, size: t
                              inside & (middle | tail), sem="relaxed")
 
 
-def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=True):
-    """Build the exact eager centered tree on CUDA using the shared EF16 cutoffs."""
+def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=True, bounded=False):
+    """Build a centered CUDA tree with exact eager allocation or a graph-safe arena."""
     if ids.ndim != 2 or experts < 2 or not ids.numel() or not 1 <= ids.shape[1] <= min(experts, 32):
         raise ValueError("the shared cutoff route requires token-by-top-k IDs and at least two experts")
     tile_routes = ids.shape[1] << ((256 // ids.shape[1]).bit_length() - 1)
@@ -256,20 +266,26 @@ def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=
                    ef_count_samples=True, ef_low_probes=8)
     with torch.cuda.device(ids.device):
         plan = plan_alphabet_tree(ids, experts, rank_bits, window)
-        words, compressed = plan.totals.tolist()
-        if not compressed:
-            del plan
-            return prepare_windowed_inverse(ids, experts, **options)
+        bits = (experts - 1).bit_length()
+        if bounded:
+            words = 1 + triton.cdiv(ids.numel() * (bits + rank_bits), 32)
+        else:
+            words, compressed = plan.totals.tolist()
+            if not compressed:
+                del plan
+                return prepare_windowed_inverse(ids, experts, **options)
         if separate_residues:
             base, source = prepare_windowed_inverse(ids, experts, **options, _residue_only=True)
         else:
             base = prepare_windowed_inverse(ids, experts, **options)
             source = base.words
         arena = torch.zeros(words, device=ids.device, dtype=torch.uint32)
-        bits = (experts - 1).bit_length()
         _emit[(plan.offsets.numel(), 7)](source, ids, arena, plan.prefix,
-                                        plan.labels, plan.inverse, plan.windows, plan.offsets, ids.numel(),
-                                        window, 1 << bits, bits, rank_bits, separate_residues, num_warps=8)
+                                        plan.labels, plan.inverse, plan.windows, plan.offsets, plan.totals,
+                                        ids.numel(), window, 1 << bits, bits, rank_bits, separate_residues,
+                                        bounded, num_warps=8)
     flags = abs(base.cutoff_interval) | ((window.bit_length() - 1) << 11)
     flags |= (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
+    if bounded:
+        flags |= 1 << 21
     return base._replace(words=arena, cutoff_interval=-flags)

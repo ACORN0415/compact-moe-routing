@@ -14,7 +14,7 @@ from experiments.compact_moe_route.alphabet_tree_builder import plan_alphabet_tr
 from experiments.compact_moe_route.bench import bytes_used
 from experiments.compact_moe_route.bench_alphabet_tree import check_tree, tree_plan, words_for
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
-from experiments.compact_moe_route.bench_routing_storage import maps
+from experiments.compact_moe_route.bench_routing_storage import maps, time_batched
 from experiments.compact_moe_route.bench_sparse_cutoffs import count_sample_density_cases, eager_times
 from experiments.compact_moe_route.bitmap_route import combine_bitmap
 from experiments.compact_moe_route.check_cutoffs import granite_cases, qwen_cases
@@ -63,7 +63,7 @@ def check_plan(ids, experts, bits, window, cuda):
     return payload, (len(expected), recoded, plain * 4, used * 4, sum(t.nbytes for t in cuda))
 
 
-def check_routes(x, experts, bits, window, payload, reference, allocations, timing):
+def check_routes(x, experts, bits, window, payload, reference, args):
     options = dict(rank_bits=bits, tiles_per_window=8, ef_cutoffs=16, ef_bidirectional=True,
                    ef_count_samples=True, ef_low_probes=8)
     builders = (
@@ -72,12 +72,20 @@ def check_routes(x, experts, bits, window, payload, reference, allocations, timi
         partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window, separate_residues=False),
         partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window),
     )
+    if args.bounded:
+        builders += (partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window, bounded=True),)
     sizes = []
+    plain_words = words_for(x.numel(), (experts - 1).bit_length() + bits)
+    expected_payload = torch.from_numpy(payload)
     source, probabilities, tokens, ranks, expected = reference
     for index, build in enumerate(builders):
         route = build()
-        if index >= 2:
-            torch.testing.assert_close(route.words.cpu(), torch.from_numpy(payload), atol=0, rtol=0)
+        if index == 4:
+            header = len(payload) if len(payload) < plain_words else 0
+            assert route.words[0].item() == header
+            torch.testing.assert_close(route.words[1:1 + len(payload)].cpu(), expected_payload, atol=0, rtol=0)
+        elif index >= 2:
+            torch.testing.assert_close(route.words.cpu(), expected_payload, atol=0, rtol=0)
         select, lookup = maps(x, route)
         torch.testing.assert_close(select(), tokens, atol=0, rtol=0)
         torch.testing.assert_close(lookup(), ranks, atol=0, rtol=0)
@@ -85,9 +93,14 @@ def check_routes(x, experts, bits, window, payload, reference, allocations, timi
         torch.testing.assert_close(fused, expected, atol=0, rtol=0)
         sizes.append(bytes_used(route))
     del route, select, lookup, fused
-    peaks = tuple(peak_bytes(build) for build in builders) if allocations else ()
-    times = eager_times(dict(enumerate(builders))) if timing else {}
-    return (*sizes, True, *peaks, *times.values())
+    peaks = tuple(peak_bytes(build) for build in builders) if args.prepare_peak else ()
+    times = eager_times(dict(enumerate(builders))) if args.timing else {}
+    graph_times = {}
+    if args.graph_timing:
+        flat_bounded = partial(prepare_alphabet_cutoffs, x, experts, rank_bits=bits, window=window,
+                               separate_residues=True, bounded=True)
+        graph_times = time_batched({"ef16": builders[0], "flat": flat_bounded, "tree": builders[-1]}, 47)
+    return (*sizes, True, *peaks, *times.values(), *graph_times.values())
 
 
 def main():
@@ -97,7 +110,11 @@ def main():
     parser.add_argument("--density-sweep", action="store_true")
     parser.add_argument("--prepare-peak", action="store_true", help="Record CUDA preparation allocator peaks")
     parser.add_argument("--timing", action="store_true", help="Record preparation times on an idle GPU")
+    parser.add_argument("--bounded", action="store_true", help="Include the fixed-capacity tree route")
+    parser.add_argument("--graph-timing", action="store_true", help="Time replay of graph-capturable preparations")
     args = parser.parse_args()
+    if args.graph_timing and not args.bounded:
+        parser.error("--graph-timing requires --bounded")
     cases = [row for row in qwen_cases(args.qwen_trace) if len(row[-2]) == 12288]
     layers = {layer: ids for _, _, offset, layer, ids, _ in cases if offset == 64}
     mixed = np.concatenate((layers[0][:2048], layers[19][:4096], layers[0][2048:2061]))
@@ -110,12 +127,18 @@ def main():
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits", "window", "windows",
               "recoded_windows", "plain_assignment_bytes", "assignment_bytes", "live_plan_bytes", "plan_exact",
-              "ef16_bytes", "flat_bytes", "tree_full_bytes", "tree_bytes", "route_exact")
+              "ef16_bytes", "flat_bytes", "tree_full_bytes", "tree_bytes")
     names = ("ef16", "flat", "tree_full", "tree")
+    if args.bounded:
+        names += ("tree_bounded",)
+        fields += ("tree_bounded_bytes",)
+    fields += ("route_exact",)
     if args.prepare_peak:
         fields += tuple(f"{name}_prepare_peak_bytes" for name in names)
     if args.timing:
         fields += tuple(f"{name}_prepare_us" for name in names)
+    if args.graph_timing:
+        fields += tuple(f"{name}_graph_prepare_us" for name in ("ef16", "flat_bounded", "tree_bounded"))
     writer.writerow(fields)
     for model, sample, offset, layer, ids, experts in cases:
         x = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
@@ -133,7 +156,7 @@ def main():
                 payload, result = check_plan(ids, experts, bits, window, plan)
                 del plan
                 if experts > 1:
-                    routes = check_routes(x, experts, bits, window, payload, reference, args.prepare_peak, args.timing)
+                    routes = check_routes(x, experts, bits, window, payload, reference, args)
                 else:
                     routes = ("",) * (len(fields) - 15)
                 writer.writerow((model, sample, offset, layer, *ids.shape, experts, bits, window, *result, True, *routes))

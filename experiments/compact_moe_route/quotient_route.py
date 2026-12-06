@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 
 from experiments.compact_moe_route.alphabet_cutoffs import (
-    alphabet_assignment, bounded_alphabet_assignment, tree_alphabet_assignment,
+    alphabet_assignment, bounded_alphabet_assignment, bounded_tree_assignment, tree_alphabet_assignment,
 )
 from experiments.compact_moe_route.cutoff_bitmap import (
     bitmap_predecessor, local_cutoff_predecessor, packed_bitmap_predecessor, sparse_bitmap_predecessor,
@@ -134,7 +134,9 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
                                    slot_certificate, relative_forecast, cutoff_bits)
     else:
         interval: tl.constexpr = -cutoff_interval if cutoff_interval < 0 else cutoff_interval
-        if (interval & 131072) != 0:
+        if (interval & 2097152) != 0:
+            expert, residue = bounded_tree_assignment(words, index, valid, bits, rank_bits, 1 << ((interval >> 11) & 31))
+        elif (interval & 131072) != 0:
             expert, residue = tree_alphabet_assignment(words, index, valid, bits, rank_bits,
                                                        1 << ((interval >> 11) & 31),
                                                        4 if (interval & 262144) != 0 else 1,

@@ -141,3 +141,14 @@ def tree_alphabet_assignment(words, index, valid, bits: tl.constexpr, rank_bits:
     labels = words.to(tl.pointer_type(tl.uint8))
     decoded = tl.load(labels + dictionary + label_base + expert_code, indexed, 0)
     return tl.where(indexed, decoded.to(tl.int32), expert_code), (value & ((1 << rank_bits) - 1)).to(tl.int32)
+
+
+@triton.jit
+def bounded_tree_assignment(arena, index, valid, bits: tl.constexpr, rank_bits: tl.constexpr, window: tl.constexpr):
+    if tl.load(arena) != 0:
+        expert, residue = tree_alphabet_assignment(arena + 1, index, valid, bits, rank_bits, window, 4, True, True)
+    else:
+        code = _unpack_row(arena + 1, index, valid, bits)
+        expert = (code >> rank_bits).to(tl.int32)
+        residue = (code & ((1 << rank_bits) - 1)).to(tl.int32)
+    return expert, residue

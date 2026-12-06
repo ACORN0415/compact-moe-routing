@@ -3597,3 +3597,50 @@ EF16. The 16,384-slot mode saves 13,492 resident bytes and has a
 5,888-byte lower peak relative to EF16 on these medians.
 
 [RTX 3080 eager tree construction and allocation peaks](cutoff-local-alphabet-tree-cuda-builder.csv)
+
+#### Graph-capturable centered trees
+
+The fixed-capacity builder reserves the ordinary assignment size
+plus one 32-bit header. CUDA chooses the body format from the
+planner's size totals. A zero header selects the normal packed
+assignments. A nonzero header records the number of tree words in
+use. Cutoffs, select data and expert ends are shared with EF16.
+Window offsets are relative to the body, so the tree payload
+matches the exact-size encoder word for word.
+
+The builder uses device-side selection during capture and replay.
+An arbitrary input can still require the full ordinary payload,
+so a compressed replay reduces used bytes inside the arena while
+the reservation stays at ordinary EF16 plus four bytes.
+
+Use `prepare_alphabet_tree(..., bounded=True)` to select the
+graph-capturable builder. Run `python -m
+experiments.compact_moe_route.bench_alphabet_tree_graph QWEN_TRACE
+--granite MODEL CORPUS` under the shared GPU lock. It alternates
+uniform controls and trace inputs with the same captured
+preparation, both maps and fused combine. The eager allocation
+benchmark also accepts `--bounded --prepare-peak`. Add
+`--graph-timing` to compare EF16, the fixed-capacity flat alphabet
+and the fixed-capacity tree in randomized replay.
+
+All 96 replays across 24 captures matched the exact CPU payload
+and both lookup maps, including the partial-window input. The
+FP16 fused combine matched bit for bit. Thirteen captures switched
+between the two formats during replay, including eight Qwen,
+four Granite and one synthetic capture. The unused arena tail was
+zero after each replay.
+
+| Qwen layer 19, offset 64, residue 2 | Slots per window | Reserved route (B) | Used route on trace (B) |
+|---|---:|---:|---:|
+| Bounded tree | 2,048 | 148,484 | 137,344 |
+| Bounded tree | 16,384 | 148,484 | 134,716 |
+
+Under the same eager allocator peak test, the bounded builder
+peaked at 225,280 and 181,760 bytes for the two window sizes,
+using the median of offsets 64 and 256 on layer 19 at residue 2.
+The exact-size builder peaked at 213,760 and 168,192 bytes.
+All 64 full-route cases reserved exactly EF16 plus four bytes.
+CUDA replay times remain unmeasured for the bounded tree.
+
+[RTX 3080 replay verification](cutoff-local-alphabet-tree-centered-graph.csv) ·
+[Fixed-capacity route and allocation peaks](cutoff-local-alphabet-tree-bounded-builder.csv)
