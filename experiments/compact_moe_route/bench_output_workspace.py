@@ -32,7 +32,7 @@ def time_graphs(graphs, seed, samples, replays):
     return {key: statistics.median(values) for key, values in elapsed.items()}
 
 
-def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablation):
+def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablation, route_ablation=False):
     a, ids, probs = inputs[:3]
     up, down = weights
     tokens, hidden = a.shape
@@ -48,10 +48,13 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
             )
     for budget in budgets:
         plans = {}
+        route_modes = {"reuse_tiled_private": "tiled_private", "reuse_tiled_lent": "tiled_lent"}
         calls = {}
         for policy, width, block_m in candidates:
             plan = make_plan(shape, (policy, width, block_m), budget)
             plans[policy, width, block_m] = plan
+            if policy == "reuse" and route_ablation:
+                plans.update({(label, width, block_m): plan for label in route_modes})
             if policy != "fixed" and ablation:
                 if policy == "donate":
                     label = "donate_preserve"
@@ -61,11 +64,11 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
                     *shape, width, budget, reuse=False, fixed_schedule=plan,
                 )
         for key, plan in plans.items():
-            def call(plan=plan, block_m=key[2]):
+            def call(plan=plan, block_m=key[2], route_prepare=route_modes.get(key[0], "existing")):
                 # Run the input producer again on each donated replay.
                 source = donor.copy_(a) if plan.donate_input else a
                 return run_output_workspace(source, ids, probs, weights, plan, block_m,
-                                            donate_input=plan.donate_input)
+                                            donate_input=plan.donate_input, route_prepare=route_prepare)
 
             calls[key] = call
         graphs = {}
@@ -132,6 +135,7 @@ def main():
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--replays", type=int, default=4)
     parser.add_argument("--ablation", action="store_true")
+    parser.add_argument("--route-ablation", action="store_true")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus)
@@ -148,7 +152,7 @@ def main():
                 continue
             for layer, inputs in layers.items():
                 for result in compare(inputs, weights[layer], budgets, candidates, args.samples,
-                                      args.replays, args.seed, args.ablation):
+                                      args.replays, args.seed, args.ablation, args.route_ablation):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **result}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys())

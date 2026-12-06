@@ -21,6 +21,7 @@ from moe_forward import moe_forward
 class OutputWorkspaceExperts(ExpertPath):
     schedule = None
     block_m = 32
+    route_prepare = "existing"
 
     def make_forward(self, experts):
         up = experts.gate_up_proj.transpose(1, 2)
@@ -33,7 +34,7 @@ class OutputWorkspaceExperts(ExpertPath):
             # The pinned Granite and OLMoE blocks pass the dead RMSNorm output
             # after routing, with the decoder residual in separate storage.
             return run_output_workspace(a, ids, probs, (up, down), self.schedule, self.block_m,
-                                        donate_input=self.schedule.donate_input)
+                                        donate_input=self.schedule.donate_input, route_prepare=self.route_prepare)
 
         return forward
 
@@ -63,6 +64,7 @@ def main():
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--repeats", type=int, default=4)
     parser.add_argument("--nsight", action="store_true", help="Capture warmed prefill NVTX ranges")
+    parser.add_argument("--route-ablation", action="store_true", help="Compare sorted route preparation with identical reuse")
     args = parser.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
@@ -87,6 +89,9 @@ def main():
         for policy, width, m in candidates
     }
     schedules["uncapped"] = (None, hidden, schedules["fixed"][2])
+    route_options = {"reuse_tiled_private": "tiled_private", "reuse_tiled_lent": "tiled_lent"}
+    if args.route_ablation:
+        schedules.update({policy: schedules["reuse"] for policy in route_options})
     if "donate" in schedules:
         donated, width, block_m = schedules["donate"]
         schedules["donate_preserve"] = (
@@ -104,9 +109,11 @@ def main():
     rng = random.Random(args.seed)
 
     def warmup(prefill):
+        path.route_prepare = "existing"
         path.schedule, _, path.block_m = schedules["uncapped"]
         expected = prefill().logits.cpu()
-        for path.schedule, _, path.block_m in schedules.values():
+        for policy, (path.schedule, _, path.block_m) in schedules.items():
+            path.route_prepare = route_options.get(policy, "existing")
             assert_bitwise_equal(prefill().logits.cpu(), expected)
         return expected
 
@@ -141,6 +148,7 @@ def main():
                 rng.shuffle(order)
                 for policy in order:
                     path.schedule, width, path.block_m = schedules[policy]
+                    path.route_prepare = route_options.get(policy, "existing")
                     panel_widths = [chunk.panel_cols for chunk in path.schedule.chunks] if path.schedule else [hidden]
                     chunk_count = len(panel_widths)
                     panels = sum(ceil(hidden / cols) for cols in panel_widths)

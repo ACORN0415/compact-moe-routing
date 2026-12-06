@@ -6,7 +6,8 @@ import torch
 import triton
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
-from moe_forward import _route_small, combine
+from experiments.compact_moe_route.joint_route import _prepare_workspace_route
+from moe_forward import _route_small, combine, Route
 
 
 @dataclass(frozen=True)
@@ -152,7 +153,7 @@ def plan_workspace(tokens, hidden, intermediate, experts, top_k, panel_cols, bud
 
 @torch.no_grad()
 def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_input=False,
-                         external_scratch=None, fc1_block_n=None, route_store="sorted"):
+                         external_scratch=None, fc1_block_n=None, route_store="sorted", route_prepare="existing"):
     """Run on one CUDA stream with fixed-order combine and valid in-range IDs.
 
     A donated input must be dead at the call boundary, with no live observers
@@ -189,9 +190,12 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
     route_capacity = min(tokens, 4096 // top_k) * top_k
     scatter = route_store != "sorted"
     single_map = route_store == "single_map"
+    if route_prepare not in ("existing", "tiled_private", "tiled_lent") or (scatter and route_prepare != "existing"):
+        raise ValueError("Tiled preparation requires sorted routing maps")
     token_ids = None if single_map else torch.empty(route_capacity, device=a.device, dtype=torch.uint16)
     positions = torch.empty(route_capacity, device=a.device, dtype=torch.uint16)
     offsets = torch.empty(experts, device=a.device, dtype=torch.int32)
+    route = Route(tokens=token_ids, offsets=offsets, inverse=positions)
     config = {"BLOCK_M": block_m}
     up_config = config if fc1_block_n is None else {**config, "BLOCK_N": fc1_block_n}
 
@@ -207,12 +211,15 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
             activation = act_storage[:count * intermediate].view(count, intermediate)
             panel_offset = align(count * intermediate) if act_storage is panel_storage else 0
             panel = panel_storage[panel_offset:panel_offset + count * panel_cols].view(count, panel_cols)
-            _route_small[(1,)](
-                ids[start:stop], token_ids, offsets, None if scatter else positions,
-                positions if scatter else None, count,
-                experts, top_k, max(16, triton.next_power_of_2(count)),
-                max(2, triton.next_power_of_2(experts)),
-            )
+            chunk_ids = ids[start:stop]
+            histogram_scratch = activation if route_prepare == "tiled_lent" else None
+            if route_prepare == "existing" or not _prepare_workspace_route(chunk_ids, route, histogram_scratch):
+                _route_small[(1,)](
+                    chunk_ids, token_ids, offsets, None if scatter else positions,
+                    positions if scatter else None, count,
+                    experts, top_k, max(16, triton.next_power_of_2(count)),
+                    max(2, triton.next_power_of_2(experts)),
+                )
             gather = positions if single_map else token_ids
             grouped_gemm_direct(a[start:stop], up, offsets, out=activation, token_ids=gather[:count], swiglu=True,
                                 token_assignment_top_k=top_k if single_map else 1, config=up_config)

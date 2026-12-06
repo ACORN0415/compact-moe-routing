@@ -97,6 +97,35 @@ def _joint_route_maps(first, second, rank_shift, tokens, inverse, FIRST: tl.cons
     tl.store(inverse + assignment, 0, (assignment < COUNT) & (expert == EXPERTS))
 
 
+def _launch_joint_route(first, second, route, histogram, experts, count, block, tiles, expert_block):
+    with torch.cuda.device(first.device):
+        _joint_route_histogram[(tiles,)](first, second, histogram, first.numel(), count,
+                                         experts, expert_block, block)
+        _joint_route_prefix[(1,)](histogram, route.offsets, tiles, experts,
+                                  triton.next_power_of_2(tiles), expert_block)
+        _joint_route_maps[(tiles,)](first, second, histogram, route.tokens, route.inverse, first.numel(), count,
+                                    experts, first.shape[1], block)
+
+
+def _prepare_workspace_route(ids, route, activation_scratch, *, block=256):
+    """Write sorted maps into existing storages, with a temporary histogram before FC1."""
+    count, experts = ids.numel(), route.offsets.numel()
+    tiles = triton.cdiv(count, block)
+    expert_block = max(2, triton.next_power_of_2(experts))
+    if count <= 512 or triton.next_power_of_2(tiles) * expert_block > 8192:
+        return False
+    histogram_elements = tiles * experts
+    if activation_scratch is None:
+        histogram = torch.empty(histogram_elements, device=ids.device, dtype=torch.int32)
+    else:
+        scratch_elements = histogram_elements * 2
+        if scratch_elements > activation_scratch.numel() or activation_scratch.storage_offset() % 2:
+            return False
+        histogram = activation_scratch.view(-1)[:scratch_elements].view(torch.int32)
+    _launch_joint_route(ids, ids[:0], route, histogram, experts, count, block, tiles, expert_block)
+    return True
+
+
 def prepare_joint_route(first, second, experts, *, block=256):
     """Keep the same mixed-width stable maps; valid expert IDs are required."""
     if (first.ndim != 2 or second.ndim != 2 or first.shape[1] != second.shape[1]
@@ -117,11 +146,6 @@ def prepare_joint_route(first, second, experts, *, block=256):
     token_rows = first.shape[0] + second.shape[0]
     tokens = torch.empty(count, device=first.device, dtype=_route_index_dtype(token_rows, "uint16"))
     inverse = torch.empty(count, device=first.device, dtype=_route_index_dtype(count, "mixed"))
-    with torch.cuda.device(first.device):
-        _joint_route_histogram[(tiles,)](first, second, histogram, first.numel(), count,
-                                         experts, expert_block, block)
-        _joint_route_prefix[(1,)](histogram, offsets, tiles, experts,
-                                  triton.next_power_of_2(tiles), expert_block)
-        _joint_route_maps[(tiles,)](first, second, histogram, tokens, inverse, first.numel(), count,
-                                    experts, first.shape[1], block)
-    return Route(tokens, offsets, inverse)
+    route = Route(tokens, offsets, inverse)
+    _launch_joint_route(first, second, route, histogram, experts, count, block, tiles, expert_block)
+    return route
