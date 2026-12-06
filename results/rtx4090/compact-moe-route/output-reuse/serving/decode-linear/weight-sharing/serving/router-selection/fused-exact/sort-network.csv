@@ -1,4 +1,7 @@
-case,compare_stages,explicit_order_patterns,exact_order_patterns
-padded,15,65536,65536
-short,12,65536,65536
-ordinary_k8,6,65536,21424
+pattern_family,case,compare_stages,explicit_order_patterns,exact_order_patterns
+four_value_labels,padded,15,65536,65536
+four_value_labels,short,12,65536,65536
+four_value_labels,ordinary_k8,6,65536,21424
+all_weak_orders,padded,15,545835,545835
+all_weak_orders,short,12,545835,545835
+all_weak_orders,ordinary_k8,6,545835,438971
