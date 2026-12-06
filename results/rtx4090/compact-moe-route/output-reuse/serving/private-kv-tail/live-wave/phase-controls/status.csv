@@ -1,0 +1,13 @@
+scenario,case,cap_mib,exit
+conversation,dense,15336,0
+conversation,residual_reassigned,15336,0
+conversation,residual_narrow,15336,0
+conversation,residual_early,15336,0
+conversation,early,15336,0
+conversation,control,15336,0
+toolagent,dense,15186,0
+toolagent,residual_reassigned,15186,0
+toolagent,residual_narrow,15186,0
+toolagent,residual_early,15186,0
+toolagent,early,15186,0
+toolagent,control,15186,0

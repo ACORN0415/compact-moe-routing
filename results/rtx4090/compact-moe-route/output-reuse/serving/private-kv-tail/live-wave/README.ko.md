@@ -27,4 +27,6 @@ Conversation에서는 같은 꼬리를 쓰는 전체 스텝 이후 대조보다 
 
 Granite 3.0과 Granite 3.1의 실제 가중치와 캐시에서도 조기 반환을 검증했다. 전체 스텝을 기다리는 임대보다 빨랐으며, 비임대의 첫 토큰 및 다음 디코드와 비교한 차이는 일관되지 않았다. [Granite 동시 서빙 640개 실행](granite/README.ko.md)
 
+OLMoE의 16토큰 배치를 유지하고 앞 레이어와 Graph 풀을 공유한 비임대 경로도 같은 두 상한에서 FC2 2,048열을 실행했다. 잔차에 출력을 직접 쓰는 방식도 별도 버퍼 일부를 256열에 배정할 수 있었다. [16토큰 배치의 작업 공간 대조](phase-controls/README.ko.md)
+
 `e14bbce`에 `git apply --unidiff-zero experiment.patch` 후 `bench_private_tail_wave`를 `--scenario conversation|toolagent --duplicate-control --blocks 12 --offsets 184320 252928`로 실행한다. 격리 비교는 `bba43a6`에 `expert-paired.patch`를 적용해 `bench_penultimate_tail_panel --paired-blocks 24 --offsets 191488 266240`로 재현한다.
