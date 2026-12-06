@@ -92,23 +92,26 @@ def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, extern
 
 
 class SuffixBank:
-    def __init__(self, backing, prefix, suffix, page_elements, *, future_tokens=0):
+    def __init__(self, backing, prefix, suffix, page_elements, *, future_tokens=0, token_major=False):
+        if backing.ndim != 6 or backing.shape[1:3] != (2, 1) or not backing.is_contiguous():
+            raise ValueError("Expected a contiguous physical K/V bank")
+        logical = backing.transpose(-3, -2) if token_major else backing
         loan_start = prefix + suffix if future_tokens else prefix
         loan_tokens = future_tokens or suffix
-        if (backing.ndim != 6 or backing.shape[1:3] != (2, 1) or not backing.is_contiguous()
-                or min(prefix, suffix) < 1 or future_tokens < 0
-                or loan_start + loan_tokens > backing.shape[-2]
-                or not 0 <= page_elements <= loan_tokens * backing.shape[-1]):
-            raise ValueError("Expected one fixed contiguous K/V bank with a reserved prefix and suffix")
-        self.backing = backing
+        head_dim = logical.shape[-1]
+        page_width = head_dim * logical.shape[-3] if token_major else head_dim
+        if (min(prefix, suffix) < 1 or future_tokens < 0 or loan_start + loan_tokens > logical.shape[-2]
+                or not 0 <= page_elements <= loan_tokens * page_width):
+            raise ValueError("The reserved prefix and suffix must fit in the K/V bank")
+        self.backing = logical
         self.prefix = prefix
         self.suffix = suffix
         self.future_tokens = future_tokens
-        self.head_pages = 2 * backing.shape[-3]
-        self.cap = backing.shape[-2]
-        self.head_dim = backing.shape[-1]
-        stride = self.cap * self.head_dim
-        start = loan_start * self.head_dim
+        self.head_pages = 2 if token_major else 2 * logical.shape[-3]
+        self.cap = logical.shape[-2]
+        self.head_dim = head_dim
+        stride = self.cap * page_width
+        start = loan_start * page_width
         self.pages = backing.view(-1, stride)[:, start:start + page_elements]
         self.page_elements, self.page_stride = page_elements, stride
         count = self.pages.shape[0] if page_elements else 0
@@ -292,6 +295,7 @@ def main():
     parser.add_argument("--prefix", type=int, required=True)
     parser.add_argument("--suffix", type=int, required=True)
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
+    parser.add_argument("--kv-layout", choices=("head_major", "token_major"), default="head_major")
     parser.add_argument("--panel-cols", type=int, choices=(128, 256, 512, 1024, 2048), default=256)
     parser.add_argument("--scratch-mib", type=float, required=True)
     parser.add_argument("--native-cap-mib", type=int,
@@ -312,10 +316,14 @@ def main():
     layers, heads = config.num_hidden_layers, config.num_key_value_heads
     dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
     panel = min(args.panel_cols, config.hidden_size)
-    plan, fallback, page_elements = plan_suffix(suffix, layers, heads, dim, config.intermediate_size,
+    token_major = args.kv_layout == "token_major"
+    page_heads, page_width = (1, heads * dim) if token_major else (heads, dim)
+    plan, fallback, page_elements = plan_suffix(suffix, layers, page_heads, page_width, config.intermediate_size,
                                                 config.num_experts_per_tok, panel, mem)
-    backing = torch.empty((layers, 2, 1, heads, capacity, dim), dtype=model.dtype, device=model.device)
-    bank = SuffixBank(backing, prefix, suffix, page_elements)
+    physical_shape = (capacity, heads, dim) if token_major else (heads, capacity, dim)
+    physical = torch.empty((layers, 2, 1, *physical_shape), dtype=model.dtype, device=model.device)
+    bank = SuffixBank(physical, prefix, suffix, page_elements, token_major=token_major)
+    backing = bank.backing
     path = SuffixExperts(model, bank, plan, fallback, args.block_m, panel, mem)
     fixtures = [snapshot_prefix(model, prompt_batch(tokens, offset, prefix, 1)) for offset in args.offsets]
     prompts = [prompt_batch(tokens, offset + prefix, suffix, 1) for offset in args.offsets]
@@ -427,10 +435,14 @@ def main():
     chosen = [fallback] * layers if args.policy == "external_same_scratch" else plan
     write_csv(args.output, [{"policy": args.policy, "model": config.model_type, "offsets": "|".join(map(str, args.offsets)),
                              "prefix": prefix, "suffix": suffix, "steps": steps, "block_m": args.block_m,
-                             "panel_cols": panel,
+                             "panel_cols": panel, "kv_layout": args.kv_layout,
+                             "page_table_bytes": bank.ids.nbytes + path.external_ids.nbytes,
+                             "reference_logit_and_decode_digests": "|".join(
+                                 value for full, continuation in reference for value in (full, *continuation)
+                             ),
                              "profiled": args.nsight, "native_cap_bytes": native_cap,
                              "kv_backing_bytes": backing.nbytes, "head_page_bytes": page_elements * backing.element_size(),
-                             "head_suffix_unused_bytes": (suffix * dim - page_elements) * backing.element_size(),
+                             "head_suffix_unused_bytes": (suffix * page_width - page_elements) * backing.element_size(),
                              "external_scratch_bytes": path.external.nbytes, "reference_allocated_bytes": common,
                              "absolute_additional_peak_bytes": memory["peak_allocated_bytes"] - common,
                              "graph_cuda_ms": (median(elapsed[0]) + median(elapsed[1])) / 2,

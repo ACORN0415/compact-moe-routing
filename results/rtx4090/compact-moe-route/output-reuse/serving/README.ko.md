@@ -1521,6 +1521,19 @@ Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레�
 
 같은 scratch의 두 경로는 모든 길이에서 추가 할당 피크와 Graph 할당·예약 피크가 각각 같았다. 1,778·1,866토큰을 추가하는 조건에서 지연이 31.6%와 42.4% 줄었다. 같은 큰 묶음을 외부에서 실행하면 지연은 비슷했고, Graph 예약 피크가 Granite 28 MiB, OLMoE 60 MiB 늘었다. 69·82토큰 조건의 지연은 각각 0.02 ms와 0.29 ms 늘었다. 모든 실행에서 전 위치 FP16 로짓과 A→B→A의 마지막 로짓, KV와 후속 8토큰이 동일 형상 기준과 비트 일치했다.
 
+#### KV의 물리적 저장 순서 대조
+
+논리적인 attention KV 뷰는 그대로 두고, 물리적으로 헤드별 토큰을 연속 저장하는 경우와 한 토큰의 모든 KV 헤드를 연속 저장하는 경우를 교차했다. 후자는 한 레이어의 K 또는 V마다 하나의 연속 페이지를 빌린다. 페이지 ID의 논리 저장량은 Granite 1,536→192 B, OLMoE 2,048→128 B로 감소했다. CSV의 기존 `head_page_bytes`와 `head_suffix_unused_bytes`는 토큰 우선 저장에서 각각 K 또는 V 한 면의 페이지 길이와 남는 길이다. `maximum_loan_bytes`는 페이지 단위 최대 배정량이다. [실행 24개](kv-suffix-reuse/kv-physical-layout.csv) · [FlashDecoding++Next §V](https://doi.org/10.1109/TC.2025.3585339)
+
+| 모델 · 기존 + 추가 토큰 | 같은 외부 묶음, 헤드 → 토큰 순서 ms | KV 재사용, 헤드 → 토큰 순서 ms | 재사용 FC1 묶음 수 합계 |
+| --- | ---: | ---: | ---: |
+| Granite · 2,048 + 1,024 | 50.61→53.83 | 22.11→21.09 | 44→44 |
+| Granite · 2,047 + 769 | 40.97→41.54 | 19.33→19.40 | 46→45 |
+| OLMoE · 2,048 + 1,024 | 155.80→155.59 | 59.59→62.39 | 24→25 |
+| OLMoE · 2,047 + 769 | 112.72→114.65 | 52.00→54.87 | 24→25 |
+
+Graph 예약 피크는 각 행의 두 레이아웃에서 같았다. 24개 실행은 각자의 FP16 기준을 통과했고, 모델·형태당 두 입력에서 레이아웃 간 다이제스트 비교 22개가 모두 일치했다. 같은 외부 묶음의 경계는 두 레이아웃에서 같았다. 재사용 대조에서는 페이지 크기가 바뀌므로 FC1 묶음 경계가 달라질 수 있다. 이 실행은 이미 저장된 접두부의 append를 측정했다. 토큰 우선 KV와 양방향 공간 할당은 FlashDecoding++Next에 선례가 있으며, 여기서 비교한 것은 현재 MoE 작업 공간 방식에서의 물리적 저장 순서다.
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1738,3 +1751,5 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 요청 간 임대에는 `bench_kv_turn_wave --chunks 512 512 --peer-chunks 128 --second-arrival-ms 0 --panel-cols 256`과 원본의 정밀값을 썼다. 비교는 `--policy future_tokens|peer_final|peer_external`이며, 뒤 요청을 먼저 실행하는 행은 `--append-order second_then_first --schedule ready_first`를 지정했다.
 
 운영 트레이스 대표 길이 GPU 실행은 `bench_kv_suffix_reuse`에 원본의 소스 행에서 얻은 접두부 및 추가 길이와 CSV의 WikiText 오프셋을 지정했다. 256열 패널과 Granite 6 MiB, OLMoE 8 MiB scratch에서 `external_same_scratch|borrow|external_same_chunks`를 교차했다.
+
+KV 저장 순서 대조는 `bench_kv_suffix_reuse --kv-layout head_major|token_major`를 지정했다. 같은 묶음의 외부 공간은 각 레이아웃의 재사용 계획을 따랐다.
