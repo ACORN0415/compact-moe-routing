@@ -1,0 +1,13 @@
+model,offset,case,timed,exact,nvml_full_process_peak,nvml_timed_peak,nvml_timed_samples
+olmoe,114688,original,timed,ok,16357785600,16357785600,307
+olmoe,114688,attention2-head4,timed,ok,16357785600,16357785600,296
+olmoe,114688,attention2-adaptive,timed,ok,16357785600,16357785600,297
+olmoe,204800,attention2-adaptive,timed,ok,16290676736,16290676736,183
+olmoe,204800,attention2-head4,timed,ok,16290676736,16290676736,186
+olmoe,204800,original,timed,ok,16290676736,16290676736,194
+granite,114688,original,timed,ok,4057989120,4057989120,268
+granite,114688,attention2-head4,timed,ok,4062183424,4062183424,262
+granite,114688,attention2-adaptive,timed,ok,4062183424,4062183424,257
+granite,204800,attention2-adaptive,timed,ok,3984588800,3984588800,161
+granite,204800,attention2-head4,timed,ok,3984588800,3984588800,161
+granite,204800,original,timed,ok,3982491648,3982491648,161

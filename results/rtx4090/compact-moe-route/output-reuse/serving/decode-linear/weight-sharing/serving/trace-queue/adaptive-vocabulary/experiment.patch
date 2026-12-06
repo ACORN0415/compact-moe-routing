@@ -1,0 +1,202 @@
+diff --git a/experiments/compact_moe_route/bench_kv_graph_indexed.py b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+index 816d348..63cfd77 100644
+--- a/experiments/compact_moe_route/bench_kv_graph_indexed.py
++++ b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+@@ -336 +336,14 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+-        layerwise = LayerwiseDecoder(model, args.block_m)
++        attention = vocabulary = None
++        if args.decode_gemv_library is not None:
++            from experiments.compact_moe_route.decode_projection_order import AdaptiveVocabulary, PackedProjections
++            from experiments.compact_moe_route.exact_decode_gemv import DecodeProjections
++
++            projections = DecodeProjections(args.decode_gemv_library)
++            if args.decode_attention_rows is not None:
++                attention = PackedProjections(projections, args.decode_attention_rows, 8)
++            if args.decode_vocabulary_prefetch:
++                vocabulary = AdaptiveVocabulary(projections, model.config.model_type)
++            elif args.decode_vocabulary_rows is not None:
++                vocabulary = PackedProjections(projections, args.decode_vocabulary_rows, 4)
++        layerwise = LayerwiseDecoder(model, args.block_m, attention_projections=attention,
++                                     vocabulary_projection=vocabulary)
+@@ -654,0 +668,4 @@ def main():
++    parser.add_argument("--decode-gemv-library", type=Path, help="FP16 Ada singleton-order projection library")
++    parser.add_argument("--decode-attention-rows", type=int, choices=(1, 2, 4, 8))
++    parser.add_argument("--decode-vocabulary-rows", type=int, choices=(1, 2, 4, 8))
++    parser.add_argument("--decode-vocabulary-prefetch", action="store_true")
+@@ -710,0 +728,8 @@ def main():
++    if args.decode_vocabulary_prefetch and args.decode_vocabulary_rows is not None:
++        parser.error("Select adaptive or fixed vocabulary projection rows")
++    selected_exact = (args.decode_attention_rows is not None or args.decode_vocabulary_rows is not None
++                      or args.decode_vocabulary_prefetch)
++    if selected_exact != (args.decode_gemv_library is not None):
++        parser.error("Supply the GEMV library and choose at least one exact projection")
++    if selected_exact and (args.queue_decode_plan == "serial" or torch.cuda.get_device_capability() != (8, 9)):
++        parser.error("The exact projections require a grouped queue on the measured Ada device")
+@@ -744,0 +770,3 @@ def main():
++                or timed.get("decode_attention_rows", "") != str(args.decode_attention_rows or "")
++                or timed.get("decode_vocabulary_rows", "") != str(args.decode_vocabulary_rows or "")
++                or timed.get("decode_vocabulary_prefetch", "False") != str(args.decode_vocabulary_prefetch)
+@@ -808,0 +837,3 @@ def main():
++           "decode_attention_rows": args.decode_attention_rows,
++           "decode_vocabulary_rows": args.decode_vocabulary_rows,
++           "decode_vocabulary_prefetch": args.decode_vocabulary_prefetch,
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 3232465..f479376 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -137 +137 @@ class LayerwiseDecoder:
+-    def __init__(self, model, block_m):
++    def __init__(self, model, block_m, *, attention_projections=None, vocabulary_projection=None):
+@@ -141,0 +142,2 @@ class LayerwiseDecoder:
++        self.attention_projections = attention_projections
++        self.vocabulary_projection = vocabulary_projection
+@@ -157 +159 @@ class LayerwiseDecoder:
+-    def route(self, layer, block, state):
++    def route(self, layer, block, state, *, attention=None):
+@@ -159,5 +161,6 @@ class LayerwiseDecoder:
+-        attention, _ = layer.self_attn(
+-            hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
+-            position_ids=state.position, past_key_values=state.cache, use_cache=True,
+-            position_embeddings=state.rotary,
+-        )
++        if attention is None:
++            attention, _ = layer.self_attn(
++                hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
++                position_ids=state.position, past_key_values=state.cache, use_cache=True,
++                position_embeddings=state.rotary,
++            )
+@@ -178,0 +182,3 @@ class LayerwiseDecoder:
++        return self.finish_output(cohort, logits)
++
++    def finish_output(self, cohort, logits):
+@@ -193 +199,8 @@ class LayerwiseDecoder:
+-            residuals, routed = zip(*(self.route(layer, block, state) for state in states), strict=True)
++            if self.attention_projections is None:
++                attended = (None,) * len(states)
++            else:
++                from experiments.compact_moe_route.decode_projection_order import attention_by_weight
++
++                attended = attention_by_weight(layer, states, projections=self.attention_projections)
++            residuals, routed = zip(*(self.route(layer, block, state, attention=attention)
++                                      for state, attention in zip(states, attended, strict=True)), strict=True)
+@@ -207 +220,5 @@ class LayerwiseDecoder:
+-        return [self.output(state, cohort, last_only=True) for state, cohort in zip(states, cohorts, strict=True)]
++        if self.vocabulary_projection is None:
++            return [self.output(state, cohort, last_only=True) for state, cohort in zip(states, cohorts, strict=True)]
++        normalized = [self.body.norm(state.hidden)[:, -1:, :] for state in states]
++        heads, = self.vocabulary_projection((self.model.lm_head,), normalized)
++        return [self.finish_output(cohort, logits) for cohort, logits in zip(cohorts, heads, strict=True)]
+diff --git a/experiments/compact_moe_route/decode_projection_order.py b/experiments/compact_moe_route/decode_projection_order.py
+new file mode 100644
+index 0000000..a297449
+--- /dev/null
++++ b/experiments/compact_moe_route/decode_projection_order.py
+@@ -0,0 +1,82 @@
++"""Reorder unchanged one-row Q, K, V, and O projections across decode requests."""
++
++import torch
++
++from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
++from transformers.models.granitemoe import modeling_granitemoe
++from transformers.models.olmoe import modeling_olmoe
++
++from experiments.compact_moe_route.exact_decode_gemv import ExplicitWeightLoads
++
++
++def attention_by_weight(layer, states, *, projections=None):
++    attention = layer.self_attn
++    model_type = attention.config.model_type
++    model = {"olmoe": modeling_olmoe, "granitemoe": modeling_granitemoe}[model_type]
++    attend = ALL_ATTENTION_FUNCTIONS.get_interface(attention.config._attn_implementation,
++                                                  model.eager_attention_forward)
++    hidden = [layer.input_layernorm(state.hidden) for state in states]
++    if projections is None:
++        query = [attention.q_proj(item) for item in hidden]
++        key = [attention.k_proj(item) for item in hidden]
++        value = [attention.v_proj(item) for item in hidden]
++    else:
++        query, key, value = projections(
++            (attention.q_proj, attention.k_proj, attention.v_proj), hidden)
++    contexts = []
++    for state, q, k, v in zip(states, query, key, value, strict=True):
++        if model_type == "olmoe":
++            q, k = attention.q_norm(q), attention.k_norm(k)
++            clip = attention.config.clip_qkv
++            if clip is not None:
++                for item in (q, k, v):
++                    item.clamp_(-clip, clip)
++        shape = (*state.hidden.shape[:-1], -1, attention.head_dim)
++        q, k, v = (item.view(shape).transpose(1, 2) for item in (q, k, v))
++        q, k = model.apply_rotary_pos_emb(q, k, *state.rotary)
++        k, v = state.cache.update(k, v, attention.layer_idx)
++        kwargs = {}
++        if model_type == "olmoe":
++            kwargs["sliding_window"] = getattr(attention.config, "sliding_window", None)
++        weighted, _ = attend(attention, q, k, v, state.mask, dropout=0.0,
++                             scaling=attention.scaling, use_cache=True, **kwargs)
++        contexts.append(weighted.reshape(*state.hidden.shape[:-1], -1).contiguous())
++    if projections is None:
++        return [attention.o_proj(context) for context in contexts]
++    result, = projections((attention.o_proj,), contexts)
++    return result
++
++
++class PackedProjections:
++    def __init__(self, driver, rows, tile):
++        self.driver, self.rows, self.tile = driver, rows, tile
++
++    def __call__(self, modules, inputs):
++        packed = torch.cat(inputs, dim=0)
++        outputs = []
++        for module in modules:
++            if module.bias is not None:
++                raise ValueError("Use a measured bias-free projection")
++            buffer = torch.empty((*packed.shape[:-1], module.out_features),
++                                 dtype=packed.dtype, device=packed.device)
++            result = self.driver.apply(module.weight, packed, None, buffer, self.rows, self.tile)
++            outputs.append(result.split(1, dim=0))
++        return outputs
++
++
++class AdaptiveVocabulary:
++    """Choose the exact vocabulary projection from the current number of live requests."""
++
++    def __init__(self, driver, model_type):
++        olmoe = model_type == "olmoe"
++        four = ExplicitWeightLoads(driver, "prefetch4_sync") if olmoe else driver
++        eight = ExplicitWeightLoads(driver, "prefetch4_sync" if olmoe else "once")
++        self.four = PackedProjections(four, 4, 4)
++        self.eight = PackedProjections(eight, 8, 4)
++
++    def __call__(self, modules, inputs):
++        if len(inputs) > 4:
++            return self.eight(modules, inputs)
++        if len(inputs) == 4:
++            return self.four(modules, inputs)
++        return tuple(tuple(module(item) for item in inputs) for module in modules)
+diff --git a/experiments/compact_moe_route/exact_decode_gemv.py b/experiments/compact_moe_route/exact_decode_gemv.py
+index f72f689..db7f96f 100644
+--- a/experiments/compact_moe_route/exact_decode_gemv.py
++++ b/experiments/compact_moe_route/exact_decode_gemv.py
+@@ -45,0 +46,21 @@ class DecodeProjections:
++
++
++class ExplicitWeightLoads:
++    def __init__(self, driver, mode):
++        self.launch = driver.library.launch_measured_weight_load
++        self.launch.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
++        self.launch.restype = ctypes.c_int
++        self.mode = mode
++
++    def apply(self, weight, inputs, pointers, output, rows, per_block):
++        width, hidden = weight.shape
++        if (pointers is not None or per_block != 4 or inputs is None or
++                inputs.shape != (output.shape[0], 1, hidden) or output.shape != (inputs.shape[0], 1, width)):
++            raise ValueError("Use the matched packed weight-load test geometry")
++        loads = {"once": 1, "prefetch4_sync": -1, "prefetch1_sync": -2}[self.mode]
++        status = self.launch(weight.data_ptr(), inputs.data_ptr(), output.data_ptr(), hidden, width,
++                             inputs.shape[0], rows, LANES[width, hidden], loads,
++                             torch.cuda.current_stream(weight.device).cuda_stream)
++        if status:
++            raise RuntimeError(f"Coefficient load test failed with CUDA status {status}")
++        return output
