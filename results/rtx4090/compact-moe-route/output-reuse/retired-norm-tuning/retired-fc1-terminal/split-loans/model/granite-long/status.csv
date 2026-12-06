@@ -1,0 +1,7 @@
+label,model,mode,exit
+granite-tuned,granite,paired,0
+granite31-tuned,granite31,paired,0
+granite-external,granite,paired,0
+granite31-external,granite31,paired,0
+granite-solo,granite,isolated,0
+granite31-solo,granite31,isolated,0
