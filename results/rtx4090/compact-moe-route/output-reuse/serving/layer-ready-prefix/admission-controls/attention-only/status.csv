@@ -1,0 +1,8 @@
+scenario,prefix,suffix,producer_cut,follower_cut,cap_mib,exit
+granite-smoke,512,128,16,0,2900,0
+olmoe-smoke,512,128,8,0,14100,0
+granite31-attention,2048,512,16,0,6800,0
+olmoe-attention,2048,512,8,0,14100,0
+granite-attention,2048,512,16,0,2900,0
+granite31-two-plus-attention,2048,512,16,2,6800,0
+olmoe-one-plus-attention,2048,512,8,1,14100,0

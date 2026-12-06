@@ -1,0 +1,11 @@
+scenario,producer_cut,follower_cut,cap_mib,priority,serial,exit
+granite-serial,16,16,2900,0,1,0
+granite31-serial,16,16,6800,0,1,0
+olmoe-serial,8,8,14100,0,1,1
+granite31-16-priority,16,16,6800,-1,0,1
+olmoe-8-priority,8,8,14100,-1,0,1
+granite31-4,16,4,6800,0,0,1
+olmoe-2,8,2,14100,0,0,1
+granite31-8,16,8,6800,0,0,1
+olmoe-4,8,4,14100,0,0,1
+granite-4,16,4,2900,0,0,1
