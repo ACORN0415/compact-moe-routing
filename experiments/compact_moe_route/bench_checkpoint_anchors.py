@@ -7,7 +7,6 @@ from pathlib import Path
 
 import numpy as np
 
-from experiments.compact_moe_route.bench_checkpoint_route import checkpoint_segment_counts
 from experiments.compact_moe_route.bench_sparse_cutoffs import count_sample_density_cases
 from experiments.compact_moe_route.check_cutoffs import granite_cases, qwen_cases
 
@@ -20,19 +19,23 @@ def anchor_prediction(tokens, totals):
     return (starts[:, None] * totals) // tokens
 
 
-def encode_anchors(anchors, prediction):
+def anchor_modes(anchors, prediction):
     error = anchors - prediction
     signed = np.where(error < 0, -2 * error - 1, 2 * error)
+    limits = 1 << np.array(WIDTHS)
+    absolute = np.searchsorted(limits, anchors[-1], side="right")
+    residual = np.searchsorted(limits, signed.max(axis=0), side="right")
+    return np.minimum(absolute, residual), residual < absolute, signed
+
+
+def encode_anchors(anchors, prediction):
+    codes, predicts, signed = anchor_modes(anchors, prediction)
     directory = np.empty(anchors.shape[1], dtype=np.uint16)
     words = []
-    for expert, (absolute_max, signed_max) in enumerate(zip(anchors[-1], signed.max(axis=0), strict=True)):
-        absolute_class = next(index for index, width in enumerate(WIDTHS) if absolute_max < (1 << width))
-        predicted_class = next((index for index, width in enumerate(WIDTHS) if signed_max < (1 << width)), len(WIDTHS))
-        predicted = predicted_class < absolute_class
-        size_class = min(absolute_class, predicted_class)
-        if len(words) >= 8192:
+    for expert, (size_class, predicted) in enumerate(zip(codes, predicts, strict=True)):
+        if len(words) > 8192 or (len(words) == 8192 and size_class):
             raise ValueError("anchor word offset exceeds the 13-bit directory field")
-        directory[expert] = (len(words) << 3) | (size_class << 1) | predicted
+        directory[expert] = ((len(words) & 8191) << 3) | (size_class << 1) | predicted
         width = WIDTHS[size_class]
         if width:
             values = signed[:, expert] if predicted else anchors[:, expert]
@@ -59,6 +62,8 @@ def decode_anchors(directory, words, prediction):
 
 
 def compare(ids, experts):
+    from experiments.compact_moe_route.bench_checkpoint_route import checkpoint_segment_counts
+
     counts = checkpoint_segment_counts(ids, experts).astype(np.int64).sum(axis=1)
     anchors = np.cumsum(counts, axis=0) - counts
     totals = counts.sum(axis=0)

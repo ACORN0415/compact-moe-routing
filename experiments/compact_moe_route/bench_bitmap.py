@@ -42,7 +42,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             ef_bidirectional=False, ef_low_split=False, tree_windows=(), tree_rank_bits=2, tree_cutoff="ef16",
             allocation_only=False, tree_implicit_offsets=False, tree_budget_bits=None, checkpoint_windows=(),
             checkpoint_fused=False, packed_checkpoints=False, adaptive_checkpoints=False, promotion_divisors=(),
-            shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(), exchange_patch_divisors=()):
+            shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(), exchange_patch_divisors=(),
+            anchor_budget_eighths=()):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -65,13 +66,14 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         )
     has_checkpoints = bool(checkpoint_windows or packed_checkpoints or adaptive_checkpoints
                            or promotion_divisors or shared_patch_divisors or tile_patch_divisors
-                           or coverage_patch_divisors or exchange_patch_divisors)
+                           or coverage_patch_divisors or exchange_patch_divisors or anchor_budget_eighths)
     for layout, opts in checkpoint_layouts(experts, checkpoint_windows, packed=packed_checkpoints,
                                           adaptive=adaptive_checkpoints, promotion_divisors=promotion_divisors,
                                           shared_patch_divisors=shared_patch_divisors,
                                           tile_patch_divisors=tile_patch_divisors,
                                           coverage_patch_divisors=coverage_patch_divisors,
-                                          exchange_patch_divisors=exchange_patch_divisors, tokens=ids.shape[0]):
+                                          exchange_patch_divisors=exchange_patch_divisors,
+                                          anchor_budget_eighths=anchor_budget_eighths, tokens=ids.shape[0]):
         prep = partial(prepare_checkpoints, ids, experts, **opts)
         preparations[f"checkpoint_{layout}"] = prep
         if checkpoint_fused:
@@ -279,6 +281,13 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         "total": {name: lambda name=name, prep=prep: total(name, prep) for name, prep in preparations.items()},
     }
     results = {name: {"method": name, "metadata_bytes": bytes_used(route)} for name, route in routes.items()}
+    if anchor_budget_eighths:
+        for name, route in routes.items():
+            directory = route.anchor_directory if isinstance(route, CheckpointRoute) else None
+            capacity = route.anchors.numel() if directory is not None else None
+            required = int(directory[-1].item()) if directory is not None else None
+            results[name].update(anchor_budget_words=capacity, anchor_required_words=required,
+                                 anchor_fallback=required > capacity if required is not None else None)
     if tree_windows:
         hf_abs, hf_l2 = error(expected, inputs[3]) if len(inputs) == 4 else (None, None)
         for name, route in routes.items():
@@ -409,6 +418,7 @@ def main():
     parser.add_argument("--tile-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
     parser.add_argument("--coverage-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
     parser.add_argument("--exchange-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
+    parser.add_argument("--anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     parser.add_argument("--allocation-only", action="store_true", help="Check outputs and allocator peaks without timing")
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
@@ -419,7 +429,8 @@ def main():
         parser.error("--tree-budget-bits requires a finite budget and --tree-windows")
     if args.checkpoint_fused and not (args.checkpoint_windows or args.packed_checkpoints or
                                      args.adaptive_checkpoints or args.promotion_divisors or args.shared_patch_divisors
-                                     or args.tile_patch_divisors or args.coverage_patch_divisors or args.exchange_patch_divisors):
+                                     or args.tile_patch_divisors or args.coverage_patch_divisors or args.exchange_patch_divisors
+                                     or args.anchor_budget_eighths):
         parser.error("--checkpoint-fused requires a checkpoint layout")
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus, args.sizes)
@@ -455,7 +466,8 @@ def main():
                                         shared_patch_divisors=args.shared_patch_divisors,
                                         tile_patch_divisors=args.tile_patch_divisors,
                                         coverage_patch_divisors=args.coverage_patch_divisors,
-                                        exchange_patch_divisors=args.exchange_patch_divisors):
+                                        exchange_patch_divisors=args.exchange_patch_divisors,
+                                        anchor_budget_eighths=args.anchor_budget_eighths):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

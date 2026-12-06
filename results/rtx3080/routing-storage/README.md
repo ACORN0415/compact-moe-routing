@@ -4848,3 +4848,89 @@ bounded allocation policy and measurements of FC1 and combine.
 flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_anchors QWEN_JSONL \
   --granite GRANITE_MODEL CORPUS_PARQUET
 ```
+
+#### Bound predictive anchors for CUDA Graphs
+
+The CUDA builder writes the predictive or absolute anchor stream
+into a fixed word arena. One directory word per expert stores the
+word offset, width class and prediction flag. One additional
+16-bit entry records the required payload length. Graph replays
+reuse the GPU buffers and the builder reads the directory on the GPU.
+
+If the packed stream exceeds the arena, the builder stores the
+absolute anchor every four blocks in the same arena. A lookup
+starts at the preceding sampled anchor. For each of at most three
+skipped blocks, the existing checkpoint supplies the count for
+the first 384 tokens and a histogram counts router IDs from the
+final 128 tokens. The first block starts at the implicit zero anchor in
+both modes. This uses sampled cumulative counts, as in two-level
+rank indexes, while reusing the same bounded arena and the adaptive
+checkpoint descriptors for MoE routing.
+[Broadword Implementation of Rank/Select Queries](https://vigna.di.unimi.it/papers/P4.7.pdf)
+
+`--anchor-budget-eighths 5 6` targets five or six eighths of the
+raw anchor bytes, including the expert directory and excluding
+the two-byte length header. The arena holds the sampled fallback
+even when rounding or a small shape puts that minimum above the
+target. Adding `--exchange-patch-divisors 16` also tests the
+budgeted anchors with the existing patch exchange policy. Inputs
+can alternate between the packed and sampled forms inside one graph
+capture with a fixed arena size.
+
+| Input | Patch exchange with raw anchors, metadata B | With 5/8 anchors, metadata B | With 6/8 anchors, metadata B | Median prepare peak, raw → 6/8 B | Fallbacks, 5/8 → 6/8 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen, six 12,288-token routes | 39,474 | 34,868 | 36,404 | 41,472 → 49,664 | 4 → 0 |
+| Granite, six 2,048-token routes | 938 | 844 | 876 | 3,072 → 3,584 | 6 → 0 |
+| Synthetic, 12 density cases | 14,834 | 13,108 | 13,684 | 17,152 → 19,712 | 4 → 3 |
+
+Metadata includes the full arena and excludes the borrowed router
+IDs, whose size is unchanged across these three variants. The
+prepare peak includes the temporary raw anchor scan and the final
+arena. All 432 comparisons across 24 routes and 18 layouts matched
+the two stable maps and expert ends. The independent CPU check also
+matched the directory and used payload in both modes. At the 6/8
+budget, the three synthetic fallbacks add 884,736 logical token
+visits over the eight-token combine tiles. At the 5/8 budget, the
+four Qwen fallbacks add 1,179,648. These counts omit replication
+across output-column tiles.
+[Bounded anchor map checks](token-window-checkpoint-predictive-maps.csv)
+
+All 1,160 CUDA Graph replays produced the same maps and fused
+combine output as the stable reference. Of the 464 predictive
+anchor replays, 168 used sampled anchors. In the 4,096-token
+capacity-switch fixture, each bounded layout alternated between
+64 required words and zero under a single capture. The 1,089-token
+bursty fixture also switched its patch usage between nine and eight
+slots while switching between sampled and packed anchors.
+[Bounded anchor CUDA Graph replays](token-window-checkpoint-predictive-graph.csv)
+
+All 78 Qwen expert projection rows matched FC1, FC2, combine and
+the total output bitwise. The packed 6/8 anchors fit both layer-19
+routing captures. With patch exchange and fused combine, the total
+allocator peak fell from 503,356,416 to 503,353,856 bytes and the
+isolated FC1 and combine peaks were unchanged.
+[Bounded anchors with Qwen expert projections](token-window-checkpoint-predictive-qwen.csv)
+
+All 468 Granite rows matched the same four stages bitwise. The
+6/8 layouts used packed anchors in every 2,048- and 4,096-token
+expert replay. With patch exchange, the 4,096-token metadata fell
+from 1,746 to 1,620 bytes. The isolated FC1 and combine peaks were
+unchanged and the prepare and total peaks each rose by 512 bytes
+at both sizes.
+[Bounded anchors with Granite expert projections](token-window-checkpoint-predictive-granite.csv)
+
+The speed run stopped at its baseline check. All 45 samples
+showed 1–2% video decoder utilization, with 3–11% overall GPU
+utilization and no WSL-visible compute process.
+
+```sh
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 128 512 --packed-checkpoints \
+  --adaptive-checkpoints --promotion-divisors 16 --shared-patch-divisors 16 \
+  --tile-patch-divisors 16 --coverage-patch-divisors 16 --exchange-patch-divisors 16 \
+  --anchor-budget-eighths 5 6
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine \
+  --adaptive-checkpoints --shared-patch-divisors 16 --tile-patch-divisors 16 \
+  --coverage-patch-divisors 16 --exchange-patch-divisors 16 --anchor-budget-eighths 5 6
+```
