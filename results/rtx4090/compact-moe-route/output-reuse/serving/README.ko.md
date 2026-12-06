@@ -1557,6 +1557,28 @@ LayeredPrefill은 연속 레이어 그룹 사이에 디코드를 배치하며, Q
 
 재현에는 `bench_kv_peer_wavefront --prefixes 2560 2048 --suffixes 512 256 --offsets 71680 229376`을 사용한다. Granite는 `--cut 12 --block-m 32 --scratch-mib 2`, OLMoE는 `--cut 11 --block-m 16 --scratch-mib 4`다. 각 행의 `--policy`와 `--order`를 지정한다. Nsight Systems는 `--cuda-graph-trace=node --capture-range=cudaProfilerApi --export=sqlite`와 벤치마크의 `--nsight`를 쓴다.
 
+#### FC2를 외부에 두고 둘째 요청의 독립 구간을 늘림
+
+첫 요청의 512토큰 묶음과 256열 FC2를 유지했다. FC1은 둘째 요청의 미기록 KV, FC2는 기존 외부 영역에 배치하면, 둘째 요청이 독립적으로 실행할 수 있는 앞 레이어가 Granite 12→16개, OLMoE 11→12개로 늘어난다. 두 피연산자를 모두 빌리는 경로에서는 사용하지 않는 외부 공간도 제거했다. 외부 전용 대조는 두 풀을 겹치는 경로, 같은 레이어 경계에서 기다리는 경로, 두 요청이 한 스트림·한 Graph 풀을 공유하는 직렬 경로로 구성했다.
+
+| 모델 · 고정 native 상한 | 정책 | 첫 요청 / 둘째 요청 GPU 준비 ms | 두 요청 완료 ms | Graph 예약 피크 MiB |
+| --- | --- | ---: | ---: | ---: |
+| Granite · 2,930 MiB | FC1·FC2 임대, 외부 없음 | 16.17 / 21.69 | 21.69 | 2,920 |
+| Granite · 2,930 MiB | FC1만 임대, 16개 독립 레이어 | 16.64 / 20.38 | 20.38 | 2,920 |
+| Granite · 2,930 MiB | 같은 묶음의 외부 · 두 풀 | 캡처 OOM | — | — |
+| Granite · 2,930 MiB | 같은 묶음의 외부 · 직렬 한 풀 | 13.37 / 25.48 | 25.48 | 2,892 |
+| OLMoE · 14,144 MiB | FC1·FC2 임대, 외부 없음 | 52.90 / 62.37 | 62.37 | 14,144 |
+| OLMoE · 14,144 MiB | FC1만 임대, 12개 독립 레이어 | 55.63 / 63.40 | 63.40 | 14,144 |
+| OLMoE · 14,144 MiB | 같은 묶음의 외부 · 대기 없는 두 풀 | 65.05 / 51.83 | 65.05 | 14,144 |
+| OLMoE · 14,144 MiB | 같은 묶음의 외부 · 같은 레이어 대기 | 53.74 / 61.20 | 61.20 | 14,144 |
+| OLMoE · 14,144 MiB | 같은 묶음의 외부 · 직렬 한 풀 | 34.41 / 64.41 | 64.41 | 14,102 |
+
+Granite는 FC2를 외부로 옮기면 예약 피크를 유지하며 임대 내에서 전체 완료가 6.0% 빨라졌다. 두 외부 공간 경로는 캡처 중 20 MiB 요청에서 실패했다. 외부 한 풀 직렬 대조와 비교하면 전체 완료는 20.0% 빨랐고 예약 피크는 28 MiB 높았다. OLMoE는 동일한 깊은 경계 이동에서 전체 완료가 1.6% 느려졌다. 외부 경로에서 상호 대기를 제거한 조건은 둘째 요청을 더 일찍 완료했으며, 전체 완료는 FC1·FC2를 모두 임대하는 경로가 4.1% 빨랐다. OLMoE의 두 피연산자 임대는 두 풀 외부 경로보다 예약 피크가 같고 할당 피크는 약 10 MiB 작았다. [개발 16개, 상한 검증 10개, 프로파일 4개](kv-suffix-reuse/peer-operand.csv)
+
+별도 Nsight 재생에서 FC2를 외부로 옮긴 경우의 첫 요청 병합 시간 합은 Granite 0.255→0.241 ms, OLMoE 0.729→0.441 ms였다. 호출 수는 각각 96회, 128회로 같았다. FC2 주소와 둘째 요청이 동시에 실행하는 레이어 수가 함께 바뀐 캡처다. Granite 캡처의 전체 GPU 구간은 깊은 경계에서 늘었고, 상한 아래 일반 재생은 빨랐다. 외부 공간을 쓰지 않는 임대와 깊은 경계 모두 일반 재생 A→B→A의 마지막 로짓·KV·후속 단계가 비트 일치했다. [Nsight 단계](kv-suffix-reuse/peer-operand-nsight.csv) · [커널 원본](kv-suffix-reuse/peer-operand-kernels/)
+
+두 피연산자 임대는 `--policy peer --panel-placement peer --scratch-mib 0`을 지정한다. FC2만 외부에 둘 때에는 `--panel-placement external`과 실행 행의 `--cut`, scratch 크기를 지정한다. 직렬 외부 대조는 `--policy external --order serial --shared-serial-pool`이다. 개발 두 입력의 오프셋은 111,616·244,736, 상한 검증은 139,264·218,112다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)

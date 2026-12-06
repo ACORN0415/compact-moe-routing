@@ -220,6 +220,10 @@ class SuffixExperts(ExpertPath):
     def setup(self, policy):
         self.policy = policy
         pages = max(chunk.pages for chunk in self.plan) if policy == "external_same_paged_chunks" else 0
+        if policy == "external_same_paged_chunks" and any(
+            chunk.pages and not (chunk.fc1_pages and chunk.fc2_pages) for chunk in self.plan
+        ):
+            raise ValueError("The all-external paged control requires both operands to be paged")
         page_elements = self.bank.page_elements
         needed = self.common_elements
         if policy == "external_same_chunks":
@@ -252,9 +256,13 @@ class SuffixExperts(ExpertPath):
                 stop = min(start + chunk.tokens, a.shape[0])
                 x, selected, scores = a[start:stop], ids[start:stop], probs[start:stop]
                 if paged:
-                    planned_route(x, selected, scores, weights, x, workspace, workspace, self.panel, self.block_m,
-                                  page_elements=self.bank.page_elements, activation_pages=pages[:chunk.fc1_pages],
-                                  panel_pages=pages[chunk.fc1_pages:], page_stride=stride)
+                    activation = workspace if chunk.fc1_pages else self.external
+                    panel = workspace if chunk.fc2_pages else self.external
+                    planned_route(x, selected, scores, weights, x, activation, panel, self.panel, self.block_m,
+                                  page_elements=self.bank.page_elements,
+                                  activation_pages=pages[:chunk.fc1_pages] if chunk.fc1_pages else None,
+                                  panel_pages=pages[chunk.fc1_pages:] if chunk.fc2_pages else None,
+                                  page_stride=stride)
                 else:
                     full_route_donor(x, selected, scores, weights, self.panel, self.block_m, scratch=self.external)
             return a

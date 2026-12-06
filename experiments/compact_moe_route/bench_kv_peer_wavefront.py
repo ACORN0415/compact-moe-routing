@@ -57,6 +57,8 @@ def main():
     parser.add_argument("--prefixes", type=int, nargs=2, default=(2560, 2048))
     parser.add_argument("--suffixes", type=int, nargs=2, default=(512, 256))
     parser.add_argument("--cut", type=int, required=True)
+    parser.add_argument("--panel-placement", choices=("peer", "external"), default="peer")
+    parser.add_argument("--shared-serial-pool", action="store_true")
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--scratch-mib", type=float, required=True)
     parser.add_argument("--policy", choices=("own", "peer", "external"), required=True)
@@ -67,6 +69,12 @@ def main():
     args = parser.parse_args()
     if min(*args.prefixes, *args.suffixes, args.repeats) < 1 or args.policy == "peer" and args.order == "unfenced":
         parser.error("Peer loans require a fence before the donor begins its remaining layers")
+    if args.scratch_mib < 0 or (args.policy == "own" and args.scratch_mib == 0):
+        parser.error("Scratch must be nonnegative and must support the own-KV fallback")
+    if args.panel_placement == "external" and args.policy != "peer":
+        parser.error("Panel placement applies to peer loans")
+    if args.shared_serial_pool and args.order != "serial":
+        parser.error("One shared graph pool requires a single sequential replay stream")
     lengths = tuple(p + n for p, n in zip(args.prefixes, args.suffixes, strict=True))
     spans = sum(lengths)
     if min(args.offsets) < 0 or abs(args.offsets[0] - args.offsets[1]) < spans:
@@ -85,10 +93,14 @@ def main():
                zip(storage, args.prefixes, args.suffixes, strict=True)]
     prefix_a, prefix_b = args.prefixes
     append_a, append_b = args.suffixes
-    plan, fallback, page = plan_suffix(append_a, layers, heads, dim, cfg.intermediate_size,
-                                       cfg.num_experts_per_tok, panel, scratch)
+    fallback = None
     if args.policy == "own":
+        plan, fallback, page = plan_suffix(append_a, layers, heads, dim, cfg.intermediate_size,
+                                           cfg.num_experts_per_tok, panel, scratch)
         bank = SuffixBank(storage[0], prefix_a, append_a, page)
+    elif args.policy == "external":
+        bank = regular[0]
+        plan = [Window(append_a)] * layers
     else:
         alignment = lcm(cfg.intermediate_size, panel)
         page = append_b * dim // alignment * alignment
@@ -96,12 +108,15 @@ def main():
         if not page:
             parser.error("The peer's suffix cannot hold aligned FC1 and FC2 rows")
         activation_pages, panel_pages = ((size + page - 1) // page for size in (a, b))
-        if activation_pages + panel_pages > (layers - args.cut) * 2 * heads:
-            parser.error("The peer's remaining layers cannot hold the complete FC1 and FC2 panels")
+        if args.panel_placement == "external":
+            if scratch < b:
+                parser.error("The external scratch must hold the complete FC2 panel")
+            panel_pages = 0
         window = Window(append_a, activation_pages, panel_pages)
+        if window.pages > (layers - args.cut) * 2 * heads:
+            parser.error("The remaining peer layers cannot hold the planned operands")
         plan = [window] * layers
-        bank = (LaterPeerPages(storage[0], prefix_a, append_a, storage[1], prefix_b, append_b, args.cut, page)
-                if args.policy == "peer" else regular[0])
+        bank = LaterPeerPages(storage[0], prefix_a, append_a, storage[1], prefix_b, append_b, args.cut, page)
     path = SuffixExperts(model, bank, plan, fallback, args.block_m, panel, scratch)
     decoder = LayerwiseDecoder(model, args.block_m)
     fixtures, prompts = [], []
@@ -172,26 +187,31 @@ def main():
         del outputs
     restore(0)
     mode = "external_same_chunks" if args.policy == "external" else "borrow"
-    path.setup(mode)
-    stream_a, stream_b = torch.cuda.Stream(), torch.cuda.Stream()
+    stream_a = torch.cuda.Stream()
+    stream_b = stream_a if args.shared_serial_pool else torch.cuda.Stream()
     native_cap = None if args.native_cap_mib is None else args.native_cap_mib * 2**20
     total = torch.cuda.mem_get_info()[1]
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
     if native_cap is not None:
         if not 0 < native_cap <= total or torch.cuda.get_allocator_backend() != "native":
             raise ValueError("Use a valid native CUDA cap")
-        torch.cuda.synchronize()
-        torch.cuda.empty_cache()
+        print("wavefront_cap_begin graph_construction", flush=True)
         if torch.cuda.memory_reserved() > native_cap:
             raise torch.OutOfMemoryError("The resident requests exceed the specified cap")
         torch.cuda.set_per_process_memory_fraction(native_cap / total)
-        print("wavefront_cap_stage graph_construction", flush=True)
     torch.cuda.reset_peak_memory_stats()
-    a_graph, = capture_lane(stream_a, (execute_a,))
-    early_graph, late_graph = capture_lane(stream_b, (b_early, b_late))
+    path.setup(mode)
+    if args.shared_serial_pool:
+        a_graph, early_graph, late_graph = capture_lane(stream_a, (execute_a, b_early, b_late))
+    else:
+        a_graph, = capture_lane(stream_a, (execute_a,))
+        early_graph, late_graph = capture_lane(stream_b, (b_early, b_late))
     peak = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
     if native_cap is not None:
         assert peak[1] <= native_cap
         torch.cuda.set_per_process_memory_fraction(1.0)
+        print("wavefront_cap_end", flush=True)
 
     def replay(verify_midpoint=None, profile=False):
         start, ready_a, ready_b_front, start_b_tail, ready_b = (torch.cuda.Event(enable_timing=True) for _ in range(5))
@@ -230,7 +250,7 @@ def main():
         return [*elapsed, ready_b_front.elapsed_time(start_b_tail)]
 
     timings = ([], [])
-    replay_reserved = 0
+    replay_reserved = replay_allocated = 0
     for address in (0, 1, 0):
         reference, peer_front = references[address]
         restore(address)
@@ -258,26 +278,28 @@ def main():
         replay()
         assert verify_outputs((a_graph.outputs, late_graph.outputs)) == reference
         restore(address)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
         if native_cap is not None:
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
+            print("wavefront_cap_begin timed_replay", flush=True)
             if torch.cuda.memory_reserved() > native_cap:
                 raise torch.OutOfMemoryError("The resident wavefront exceeds the replay cap")
             torch.cuda.set_per_process_memory_fraction(native_cap / total)
-            print("wavefront_cap_stage timed_replay", flush=True)
         torch.cuda.reset_peak_memory_stats()
         for _ in range(args.repeats):
             timings[address].append(replay())
         replay_reserved = max(replay_reserved, torch.cuda.max_memory_reserved())
+        replay_allocated = max(replay_allocated, torch.cuda.max_memory_allocated())
         if native_cap is not None:
             assert replay_reserved <= native_cap
             torch.cuda.set_per_process_memory_fraction(1.0)
+            print("wavefront_cap_end", flush=True)
         assert verify_outputs((a_graph.outputs, late_graph.outputs)) == reference
     if args.nsight:
         restore(1)
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
         if native_cap is not None:
-            torch.cuda.synchronize()
-            torch.cuda.empty_cache()
             torch.cuda.set_per_process_memory_fraction(native_cap / total)
         with capture_range(True):
             replay(profile=True)
@@ -285,10 +307,15 @@ def main():
             torch.cuda.set_per_process_memory_fraction(1.0)
     write_csv(args.output, [{
         "model": cfg.model_type, "policy": args.policy, "order": args.order, "cut": args.cut,
+        "panel_placement": args.panel_placement if args.policy == "peer" else None,
+        "shared_serial_pool": args.shared_serial_pool,
+        "borrowed_fc1_pages": max(window.fc1_pages for window in plan) if args.policy == "peer" else 0,
+        "borrowed_fc2_pages": max(window.fc2_pages for window in plan) if args.policy == "peer" else 0,
         "prefixes": "|".join(map(str, args.prefixes)), "suffixes": "|".join(map(str, args.suffixes)),
         "offsets": "|".join(map(str, args.offsets)), "native_cap_bytes": native_cap,
         "borrower_external_scratch_bytes": path.external.nbytes, "graph_peak_allocated_bytes": peak[0],
         "graph_peak_reserved_bytes": peak[1], "replay_peak_reserved_bytes": replay_reserved,
+        "replay_peak_allocated_bytes": replay_allocated,
         "same_shape_exact": 3, "midpoint_exact": 3, "timed_reference_exact": 3,
         "profiled": args.nsight, "raw_gpu_ms": json.dumps(timings),
         "borrower_plan_windows": "|".join(str(window.tokens) for window in plan),
