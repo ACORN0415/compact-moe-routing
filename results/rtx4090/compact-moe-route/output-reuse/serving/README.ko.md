@@ -1716,6 +1716,19 @@ Nsight에서 별도 입력 패킹은 Granite 24회, OLMoE 16회에서 없어졌�
 
 재현에는 `bench_kv_scratch_handoff --policy joint|joint_virtual|joint_virtual_residual`과 원본의 입력·패널·실제 상한을 사용한다. 같은 프로세스의 교차 재생은 `--policy joint --paired-joint-replays 12`와 기록된 시드 및 오프셋을 지정한다.
 
+##### 가상 공동 배치에서 병합 CTA만 조정
+
+가상 입력과 잔차 융합, FC2 패널, 묶음, M 타일 및 native 상한을 고정했다. 병합 CTA의 원소 수와 토큰·열 실행 순서만 바꿨다. 모델마다 다섯 후보를 Nsight에서 측정하고 병합 합산 시간이 가장 작은 구성을 고정했다. 기본은 토큰 순서·256원소다.
+
+| 모델 · 선택 | 별도 입력 첫째, GPU 전체 ms | 별도 입력 둘째, GPU 전체 ms | 같은 호출 수의 병합 합산, 별도 프로파일 ms |
+| --- | ---: | ---: | ---: |
+| Granite · 열 우선·512원소 | 20.05→22.15 | 20.04→22.57 | 48회, 0.155→0.153 |
+| OLMoE · 토큰 우선·512원소 | 47.18→43.99 | 47.21→42.65 | 256회, 0.650→0.471 |
+
+OLMoE는 별도 프로세스의 두 입력군에서 각각 6.8%, 9.7% 빨랐다. 동일한 FC1 호출을 측정한 Nsight에서도 FC1 시간 합이 바뀌었으므로 구간 전체 변화에는 프로세스 간 변동이 포함된다. Granite는 병합 시간 합이 거의 같았고 두 입력군의 전체 완료가 느렸다. 같은 모델의 예약 피크는 모든 구성이 같았다. 전체 22개 구성은 비트 일치 검사를 통과했다. [개발·검증 원본](kv-suffix-reuse/joint-virtual-combine.csv) · [Nsight 집계](kv-suffix-reuse/joint-virtual-combine-nsight.csv) · [커널 이벤트](kv-suffix-reuse/joint-virtual-combine-kernels/)
+
+재현에는 `bench_kv_scratch_handoff --policy joint_virtual_residual --joint-combine-block 256|512 --joint-combine-order token|column`과 원본의 모델별 패널 및 상한을 쓴다. 별도 브랜치에서 측정한 두 경로를 통합한 main에서도 기존 출력 작업 공간 검사와 부분 패널 검사를 통과했고, 두 모델에서 공동 배치 KV 임대와 직접 잔차 기록을 다시 확인했다. [통합 실행 네 건](kv-suffix-reuse/joint-main-regression.csv)
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)

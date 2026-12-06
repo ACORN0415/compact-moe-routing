@@ -143,6 +143,8 @@ def main():
     parser.add_argument("--nsight", action="store_true")
     parser.add_argument("--paired-joint-replays", type=int)
     parser.add_argument("--paired-seed", type=int, default=412)
+    parser.add_argument("--joint-combine-block", type=int, choices=(128, 256, 512), default=256)
+    parser.add_argument("--joint-combine-order", choices=("token", "column"), default="token")
     args = parser.parse_args()
     if args.paired_joint_replays is not None and (
         args.paired_joint_replays < 1 or args.policy != "joint" or args.native_cap_mib is not None or args.nsight
@@ -161,6 +163,7 @@ def main():
     dim = getattr(cfg, "head_dim", None) or hidden // cfg.num_attention_heads
     top_k, intermediate = cfg.num_experts_per_tok, cfg.intermediate_size
     joint = args.policy in JOINT_POLICIES
+    combine_options = {"combine_block": args.joint_combine_block, "column_major": args.joint_combine_order == "column"}
     joint_flat = joint and args.policy not in VIRTUAL_COMPARISON
     if joint:
         cut, page, fc1_pages, fc2_pages = None, 0, None, None
@@ -267,13 +270,13 @@ def main():
             if policy == "joint_virtual_residual":
                 scale = layer.residual_multiplier if decoder.granite else 1.0
                 run_virtual_experts(first_routed, second_routed, weights, args.panel_cols, args.block_m,
-                                    residuals=(first_residual, second_residual), scale=scale)
+                                    residuals=(first_residual, second_residual), scale=scale, **combine_options)
                 a.hidden, b.hidden = first_residual, second_residual
                 del first_residual, second_residual, first_routed, second_routed
                 continue
             if policy == "joint_virtual":
                 first_output, second_output = run_virtual_experts(first_routed, second_routed, weights,
-                                                                  args.panel_cols, args.block_m)
+                                                                  args.panel_cols, args.block_m, **combine_options)
             else:
                 first_output, second_output = run_packed_joint(index, first_routed, second_routed, weights)
             decoder.finish_layer(layer, a, first_residual, first_output)
@@ -432,6 +435,8 @@ def main():
     write_csv(args.output, [{
         "model": cfg.model_type, "policy": args.policy, "cut": None if joint else cut, "panel_cols": args.panel_cols,
         "block_m": args.block_m, "prefixes": "|".join(map(str, args.prefixes)),
+        "joint_combine_block": args.joint_combine_block if args.policy in VIRTUAL_COMPARISON[1:] else None,
+        "joint_combine_order": args.joint_combine_order if args.policy in VIRTUAL_COMPARISON[1:] else None,
         "suffixes": "|".join(map(str, args.suffixes)), "offsets": "|".join(map(str, args.offsets)),
         "native_cap_bytes": cap, "front_fc1_pages": None if joint else fc1_pages,
         "front_fc2_pages": None if joint else fc2_pages,

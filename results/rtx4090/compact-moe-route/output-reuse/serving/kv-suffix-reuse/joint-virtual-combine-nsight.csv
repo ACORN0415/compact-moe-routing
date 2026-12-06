@@ -1,0 +1,15 @@
+capture,model,policy,cut,span_ns,joint_stream,joint_pack_calls,joint_pack_ns,joint_concat_calls,joint_concat_ns,joint_fp16_add_calls,joint_fp16_add_ns,joint_fp16_scalar_mul_calls,joint_fp16_scalar_mul_ns,joint_indexed_kv_write_calls,joint_indexed_kv_write_ns,joint_route_metadata_calls,joint_route_metadata_ns,joint_fc1_calls,joint_fc1_ns,joint_fc2_calls,joint_fc2_ns,joint_combine_calls,joint_combine_ns
+granite-development-128-column,granitemoe,joint_virtual_residual,,25221118,13,0,0,122,553567,144,274850,50,69337,0,0,24,79712,24,5993078,48,1693516,48,189087
+granite-development-256-column,granitemoe,joint_virtual_residual,,20618156,13,0,0,122,321314,144,272927,50,69123,0,0,24,79360,24,3612728,48,1694025,48,149344
+granite-development-256-token,granitemoe,joint_virtual_residual,,25506326,13,0,0,122,321665,144,274847,50,69311,0,0,24,79552,24,4216566,48,3949899,48,157759
+granite-development-512-column,granitemoe,joint_virtual_residual,,20619583,13,0,0,122,321955,144,273125,50,69509,0,0,24,79677,24,3619892,48,1689450,48,148801
+granite-development-512-token,granitemoe,joint_virtual_residual,,25583043,13,0,0,122,321378,144,272541,50,69408,0,0,24,79520,24,5502712,48,1694027,48,152189
+granite-profile-256-token,granitemoe,joint_virtual_residual,,25094483,13,0,0,122,321119,144,273345,50,69501,0,0,24,79615,24,5986495,48,1687081,48,155135
+granite-profile-512-column,granitemoe,joint_virtual_residual,,23165412,13,0,0,122,321696,144,275043,50,69537,0,0,24,226654,24,3953916,48,1700015,48,153022
+olmoe-development-128-column,olmoe,joint_virtual_residual,,50247094,13,0,0,82,316642,96,269306,0,0,0,0,16,71713,16,22619451,256,11106673,256,517709
+olmoe-development-128-token,olmoe,joint_virtual_residual,,42936069,13,0,0,82,315742,96,270655,0,0,0,0,16,71712,16,19681299,256,8026331,256,526403
+olmoe-development-256-column,olmoe,joint_virtual_residual,,42982056,13,0,0,82,316002,96,268292,0,0,0,0,16,71040,16,19716161,256,8044986,256,530270
+olmoe-development-256-token,olmoe,joint_virtual_residual,,42868091,13,0,0,82,315683,96,264482,0,0,0,0,16,71617,16,19637995,256,8035032,256,497412
+olmoe-development-512-token,olmoe,joint_virtual_residual,,50820263,13,0,0,82,316003,96,271582,0,0,0,0,16,71040,16,25223418,256,8991648,256,475205
+olmoe-profile-256-token,olmoe,joint_virtual_residual,,52008547,13,0,0,82,316897,96,268252,0,0,0,0,16,71583,16,26488635,256,8782148,256,649596
+olmoe-profile-512-token,olmoe,joint_virtual_residual,,42896762,13,0,0,82,316160,96,268099,0,0,0,0,16,71455,16,19648600,256,8046293,256,471232

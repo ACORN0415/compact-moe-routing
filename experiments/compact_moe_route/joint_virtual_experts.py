@@ -7,7 +7,8 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from moe_forward import _combine_kernel, prepare_route
 
 
-def run_virtual_experts(first, second, weights, panel_width, block_m, *, residuals=None, scale=1.0):
+def run_virtual_experts(first, second, weights, panel_width, block_m, *, residuals=None, scale=1.0,
+                        combine_block=256, column_major=False):
     primary, primary_ids, primary_probs = first
     secondary, secondary_ids, secondary_probs = second
     up, down = weights
@@ -44,9 +45,11 @@ def run_virtual_experts(first, second, weights, panel_width, block_m, *, residua
         out_a, out_b = primary[:, begin:stop], secondary[:, begin:stop]
         skip_a = None if residual_a is None else residual_a[:, begin:stop]
         skip_b = None if residual_b is None else residual_b[:, begin:stop]
-        _combine_kernel[(triton.cdiv(tokens * step, 256),)](
+        programs = tokens * triton.cdiv(step, combine_block) if column_major else triton.cdiv(tokens * step, combine_block)
+        _combine_kernel[(programs,)](
             source, route.inverse, primary_probs, out_a, tokens * step, panel_width, primary.stride(0),
-            step, top_k, 256, secondary_probs=secondary_probs, PRIMARY_ROWS=primary_rows,
+            step, top_k, combine_block, secondary_probs=secondary_probs, PRIMARY_ROWS=primary_rows,
+            COLUMN_MAJOR_ROWS=tokens if column_major else 0,
             secondary_output=out_b if residuals is None else None,
             residual=skip_a, secondary_residual=skip_b, RESIDUAL_SCALE=scale,
             RESIDUAL_STRIDE=0 if skip_a is None else residual_a.stride(0),
