@@ -1,0 +1,223 @@
+diff --git a/experiments/compact_moe_route/bench_retired_norm_model.py b/experiments/compact_moe_route/bench_retired_norm_model.py
+index 1aa60d7..5c536e3 100644
+--- a/experiments/compact_moe_route/bench_retired_norm_model.py
++++ b/experiments/compact_moe_route/bench_retired_norm_model.py
+@@ -19 +19 @@ from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefil
+-from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
++from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, restore_norm, run_retired_norm
+@@ -41 +41 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            paired_blocks):
++            paired_blocks, donation_inplace, layer_scratch, all_logits):
+@@ -52 +52 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-    def forward(plan):
++    def forward(plan, mode, *, all_positions=False):
+@@ -55,2 +55,9 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            return prefill(model, prompt, cache=state.cache)
+-        scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
++            if not all_positions:
++                return prefill(model, prompt, cache=state.cache)
++            result = model(prompt, past_key_values=state.cache, use_cache=True, logits_to_keep=0)
++            return Cohort(result.logits.argmax(dim=-1), result.past_key_values), result.logits
++        recompute = mode.startswith("renorm_")
++        slab = mode.startswith("slab_")
++        late_scratch = layer_scratch or recompute
++        if not late_scratch:
++            scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
+@@ -62,0 +70,13 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
++        inv_rms = None
++
++        def normalize(residual):
++            nonlocal inv_rms
++            x = residual.float()
++            inv_rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + layer.post_attention_layernorm.variance_epsilon)
++            x = x * inv_rms
++            return layer.post_attention_layernorm.weight * x.to(residual.dtype)
++
++        def restore_window(first, end):
++            return restore_norm(residual.view(-1, hidden)[first:end], inv_rms.view(-1)[first:end],
++                                layer.post_attention_layernorm.weight, activation[:end - first])
++
+@@ -64,2 +84,17 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            residual, (activation, ids, probs) = decoder.route(layer, block, inputs)
+-            if direct_donation:
++            residual, (activation, ids, probs) = decoder.route(layer, block, inputs,
++                                                               post_norm=normalize if slab else None)
++            if donation_inplace:
++                inputs.hidden = residual
++            if recompute:
++                del activation
++            if late_scratch:
++                scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
++            if recompute:
++                scale = layer.residual_multiplier if decoder.granite else 1.0
++                run_retired_norm(None, ids, probs, weights, residual.view(-1, hidden), plan, block_m, scale,
++                                 scratch, maps, tiled_route=tiled_route,
++                                 recompute_norm=lambda first, end: layer.post_attention_layernorm(
++                                     residual.view(-1, hidden)[first:end],
++                                 ))
++                inputs.hidden = residual
++            elif direct_donation:
+@@ -70 +105,7 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-                decoder.finish_layer(layer, inputs, residual, expert_output)
++                if donation_inplace:
++                    if decoder.granite:
++                        expert_output.mul_(layer.residual_multiplier)
++                    residual.add_(expert_output.view_as(residual))
++                else:
++                    decoder.finish_layer(layer, inputs, residual, expert_output)
++                del expert_output
+@@ -75,2 +116,9 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-                                                  tiled_route=tiled_route).view_as(residual)
+-        logits = decoder.output(inputs, state, last_only=True)
++                                                  tiled_route=tiled_route,
++                                                  recompute_norm=restore_window if slab else None).view_as(residual)
++            inv_rms = None
++            if late_scratch:
++                del scratch
++            if not recompute:
++                del activation
++            del ids, probs, residual
++        logits = decoder.output(inputs, state, last_only=not all_positions)
+@@ -102 +150 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        warm = forward(plan)
++        warm = forward(plan, mode)
+@@ -104 +152 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        result, stats = measure(lambda: forward(plan), mode, False, True)
++        result, stats = measure(lambda: forward(plan, mode), mode, False, True)
+@@ -111 +159 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            graphs[mode] = capture(lambda: forward(plan))
++            graphs[mode] = capture(lambda: forward(plan, mode))
+@@ -118,0 +167,2 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
++        scale_bytes = round_allocation(tokens * 4) if mode.startswith("slab_") else 0
++        window_bytes = round_allocation(max(sizes) * hidden * 2) if mode.startswith("renorm_") else 0
+@@ -120 +170,3 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-                    layer_peak_estimate_bytes=plan.allocated_bytes, metadata_allocation_bytes=meta,
++                    layer_peak_estimate_bytes=plan.allocated_bytes + scale_bytes + window_bytes,
++                    metadata_allocation_bytes=meta, norm_rebuild_scale_bytes=scale_bytes,
++                    normalized_window_bytes=window_bytes, per_layer_scratch=layer_scratch or bool(window_bytes),
+@@ -129 +181 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-                    logits_and_kv_exact=True, profiled=profile, **memory[mode])
++                    logits_and_kv_exact=True, all_position_logits_checked=all_logits, profiled=profile, **memory[mode])
+@@ -133 +185 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        expected = prefill_digest(*forward(None))
++        expected = prefill_digest(*forward(None, None))
+@@ -167,0 +220,8 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
++    if all_logits:
++        for address in range(len(prompt_bank)):
++            restore(address)
++            expected = prefill_digest(*forward(None, None, all_positions=True))
++            for mode, plan in schedules.items():
++                restore(address)
++                assert prefill_digest(*forward(plan, mode, all_positions=True)) == expected, (mode, address)
++
+@@ -188,0 +249,6 @@ def main():
++    parser.add_argument("--donation-inplace", action="store_true")
++    parser.add_argument("--layer-scratch", action="store_true")
++    parser.add_argument("--validate-all-logits", action="store_true",
++                        help="Also check untimed eager outputs at all prompt positions")
++    parser.add_argument("--renorm-chunks", type=int, nargs="+")
++    parser.add_argument("--slab-chunks", type=int, nargs="+")
+@@ -195,2 +261,4 @@ def main():
+-    parser.add_argument("--only", metavar="MODE")
+-    parser.add_argument("--pair", nargs=2, metavar=("LOCAL", "CANDIDATE"))
++    select = parser.add_mutually_exclusive_group()
++    select.add_argument("--only", metavar="MODE")
++    select.add_argument("--modes", nargs="+")
++    select.add_argument("--pair", nargs=2, metavar=("CONTROL", "CANDIDATE"))
+@@ -203 +271 @@ def main():
+-    if args.pair and (args.only or args.native_cap_mib or args.nsight
++    if args.pair and (args.native_cap_mib or args.nsight
+@@ -230,0 +299,9 @@ def main():
++    for chunk in args.renorm_chunks or ():
++        full_norm = round_allocation(args.tokens * hidden * 2)
++        window_norm = round_allocation(chunk * hidden * 2)
++        schedules[f"renorm_{chunk}"] = plan_retired_norm(*shape, chunk, budget + full_norm - window_norm,
++                                                        "external", tiled_route=args.tiled_route)
++    for chunk in args.slab_chunks or ():
++        scale_bytes = round_allocation(args.tokens * 4)
++        schedules[f"slab_{chunk}"] = plan_retired_norm(*shape, chunk, budget - scale_bytes, "slab",
++                                                      tiled_route=args.tiled_route)
+@@ -234,0 +312,4 @@ def main():
++    if args.modes:
++        if any(mode not in schedules for mode in args.modes):
++            parser.error("Select supplied schedule names")
++        schedules = {mode: schedules[mode] for mode in args.modes}
+@@ -244 +325,2 @@ def main():
+-                               args.tiled_route, args.paired_blocks if args.pair else 0)]
++                               args.tiled_route, args.paired_blocks if args.pair else 0, args.donation_inplace, args.layer_scratch,
++                               args.validate_all_logits)]
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 3232465..790aa2a 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -157 +157 @@ class LayerwiseDecoder:
+-    def route(self, layer, block, state):
++    def route(self, layer, block, state, *, post_norm=None):
+@@ -165 +165,3 @@ class LayerwiseDecoder:
+-        activated = layer.post_attention_layernorm(residual).reshape(-1, residual.shape[-1])
++        if post_norm is None:
++            post_norm = layer.post_attention_layernorm
++        activated = post_norm(residual).reshape(-1, residual.shape[-1])
+diff --git a/experiments/compact_moe_route/retired_norm_workspace.py b/experiments/compact_moe_route/retired_norm_workspace.py
+index d11b4a7..98b99a9 100644
+--- a/experiments/compact_moe_route/retired_norm_workspace.py
++++ b/experiments/compact_moe_route/retired_norm_workspace.py
+@@ -6,0 +7 @@ import triton
++import triton.language as tl
+@@ -39 +40 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+-            or mode not in ("local", "prefix", "external", "matched") or column_tile not in (64, 128)):
++            or mode not in ("local", "prefix", "external", "matched", "slab") or column_tile not in (64, 128)):
+@@ -54 +55,2 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+-        norm_width = (end - norm_start) * hidden // (assignments * column_tile) * column_tile
++        norm_end = tokens if mode == "slab" else end
++        norm_width = (norm_end - norm_start) * hidden // (assignments * column_tile) * column_tile
+@@ -65 +67,22 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+-def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *, tiled_route=False):
++@triton.jit
++def _restore_norm(residual, inv_rms, weight, destination, HIDDEN: tl.constexpr,
++                  COUNT: tl.constexpr, TILE: tl.constexpr):
++    elements = tl.program_id(0) * TILE + tl.arange(0, TILE)
++    keep = elements < COUNT
++    x = tl.load(residual + elements, keep, 0).to(tl.float32)
++    scale = tl.load(inv_rms + elements // HIDDEN, keep, 0)
++    normalized = (x * scale).to(tl.float16)
++    gamma = tl.load(weight + elements % HIDDEN).to(tl.float32)
++    tl.store(destination + elements, normalized.to(tl.float32) * gamma, keep)
++
++
++def restore_norm(residual, inv_rms, weight, destination):
++    rows, hidden = residual.shape
++    tile = 1024
++    _restore_norm[(triton.cdiv(rows * hidden, tile),)](residual, inv_rms, weight, destination,
++                                                      hidden, rows * hidden, tile)
++    return destination
++
++
++def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *,
++                     tiled_route=False, recompute_norm=None):
+@@ -79 +102 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+-    with torch.cuda.device(a.device):
++    with torch.cuda.device(residual.device):
+@@ -91 +114,5 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+-            grouped_gemm_direct(a[first:end], up, ends, out=activation, token_ids=token_ids[:assignments],
++            if recompute_norm is None or (a is not None and first == 0):
++                normalized = a[first:end]
++            else:
++                normalized = recompute_norm(first, end)
++            grouped_gemm_direct(normalized, up, ends, out=activation, token_ids=token_ids[:assignments],
+@@ -92,0 +120 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
++            del normalized
+@@ -97 +125,2 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+-                dead = a[stripe.norm_start:end].view(-1)
++                norm_end = a.shape[0] if recompute_norm is not None else end
++                dead = a[stripe.norm_start:norm_end].view(-1)
+diff --git a/experiments/compact_moe_route/summarize_output_workspace_trace.py b/experiments/compact_moe_route/summarize_output_workspace_trace.py
+index aad6b58..6f04b63 100644
+--- a/experiments/compact_moe_route/summarize_output_workspace_trace.py
++++ b/experiments/compact_moe_route/summarize_output_workspace_trace.py
+@@ -76 +76,4 @@ def trace_rows(database, expert_stages=False):
+-            for stage in ("route_metadata", "fc1", "fc2"):
++            stages["route_metadata"].extend((begin, stop) for begin, stop, name in events
++                                            if name in ("_joint_route_histogram", "_joint_route_prefix"))
++            stages["norm_restore"] = [(begin, stop) for begin, stop, name in events if name == "_restore_norm"]
++            for stage in ("route_metadata", "fc1", "fc2", "norm_restore"):
