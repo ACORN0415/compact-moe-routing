@@ -1,0 +1,4 @@
+scenario,case,cap_mib,exit,replay_reserved,a_cpu_ttft_ms,b1_cpu_ms,b2_cpu_ms,incumbent_max_gap_ms,makespan_cpu_ms
+toolagent,prefetch8,15186,0,15923675136,60.663629,38.399233,76.39166,35.53468,76.39166
+conversation,prefetch8,15336,0,16080961536,64.155083,57.964388,90.635139,33.037992,90.635139
+granite31_toolagent,prefetch8,7706,0,7944011776,43.141782,43.188738,72.165318,26.754344,72.165318

@@ -13,3 +13,5 @@
 표는 독립 WikiText 오프셋 174080의 어휘 출력층 GPU 중앙값이다. CTA당 네 요청에서 두 Granite는 같은 동기화 대조의 절반 가까이 줄었으나 기존 커스텀보다 길었다. OLMoE에서는 같은 동기화 대조와 기존 커스텀보다 빨랐다. 6요청을 8행 CTA로 실행할 때 마지막 두 행은 마스킹한다. 시간 반복을 제외한 FP16 원소 95,707,416개를 요청별 cuBLAS와 비트 비교했고 버퍼 양 끝의 보호 행도 확인했다. 세 모델에 총 10,752개 시간 측정이 있다. 이 실험에서 HBM 읽기량은 수집하지 않았다. [입력별 중앙값](medians.csv) · [Granite 3.0](granite.csv.gz) · [Granite 3.1](granite31.csv.gz) · [OLMoE](olmoe.csv.gz) · [실행 상태](status.csv)
 
 `c76dd24`에서 `git apply --unidiff-zero experiment.patch`를 적용하고 [어휘 출력층 빌드](../../README.ko.md) 후 `python -m experiments.compact_moe_route.bench_exact_weight_load MODEL CORPUS LIBRARY OUTPUT.csv`를 실행한다. 명령 순서는 같은 소스의 `nvcc -lineinfo -cubin` 결과를 `nvdisasm -gi`로 확인했다.
+
+[후속 전체 모델 대조](serving/README.ko.md)는 같은 native 상한에서 기존 어휘 출력층과 커스텀 경로를 교차했다.

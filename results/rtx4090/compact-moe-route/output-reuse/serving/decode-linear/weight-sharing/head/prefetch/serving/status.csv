@@ -1,0 +1,7 @@
+scenario,case,cap_mib,exit
+toolagent,prefetch8,15186,0
+toolagent,paired,15186,0
+conversation,prefetch8,15336,0
+conversation,paired,15336,0
+granite31_toolagent,prefetch8,7706,0
+granite31_toolagent,paired,7706,0
