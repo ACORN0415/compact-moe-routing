@@ -1,0 +1,9 @@
+scenario,decode_sms,attention_order,cap_mib,exit
+granite_conversation,all,request,3508,0
+granite_conversation,all,weight,3508,0
+granite_conversation,32,request,3508,0
+granite_conversation,32,weight,3508,0
+toolagent,all,request,15186,0
+toolagent,all,weight,15186,0
+toolagent,32,request,15186,0
+toolagent,32,weight,15186,0
