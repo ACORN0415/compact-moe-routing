@@ -1,0 +1,17 @@
+model,offset,case,timed,exact,nvml_full_process_peak,nvml_timed_peak,nvml_timed_samples,repeat,process_order
+olmoe,114688,singleton,timed,ok,16357785600,16357785600,301,1,1
+olmoe,114688,batched,timed,ok,16357785600,16357785600,298,1,2
+olmoe,114688,overlap_only,timed,ok,16357785600,16357785600,296,1,3
+olmoe,114688,decode_only,timed,ok,16357785600,16357785600,296,1,4
+olmoe,204800,batched,timed,ok,16290676736,16290676736,185,1,5
+olmoe,204800,decode_only,timed,ok,16290676736,16290676736,186,1,6
+olmoe,204800,singleton,timed,ok,16290676736,16290676736,189,1,7
+olmoe,204800,overlap_only,timed,ok,16290676736,16290676736,185,1,8
+granite,114688,decode_only,timed,ok,4062183424,4062183424,260,1,9
+granite,114688,overlap_only,timed,ok,4062183424,4062183424,260,1,10
+granite,114688,batched,timed,ok,4062183424,4062183424,258,1,11
+granite,114688,singleton,timed,ok,4062183424,4062183424,263,1,12
+granite,204800,overlap_only,timed,ok,3984588800,3984588800,159,1,13
+granite,204800,singleton,timed,ok,3984588800,3984588800,161,1,14
+granite,204800,decode_only,timed,ok,3984588800,3984588800,157,1,15
+granite,204800,batched,timed,ok,3984588800,3984588800,158,1,16
