@@ -1,0 +1,5 @@
+scenario,cap_mib,chunk,panel_cols,exit
+olmoe,8.5,512,256,0
+granite,4.5,568,128,0
+granite31,4.5,568,128,1
+granite31-retry,4.5,568,128,0
