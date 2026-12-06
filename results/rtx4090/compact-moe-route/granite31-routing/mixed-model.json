@@ -1,0 +1,31 @@
+{
+  "model_file_sha256": {
+    "added_tokens.json": "081bdeaf76fc5463cc2e20fbadf17ad9eb569bb5343b120cc64b98840754f96c",
+    "config.json": "b431a9f3059a59f60ca3e30b345fab29ea5789523c89e798b61ac96a201f2279",
+    "generation_config.json": "df006c64ad35b18712527cb5130a7a13a4d8a7c5c23653feea59be88e2e2a4ca",
+    "model-00001-of-00002.safetensors": "c4467e3124323e483c31ef2ab8afed70d2734bdb2bb03a5b05da4d4a529735b1",
+    "model-00002-of-00002.safetensors": "065160c51d07aa9614aad8e5f6e43ac5fdbfa0320dec47cf0a0c0f0a0d3cc17c",
+    "model.safetensors.index.json": "0348b44fdd7474f6c17288e43450930874bb1ef1eefa9d125a389b82f52cdc41",
+    "special_tokens_map.json": "596d752bf46f5cace1f6826b52ed7d913347a4eea0ecce8ab2f869471ca40369",
+    "tokenizer.json": "ed944c0b3d71e2d651a5ba0f8e7b350faff30031c8e3353de70b12b9c1bf5654",
+    "tokenizer_config.json": "ab17e0d532ecf47e9d8451939dd81f25dd98c5fba4b6742584549bbf9c1f06b9",
+    "vocab.json": "80ab859339a2525fdfbda14bc39df02dffb824aefdaf86426217bbb146d17e01"
+  },
+  "corpus_file_sha256": "5f1bea067869d04849c0f975a2b29c4ff47d867f484f5010ea5e861eab246d91",
+  "source_commit": "efc137d7dc014432be9645308a199f810152fcd9",
+  "source_dirty": false,
+  "cuda_device_index": 0,
+  "gpu_uuid": "GPU-cd592b89-8723-ac96-9fb6-ee3da78a36dd",
+  "driver": "560.28.03",
+  "triton": "3.8.0",
+  "transformers": "5.20.2",
+  "model_type": "granitemoe",
+  "layers": 32,
+  "torch": "2.14.1+cu126",
+  "cuda": "12.6",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "dtype": "float16",
+  "attention": "sdpa",
+  "decode_steps": 16,
+  "order_seed": 13
+}
