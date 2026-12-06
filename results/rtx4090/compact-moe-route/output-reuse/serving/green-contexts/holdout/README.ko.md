@@ -16,3 +16,5 @@ RTX 4090에서 [초기 Granite 탐색](../pilot/README.ko.md)의 프리필 96 SM
 시나리오마다 네 방식의 native 최대 예약량은 동일했다. OLMoE는 Conversation 15,336 MiB, ToolAgent 15,186 MiB에 상한을 걸어 실행했다. Granite 3.0의 두 조건은 3,452·3,436 MiB, Granite 3.1은 7,396·7,574 MiB에 도달했다. NVML 프로세스 트리의 샘플 피크는 OLMoE ToolAgent의 전체 공유와 96/32에서 각각 16,276 MiB로 같았다. 네 방식을 모두 비교할 때 시나리오 안의 NVML 샘플 피크 차이는 최대 6 MiB였다. NVML에는 모델 초기화도 포함된다. [메모리 피크](memory.csv) · [NVML 원본 시계열](nvml-samples.csv.gz)
 
 초기 탐색과 같은 패치를 사용하고 `bench_private_tail_wave MODEL CORPUS OUTPUT --scenario CASE --policy control --dense-expert --blocks 8 --offsets 221184 250880`에 [상태 파일](status.csv)의 상한과 SM 배정을 준다. `monitor_gpu_process_tree`를 사용해 프로세스 트리의 상주 바이트를 표본 추출했다. 이 결과는 정적 Green Context 대조로, 요청마다 자원 수를 바꾸는 서빙 스케줄러의 지연을 측정하지 않는다.
+
+후속 대조는 첫 디코드를 파티션에서 마친 뒤 두 번째 스텝의 SM 자격을 바꾸고, 프리필만 제한하는 방식도 평가했다. [이벤트 기반 전체 SM 사용](../handoff/README.ko.md)

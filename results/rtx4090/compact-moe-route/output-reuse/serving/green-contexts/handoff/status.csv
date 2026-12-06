@@ -1,0 +1,13 @@
+scenario,mode,cap_mib,exit
+granite_conversation,compare,3508,0
+granite_conversation,asymmetric_32,3508,0
+granite_conversation,asymmetric_64,3508,0
+granite_conversation,asymmetric_96,3508,0
+toolagent,compare,15186,1
+toolagent,compare,15188,1
+toolagent,compare,15194,1
+toolagent,compare,15202,1
+toolagent,compare,15218,0
+toolagent,asymmetric_32,15218,0
+toolagent,asymmetric_64,15218,0
+toolagent,asymmetric_96,15218,0
