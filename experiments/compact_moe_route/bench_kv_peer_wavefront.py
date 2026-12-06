@@ -58,6 +58,7 @@ def main():
     parser.add_argument("--suffixes", type=int, nargs=2, default=(512, 256))
     parser.add_argument("--cut", type=int, required=True)
     parser.add_argument("--panel-placement", choices=("peer", "external"), default="peer")
+    parser.add_argument("--activation-placement", choices=("peer", "external"), default="peer")
     parser.add_argument("--shared-serial-pool", action="store_true")
     parser.add_argument("--block-m", type=int, choices=(16, 32), required=True)
     parser.add_argument("--scratch-mib", type=float, required=True)
@@ -71,8 +72,9 @@ def main():
         parser.error("Peer loans require a fence before the donor begins its remaining layers")
     if args.scratch_mib < 0 or (args.policy == "own" and args.scratch_mib == 0):
         parser.error("Scratch must be nonnegative and must support the own-KV fallback")
-    if args.panel_placement == "external" and args.policy != "peer":
-        parser.error("Panel placement applies to peer loans")
+    external_parts = (args.activation_placement == "external", args.panel_placement == "external")
+    if any(external_parts) and (args.policy != "peer" or all(external_parts)):
+        parser.error("An operand placement applies to a peer loan of at least one operand")
     if args.shared_serial_pool and args.order != "serial":
         parser.error("One shared graph pool requires a single sequential replay stream")
     lengths = tuple(p + n for p, n in zip(args.prefixes, args.suffixes, strict=True))
@@ -107,11 +109,11 @@ def main():
         a, b = workspace_sizes(append_a, cfg.num_experts_per_tok, cfg.intermediate_size, panel)
         if not page:
             parser.error("The peer's suffix cannot hold aligned FC1 and FC2 rows")
-        activation_pages, panel_pages = ((size + page - 1) // page for size in (a, b))
-        if args.panel_placement == "external":
-            if scratch < b:
-                parser.error("The external scratch must hold the complete FC2 panel")
-            panel_pages = 0
+        if scratch < sum(size for size, ext in zip((a, b), external_parts, strict=True) if ext):
+            parser.error("The external scratch must hold the complete external operand")
+        activation_pages, panel_pages = (
+            0 if ext else (size + page - 1) // page for size, ext in zip((a, b), external_parts, strict=True)
+        )
         window = Window(append_a, activation_pages, panel_pages)
         if window.pages > (layers - args.cut) * 2 * heads:
             parser.error("The remaining peer layers cannot hold the planned operands")
@@ -300,14 +302,22 @@ def main():
         torch.cuda.synchronize()
         torch.cuda.empty_cache()
         if native_cap is not None:
+            print("wavefront_cap_begin profile_replay", flush=True)
+            if torch.cuda.memory_reserved() > native_cap:
+                raise torch.OutOfMemoryError("The resident wavefront exceeds the profile cap")
             torch.cuda.set_per_process_memory_fraction(native_cap / total)
+        torch.cuda.reset_peak_memory_stats()
         with capture_range(True):
             replay(profile=True)
         if native_cap is not None:
+            assert torch.cuda.max_memory_reserved() <= native_cap
             torch.cuda.set_per_process_memory_fraction(1.0)
+            print("wavefront_cap_end", flush=True)
+        assert verify_outputs((a_graph.outputs, late_graph.outputs)) == references[1][0]
     write_csv(args.output, [{
         "model": cfg.model_type, "policy": args.policy, "order": args.order, "cut": args.cut,
         "panel_placement": args.panel_placement if args.policy == "peer" else None,
+        "activation_placement": args.activation_placement if args.policy == "peer" else None,
         "shared_serial_pool": args.shared_serial_pool,
         "borrowed_fc1_pages": max(window.fc1_pages for window in plan) if args.policy == "peer" else 0,
         "borrowed_fc2_pages": max(window.fc2_pages for window in plan) if args.policy == "peer" else 0,

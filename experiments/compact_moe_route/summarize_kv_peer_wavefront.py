@@ -60,7 +60,8 @@ def summarize(path, raw_dir=None):
     row = {
         "capture": path.stem, "model": run["model"], "policy": run["policy"], "order": run["order"],
         "cut": run["cut"], "borrower_stream": sa[2], "peer_stream": sb[2], "early_overlap_ns": overlap_early,
-        "panel_placement": run.get("panel_placement"), "shared_serial_pool": shared,
+        "panel_placement": run.get("panel_placement"), "activation_placement": run.get("activation_placement"),
+        "shared_serial_pool": shared,
         "late_overlap_ns": overlap_late, "peer_idle_ns": late[0][0] - early[-1][1],
         "span_ns": max(a[-1][1], late[-1][1]) - min(a[0][0], early[0][0]),
     }

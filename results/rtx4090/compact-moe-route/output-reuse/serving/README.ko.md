@@ -1612,6 +1612,19 @@ Granite는 FC2를 외부로 옮기면 예약 피크를 유지하며 임대 내�
 
 Granite의 기본 세그먼트에서만 임대는 성공하고 외부 두 풀은 실패했다. 두 12 MiB 설정에서는 외부 두 풀도 상한에 들어왔고, 같은 예약 피크에서 각각 0.60 ms와 2.42 ms 먼저 끝났다. OLMoE 확장 + 12 MiB에서는 같은 기하의 외부 두 풀보다 임대가 1.89 ms 먼저 끝났고 Graph 예약 피크가 12 MiB 작았다. 전체 실험에서 타이밍을 측정할 수 있었던 18개 구성은 FP16 로짓·KV·후속 디코드가 모두 비트 일치했다. 설정 문자열은 원본에 기록했다. [PyTorch native 할당기 옵션](https://docs.pytorch.org/docs/2.14/notes/cuda.html#optimizing-memory-usage-with-pytorch-alloc-conf)
 
+#### FC1을 외부에 두는 반대 배치
+
+FC1 활성값을 연속 외부 공간에 두고 FC2 패널만 둘째 요청의 미기록 KV에 배치했다. 최대 독립 레이어는 Granite 20개, OLMoE 15개가 된다. 두 모델의 같은 native 상한에서 FC2만 외부에 두는 기존 경계, 해당 경계에서 FC1만 외부에 두는 대조, 최대 경계에서 FC1만 외부에 두는 대조를 비교했다. 개발 입력에서 가장 빨랐던 FC1 외부 경계는 Granite 16개, OLMoE 15개였고 두 번째 입력 쌍에 고정했다.
+
+| 모델 · native 상한 | FC2 외부 → FC1 외부, 둘째 독립 레이어 | 둘째 요청 앞부분 준비 ms | 두 요청 완료 ms | Graph 예약 피크 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Granite · 2,930 MiB | 16→16 | 10.32→10.26 | 20.31→21.94 | 2,920 |
+| OLMoE · 14,144 MiB | 12→15 | 36.64→47.83 | 62.68→64.08 | 14,144 |
+
+FC1을 외부에 두면 별도 입력에서 예약 피크는 같고 전체 완료는 두 모델 모두 늦어졌다. Nsight의 첫 요청 병합 합산 시간은 Granite 0.223→0.261 ms, OLMoE 0.502→0.620 ms였다. OLMoE는 둘째 요청 앞부분과 첫 요청의 커널 중첩이 10.11→13.16 ms로 늘었다. 14개 구성은 독립 eager와 마지막 위치 로짓·토큰·KV 및 후속 디코드가 비트 일치했다. [검증 원본](kv-suffix-reuse/peer-fc1-external.csv) · [Nsight 집계](kv-suffix-reuse/peer-fc1-external-nsight.csv) · [커널 이벤트](kv-suffix-reuse/peer-fc1-external-kernels/)
+
+재현에는 `bench_kv_peer_wavefront --policy peer --order split --activation-placement external`과 원본의 레이어 경계 및 외부 공간을 쓴다. FC2를 외부에 두는 대조는 `--panel-placement external`을 지정한다. 개발 오프셋은 132,096·236,544, 별도 입력은 147,456·221,184다.
+
 #### 짧은 요청의 전문가 공간을 긴 요청에 넘기는 대조
 
 긴 요청 A는 접두부 2,560 뒤에 512토큰을 추가한다. 첫 Granite 18개와 OLMoE 13개 레이어에서는 자기 미기록 KV로 전체 묶음을 처리할 수 있다. 이 구간과 겹쳐 짧은 요청 B의 접두부 2,048 뒤 256토큰을 처리하고, A의 나머지 레이어가 B의 전문가 작업 공간을 넘겨받는다. B와 A의 뒤 레이어를 같은 CUDA 스트림과 Graph 풀에서 순서대로 재생했다. 같은 풀에 명시적 slab을 추가한 경로와 독립 풀에서 B 완료만 기다리는 대조도 측정했다.
