@@ -7,6 +7,7 @@ from random import Random
 from time import perf_counter
 
 import torch
+from torch.nn import functional as F
 from transformers.models.olmoe.modeling_olmoe import rotate_half
 
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
@@ -39,16 +40,30 @@ def store_inputs(layers, snapshots):
     return stack
 
 
-def rebuild_block(layers, snapshots, rotary, destination):
+def pack_projections(layers):
+    packed = []
+    for layer in layers:
+        key, value = layer.self_attn.k_proj, layer.self_attn.v_proj
+        if key.bias is not None or value.bias is not None or key.weight.shape != value.weight.shape:
+            raise ValueError("Packed restore expects equally sized, bias-free projections")
+        weight = torch.cat((key.weight, value.weight), dim=0)
+        key.weight, value.weight = (torch.nn.Parameter(view, requires_grad=False) for view in weight.chunk(2))
+        packed.append(weight)
+    return packed
+
+
+def rebuild_block(layers, snapshots, rotary, destination, weights=None):
     cos, sin = (tensor.unsqueeze(1) for tensor in rotary)
     dimension = destination.shape[-1]
-    for layer, hidden, output in zip(layers, snapshots, destination, strict=True):
+    for index, (layer, hidden, output) in enumerate(zip(layers, snapshots, destination, strict=True)):
         attention = layer.self_attn
         shape = (*hidden.shape[:-1], -1, dimension)
-        key = attention.k_proj(hidden)
+        if weights is None:
+            key, value = attention.k_proj(hidden), attention.v_proj(hidden)
+        else:
+            key, value = F.linear(hidden, weights[index]).chunk(2, dim=-1)
         if hasattr(attention, "k_norm"):
             key = attention.k_norm(key)
-        value = attention.v_proj(hidden)
         clip = getattr(attention.config, "clip_qkv", None)
         if clip is not None:
             key.clamp_(-clip, clip)
@@ -68,7 +83,7 @@ def event_sample(graph):
     return start.elapsed_time(end), (perf_counter() - begin) * 1000
 
 
-def sample_address(model, prompt, block, prefix, blocks, offset, budget):
+def sample_address(model, prompt, block, prefix, blocks, offset, budget, packed_weights):
     config = model.config
     layers = model.model.layers
     dimension = model.model.layers[0].self_attn.head_dim
@@ -142,9 +157,21 @@ def sample_address(model, prompt, block, prefix, blocks, offset, budget):
         "reload_pinned_raw": from_host,
         "copy_device_raw": from_device,
     }
+    packed = None
+    if packed_weights is not None:
+        packed = capture(lambda: rebuild_block(layers, snapshots, rotary, restored, packed_weights), stream,
+                         pool=restore.pool())
     peak = torch.cuda.max_memory_reserved()
     if budget is not None:
         assert peak <= budget
+    if packed is not None:
+        restored.fill_(float("nan"))
+        packed.replay()
+        differing = int((restored.view(torch.int16) != raw.view(torch.int16)).sum())
+        print(f"packed_reference prefix={prefix} offset={offset} differing={differing}/{raw.numel()}", flush=True)
+        if not differing:
+            verify_next()
+            operations["restore_hidden_packed"] = packed
     for graph in (restore, repeat, from_host, from_device):
         restored.fill_(float("nan"))
         graph.replay()
@@ -178,6 +205,8 @@ def main():
     parser.add_argument("--offsets", type=int, nargs=2, default=(207872, 253952))
     parser.add_argument("--repeats", type=int, default=24)
     parser.add_argument("--cap-mib", type=int)
+    parser.add_argument("--pack-kv", action="store_true",
+                        help="Compare one K/V GEMM with the original two, sharing the original weight bytes")
     args = parser.parse_args()
     if min(args.prefixes) < 0 or args.block <= 0 or args.repeats <= 0:
         parser.error("Use nonnegative prefixes and positive block and repeat counts")
@@ -192,11 +221,12 @@ def main():
                                not 0 < budget <= torch.cuda.get_device_properties(model.device).total_memory):
         parser.error("The inclusive cap requires the native allocator and a supported device memory size")
     ExpertPath(model, False)
+    packed_weights = pack_projections(model.model.layers) if args.pack_kv else None
     rows = []
     for prefix in args.prefixes:
         for offset in args.offsets:
             prompt = prompt_batch(corpus, offset, prefix + args.block, 1)
-            rows.extend(sample_address(model, prompt, args.block, prefix, args.repeats, offset, budget))
+            rows.extend(sample_address(model, prompt, args.block, prefix, args.repeats, offset, budget, packed_weights))
     write_csv(args.output, rows)
 
 

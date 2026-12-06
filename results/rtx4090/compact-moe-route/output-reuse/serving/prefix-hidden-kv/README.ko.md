@@ -28,3 +28,5 @@ Mooncake FAST'25 Conversation·ToolAgent의 인과적 해시 계보를 사용했
 각 GPU 복원 시간이 호스트 복사 비용의 56.3%인 RTX 4090 실측 비율을 사용하면 이 네 조건의 직렬 시간 예산은 개선되지 않는다. 이 비교에는 활성값 저장 및 전송과 복원의 겹침 비용을 반영하지 않았다. 일부 비루트 키가 자주 재사용되는 ToolAgent 4 GiB에서는 계보별 형식 선택이 고정 해시 대조보다 복원 횟수를 크게 줄였지만, raw 대조의 수용 규칙을 개선한 효과가 더 컸다. 이 표는 도착 기록을 사용한 CPU 모형이며 서빙 지연 측정은 별도다. [정책별 원본](trace-policy.csv)
 
 `bench_prefix_hidden_kv MODEL CORPUS OUTPUT --prefixes 0 512 1536 --offsets 207872 253952 --repeats 24`에 OLMoE 14500, Granite 3.0 3550, Granite 3.1 7650을 `--cap-mib`로 준다. 모형은 `analyze_prefix_hidden_trace OUTPUT CONVERSATION_JSONL TOOLAGENT_JSONL`로 재실행한다.
+
+OLMoE에서 K와 V를 한 행렬곱으로 계산하는 대조도 실행했다. 하나로 붙인 가중치의 두 뷰를 원래 K·V 모듈에 다시 연결해 가중치 사본 없이 비교했다. (N)이 2,048에서 4,096으로 달라지는 투영에서 33,554,432개의 복원 원소 중 176,216–179,778개의 FP16 비트가 입력별로 달랐다. 두 원래 투영으로 복원한 기존 대조는 같은 실행에서 일치했다. `--pack-kv`는 비트가 틀린 단일 투영을 시간 비교에서 제외하고 틀린 개수를 기록한다. [원소별 비교 집계](olmoe-packed-exactness.csv) · [같은 실행의 정확한 대조 원본](olmoe-packed.csv)
