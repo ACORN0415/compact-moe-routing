@@ -1,0 +1,85 @@
+diff --git a/experiments/compact_moe_route/bench_retired_norm_model.py b/experiments/compact_moe_route/bench_retired_norm_model.py
+index 1aa60d7..ea94968 100644
+--- a/experiments/compact_moe_route/bench_retired_norm_model.py
++++ b/experiments/compact_moe_route/bench_retired_norm_model.py
+@@ -41 +41 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            paired_blocks):
++            paired_blocks, donation_inplace):
+@@ -52 +52 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-    def forward(plan):
++    def forward(plan, mode):
+@@ -56 +56,3 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
++        recompute = mode.startswith("renorm_")
++        if not recompute:
++            scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
+@@ -65 +67,11 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            if direct_donation:
++            if donation_inplace:
++                inputs.hidden = residual
++            if recompute:
++                del activation
++                scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
++                scale = layer.residual_multiplier if decoder.granite else 1.0
++                run_retired_norm(None, ids, probs, weights, residual.view(-1, hidden), plan, block_m, scale,
++                                 scratch, maps, tiled_route=tiled_route, recompute_norm=layer.post_attention_layernorm)
++                inputs.hidden = residual
++                del scratch
++            elif direct_donation:
+@@ -70 +82,7 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-                decoder.finish_layer(layer, inputs, residual, expert_output)
++                if donation_inplace:
++                    if decoder.granite:
++                        expert_output.mul_(layer.residual_multiplier)
++                    residual.add_(expert_output.view_as(residual))
++                else:
++                    decoder.finish_layer(layer, inputs, residual, expert_output)
++                del expert_output
+@@ -75,0 +94,3 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
++            if not recompute:
++                del activation
++            del ids, probs, residual
+@@ -102 +123 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        warm = forward(plan)
++        warm = forward(plan, mode)
+@@ -104 +125 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        result, stats = measure(lambda: forward(plan), mode, False, True)
++        result, stats = measure(lambda: forward(plan, mode), mode, False, True)
+@@ -111 +132 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            graphs[mode] = capture(lambda: forward(plan))
++            graphs[mode] = capture(lambda: forward(plan, mode))
+@@ -133 +154 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        expected = prefill_digest(*forward(None))
++        expected = prefill_digest(*forward(None, None))
+@@ -188,0 +210,2 @@ def main():
++    parser.add_argument("--donation-inplace", action="store_true")
++    parser.add_argument("--renorm-chunks", type=int, nargs="+")
+@@ -230,0 +254,5 @@ def main():
++    for chunk in args.renorm_chunks or ():
++        full_norm = round_allocation(args.tokens * hidden * 2)
++        window_norm = round_allocation(chunk * hidden * 2)
++        schedules[f"renorm_{chunk}"] = plan_retired_norm(*shape, chunk, budget + full_norm - window_norm,
++                                                        "external", tiled_route=args.tiled_route)
+@@ -244 +272 @@ def main():
+-                               args.tiled_route, args.paired_blocks if args.pair else 0)]
++                               args.tiled_route, args.paired_blocks if args.pair else 0, args.donation_inplace)]
+diff --git a/experiments/compact_moe_route/retired_norm_workspace.py b/experiments/compact_moe_route/retired_norm_workspace.py
+index d11b4a7..a181394 100644
+--- a/experiments/compact_moe_route/retired_norm_workspace.py
++++ b/experiments/compact_moe_route/retired_norm_workspace.py
+@@ -65 +65,2 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+-def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *, tiled_route=False):
++def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *,
++                     tiled_route=False, recompute_norm=None):
+@@ -79 +80 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+-    with torch.cuda.device(a.device):
++    with torch.cuda.device(residual.device):
+@@ -91 +92,5 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+-            grouped_gemm_direct(a[first:end], up, ends, out=activation, token_ids=token_ids[:assignments],
++            if recompute_norm is None:
++                normalized = a[first:end]
++            else:
++                normalized = recompute_norm(residual[first:end])
++            grouped_gemm_direct(normalized, up, ends, out=activation, token_ids=token_ids[:assignments],
+@@ -92,0 +98 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
++            del normalized
