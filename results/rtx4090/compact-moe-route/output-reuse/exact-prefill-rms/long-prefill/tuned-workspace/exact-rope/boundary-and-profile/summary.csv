@@ -1,0 +1,15 @@
+cap_mib,prefill_policy,normalization,rope,exit,actual_peak_bytes,median_ms,requested_mib
+6982,prefix_2048,warp,distinct,1,,,24.00
+6982,prefix_2048,warp,inplace,0,7308574720,254.2176284790039,
+6982,prefix_2048,striped-128,inplace,0,7310671872,316.5081329345703,
+6982,prefix_2048,striped-256,inplace,0,7308574720,288.73724365234375,
+6970,prefix_2048,warp,distinct,1,,,24.00
+6970,prefix_2048,warp,inplace,0,7308574720,255.0471649169922,
+6970,prefix_2048,striped-128,inplace,1,,,2.00
+6970,prefix_2048,striped-256,inplace,0,7308574720,285.4556121826172,
+6958,prefix_2048,warp,distinct,1,,,24.00
+6958,prefix_2048,warp,inplace,1,,,24.00
+6958,prefix_2048,striped-128,inplace,1,,,24.00
+6958,prefix_2048,striped-256,inplace,1,,,24.00
+6982,panel_rebuild_2048,warp,inplace,0,7308574720,246.5538558959961,
+6970,panel_rebuild_2048,warp,inplace,0,7308574720,252.99481964111328,

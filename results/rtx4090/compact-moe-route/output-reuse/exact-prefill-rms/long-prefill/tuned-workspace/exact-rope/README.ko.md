@@ -15,3 +15,5 @@
 ExactLoop는 PyTorch와 비트 일치하는 융합 RoPE를 다뤘고, FlashInfer는 미리 계산한 cos·sin으로 Q/K를 제자리 회전한다. 여기서 검증한 범위는 지정한 FP16 Granite 프리필의 연산과 같은 커널의 저장소 배치가 실제 예약 상한에 미치는 영향이다. [ExactLoop §4.2](https://arxiv.org/html/2611.05150v1#S4.SS2) · [FlashInfer 제자리 RoPE](https://docs.flashinfer.ai/generated/flashinfer.rope.apply_rope_with_cos_sin_cache_inplace.html)
 
 [이전 절차](../README.ko.md)와 동일하게 `bcfc29f`에 [실험 패치](experiment.patch)를 적용한다. 마이크로 대조는 `bench_exact_prefill_rope`다. 모델 실험은 `bench_retired_norm_model`에 `--rope distinct|inplace`를 추가한다. 정확성 검사는 실제 eager 레이어에서 수행한 다음 같은 연산의 CUDA Graph를 상한 아래에서 기록한다.
+
+[낮은 상한과 SDPA를 고정한 Nsight 대조](boundary-and-profile/README.ko.md)를 추가했다.

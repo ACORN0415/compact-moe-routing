@@ -1,0 +1,15 @@
+cap_mib,prefill_policy,normalization,rope,exit
+6982,prefix_2048,warp,distinct,1
+6982,prefix_2048,warp,inplace,0
+6982,prefix_2048,striped-128,inplace,0
+6982,prefix_2048,striped-256,inplace,0
+6970,prefix_2048,warp,distinct,1
+6970,prefix_2048,warp,inplace,0
+6970,prefix_2048,striped-128,inplace,1
+6970,prefix_2048,striped-256,inplace,0
+6958,prefix_2048,warp,distinct,1
+6958,prefix_2048,warp,inplace,1
+6958,prefix_2048,striped-128,inplace,1
+6958,prefix_2048,striped-256,inplace,1
+6982,panel_rebuild_2048,warp,inplace,0
+6970,panel_rebuild_2048,warp,inplace,0

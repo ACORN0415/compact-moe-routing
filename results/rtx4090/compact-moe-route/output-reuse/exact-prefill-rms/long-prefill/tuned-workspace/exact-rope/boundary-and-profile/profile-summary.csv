@@ -1,0 +1,10 @@
+profile,mode,phase,n_kernel_calls,sum_kernel_ns
+torch.profile,torch,sdpa,32,57711349
+torch.profile,torch,rotation,320,8480346
+torch.profile,torch,cache_copy,64,854464
+distinct.profile,distinct,sdpa,32,53957973
+distinct.profile,distinct,rotation,32,2303007
+distinct.profile,distinct,cache_copy,64,990272
+inplace.profile,inplace,sdpa,32,58706216
+inplace.profile,inplace,rotation,32,2127132
+inplace.profile,inplace,cache_copy,64,991039
