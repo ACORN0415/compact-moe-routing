@@ -1,0 +1,6 @@
+control,candidate,exit
+spill3_joint,hidden2_attention_reuse,0
+hidden2_attention_reuse,hidden2_panel_attention_reuse,0
+hidden2_panel_attention_fresh,hidden2_panel_attention_reuse,0
+hidden2_attention_release,hidden2_panel_attention_reuse,0
+external3,hidden2_panel_attention_reuse,0

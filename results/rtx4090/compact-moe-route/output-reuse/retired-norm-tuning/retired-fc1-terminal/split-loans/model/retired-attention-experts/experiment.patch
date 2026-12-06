@@ -1,0 +1,744 @@
+diff --git a/experiments/compact_moe_route/bench_retired_norm_model.py b/experiments/compact_moe_route/bench_retired_norm_model.py
+index cf9c7062dd0d2950d94232e665b3e859ae90d4aa..d28c8ad099c8d32cf9b7808d6e33318f75873850 100644
+--- a/experiments/compact_moe_route/bench_retired_norm_model.py
++++ b/experiments/compact_moe_route/bench_retired_norm_model.py
+@@ -1,11 +1,13 @@
+ """Compare local and cumulative reuse of dead normalization rows in FP16 prefill."""
+ 
+ import argparse
++import json
+ from math import ceil
+ from pathlib import Path
+ from random import Random
+ 
+ import torch
++import triton
+ 
+ from experiments.compact_moe_route.bench import capture
+ from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
+@@ -15,6 +17,7 @@ from experiments.compact_moe_route.bench_model_peak_budget import write_csv
+ from experiments.compact_moe_route.bench_output_workspace import time_graphs
+ from experiments.compact_moe_route.bench_output_workspace_model import capture_range
+ from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
++from experiments.compact_moe_route.bench_serving_hard_cap import digest
+ from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+ from experiments.compact_moe_route.retired_fc1_live import LiveDecode
+ from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
+@@ -50,7 +53,8 @@ def paired_samples(graphs, blocks, restore, burst, live):
+ 
+ 
+ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, native_cap, tiled_route,
+-            paired_blocks, paired_burst, equal_arena, equal_maps, layer_scratch, live):
++            paired_blocks, paired_burst, equal_arena, equal_maps, layer_scratch, live, verify_expert_tiles,
++            reference, process_cap):
+     config = model.config
+     layers = config.num_hidden_layers
+     hidden, heads = config.hidden_size, config.num_key_value_heads
+@@ -82,12 +86,15 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+         for name, plan in schedules.items() if name.removesuffix("_repeat").endswith("_external_spill")
+     }
+ 
+-    def forward(plan, mode=None):
++    address_audit = {}
++
++    def forward(plan, mode=None, *, audit=False):
+         state = Cohort(prompt, bind_cache(backing, 0))
+         if plan is None:
+             return prefill(model, prompt, cache=state.cache)
+         def allocate():
+-            scratch = torch.empty(max(plan.external_elements, equal_arena), device=model.device, dtype=model.dtype)
++            capacity = plan.external_elements if isinstance(plan, LoanPlan) else max(plan.external_elements, equal_arena)
++            scratch = torch.empty(capacity, device=model.device, dtype=model.dtype)
+             additional = max(spare_sizes.get(mode, 0), private_spill_sizes.get(mode, 0))
+             spare = torch.empty(additional, device=model.device, dtype=model.dtype) if additional else None
+             return scratch, spare
+@@ -101,10 +108,42 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                     torch.empty(experts, device=model.device, dtype=torch.int32),
+                     torch.empty(capacity, device=model.device, dtype=torch.uint16))
+         inputs = decoder.inputs(state)
+-        for layer, block, weights in decoder.layers:
+-            residual, (activation, ids, probs) = decoder.route(layer, block, inputs)
+-            if layer_scratch:
++        layout = mode.removesuffix("_repeat")
++        dual_reuse = layout.endswith("_attention_reuse")
++        dual_fresh = layout.endswith("_attention_fresh")
++        dual_panel = "_panel_attention_" in layout
++        reused_hidden = dual_reuse or layout.endswith("_hidden_reuse")
++        fresh_hidden = dual_fresh or layout.endswith("_hidden_fresh")
++        release_hidden = fresh_hidden or layout.endswith(("_hidden_release", "_attention_release"))
++        inplace = layout.endswith(("_hidden_inplace", "_attention_inplace"))
++        for index, (layer, block, weights) in enumerate(decoder.layers):
++            audit_addresses = audit and index == 0 and fresh_hidden
++            old_hidden_ptr = inputs.hidden.data_ptr() if audit_addresses else None
++            old_attention = [] if dual_reuse or dual_fresh and audit_addresses else None
++            residual, (activation, ids, probs) = decoder.route(
++                layer, block, inputs, inplace_residual=inplace, retired_attention=old_attention,
++            )
++            old_attention_ptr = None
++            if dual_fresh and old_attention is not None:
++                old_attention_ptr = old_attention.pop().data_ptr()
++            retired = inputs.hidden if reused_hidden else None
++            if release_hidden:
++                inputs.hidden = residual
++            if fresh_hidden:
++                retired = torch.empty_like(residual)
++            if dual_reuse:
++                attention, = old_attention
++                scratch, spare = attention.view(-1), None
++                del attention, old_attention
++            elif dual_fresh:
++                scratch, spare = torch.empty_like(residual).view(-1), None
++            elif layer_scratch:
+                 scratch, spare = allocate()
++            panel = scratch.new_empty(plan.external_elements) if dual_panel else None
++            if audit_addresses:
++                released = {p for p in (old_hidden_ptr, old_attention_ptr) if p is not None}
++                address_audit[mode] = (retired.data_ptr() in released,
++                                       scratch.data_ptr() in released if dual_fresh else None)
+             if direct_donation:
+                 expert_output = run_output_workspace(
+                     activation, ids, probs, weights, plan, block_m, donate_input=True, external_scratch=scratch,
+@@ -116,7 +155,8 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                 scale = layer.residual_multiplier if decoder.granite else 1.0
+                 inputs.hidden = execute_fc1_loans(activation, ids, probs, weights, residual.view(-1, hidden),
+                                                   plan.windows, scale, scratch, maps,
+-                                                  private_spill=spare).view_as(residual)
++                                                  private_spill=spare, retired_hidden=retired, separate_panel=panel,
++                                                  audit=audit and index < 2).view_as(residual)
+             else:
+                 scale = layer.residual_multiplier if decoder.granite else 1.0
+                 inputs.hidden = run_retired_norm(activation, ids, probs, weights, residual.view(-1, hidden),
+@@ -124,7 +164,7 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                                                   tiled_route=tiled_route,
+                                                   terminal_bands=terminal_by_mode.get(mode),
+                                                   disjoint_terminal=spare).view_as(residual)
+-            del activation, ids, probs, residual
++            del activation, ids, probs, residual, retired, panel
+             if layer_scratch:
+                 del scratch, spare
+         logits = decoder.output(inputs, state, last_only=True)
+@@ -138,6 +178,8 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+         torch.cuda.synchronize()
+         torch.cuda.empty_cache()
+         torch.cuda.reset_peak_memory_stats()
++        if process_cap is not None:
++            print(f"retired_hidden_cap_stage {stage}", flush=True)
+         if native_cap is not None:
+             print(f"retired_norm_cap_stage {stage}", flush=True)
+             if torch.cuda.memory_reserved() > native_cap:
+@@ -146,17 +188,20 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+ 
+     def measured_peaks():
+         allocated, reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
+-        if native_cap is not None:
+-            assert reserved <= native_cap
++        limit = native_cap or process_cap
++        if limit is not None:
++            assert reserved <= limit
+         return allocated, reserved
+ 
+     memory, graphs = {}, {}
+     for mode, plan in schedules.items():
+         restore(0)
+-        warm = forward(plan, mode)
++        warm = forward(plan, mode, audit=verify_expert_tiles)
+         del warm
++        pre_measure_reserved = torch.cuda.max_memory_reserved()
+         result, stats = measure(lambda: forward(plan, mode), mode, False, True)
+         memory[mode] = {key: value for key, value in stats.items() if key.endswith("_bytes")}
++        memory[mode]["warmup_peak_reserved_bytes"] = pre_measure_reserved
+         del result
+     apply_cap("graph_construction")
+     try:
+@@ -179,17 +224,38 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                               for w, band in zip(widths, bands, strict=True))
+             gathers = sum(ceil(hidden / w) if band is None else band.column // w + 1
+                           for w, band in zip(widths, bands, strict=True))
++        layout = mode.removesuffix("_repeat")
++        dual_reuse = layout.endswith("_attention_reuse")
++        dual_fresh = layout.endswith("_attention_fresh")
++        fresh_hidden = dual_fresh or layout.endswith("_hidden_fresh")
++        new_scratch = plan.external_elements if isinstance(plan, LoanPlan) else max(plan.external_elements, equal_arena)
++        if dual_fresh:
++            new_scratch += tokens * hidden
++        fresh_hidden_bytes = 2 * tokens * hidden if fresh_hidden else 0
++        expert_peak = (2 * new_scratch + plan.metadata_bytes + fresh_hidden_bytes
++                       if isinstance(plan, LoanPlan) and (dual_reuse or fresh_hidden)
++                       else plan.allocated_bytes + round_allocation(2 * spare_sizes.get(mode, 0)))
++        recycled_hidden, recycled_attention = address_audit.get(mode, (None, None))
+         return dict(address=address, mode=mode, whole_prefill_us=elapsed, tokens_per_s=tokens * 1e6 / elapsed,
+-                    layer_peak_estimate_bytes=plan.allocated_bytes + round_allocation(2 * spare_sizes.get(mode, 0)),
++                    layer_peak_estimate_bytes=expert_peak,
+                     metadata_allocation_bytes=meta, terminal_disjoint_bytes=2 * spare_sizes.get(mode, 0),
+                     private_spill_bytes=2 * private_spill_sizes.get(mode, 0), layer_scratch=layer_scratch,
+-                    external_scratch_bytes=max(plan.external_elements, equal_arena) * 2,
+-                    matched_route_capacity=equal_maps, fc1_launches_per_layer=len(sizes),
++                    external_scratch_bytes=new_scratch * 2,
++                    matched_route_capacity=max(getattr(plan, "route_capacity", 0), equal_maps),
++                    fc1_launches_per_layer=len(sizes),
+                     fc2_launches_per_layer=projections,
+                     tokens_per_chunk="|".join(map(str, sizes)),
+                     panel_cols="|".join(map(str, widths)),
+                     combine_launches_per_layer=gathers, paired_burst=paired_burst,
+                     norm_chunks=loans,
++                    retired_hidden_bytes=2*tokens*hidden if dual_reuse or layout.endswith("_hidden_reuse") else 0,
++                    retired_attention_bytes=2*tokens*hidden if dual_reuse else 0,
++                    fresh_hidden_bytes=fresh_hidden_bytes,
++                    eager_fresh_hidden_hit_donor_address=recycled_hidden,
++                    eager_fresh_primary_hit_donor_address=recycled_attention,
++                    retired_spill_windows=sum(w.spill_in_retired for w in plan.windows) if isinstance(plan, LoanPlan) else 0,
++                    retired_panel_windows=sum(w.panel_in_retired for w in plan.windows) if isinstance(plan, LoanPlan) else 0,
++                    separate_panel_windows=sum(w.panel_in_separate for w in plan.windows) if isinstance(plan, LoanPlan) else 0,
+                     native_cap_bytes=native_cap, graph_peak_allocated_bytes=construction_peak[0],
+                     graph_peak_reserved_bytes=construction_peak[1], replay_peak_allocated_bytes=replay_peak[0],
+                     replay_peak_reserved_bytes=replay_peak[1], tiled_route=tiled_route,
+@@ -200,7 +266,7 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+ 
+     for replay, address in enumerate((0, 1, 0)):
+         restore(address)
+-        expected = prefill_digest(*forward(None))
++        expected = prefill_digest(*forward(None)) if reference is None else reference[address]
+         for graph, output in graphs.values():
+             restore(address)
+             if live is None:
+@@ -295,12 +361,18 @@ def main():
+     parser.add_argument("--paired-burst", type=int, default=1)
+     parser.add_argument("--terminal-fc1", action="store_true", help="Add terminal FC2 bands to the prefix schedules")
+     parser.add_argument("--native-cap-mib", type=int)
++    parser.add_argument("--process-cap-mib", type=int, help="Enforce a native cap from before checkpoint load")
++    parser.add_argument("--oracle", type=Path, help="Use isolated precomputed logits and KV digests")
++    parser.add_argument("--write-oracle", action="store_true", help="Write only the untimed reference to OUTPUT")
+     parser.add_argument("--live-decode-steps", type=int, default=0)
+     parser.add_argument("--live-prefix", type=int, default=768)
+     parser.add_argument("--live-offsets", nargs=2, type=int, default=(102400, 151552))
+     parser.add_argument("--spill-three", nargs=3, type=int)
+     parser.add_argument("--spill-windows", nargs="+", type=int)
+     parser.add_argument("--layer-scratch", action="store_true")
++    parser.add_argument("--retired-hidden-window", type=int)
++    parser.add_argument("--retired-attention-window", type=int)
++    parser.add_argument("--verify-expert-tiles", action="store_true")
+     parser.add_argument("--no-spill-three-budget", type=float, help="Independent external budget for the no-spill matched-window control")
+     args = parser.parse_args()
+     if (min(args.tokens, args.samples, args.replays, args.paired_burst) < 1 or min(args.offsets) < 0
+@@ -317,6 +389,20 @@ def main():
+                 or abs(args.live_offsets[1] - args.live_offsets[0]) < args.live_prefix):
+             parser.error("Use two separate incumbent prompt windows")
+         length = max(length, max(args.live_offsets) + args.live_prefix)
++    process_cap = None if args.process_cap_mib is None else args.process_cap_mib * 2**20
++    if process_cap is not None:
++        if (args.only is None or args.native_cap_mib is not None or args.nsight or args.live_decode_steps
++                or args.verify_expert_tiles or args.oracle is None
++                or torch.cuda.get_allocator_backend() != "native"):
++            parser.error("Use one isolated mode and a precomputed oracle for a whole-process native cap")
++        total = torch.cuda.mem_get_info()[1]
++        if not 0 < process_cap <= total:
++            parser.error("Use a positive native cap within device capacity")
++        torch.cuda.set_per_process_memory_fraction(process_cap / total)
++        torch.cuda.reset_peak_memory_stats()
++        print("retired_hidden_cap_stage load", flush=True)
++    if args.write_oracle and (args.oracle or args.nsight or args.live_decode_steps or args.native_cap_mib):
++        parser.error("Generate the standalone oracle in an uncapped untimed process")
+     model, corpus = load_inputs(args.model, args.corpus, length)
+     config = model.config
+     native_cap = None if args.native_cap_mib is None else args.native_cap_mib * 2**20
+@@ -327,6 +413,26 @@ def main():
+             and args.live_prefix + args.live_decode_steps > config.max_position_embeddings):
+         parser.error("The prompts must fit the checkpoint context")
+     ExpertPath(model, False)
++    prompts = [prompt_batch(corpus, offset, args.tokens, 1) for offset in args.offsets]
++    reference = None
++    if args.oracle or args.write_oracle:
++        fingerprint = dict(checkpoint=args.model.name, model_type=config.model_type, hidden=config.hidden_size,
++                           layers=config.num_hidden_layers, prompts=[digest((p,)) for p in prompts])
++        if args.write_oracle:
++            heads = config.num_key_value_heads
++            head_dim = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
++            shape = (config.num_hidden_layers, 2, 1, heads, args.tokens, head_dim)
++            backing = torch.empty(shape, device=model.device, dtype=model.dtype)
++            outputs = [prefill_digest(*prefill(model, p, cache=bind_cache(backing, 0))) for p in prompts]
++            args.output.write_text(json.dumps(dict(**fingerprint, digests=outputs), indent=2) + "\n")
++            return
++        stored = json.loads(args.oracle.read_text())
++        if any(stored[k] != v for k, v in fingerprint.items()) or len(stored["digests"]) != len(prompts):
++            raise ValueError("Oracle must match the checkpoint and actual prompt tensors")
++        reference = stored["digests"]
++    startup_reserved = torch.cuda.max_memory_reserved()
++    if process_cap is not None:
++        print("retired_hidden_cap_stage experts", flush=True)
+     decoder = LayerwiseDecoder(model, args.block_m)
+     experts, intermediate, hidden = decoder.layers[0][2][1].shape
+     budget = int(args.budget * 2**20)
+@@ -349,11 +455,17 @@ def main():
+         schedules.update({name + "_terminal_disjoint": plan for name, plan in prefix_schedules.items()})
+     equal_arena, equal_maps = 0, 0
+     spill_sizes = args.spill_windows if args.spill_windows is not None else args.spill_three
++    extra_windows = [w for w in (args.retired_hidden_window, args.retired_attention_window) if w is not None]
++    if extra_windows and (not spill_sizes or not args.layer_scratch or min(extra_windows) < 1):
++        parser.error("Retired activation schedules require positive windows and late scratch")
+     if spill_sizes:
+         max_chunk = max(spill_sizes)
++        largest_window = max((max_chunk, *extra_windows))
+         equal_maps = max_chunk * config.num_experts_per_tok
+-        if not args.tiled_route or args.block_m != 16 or equal_maps > 8192:
+-            parser.error("Split FC1 loans require tiled routing and Block M=16 within 8192 assignments")
++        largest_count = largest_window * config.num_experts_per_tok
++        rank_size = triton.next_power_of_2(triton.cdiv(largest_count, 256)) * triton.next_power_of_2(experts)
++        if not args.tiled_route or args.block_m != 16 or largest_count > 65536 or rank_size > 8192:
++            parser.error("Split FC1 loans require tiled UInt16 routing and Block M=16")
+         equal_arena, metadata = equal_storage(intermediate, experts, config.num_experts_per_tok, budget, max_chunk)
+         geometry = (args.tokens, hidden, intermediate, config.num_experts_per_tok)
+         sizes = tuple(spill_sizes)
+@@ -379,6 +491,63 @@ def main():
+             schedules[f"external{count}"] = LoanPlan(
+                 plan_fc1_loans(*geometry, private_arena, max_chunk, count, enabled=False),
+                 private_arena, private_metadata, equal_maps)
++        if args.retired_hidden_window is not None:
++            step = args.retired_hidden_window
++            retired = args.tokens * hidden
++            parts = (step,) * (args.tokens // step)
++            if args.tokens % step:
++                parts += (args.tokens % step,)
++            count_hidden = len(parts)
++            window_limit = max(max_chunk, step)
++            capacity = window_limit * config.num_experts_per_tok
++            arena, route_meta = equal_storage(intermediate, experts, config.num_experts_per_tok, budget, window_limit)
++            retired_plan = LoanPlan(
++                plan_fc1_loans(*geometry, arena, window_limit, count_hidden,
++                               terminal=True, fixed=parts, retired_elements=retired),
++                arena, route_meta, capacity,
++            )
++            schedules[f"hidden{count_hidden}_hidden_reuse"] = retired_plan
++            schedules[f"hidden{count_hidden}_hidden_fresh"] = retired_plan
++            contiguous_arena = arena + retired
++            contiguous = LoanPlan(
++                plan_fc1_loans(*geometry, contiguous_arena, window_limit, count_hidden,
++                               terminal=True, fixed=parts, enabled=False),
++                contiguous_arena, route_meta, capacity,
++            )
++            schedules[f"hidden{count_hidden}_hidden_release"] = contiguous
++            schedules[f"hidden{count_hidden}_hidden_inplace"] = contiguous
++        if args.retired_attention_window is not None:
++            step = args.retired_attention_window
++            retired = args.tokens * hidden
++            parts = (step,) * (args.tokens // step)
++            if args.tokens % step:
++                parts += (args.tokens % step,)
++            count_retired = len(parts)
++            window_limit = max(max_chunk, step)
++            capacity = window_limit * config.num_experts_per_tok
++            arena, route_meta = equal_storage(intermediate, experts, config.num_experts_per_tok, budget, window_limit)
++            dual = LoanPlan(
++                plan_fc1_loans(*geometry, retired, window_limit, count_retired,
++                               terminal=True, fixed=parts, retired_elements=retired),
++                0, route_meta, capacity,
++            )
++            schedules[f"hidden{count_retired}_attention_reuse"] = dual
++            schedules[f"hidden{count_retired}_attention_fresh"] = dual
++            widened = LoanPlan(
++                plan_fc1_loans(*geometry, retired, window_limit, count_retired, terminal=True, fixed=parts,
++                               retired_elements=retired, separate_panel_elements=arena),
++                arena, route_meta, capacity,
++            )
++            if any(window.panel_in_separate for window in widened.windows):
++                schedules[f"hidden{count_retired}_panel_attention_reuse"] = widened
++                schedules[f"hidden{count_retired}_panel_attention_fresh"] = widened
++            contiguous = LoanPlan(
++                plan_fc1_loans(*geometry, 2 * retired, window_limit, count_retired,
++                               terminal=True, fixed=parts, enabled=False),
++                2 * retired, route_meta, capacity,
++            )
++            schedules[f"hidden{count_retired}_attention_release"] = contiguous
++            schedules[f"hidden{count_retired}_attention_inplace"] = contiguous
+     if args.only is not None:
+         if args.only not in schedules:
+             parser.error("Select one of the supplied schedule names")
+@@ -388,16 +557,17 @@ def main():
+         if any(mode not in schedules for mode in args.pair):
+             parser.error("Select two of the supplied schedule names")
+         schedules = {local: schedules[local], f"{local}_repeat": schedules[local], candidate: schedules[candidate]}
+-    prompts = [prompt_batch(corpus, offset, args.tokens, 1) for offset in args.offsets]
+     live = None
+     if args.live_decode_steps:
+         incumbent_prompts = [prompt_batch(corpus, offset, args.live_prefix, 1) for offset in args.live_offsets]
+         live = LiveDecode(model, incumbent_prompts, args.live_decode_steps)
+     rows = [dict(model=config.model_type, offset=args.offsets[row["address"]], expert_cap_bytes=budget,
++                 process_cap_bytes=process_cap, startup_peak_reserved_bytes=startup_reserved,
+                  block_m=args.block_m, **row)
+             for row in compare(model, prompts, schedules, args.block_m, args.samples, args.replays, args.nsight, native_cap,
+                                args.tiled_route, args.paired_blocks if args.pair else 0, args.paired_burst,
+-                               equal_arena, equal_maps, args.layer_scratch, live)]
++                               equal_arena, equal_maps, args.layer_scratch, live, args.verify_expert_tiles,
++                               reference, process_cap)]
+     write_csv(args.output, rows)
+ 
+ 
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 323246507af3eb35d946be48b9bd88835ad7345b..821355fddda523cbcc7c787bf0952e75d99e35e4 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -154,19 +154,23 @@ class LayerwiseDecoder:
+             embedded = embedded * self.body.embedding_multiplier
+         return StepInputs(embedded, position, mask, self.body.rotary_emb(embedded, position), cohort.cache)
+ 
+-    def route(self, layer, block, state):
++    def route(self, layer, block, state, *, inplace_residual=False, retired_attention=None):
+         hidden = state.hidden
+         attention, _ = layer.self_attn(
+             hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
+             position_ids=state.position, past_key_values=state.cache, use_cache=True,
+             position_embeddings=state.rotary,
+         )
+-        residual = hidden + (attention * layer.residual_multiplier if self.granite else attention)
++        attention_update = attention * layer.residual_multiplier if self.granite else attention
++        residual = hidden.add_(attention_update) if inplace_residual else hidden + attention_update
++        del attention_update
+         activated = layer.post_attention_layernorm(residual).reshape(-1, residual.shape[-1])
+         if self.granite:
+             ids, probs, _ = block.router(activated)
+         else:
+             _, probs, ids = block.gate(activated)
++        if retired_attention is not None:
++            retired_attention.append(attention)
+         return residual, (activated, ids, probs)
+ 
+     def finish_layer(self, layer, state, residual, expert_output):
+diff --git a/experiments/compact_moe_route/workspace_split_fc1.py b/experiments/compact_moe_route/workspace_split_fc1.py
+index c61a814d848b0f1a043cdb38d23267d69aa75d8c..2376fcbcc4c61db81fc788e13f8998c0a1bfc758 100644
+--- a/experiments/compact_moe_route/workspace_split_fc1.py
++++ b/experiments/compact_moe_route/workspace_split_fc1.py
+@@ -24,6 +24,9 @@ class Window:
+     primary: int
+     panel_in_norm: bool
+     terminal: object | None
++    spill_in_retired: bool = False
++    panel_in_retired: bool = False
++    panel_in_separate: bool = False
+ 
+ @dataclass(frozen=True)
+ class LoanPlan:
+@@ -54,7 +57,8 @@ def equal_storage(intermediate, experts, fanout, budget, max_chunk):
+ 
+ 
+ def plan_fc1_loans(tokens, hidden, intermediate, fanout, arena, max_chunk, windows,
+-                   *, terminal=False, enabled=True, token_tile=8, fixed=None):
++                   *, terminal=False, enabled=True, token_tile=8, fixed=None, retired_elements=0,
++                   separate_panel_elements=0):
+     """Choose fixed boundaries by counting prefill and merge launches on an aligned grid."""
+     panel_tile = 128
+     block_m = 16
+@@ -66,18 +70,34 @@ def plan_fc1_loans(tokens, hidden, intermediate, fanout, arena, max_chunk, windo
+         rows = (end - first) * fanout
+         primary = min(rows, arena // intermediate)
+         borrowed = (rows - primary) * intermediate
+-        if (borrowed and not enabled) or borrowed > first * hidden:
++        if borrowed and not enabled:
+             return None
+-        new_norm = end * hidden - borrowed
+         external = arena - primary * intermediate
+-        norm_width = new_norm // (rows * panel_tile) * panel_tile
+-        external_width = external // (rows * panel_tile) * panel_tile
+-        width = min(hidden, max(norm_width, external_width))
+-        if not width:
++        tile_cells = rows * panel_tile
++        external_width = external // tile_cells * panel_tile
++        separate_width = separate_panel_elements // tile_cells * panel_tile
++        placements = []
++        for spill_in_retired, capacity in ((False, first * hidden), (True, retired_elements)):
++            if borrowed > capacity or spill_in_retired and not borrowed:
++                continue
++            norm_start = 0 if spill_in_retired else borrowed
++            retired_start = borrowed if spill_in_retired else 0
++            norm_width = (end * hidden - norm_start) // tile_cells * panel_tile
++            retired_width = (retired_elements - retired_start) // tile_cells * panel_tile
++            ordinary_width = max(norm_width, external_width, retired_width)
++            panel_in_separate = separate_width > ordinary_width
++            panel_in_retired = retired_width > max(norm_width, external_width) and not panel_in_separate
++            panel_in_norm = norm_width >= external_width and not (panel_in_retired or panel_in_separate)
++            width = min(hidden, max(ordinary_width, separate_width))
++            if width:
++                placements.append((width, spill_in_retired, panel_in_norm, panel_in_retired, panel_in_separate))
++        if not placements:
+             return None
++        width, spill_in_retired, panel_in_norm, panel_in_retired, panel_in_separate = max(placements)
+         band = (terminal_band(rows, intermediate, hidden, width, block_m, panel_tile, retired_rows=primary)
+                 if terminal else None)
+-        return Window(first, end, width, primary, norm_width >= external_width, band)
++        return Window(first, end, width, primary, panel_in_norm, band, spill_in_retired,
++                      panel_in_retired, panel_in_separate)
+ 
+     if fixed is not None:
+         if len(fixed) != windows or sum(fixed) != tokens or any(not 0 < n <= max_chunk for n in fixed):
+@@ -133,7 +153,7 @@ def _project_fc1(a, weights, offsets, primary, donor, rows, token_ids):
+ 
+ 
+ def execute_fc1_loans(a, ids, probs, weights, residual, plan, scale, external, maps, *,
+-                      audit=False, private_spill=None):
++                      audit=False, private_spill=None, retired_hidden=None, separate_panel=None):
+     from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
+ 
+     up, down = weights
+@@ -142,21 +162,42 @@ def execute_fc1_loans(a, ids, probs, weights, residual, plan, scale, external, m
+     tokens, offsets, inverse = maps
+     route = Route(tokens, offsets, inverse)
+     norm = a.view(-1)
++    retired = None if retired_hidden is None else retired_hidden.view(-1)
++    if retired is not None and audit:
++        banks = (a, residual, external, retired) if separate_panel is None else (a, residual, external, retired, separate_panel)
++        storages = {bank.untyped_storage().data_ptr() for bank in banks}
++        if len(storages) != len(banks):
++            raise AssertionError("The retired hidden cells must be disjoint from all live operands")
+     for step in plan:
+         first, end = step.first, step.end
+         rows = (end - first) * fanout
+         primary_cells = step.primary * intermediate
+         borrowed = (rows - step.primary) * intermediate
+-        if borrowed > first * hidden:
+-            raise AssertionError("FC1 spill overlaps unread normalization input")
++        if step.spill_in_retired:
++            if retired is None or borrowed > retired.numel():
++                raise AssertionError("FC1 spill exceeds the retired hidden storage")
++            spill_source = retired
++        else:
++            if borrowed > first * hidden:
++                raise AssertionError("FC1 spill overlaps unread normalization input")
++            spill_source = norm if private_spill is None else private_spill
+         activation = external[:primary_cells].view(step.primary, intermediate)
+-        spill_source = norm if private_spill is None else private_spill
+         spill = spill_source[:borrowed].view(rows - step.primary, intermediate) if borrowed else None
+         panel_cells = rows * step.width
+         if step.panel_in_norm:
+-            if borrowed + panel_cells > end * hidden:
++            norm_start = 0 if step.spill_in_retired else borrowed
++            if norm_start + panel_cells > end * hidden:
+                 raise AssertionError("FC2 panel reaches live normalization input")
+-            panel_storage = norm[borrowed:borrowed + panel_cells]
++            panel_storage = norm[norm_start:norm_start + panel_cells]
++        elif step.panel_in_retired:
++            retired_start = borrowed if step.spill_in_retired else 0
++            if retired is None or retired_start + panel_cells > retired.numel():
++                raise AssertionError("FC2 panel exceeds the retired hidden storage")
++            panel_storage = retired[retired_start:retired_start + panel_cells]
++        elif step.panel_in_separate:
++            if separate_panel is None or panel_cells > separate_panel.numel():
++                raise AssertionError("FC2 panel exceeds its separate storage")
++            panel_storage = separate_panel[:panel_cells]
+         else:
+             panel_storage = external[primary_cells:primary_cells + panel_cells]
+         panel = panel_storage.view(rows, step.width)
+diff --git a/pair_retired_attention_live.sh b/pair_retired_attention_live.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..772e6a7d4ae938d088e2bdbe04f50e8a412a7b1c
+--- /dev/null
++++ b/pair_retired_attention_live.sh
+@@ -0,0 +1,51 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++data=$1
++out=$2
++mkdir -p "$out"
++corpus="$data/granite-input/wikitext-2-raw-v1/test-00000-of-00001.parquet"
++module=experiments.compact_moe_route.bench_retired_norm_model
++printf 'case,control,candidate,exit\n' > "$out/status.csv"
++
++for experiment in olmoe2k olmoe4k granite4k granite31_4k; do
++    common=(--tiled-route --terminal-fc1 --layer-scratch --live-prefix 768 --live-decode-steps 4
++            --paired-blocks 12 --paired-burst 2)
++    case "$experiment" in
++        olmoe2k)
++            model="$data/olmoe-input"
++            common+=(--tokens 2048 --budget 8.5 --sweep-chunks 512 --offsets 204800 271360
++                     --spill-windows 536 672 840 --no-spill-three-budget 11.25)
++            cases=(spill3_joint:hidden2_panel_attention_reuse:1024
++                   external3:hidden2_panel_attention_reuse:1024)
++            ;;
++        olmoe4k)
++            model="$data/olmoe-input"
++            common+=(--tokens 4096 --budget 8.5 --sweep-chunks 512 --offsets 204800 271360
++                     --spill-windows 536 672 840 1024 1024 --no-spill-three-budget 13.25)
++            cases=(spill5_joint:hidden2_attention_reuse:2048
++                   spill5_joint:hidden4_attention_reuse:1024
++                   external5:hidden2_attention_reuse:2048)
++            ;;
++        granite4k)
++            model="$data/granite-input/model"
++            common+=(--tokens 4096 --budget 4.5 --sweep-chunks 568 --offsets 192512 266240
++                     --spill-windows 496 688 864 1024 1024 --no-spill-three-budget 6.75)
++            cases=(spill5_joint:hidden2_attention_reuse:2048 external5:hidden2_attention_reuse:2048)
++            ;;
++        granite31_4k)
++            model="$data/granite31-3b-input"
++            common+=(--tokens 4096 --budget 4.5 --sweep-chunks 568 --offsets 192512 266240
++                     --spill-windows 496 664 888 1024 1024 --no-spill-three-budget 6.75)
++            cases=(spill5_joint:hidden2_attention_reuse:2048 external5:hidden2_attention_reuse:2048)
++            ;;
++    esac
++    for specification in "${cases[@]}"; do
++        IFS=: read -r control candidate window <<< "$specification"
++        prefix="$out/$experiment-$control-vs-$candidate"
++        code=0
++        "${MOE_PYTHON}" -m "$module" "$model" "$corpus" "$prefix.csv" "${common[@]}" \
++            --retired-attention-window "$window" --pair "$control" "$candidate" > "$prefix.log" 2>&1 || code=$?
++        printf '%s,%s,%s,%s\n' "$experiment" "$control" "$candidate" "$code" | tee -a "$out/status.csv"
++    done
++done
+diff --git a/profile_retired_attention.sh b/profile_retired_attention.sh
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea2ae2ddd4c91a999bb0c44be0f56fde9d02d388
+--- /dev/null
++++ b/profile_retired_attention.sh
+@@ -0,0 +1,66 @@
++#!/usr/bin/env bash
++set -euo pipefail
++
++data=$1
++out=$2
++analyzer=$3
++shift 3
++if (($# == 0)); then
++    set -- olmoe2k olmoe4k granite4k granite31_4k
++fi
++
++mkdir -p "$out"
++capture=(--capture-range=cudaProfilerApi --capture-range-end=stop --sample=none
++         --cpuctxsw=none --trace=cuda,nvtx --cuda-graph-trace=node)
++module=experiments.compact_moe_route.bench_retired_norm_model
++corpus="$data/granite-input/wikitext-2-raw-v1/test-00000-of-00001.parquet"
++printf 'case,mode,retired_window\n' > "$out/status.csv"
++
++for experiment in "$@"; do
++    common=(--tiled-route --terminal-fc1 --layer-scratch
++            --live-prefix 768 --live-decode-steps 4 --samples 1 --replays 1 --nsight)
++    case "$experiment" in
++        olmoe2k)
++            model="$data/olmoe-input"
++            common+=(--tokens 2048 --budget 8.5 --sweep-chunks 512 --offsets 204800 271360
++                     --spill-windows 536 672 840 --no-spill-three-budget 11.25)
++            modes=(spill3_joint:1024 hidden2_attention_reuse:1024
++                   hidden2_panel_attention_reuse:1024 external3:1024)
++            ;;
++        olmoe4k)
++            model="$data/olmoe-input"
++            common+=(--tokens 4096 --budget 8.5 --sweep-chunks 512 --offsets 204800 271360
++                     --spill-windows 536 672 840 1024 1024 --no-spill-three-budget 13.25)
++            modes=(spill5_joint:2048 hidden2_attention_reuse:2048 hidden4_attention_reuse:1024 external5:2048)
++            ;;
++        granite4k)
++            model="$data/granite-input/model"
++            common+=(--tokens 4096 --budget 4.5 --sweep-chunks 568 --offsets 192512 266240
++                     --spill-windows 496 688 864 1024 1024 --no-spill-three-budget 6.75)
++            modes=(spill5_joint:2048 hidden2_attention_reuse:2048 external5:2048)
++            ;;
++        granite31_4k)
++            model="$data/granite31-3b-input"
++            common+=(--tokens 4096 --budget 4.5 --sweep-chunks 568 --offsets 192512 266240
++                     --spill-windows 496 664 888 1024 1024 --no-spill-three-budget 6.75)
++            modes=(spill5_joint:2048 hidden2_attention_reuse:2048 external5:2048)
++            ;;
++        *)
++            printf 'Unknown checkpoint and prompt case %s\n' "$experiment" >&2
++            exit 2
++            ;;
++    esac
++    traces=()
++    for layout in "${modes[@]}"; do
++        IFS=: read -r mode window <<< "$layout"
++        prefix="$out/$experiment-$mode"
++        "${MOE_NSYS}" profile "${capture[@]}" --output "$prefix" "${MOE_PYTHON}" -m "$module" \
++            "$model" "$corpus" "$prefix.csv" "${common[@]}" --retired-attention-window "$window" --only "$mode" \
++            > "$prefix.log" 2>&1
++        "${MOE_NSYS}" export --type=sqlite --output "$prefix.sqlite" "$prefix.nsys-rep" >> "$prefix.log" 2>&1
++        traces+=("$prefix.sqlite")
++        printf '%s,%s,%s\n' "$experiment" "$mode" "$window" | tee -a "$out/status.csv"
++    done
++    mkdir -p "$out/$experiment"
++    "${MOE_PYTHON}" "$analyzer" "$out/$experiment" "${traces[@]}"
++done
+diff --git a/run_retired_attention_cap.py b/run_retired_attention_cap.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c8ede9d6993d55ad04bfed249eb1d7f5bc4498ae
+--- /dev/null
++++ b/run_retired_attention_cap.py
+@@ -0,0 +1,82 @@
++"""Check whole-process native caps around measured OLMoE expert lifetimes."""
++
++import argparse
++import csv
++from pathlib import Path
++import subprocess
++import sys
++
++
++MIB = 2**20
++MODULE = "experiments.compact_moe_route.bench_retired_norm_model"
++SCHEDULES = ("hidden2_attention_reuse", "hidden2_attention_fresh", "hidden2_attention_release",
++             "hidden2_attention_inplace", "hidden2_panel_attention_reuse", "spill3_joint", "external3")
++
++
++def run(command, path):
++    with path.open("w") as log:
++        return subprocess.run([sys.executable, "-u", "-m", MODULE, *command], stdout=log, stderr=subprocess.STDOUT)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("data", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("uncapped", type=Path)
++    parser.add_argument("--mib", nargs="+", type=int)
++    parser.add_argument("--arms", nargs="+", choices=SCHEDULES, default=SCHEDULES)
++    args = parser.parse_args()
++    args.output.mkdir(parents=True, exist_ok=False)
++    peaks = []
++    for mode in SCHEDULES[:4]:
++        path = args.uncapped / f"olmoe-2048-1024-{mode}.csv"
++        with path.open(newline="") as file:
++            for row in csv.DictReader(file):
++                peaks.append(max(int(row[k]) for k in ("startup_peak_reserved_bytes", "peak_reserved_bytes",
++                                                       "graph_peak_reserved_bytes", "replay_peak_reserved_bytes")))
++    base = min(peaks) // MIB
++    caps = args.mib or sorted({base-4, base-2, base, max(peaks)//MIB})
++    if min(caps) <= 0:
++        parser.error("Use positive native reservation ceilings")
++    corpus = args.data / "granite-input/wikitext-2-raw-v1/test-00000-of-00001.parquet"
++    model = args.data / "olmoe-input"
++    prefix = [str(model), str(corpus)]
++    common = ["--budget", "8.5", "--tokens", "2048", "--tiled-route", "--sweep-chunks", "512", "--layer-scratch",
++              "--terminal-fc1", "--offsets", "204800", "271360", "--no-spill-three-budget", "11.25",
++              "--spill-windows", "536", "672", "840", "--retired-attention-window", "1024", "--samples", "1",
++              "--replays", "1"]
++    oracle = args.output / "olmoe-2048-oracle.json"
++    run([*prefix, str(oracle), *common, "--write-oracle"], args.output / "oracle.log").check_returncode()
++    with (args.output / "status.csv").open("w", newline="") as file:
++        writer = csv.writer(file, lineterminator="\n")
++        writer.writerow(("cap_mib", "mode", "status", "failure_stage"))
++        for cap in caps:
++            for mode in args.arms:
++                stem = args.output / f"{cap}-{mode}"
++                data = stem.with_suffix(".csv")
++                log = stem.with_suffix(".log")
++                result = run([*prefix, str(data), *common, "--only", mode, "--oracle", str(oracle),
++                              "--process-cap-mib", str(cap)], log)
++                if result.returncode == 0:
++                    with data.open(newline="") as result_file:
++                        rows = list(csv.DictReader(result_file))
++                    if len(rows) != 2 or any(row["logits_and_kv_exact"] != "True" for row in rows):
++                        raise RuntimeError(f"Missing exact outputs from {stem}")
++                    fields = ("startup_peak_reserved_bytes", "warmup_peak_reserved_bytes", "peak_reserved_bytes",
++                              "graph_peak_reserved_bytes", "replay_peak_reserved_bytes")
++                    if max(int(row[key]) for row in rows for key in fields) > cap * MIB:
++                        raise RuntimeError(f"Native cap exceeded in {stem}")
++                    status, stage = "exact", ""
++                else:
++                    lines = log.read_text().splitlines()
++                    if not any("torch.OutOfMemoryError" in line or "CUDA out of memory" in line for line in lines):
++                        result.check_returncode()
++                    stages = [line.split()[-1] for line in lines if line.startswith("retired_hidden_cap_stage ")]
++                    status, stage = "oom", stages[-1] if stages else "startup"
++                writer.writerow((cap, mode, status, stage))
++                file.flush()
++                print(cap, mode, status, stage, flush=True)
++
++
++if __name__ == "__main__":
++    main()
