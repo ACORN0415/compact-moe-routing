@@ -24,3 +24,5 @@
 512토큰의 Granite 3.1은 두 경로의 실제 할당이 같았지만 1.90 MiB 상한을 넘었다. 그 조건은 예산을 충족한 성공으로 집계하지 않았다. Granite 3.0의 128토큰에서는 상한과 동일 피크를 만족했고 이득은 기준 반복의 변동보다 컸다. [128 Granite](granite-128.csv) · [128 Granite 3.1](granite31-128.csv) · [128 OLMoE](olmoe-128.csv) · [512 Granite](granite-512.csv) · [512 Granite 3.1](granite31-512.csv) · [512 OLMoE](olmoe-512.csv)
 
 `d29f987`에서 [실험 패치](experiment.patch)를 적용한다. 짧은 입력에는 `bench_current_row_workspace --variable-panels --input-mode preserved --splits development validation --samples 12 --replays 6 --methods variable_split_peak variable_split_peak_repeat variable_bands_peak legacy_split`을 사용한다. 프로파일에는 `--nsight --samples 1 --replays 1`을 사용하고 SQLite의 CUDA Graph 실행을 `summarize_current_row_workspace`로 집계한다.
+
+[같은 패널을 모든 전문가 레이어에 적용한 전체 프리필](model/README.ko.md)을 검증했다.
