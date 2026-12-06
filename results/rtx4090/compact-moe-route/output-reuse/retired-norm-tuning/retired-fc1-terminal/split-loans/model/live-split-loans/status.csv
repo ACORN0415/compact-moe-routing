@@ -1,0 +1,13 @@
+label,tokens,mode,cap_mib,exit
+2048-paired-terminal,2048,paired,none,0
+2048-paired-external,2048,paired,none,0
+2048-prefix_512_terminal,2048,prefix_512_terminal,none,0
+2048-spill3_joint,2048,spill3_joint,none,0
+2048-spill3_external_spill,2048,spill3_external_spill,none,0
+2048-external3,2048,external3,none,0
+2048-external3-13816,2048,external3,13816,0
+2048-spill3_external_spill-13816,2048,spill3_external_spill,13816,0
+2048-spill3_joint-13816,2048,spill3_joint,13816,0
+2048-prefix_512_terminal-13816,2048,prefix_512_terminal,13816,0
+4096-paired-terminal,4096,paired,none,0
+4096-paired-external,4096,paired,none,0
