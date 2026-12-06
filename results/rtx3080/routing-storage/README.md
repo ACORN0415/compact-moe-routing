@@ -5354,6 +5354,14 @@ packed storage and sampled fallback, all shifted widths, an odd
 number of four-bit codes in one group, and the 65,536-token edge.
 [Grouped anchor graph replays](token-window-checkpoint-grouped-anchors-graph.csv)
 
+The Qwen layer check with real expert weights matched all 66
+comparisons bitwise at FC1, expert output, combine and full
+layer output. Across the paired Qwen runs the grouped layout
+used 512 extra preparation bytes and had identical FC1,
+combine and full-layer peaks. Qwen lookups borrow the router's
+393,216-byte array of expert IDs, as does the tail layout.
+[Grouped anchors with real Qwen layer weights](token-window-checkpoint-grouped-anchors-qwen.csv)
+
 ```sh
 flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_anchors QWEN_JSONL \
   --granite GRANITE_MODEL CORPUS_PARQUET --grouped-sectors 5
@@ -5363,6 +5371,9 @@ flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_c
 flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
   --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
   --exchange-patch-divisors 16 --tail-anchor-budget-eighths 5 6 --grouped-anchor-budget-eighths 5 6
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_qwen_tree_layer QWEN_JSONL QWEN_LAYER \
+  --sizes 12288 --implicit-offsets --tree-budget-bits 9 --checkpoint-windows 128 512 --checkpoint-fused \
+  --adaptive-checkpoints --exchange-patch-divisors 16 --tail-anchor-budget-eighths 5 --grouped-anchor-budget-eighths 5
 ```
 
 GPU use rose from 8% to 31% in the eight samples taken before
