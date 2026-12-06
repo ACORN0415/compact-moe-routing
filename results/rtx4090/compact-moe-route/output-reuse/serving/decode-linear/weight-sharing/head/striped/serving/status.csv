@@ -1,0 +1,9 @@
+scenario,case,cap_mib,exit
+toolagent,original-head,15186,0
+toolagent,regular4,15186,0
+toolagent,striped_scalar,15186,0
+toolagent,striped_vector,15186,0
+conversation,original-head,15336,0
+conversation,regular4,15336,0
+conversation,striped_scalar,15336,0
+conversation,striped_vector,15336,0

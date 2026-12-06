@@ -1,0 +1,10 @@
+scenario,case,cap_mib,exit
+conversation,regular8,15336,0
+conversation,explicit8,15336,0
+conversation,paired,15352,0
+granite_conversation,regular8,3508,0
+granite_conversation,explicit8,3508,0
+granite_conversation,paired,3508,0
+granite31_toolagent,regular8,7706,0
+granite31_toolagent,explicit8,7706,0
+granite31_toolagent,paired,7706,0

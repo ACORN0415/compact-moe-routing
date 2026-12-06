@@ -21,3 +21,7 @@ Granite 3.0과 3.1의 어휘 출력층은 FP16 49,155행, OLMoE는 50,304행이�
 [후속 전체 모델 대조](serving/README.ko.md)는 어휘 출력층 이외의 연산을 고정하고 실제로 두 번의 기존 디코드와 프리필을 함께 실행했다. 그 실행에 사용한 커널은 마지막 어휘 타일에서 분기하기 전에 셔플 참여 레인을 ballot으로 계산한다.
 
 [같은 CTA 형상의 가중치 로드 대조](load-controls/README.ko.md)는 정적 명령과 실측 지연을 함께 기록했다.
+
+- [전체 모델에서 명시적 가중치 로드 비교](load-controls/serving/README.ko.md)
+- [먼저 읽는 계수 개수를 맞춘 FMA 대조](prefetch/README.ko.md)
+- [가중치 물리 배치와 64비트 로드 대조](striped/README.ko.md)
