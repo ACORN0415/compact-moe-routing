@@ -21,3 +21,7 @@ RTX 4090에서 한 프리필과 이미 768토큰 KV를 가진 한 요청의 디�
 두 번째 입력의 14개 Nsight 캡처를 기존 분석기로 읽었다. 같은 체크포인트와 입력의 디코드 그래프 커널 이름·그리드 순서 해시가 모두 일치했다. OLMoE 4,096토큰에서 기존 요청의 첫 커널 시작과 마지막 커널 종료 사이에 디코드 커널이 실행되지 않은 구간을 프리필 단계와 교차했다. 다섯 묶음 대조에서 FC2와 교차한 구간은 **12.2 ms**, 두 묶음에서는 **29.1 ms**였다. FC1과 교차한 구간도 **48.8→61.7 ms** 늘었다. 이 교차는 타임라인에서의 동시 관측이며 디코드가 어느 시점에 GPU 실행을 기다리기 시작했는지는 따로 관측해야 한다. [단계별 타임라인 합계](../nsight/summary.csv) · [디코드 공백 교차값](../nsight/incumbent_gaps_by_prefill_stage.csv)
 
 [실험 패치](../experiment.patch)의 `pair_retired_attention_live.sh`를 이전 로컬 입력 디렉터리와 출력 디렉터리로 실행한다. Nsight는 `profile_retired_attention.sh`에 두 디렉터리와 [이전 Nsight 분석기](../../live-split-loans/nsight/summarize.py)를 전달한다. 두 스크립트는 `MOE_PYTHON`을 사용하며 프로파일에는 `MOE_NSYS`도 지정한다.
+
+## 디코드 우선순위와 FC2 실행 단위
+
+OLMoE 4,096토큰에서 [FC2 CTA 분할과 먼저 실행할 디코드 스텝 수](fc2-service-grid/README.ko.md)를 독립적으로 바꿨다. 같은 두 묶음에서 FC2를 분할하면 일반 우선순위의 기존 디코드가 빨라지고 새 프리필은 늦어졌다. 기존 다섯 묶음과 비교한 디코드 우선 실행 대조에서는 두 완료 시간이 모두 줄었다.

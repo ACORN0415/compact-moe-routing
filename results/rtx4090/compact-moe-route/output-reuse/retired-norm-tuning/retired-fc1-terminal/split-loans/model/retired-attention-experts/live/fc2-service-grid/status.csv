@@ -1,0 +1,8 @@
+priority,control,candidate,grid_limit,lead,exit
+0,hidden2_attention_reuse,hidden2_attention_reuse_fc2_grid,1024,,0
+-1,hidden2_attention_reuse,hidden2_attention_reuse_fc2_grid,1024,,0
+0,hidden2_attention_reuse,hidden2_attention_reuse_decode_lead,,1,0
+0,hidden2_attention_reuse,hidden2_attention_reuse_decode_lead,,4,0
+-1,spill5_joint,hidden2_attention_reuse,,,0
+-1,spill5_joint,hidden2_attention_reuse_decode_lead,,1,0
+0,spill5_joint,hidden2_attention_reuse_decode_lead,,4,0
