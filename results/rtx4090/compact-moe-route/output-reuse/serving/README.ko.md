@@ -1504,6 +1504,8 @@ Nsight에서 재사용의 두 스트림 커널 구간 교집합은 Granite 65.58
 
 뒤 요청이 자기 KV를 쓰기 직전, 접두부와 디코드 예비 공간 및 빌리지 않은 영역의 canary를 확인했다. 각 구성에서 두 입력 A→B→A의 로짓·토큰·최종 KV와 CPU 토큰열이 일치했다. 이 결과는 두 요청의 공간을 이미 준비한 실행의 관측 피크와 지연이다.
 
+OLMoE에서 관측한 예약 피크 사이의 14,595 MiB를 native 상한으로 고정하고, 같은 형상에 별도 WikiText 입력 두 개를 사용했다. 경계·겹침 두 조건에서 자기 KV와 뒤 요청 KV는 Graph 구성 14,586 MiB, 재생 14,588 MiB로 완료했다. 같은 묶음의 외부 공간은 두 조건 모두 Graph 캡처 중 20 MiB 할당에 실패했다. 자기 KV → 뒤 요청 KV의 전체 완료시간은 경계 182.19→174.07 ms, 겹침 160.80→150.33 ms였다. 네 성공 실행에서 토큰·로짓·최종 KV와 CPU 출력이 일치했다. 이 상한은 기존 KV가 올라온 뒤 Graph 구성과 시간 재생에 적용했다. [실제 상한 실행 6개](kv-suffix-reuse/peer-kv-loan-native-cap.csv)
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)
@@ -1770,3 +1772,5 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 KV 저장 순서 대조는 `bench_kv_suffix_reuse --kv-layout head_major|token_major`를 지정했다. 같은 묶음의 외부 공간은 각 레이아웃의 재사용 계획을 따랐다.
 
 묶음마다 겹치는 대조는 같은 혼합 요청 진입점의 `--schedule paired_overlap`을 사용한다.
+
+요청 간 임대의 native 한도 재검사에는 다른 오프셋 두 개와 `--native-cap-mib 14595`를 지정했다.
