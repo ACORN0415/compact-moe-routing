@@ -1,0 +1,16 @@
+allocator,policy,normalization,native_cap_mib,exit
+expandable,prefix_2048,compact,7042,0
+expandable,prefix_2048,warp,7042,0
+expandable,prefix_2048,striped,7042,0
+expandable,panel_rebuild_2048,compact,7042,0
+expandable,panel_rebuild_2048,warp,7042,0
+expandable,prefix_2048,compact,7026,1
+expandable,prefix_2048,warp,7026,1
+expandable,prefix_2048,striped,7026,0
+expandable,panel_rebuild_2048,compact,7026,1
+expandable,panel_rebuild_2048,warp,7026,1
+expandable,prefix_2048,compact,7010,1
+expandable,prefix_2048,warp,7010,1
+expandable,prefix_2048,striped,7010,1
+expandable,panel_rebuild_2048,compact,7010,1
+expandable,panel_rebuild_2048,warp,7010,1

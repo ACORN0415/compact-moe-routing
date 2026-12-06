@@ -1,0 +1,16 @@
+allocator,policy,normalization,native_cap_mib,exit,observed_peak_bytes,median_ms,requested_mib,stage
+expandable,prefix_2048,compact,7042,0,7371489280,274.9161071777344,,
+expandable,prefix_2048,warp,7042,0,7371489280,261.5889129638672,,
+expandable,prefix_2048,striped,7042,0,7358906368,297.1734924316406,,
+expandable,panel_rebuild_2048,compact,7042,0,7371489280,272.3911590576172,,
+expandable,panel_rebuild_2048,warp,7042,0,7371489280,256.82115173339844,,
+expandable,prefix_2048,compact,7026,1,,,24.00,graph_construction
+expandable,prefix_2048,warp,7026,1,,,24.00,graph_construction
+expandable,prefix_2048,striped,7026,0,7358906368,289.78173828125,,
+expandable,panel_rebuild_2048,compact,7026,1,,,24.00,graph_construction
+expandable,panel_rebuild_2048,warp,7026,1,,,24.00,graph_construction
+expandable,prefix_2048,compact,7010,1,,,24.00,graph_construction
+expandable,prefix_2048,warp,7010,1,,,24.00,graph_construction
+expandable,prefix_2048,striped,7010,1,,,24.00,graph_construction
+expandable,panel_rebuild_2048,compact,7010,1,,,24.00,graph_construction
+expandable,panel_rebuild_2048,warp,7010,1,,,24.00,graph_construction

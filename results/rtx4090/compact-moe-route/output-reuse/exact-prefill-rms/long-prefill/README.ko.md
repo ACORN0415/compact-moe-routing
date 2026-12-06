@@ -18,3 +18,5 @@ Granite 3.1에서 정규화 저장 위치와 잔차 커널을 유지한 warp 정
 7,042 MiB에서 기본 경로와 한 작업 텐서 경로는 각각 48 MiB와 24 MiB를 추가 요청하다가 실패했다. 이 표는 568토큰 묶음에 대한 관측이다. 다른 전문가 스케줄의 앞선 실험에서는 전체 FP32 작업 텐서 하나를 재사용하는 경로도 7,042 MiB를 통과했다. Granite 3.0과 OLMoE는 이번에 택한 낮은 예약 상한에서 모든 경로가 실패했다. [전체 상한 원본](status.csv) · [정확한 비교의 실제 예약 피크](cap-summary.csv) · [앞선 2,048토큰 묶음 대조](../../norm-storage-rebuild/expanded-workspace/compact-rms/README.ko.md)
 
 [구현과 재현](../README.ko.md)의 `bench_exact_prefill_norm_model`에 `--tokens 4096|8192 --offsets 201728 258048 --blocks 5`를 전달한다. 상한 실험은 `--only METHOD --native-cap-mib MIB`와 `PYTORCH_ALLOC_CONF=backend:native` 또는 `backend:native,expandable_segments:True,large_segment_size_mb:12`에서 각각 실행한다.
+
+[기존에 튜닝한 2,048토큰 전문가 묶음](tuned-workspace/README.ko.md)에서 같은 실제 예약 피크의 장문 비교를 반복했다.
