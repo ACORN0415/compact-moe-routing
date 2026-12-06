@@ -5421,10 +5421,25 @@ in the inline layout for these six routes. It treats reads of the
 expert directory as common to both layouts.
 [Inline-group address model](token-window-checkpoint-grouped-inline-sectors.csv)
 
+All 264 comparisons with real Granite expert weights matched
+bitwise at FC1, expert output, combine and full layer output.
+All 48 inline comparisons stayed packed, including the twelve
+2,048- and 4,096-token routes under staged and fused lookups,
+with and without patch exchange. The fixed group table fell
+back in all those comparisons. The inline layout required
+224–252 bytes in the 4,096-token routes' 256-byte arena.
+The fixed and inline group layouts had the same preparation
+peak, and both matched the tail layout's measured FC1, combine
+and full-layer peaks.
+[Inline group counts with real Granite layer weights](token-window-checkpoint-grouped-inline-granite.csv)
+
 ```sh
 flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_anchors QWEN_JSONL \
   --granite GRANITE_MODEL CORPUS_PARQUET --grouped-sectors 5 --inline-anchor-groups
 flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
   --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --adaptive-checkpoints --exchange-patch-divisors 16 \
   --tail-anchor-budget-eighths 5 --grouped-anchor-budget-eighths 5 --inline-anchor-groups
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL CORPUS_PARQUET GRANITE_CSV \
+  --sizes 2048 4096 --checkpoint-windows 512 --checkpoint-fused --adaptive-checkpoints --exchange-patch-divisors 16 \
+  --tail-anchor-budget-eighths 5 --grouped-anchor-budget-eighths 5 --inline-anchor-groups --allocation-only
 ```
