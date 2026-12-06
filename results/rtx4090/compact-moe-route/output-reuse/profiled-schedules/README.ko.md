@@ -52,3 +52,5 @@ SonicMoE는 배정 자체를 고려해 타일 낭비를 줄이고, DA-MoE는 실
 요청·할당 감사에는 위 패치에 이어 [계측 패치](allocator-audit.patch)를 `git apply --unidiff-zero`로 적용한다. Granite의 두 시드에 `--sizes 512 --isolate-memory --planning-margin-mib 0|1`을 지정했다.
 
 블록 감사에는 `cc8fc7c`에서 [실험 패치](profiled-schedules.patch)와 [블록 계측 패치](allocator-block-probe.patch)를 순서대로 `git apply --unidiff-zero`로 적용한다. 그 작업 트리를 모듈 경로에 두고 [블록 감사 스크립트](audit_allocator_blocks.py)에 모델·코퍼스·Granite 개발 비용표·출력 경로를 전달한다. 서로 다른 프로세스에서 `PYTORCH_ALLOC_CONF=backend:native`와 `backend:native,expandable_segments:True`를 설정하고 각각 `--allocator-label default`와 `expandable`을 사용했다.
+
+[비연속 토큰 묶음의 타일 비용](affinity-oracle/README.ko.md)은 실제 라우팅에서 메타데이터까지 포함해 묶음 순서의 효과를 계산했다.
