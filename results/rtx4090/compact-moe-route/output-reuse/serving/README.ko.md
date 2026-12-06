@@ -1430,6 +1430,23 @@ Granite는 예약·할당 피크가 두 경로에서 같았고, 쌍별 지연은
 
 두 입력의 eager 전 위치 로짓과 A→B→A의 두 요청 토큰·로짓·KV 및 후속 네 스텝을 같은 분할의 독립 기준과 비트 비교했다. 둘째 묶음이 쓰기 전에 아직 빌리지 않은 KV 셀의 canary도 확인했다. 한 묶음과 두 묶음은 서로 다른 shape의 실행이며, 동일 입력의 로짓·후속 디코드·KV 다이제스트는 분할 간에 달랐다.
 
+### 두 KV 구간을 함께 쓰는 전문가 작업 공간
+
+첫 묶음이 길고 다음 묶음이 짧으면 두 영역의 용량이 다르다. 현재 묶음의 토큰 열은 아직 실행하지 않은 레이어에서 쓸 수 있고, 다음 묶음의 토큰 열은 모든 레이어에서 쓸 수 있다. 각 영역을 공통 행 크기에 맞춰 나누고, 각 페이지의 실제 원소 오프셋을 CUDA Graph에 고정했다. 두 영역의 크기를 행 단위로 맞춘 뒤 최대공약수를 페이지 길이에 썼다. 한 영역에 행 하나도 들어가지 않으면 다른 영역에서 계속 빌린다.
+
+세 방식은 같은 주소 표현과 전문가 커널을 쓴다. 첫 번째는 레이어마다 한 영역을 고른다. 두 번째는 FC1 활성값과 FC2 패널을 서로 다른 영역에 둘 수 있지만 각 버퍼는 한 영역 안에 들어간다. 세 번째는 한 버퍼에도 두 영역의 페이지를 배정할 수 있다. 예약 피크는 모델·분할별로 같았고, 원본에는 페이지 테이블 바이트와 추가 할당 피크도 별도로 기록했다. [26개 실행 원본](kv-suffix-reuse/kv-bands.csv)
+
+| 모델 · 추가 묶음 | 첫 묶음 FC1 호출, 한 영역 → 버퍼별 → 공동 배정 | 추가 프리필 완료 ms, 같은 순서 |
+| --- | ---: | ---: |
+| Granite · 896+128 | 30 → 28 → 27 | 37.12 → 36.94 → 34.10 |
+| OLMoE · 896+128 | 19 → 17 → 17 | 88.98 → 84.13 → 84.34 |
+| Granite · 1,568+160 | 37 → 32 → 31 | 46.95 → 46.36 → 46.14 |
+| OLMoE · 1,568+160 | 19 → 18 → 17 | 111.94 → 113.23 → 111.40 |
+
+896+128에서 현재 묶음만 빌리면 첫 묶음의 FC1 호출은 Granite 43회, OLMoE 24회였다. 다음 묶음만 빌리면 각각 48회와 32회였다. 같은 896+128의 Nsight 첫 묶음에서 한 영역 → 버퍼별 → 공동 배정 순으로 병합 시간 합계는 Granite 0.313→0.301→0.295 ms, OLMoE 0.401→0.377→0.378 ms였다. OLMoE에서는 버퍼를 각각 배치했을 때 공동 배정과 호출 수 및 지연이 비슷했고, 1,568+160에서는 호출 감소에 비해 전체 지연 차이가 작았다. 512+512 대조에서는 한 영역과 공동 배정의 FC1 호출 수가 같았고 두 모델의 시간 차이는 서로 다른 방향이었다. [Nsight 집계](kv-suffix-reuse/kv-bands-nsight.csv) · [원본 커널 이벤트](kv-suffix-reuse/kv-bands-nsight-kernels.csv.gz)
+
+26회에서 동일 분할의 독립 기준에 대해 모든 새 위치의 eager 로짓, A→B→A의 로짓·토큰·전체 KV 및 후속 디코드가 비트 일치했다. 임대 시점의 미기록 영역에서도 대여 범위 밖이 보존됐다.
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1637,3 +1654,5 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 기존 접두부에 덧붙이는 대조는 `bench_kv_suffix_reuse`에 원본 행의 두 오프셋, 접두부·추가 길이, M 타일과 외부 scratch 한도를 넘겼다. `--policy`는 `borrow|external_same_scratch|external_same_chunks|external_same_paged_chunks` 중 하나다. 모델별 외부 한도는 Granite 2 MiB, OLMoE 4 MiB였고, 정확성 재생에 사용한 디코드 예비 구간은 8토큰이다. Nsight는 `--nsight`를 추가하고 CUDA profiler API 범위에서 Graph 노드 추적과 SQLite 내보내기를 켰다. `summarize_kv_suffix_reuse`에 각각 같은 이름의 실행 CSV와 SQLite를 넘기면 커널 합계를 재현할 수 있다. 실제 append 한도 대조는 원본의 바이트 상한을 MiB로 환산해 `--native-cap-mib`에 지정했다. `--panel-cols` 기본값은 256이다.
 
 묶음 사이 디코드 실험은 `bench_kv_turn_chunk_reuse`에 CSV의 `--prefix`, `--chunks`, `--incumbent-prefix`, `--incumbent-order`, 오프셋과 M 타일을 넘겼다. 외부 scratch는 Granite 2 MiB, OLMoE 4 MiB이며 패널은 256열이다. 비교 정책은 `--policy external|chunk_local|future_tokens`로 선택했다.
+
+두 KV 영역 대조는 같은 묶음 진입점의 `--policy choose_band|split_operands|two_bands`를 사용했다. `--nsight`를 추가해 CUDA profiler API 범위로 캡처하고, `summarize_kv_turn_chunks`에 실행 CSV와 같은 이름의 SQLite를 넘겼다.

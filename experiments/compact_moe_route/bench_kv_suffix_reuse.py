@@ -1,8 +1,9 @@
 """Use only future heads' unwritten suffix cells during cached-prefix MoE prefill."""
 
 import argparse
-from dataclasses import dataclass
-from math import lcm
+from dataclasses import dataclass, replace
+from itertools import chain, islice
+from math import gcd, lcm
 from pathlib import Path
 from statistics import median
 
@@ -33,15 +34,35 @@ class Window:
     tokens: int
     fc1_pages: int = 0
     fc2_pages: int = 0
+    loan_source: str = ""
 
     @property
     def pages(self):
         return self.fc1_pages + self.fc2_pages
 
 
-def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, external_elements, *, future_tokens=0):
+def place_pages(window, next_pages, later_pages, bands):
+    if window.pages <= next_pages:
+        return "future_tokens"
+    if window.pages <= later_pages:
+        return "later_layers"
+    if bands == "split_operands":
+        if window.fc1_pages <= next_pages and window.fc2_pages <= later_pages:
+            return "fc1_future"
+        if window.fc2_pages <= next_pages and window.fc1_pages <= later_pages:
+            return "fc2_future"
+    if bands == "two_bands" and window.pages <= next_pages + later_pages:
+        return "pooled"
+    return None
+
+
+def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, external_elements,
+                *, future_tokens=0, bands=None):
     row_alignment = lcm(intermediate, panel)
-    page_elements = (future_tokens or suffix) * width // row_alignment * row_alignment
+    current_rows = suffix * width // row_alignment
+    next_rows = future_tokens * width // row_alignment
+    page_rows = gcd(current_rows, next_rows) if bands else next_rows if future_tokens else current_rows
+    page_elements = page_rows * row_alignment
     candidates = tuple(sorted({min(suffix, window) for window in WINDOWS}, reverse=True))
     partitions = [(window, *workspace_sizes(window, top_k, intermediate, panel))
                   for window in candidates]
@@ -50,14 +71,23 @@ def plan_suffix(suffix, layers, heads, width, intermediate, top_k, panel, extern
         raise ValueError("The external scratch limit must fit one fallback window")
     if page_elements == 0:
         return [fallback] * layers, fallback, page_elements
+    choices = tuple(Window(window, triton.cdiv(a, page_elements), triton.cdiv(b, page_elements))
+                    for window, a, b in partitions)
+    head_pages = 2 * heads
+    next_pages = layers * head_pages * (future_tokens * width // page_elements) if future_tokens else 0
     plan = []
     for layer in range(layers):
-        loan_layers = layers if future_tokens else layers - layer - 1
-        available = loan_layers * 2 * heads
-        choices = (Window(window, triton.cdiv(a, page_elements), triton.cdiv(b, page_elements))
-                   for window, a, b in partitions)
-        plan.append(next((choice for choice in choices
-                          if choice.tokens > fallback.tokens and choice.pages <= available), fallback))
+        later_heads = (layers - layer - 1) * head_pages
+        if bands:
+            current_pages = later_heads * (suffix * width // page_elements)
+            placements = ((choice, place_pages(choice, next_pages, current_pages, bands))
+                          for choice in choices if choice.tokens > fallback.tokens)
+            choice = next((replace(choice, loan_source=source) for choice, source in placements if source), fallback)
+        else:
+            available = next_pages if future_tokens else later_heads
+            choice = next((choice for choice in choices
+                           if choice.tokens > fallback.tokens and choice.pages <= available), fallback)
+        plan.append(choice)
     return plan, fallback, page_elements
 
 
@@ -80,6 +110,7 @@ class SuffixBank:
         stride = self.cap * self.head_dim
         start = loan_start * self.head_dim
         self.pages = backing.view(-1, stride)[:, start:start + page_elements]
+        self.page_elements, self.page_stride = page_elements, stride
         count = self.pages.shape[0] if page_elements else 0
         self.ids = torch.arange(count, device=backing.device, dtype=torch.int32)
         self.visible = 0
@@ -95,14 +126,62 @@ class SuffixBank:
                 or key.shape != value.shape or key.shape[-2] != self.suffix):
             raise ValueError("Suffix writes must match the planned shape and follow layer order on the owning stream")
 
-    def future(self, index, count):
+    def check_loan(self, index):
         if self.visible != index + 1 or torch.cuda.current_stream(self.backing.device) != self.stream:
-            raise ValueError("Borrow only future head suffixes on the owning stream")
+            raise ValueError("Borrow only unwritten head suffixes on the owning stream")
+
+    def future(self, index, count):
+        self.check_loan(index)
         begin = 0 if self.future_tokens else self.visible * self.head_pages
         end = begin + count
         if end > self.ids.numel():
             raise ValueError("The workspace would extend beyond the planned suffixes")
         return self.ids[begin:end]
+
+
+class MappedSuffixBank(SuffixBank):
+    """Map pages to either future-token columns or the current columns of later layers."""
+
+    def __init__(self, backing, prefix, suffix, page_elements, *, future_tokens, plan):
+        super().__init__(backing, prefix, suffix, 0, future_tokens=future_tokens)
+        self.pages = backing.view(-1)
+        self.page_elements, self.page_stride = page_elements, 1
+        layers, heads = backing.shape[0], self.head_pages
+        head_stride = self.cap * self.head_dim
+        dtype = torch.int32 if backing.numel() <= torch.iinfo(torch.int32).max else torch.int64
+        self.layer_ids = []
+        if not page_elements:
+            return
+
+        def offsets(start, tokens, first_head):
+            for head in range(first_head, layers * heads):
+                row = head * head_stride + start * self.head_dim
+                yield from range(row, row + (tokens * self.head_dim // page_elements) * page_elements, page_elements)
+
+        future = list(offsets(prefix + suffix, future_tokens, 0))
+        for index, window in enumerate(plan):
+            later = offsets(prefix, suffix, (index + 1) * heads)
+            source = window.loan_source
+            if source == "future_tokens":
+                selected = tuple(future[:window.pages])
+            elif source == "later_layers":
+                selected = tuple(islice(later, window.pages))
+            elif source == "fc1_future":
+                selected = (*future[:window.fc1_pages], *islice(later, window.fc2_pages))
+            elif source == "fc2_future":
+                selected = (*islice(later, window.fc1_pages), *future[:window.fc2_pages])
+            else:
+                selected = tuple(islice(chain(future, later), window.pages))
+            if len(selected) != window.pages:
+                raise ValueError("Mapped workspace exceeds the planned write ranges")
+            self.layer_ids.append(torch.tensor(selected, device=backing.device, dtype=dtype))
+
+    def future(self, index, count):
+        self.check_loan(index)
+        ids = self.layer_ids[index]
+        if ids.numel() != count:
+            raise ValueError("Mapped workspace must match its captured plan")
+        return ids
 
 
 class SuffixLayer(CapacityKVLayer):
@@ -138,7 +217,7 @@ class SuffixExperts(ExpertPath):
     def setup(self, policy):
         self.policy = policy
         pages = max(chunk.pages for chunk in self.plan) if policy == "external_same_paged_chunks" else 0
-        page_elements = self.bank.pages.shape[1]
+        page_elements = self.bank.page_elements
         needed = self.common_elements
         if policy == "external_same_chunks":
             needed = max(needed, max(sum(workspace_sizes(chunk.tokens, self.top_k, self.intermediate, self.panel))
@@ -160,17 +239,19 @@ class SuffixExperts(ExpertPath):
                 if self.policy == "borrow":
                     pages = self.bank.future(index, chunk.pages)
                     workspace = self.bank.pages
+                    stride = self.bank.page_stride
                 else:
                     pages = self.external_ids[:chunk.pages]
-                    workspace = self.external[:self.external_ids.numel() * self.bank.pages.shape[1]]
-                    workspace = workspace.view(self.external_ids.numel(), self.bank.pages.shape[1])
+                    workspace = self.external[:self.external_ids.numel() * self.bank.page_elements]
+                    workspace = workspace.view(self.external_ids.numel(), self.bank.page_elements)
+                    stride = self.bank.page_elements
             for start in range(0, a.shape[0], chunk.tokens):
                 stop = min(start + chunk.tokens, a.shape[0])
                 x, selected, scores = a[start:stop], ids[start:stop], probs[start:stop]
                 if paged:
                     planned_route(x, selected, scores, weights, x, workspace, workspace, self.panel, self.block_m,
-                                  page_elements=self.bank.pages.shape[1], activation_pages=pages[:chunk.fc1_pages],
-                                  panel_pages=pages[chunk.fc1_pages:], page_stride=workspace.stride(0))
+                                  page_elements=self.bank.page_elements, activation_pages=pages[:chunk.fc1_pages],
+                                  panel_pages=pages[chunk.fc1_pages:], page_stride=stride)
                 else:
                     full_route_donor(x, selected, scores, weights, self.panel, self.block_m, scratch=self.external)
             return a

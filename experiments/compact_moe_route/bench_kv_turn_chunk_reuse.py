@@ -11,15 +11,17 @@ import torch
 from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
 from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, decode_step
 from experiments.compact_moe_route.bench_kv_suffix_reuse import (
-    SuffixBank, SuffixExperts, TAIL_SENTINEL, Window, plan_suffix, restore_prefix, snapshot_prefix,
+    SuffixBank, SuffixExperts, TAIL_SENTINEL, MappedSuffixBank, Window, plan_suffix, restore_prefix, snapshot_prefix,
 )
 from experiments.compact_moe_route.bench_model import measure
 from experiments.compact_moe_route.bench_model_peak_budget import write_csv
+from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_hard_cap import digest
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
 
 
-POLICIES = ("external", "chunk_local", "future_tokens")
+MAPPED = ("choose_band", "split_operands", "two_bands")
+POLICIES = ("external", "chunk_local", "future_tokens", *MAPPED)
 
 
 @dataclass(frozen=True)
@@ -89,9 +91,11 @@ def main():
     parser.add_argument("--scratch-mib", type=float, required=True)
     parser.add_argument("--policy", choices=POLICIES, required=True)
     parser.add_argument("--repeats", type=int, default=7)
+    parser.add_argument("--nsight", action="store_true")
     args = parser.parse_args()
+    lookahead = args.policy in ("future_tokens", *MAPPED)
     if (len(args.chunks) not in (1, 2) or min(args.prefix, args.incumbent_prefix, args.repeats, *args.chunks) < 1
-            or args.policy == "future_tokens" and len(args.chunks) != 2):
+            or lookahead and len(args.chunks) != 2):
         parser.error("Use one or two positive chunks. Future-token loans require two chunks.")
     end = args.prefix + sum(args.chunks)
     fixture_size = end + args.incumbent_prefix
@@ -114,11 +118,17 @@ def main():
     initial = SuffixBank(storage, args.prefix, end - args.prefix, 0)
     incumbent_bank = SuffixBank(incumbent, args.incumbent_prefix, 1, 0)
     chunks = []
-    for index, (start, size) in enumerate(zip(accumulate((args.prefix, *args.chunks)), args.chunks)):
-        future_tokens = end - start - size if args.policy == "future_tokens" else 0
+    for start, size in zip(accumulate((args.prefix, *args.chunks)), args.chunks):
+        future_tokens = end - start - size if lookahead else 0
+        bands = args.policy if args.policy in MAPPED and future_tokens else None
         plan, fallback, page = plan_suffix(size, layers, heads, dim, cfg.intermediate_size,
-                                           cfg.num_experts_per_tok, panel, elements, future_tokens=future_tokens)
-        chunks.append(Chunk(SuffixBank(storage, start, size, page, future_tokens=future_tokens), plan, fallback))
+                                           cfg.num_experts_per_tok, panel, elements,
+                                           future_tokens=future_tokens, bands=bands)
+        if bands:
+            bank = MappedSuffixBank(storage, start, size, page, future_tokens=future_tokens, plan=plan)
+        else:
+            bank = SuffixBank(storage, start, size, page, future_tokens=future_tokens)
+        chunks.append(Chunk(bank, plan, fallback))
     first = chunks[0]
     incumbent_index = 0 if args.incumbent_order == "first" else 1
     path = SuffixExperts(model, first.bank, first.plan, first.fallback, args.block_m, panel, elements)
@@ -175,13 +185,30 @@ def main():
 
     def check_unwritten_chunk(loan_pages):
         aperture = storage.view(-1, initial.cap * dim)[:, first.end * dim:end * dim]
-        assert torch.isnan(aperture[loan_pages:]).all().item()
-        if loan_pages:
-            page_elements = first.bank.pages.shape[1]
-            assert torch.isnan(aperture[:loan_pages, page_elements:]).all().item()
-            assert not torch.isnan(aperture[:loan_pages, :page_elements]).all().item()
+        if not loan_pages:
+            assert torch.isnan(aperture).all().item()
+            return
+        page_elements = first.bank.page_elements
+        per_head = aperture.shape[1] // page_elements
+        full, extra = divmod(min(loan_pages, aperture.shape[0] * per_head), per_head)
+        assert torch.isnan(aperture[:full, per_head * page_elements:]).all().item()
+        assert torch.isnan(aperture[full:full + bool(extra), extra * page_elements:]).all().item()
+        assert torch.isnan(aperture[full + bool(extra):]).all().item()
+        assert not torch.isnan(aperture).all().item()
 
-    loan_pages = max(window.pages for window in first.plan) if args.policy == "future_tokens" else 0
+    loan_pages = 0
+    if lookahead and first.bank.page_elements:
+        future_capacity = layers * 2 * heads * ((end - first.end) * dim // first.bank.page_elements)
+        def future_pages(window):
+            if window.loan_source == "later_layers":
+                return 0
+            if window.loan_source == "fc1_future":
+                return window.fc1_pages
+            if window.loan_source == "fc2_future":
+                return window.fc2_pages
+            return min(window.pages, future_capacity)
+
+        loan_pages = max(map(future_pages, first.plan))
 
     def verify(address, calls, captured=None, all_positions=False, use_workspace=False):
         restore(address)
@@ -234,11 +261,20 @@ def main():
         run_rows.append(time_schedule(graphs, args.repeats))
     fields = ["first_chunk_ready_ms", "append_ready_ms"] if len(chunks) == 2 else ["append_ready_ms"]
     fields.insert(incumbent_index, "incumbent_gpu_token_ready_ms")
+    if args.nsight:
+        restore(1)
+        with capture_range(True):
+            for label, graph in zip(fields, graphs, strict=True):
+                region = f"kv-turn-chunk/{cfg.model_type}/{args.policy}/{args.offsets[1]}/{label}"
+                with torch.cuda.nvtx.range(region):
+                    graph.replay()
+                    torch.cuda.synchronize()
     row = {
-        "model": cfg.model_type, "policy": args.policy, "prefix": args.prefix, "chunks": "|".join(map(str, args.chunks)),
+        "model": cfg.model_type, "profiled": args.nsight, "policy": args.policy, "prefix": args.prefix, "chunks": "|".join(map(str, args.chunks)),
         "incumbent_prefix": args.incumbent_prefix, "incumbent_order": args.incumbent_order,
         "offsets": "|".join(map(str, args.offsets)),
         "block_m": args.block_m, "panel_cols": panel, "external_scratch_bytes": path.external.nbytes,
+        "eager_resident_bytes": memory["resident_bytes"], "eager_peak_allocated_bytes": memory["peak_allocated_bytes"],
         "additional_eager_peak_bytes": memory["peak_allocated_bytes"] - common,
         "graph_peak_allocated_bytes": graph_allocated, "graph_peak_reserved_bytes": graph_reserved,
         "graph_replay_exact": 3, "eager_all_positions_exact": 2,
@@ -248,9 +284,12 @@ def main():
     }
     for index, chunk in enumerate(chunks):
         plan = [chunk.fallback] * layers if args.policy == "external" else chunk.plan
+        row[f"chunk_{index}_loan_sources"] = "|".join(window.loan_source for window in plan)
         row[f"chunk_{index}_windows"] = "|".join(str(window.tokens) for window in plan)
         row[f"chunk_{index}_fc1_calls"] = sum((chunk.bank.suffix + window.tokens - 1) // window.tokens for window in plan)
-        row[f"chunk_{index}_head_page_bytes"] = chunk.bank.pages.shape[1] * storage.element_size()
+        row[f"chunk_{index}_head_page_bytes"] = chunk.bank.page_elements * storage.element_size()
+        tables = chunk.bank.layer_ids if isinstance(chunk.bank, MappedSuffixBank) else [chunk.bank.ids]
+        row[f"chunk_{index}_page_table_bytes"] = sum(ids.nbytes for ids in tables)
         row[f"chunk_{index}_maximum_loan_bytes"] = max(window.pages for window in plan) * row[f"chunk_{index}_head_page_bytes"]
     for index, field in enumerate(fields):
         row[field] = (median(row[index] for row in run_rows[0] + run_rows[2])
