@@ -23,3 +23,16 @@ RTX 4090에서 두 Mooncake 조건의 KV 용량 단위를 16토큰으로 고정�
 두 제출 순서 각각에서 입력을 같은 주소에 A→B→A로 다시 넣었다. 새 요청의 마지막 FP16 logits, 기존 요청 두 디코드의 FP16 logits, 토큰, 쓰기 완료 KV와 보호값이 eager 기준과 일치했다. 576개 시간 측정에서 공개 토큰을 확인했고, 시나리오와 입력이 같을 때 독립 실행의 기준 해시도 일치했다.
 
 `e14bbce`에서 `git apply --unidiff-zero experiment.patch`를 적용한다. `bench_private_tail_wave MODEL CORPUS OUTPUT --scenario conversation|toolagent --policy control|early --native-cap-mib 15336|15186 --blocks 12 --offsets 210944 256000`에 밀집 전체 폭은 `--dense-expert`, 잔차 재사용은 `--donate-residual`, 전용 패널 공간 재배정은 `--donate-residual --reassign-combine`을 붙인다.
+
+## 임대 없이 이벤트 의존성만 바꾸는 대조
+
+같은 2,048열 밀집 비임대 Graph에서 조기 임대가 사용한 이벤트 의존성을 재현했다. 새 요청의 전문가 단계는 첫 디코드의 초반 레이어가 끝난 뒤 실행하고, 두 번째 디코드는 그 전문가 단계가 끝난 뒤 시작한다. 독립 입력 215040·260096마다 시작 순서 두 가지를 교차했다. 각 비교는 같은 Graph와 주소를 제약 없이 두 번 실행한 A/A를 포함한다. 아래 값은 같은 반복·순서를 짝지은 시간 감소의 중앙값이다.
+
+| 시나리오·입력 | 이벤트의 TTFT 개선 | 기존 2번째 토큰 개선 | A/A TTFT 차이 |
+|---|---:|---:|---:|
+| Conversation 215040 | −0.18 ms | +0.01 ms | +0.04 ms |
+| Conversation 260096 | −0.72 ms | −1.45 ms | −1.51 ms |
+| ToolAgent 215040 | +4.89 ms | −6.19 ms | −0.91 ms |
+| ToolAgent 260096 | +4.55 ms | −5.47 ms | +0.01 ms |
+
+ToolAgent의 두 번째 디코드에 GPU 대기 9.97–10.21 ms를 넣으면 사유 KV를 사용하지 않고도 앞선 TTFT 개선과 기존 요청 지연의 상충관계가 나타났다. 같은 이벤트가 Conversation에서 추가한 GPU 대기는 0.002 ms였다. 전체 384개 실행은 같은 native 상한과 2,048열을 유지했고, 두 제출 순서의 A→B→A 검증에서는 FP16 logits·KV·보호값이 일치했다. 재현은 `--policy control --dense-expert --dense-fence-paired --blocks 16 --offsets 215040 260096`과 같은 시나리오별 상한을 사용한다. [Conversation 원본](conversation-dense-fence-paired.csv) · [ToolAgent 원본](toolagent-dense-fence-paired.csv)
