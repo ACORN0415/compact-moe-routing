@@ -13,3 +13,5 @@ RTX 4090에 설치된 vLLM 0.8.5·PyTorch 2.6.0·CUDA 12.4를 사용했다. 세 
 측정 구간은 고정된 라우터 점수에서 ID와 확률을 만드는 부분이다. 실제 프리필·디코드 전체 지연은 [프로젝트의 대조](../README.ko.md)에 기록했다. vLLM 0.34.0의 [이전 RTX 3080 결과](../../../../../../../../../rtx3080/compact-moe-route/vllm/README.ko.md)는 top-k가 계산된 시점부터 전문가 출력을 비교한다.
 
 같은 버전의 vLLM 환경에서 `python bench_vllm_router_selection.py FIXTURE.json.gz OUTPUT.csv`를 실행한다. 입력은 [Granite 3.0](../projection-controls/granite_conversation.selector.json.gz), [Granite 3.1](../projection-controls/granite31_toolagent.selector.json.gz), [OLMoE](../projection-controls/toolagent.selector.json.gz)다. [실행 코드](bench_vllm_router_selection.py) · [상태](status.csv)
+
+[동일 프로세스의 정확한 융합 비교](exact-comparator/README.ko.md)는 이 외부 기준에 정확한 CUDA 선택기를 추가했다.
