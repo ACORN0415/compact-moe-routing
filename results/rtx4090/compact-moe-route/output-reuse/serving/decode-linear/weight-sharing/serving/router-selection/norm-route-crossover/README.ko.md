@@ -13,3 +13,5 @@
 R3는 학습 단계에서 저장한 라우팅을 재생한다. 기존 counterfactual routing 분석은 고정 모델에 다른 전문가 선택을 넣어 토큰 손실을 비교한다. 여기서는 같은 토큰·가중치에서 실제 FP16 정규화가 만든 차이만 넣어 전문가 입력과 라우팅 확률 경로를 분리했다. [R3](https://arxiv.org/abs/2510.11370) · [Counterfactual routing analysis](https://arxiv.org/abs/2605.07260)
 
 `e14bbce`에서 패치를 적용한 뒤 `python -m experiments.compact_moe_route.bench_norm_route_crossover MODEL CORPUS OUTPUT.csv --offsets 150528 234496 --teacher-steps 16`으로 실행한다. [검증 상태](status.csv)
+
+[출력 토큰이 달라진 행의 재실행](greedy-margin/README.ko.md)에서는 정확한 정규화가 요청별 전체 FP16 로짓을 복원했다.
