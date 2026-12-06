@@ -1,0 +1,1739 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e4b8a14..4024d50 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -97 +97 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+@@ -140,0 +141,2 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++    if row_inv_rms is not None:
++        row_scale = tl.load(row_inv_rms + safe_rows, mask_m, 0)
+@@ -146,0 +149,4 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++        if row_inv_rms is not None:
++            gamma = tl.load(norm_gamma + k * BLOCK_K + rk, rk < k_left, 0).to(tl.float32)
++            rounded = (a.to(tl.float32) * row_scale[:, None]).to(tl.float16)
++            a = (rounded.to(tl.float32) * gamma[None, :]).to(tl.float16)
+@@ -282 +288 @@ def grouped_gemm_direct_kernel(
+-        PREFIX_COLUMNS: tl.constexpr = 0):
++        PREFIX_COLUMNS: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+@@ -323 +329,2 @@ def grouped_gemm_direct_kernel(
+-                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
++                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS,
++                   row_inv_rms=row_inv_rms, norm_gamma=norm_gamma)
+@@ -451 +458 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-                        token_assignment_top_k=1, _indexed_lease=None):
++                        token_assignment_top_k=1, _indexed_lease=None, source_norm=None):
+@@ -499,0 +507,10 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
++    row_inv_rms, norm_gamma = (None, None) if source_norm is None else source_norm
++    if source_norm is not None and (
++        not swiglu or token_ids is None or secondary_a is not None or _indexed_workspace is not None
++        or a.ndim != 2 or a.dtype != torch.float16 or (weight_scales is not None or activation_scales is not None)
++        or row_inv_rms.shape != (a.shape[0],) or norm_gamma.shape != (a.shape[1],)
++        or row_inv_rms.dtype != torch.float32 or norm_gamma.dtype != torch.float16
++        or row_inv_rms.device != a.device or norm_gamma.device != a.device
++        or not row_inv_rms.is_contiguous() or not norm_gamma.is_contiguous()
++    ):
++        raise ValueError("Expected FP16 gathered FC1 with a per-row FP32 inverse RMS and FP16 scale")
+@@ -558 +575 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-            output_assignment_rows=output_assignment_rows,
++            output_assignment_rows=output_assignment_rows, row_inv_rms=row_inv_rms, norm_gamma=norm_gamma,
+diff --git a/experiments/compact_moe_route/bench_norm_route_crossover.py b/experiments/compact_moe_route/bench_norm_route_crossover.py
+new file mode 100644
+index 0000000..df7a68c
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_norm_route_crossover.py
+@@ -0,0 +1,159 @@
++"""Trace natural FP16 normalization differences through MoE values and routing."""
++
++import argparse
++from itertools import accumulate
++from pathlib import Path
++
++import torch
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
++from experiments.compact_moe_route.bench_model import ExpertPath
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
++from experiments.compact_moe_route.bench_serving_workspace import prefill
++from experiments.compact_moe_route.decode_projection_order import attention_by_weight
++from experiments.compact_moe_route.decode_router_selection import select_router_experts, singleton_router_logits
++from experiments.compact_moe_route.decode_slots import decode_slots
++
++
++def changed_values(left, right):
++    return (left.contiguous().view(torch.int16) != right.contiguous().view(torch.int16)).flatten(1).sum(-1)
++
++
++def route(activation, router, granite):
++    scores = singleton_router_logits(activation.split(1), router)
++    ids, probs = select_router_experts(scores, router, granite=granite)
++    return scores, ids, probs
++
++
++class FixedExpertGraph:
++    def __init__(self, activation, ids, probabilities, weights, block):
++        self.activation = activation.clone()
++        self.ids = ids.clone()
++        self.probabilities = probabilities.clone()
++        self.graph, self.output = capture(lambda: decode_slots(
++            self.activation, self.ids, self.probabilities, weights, block, method="direct_slots",
++        ))
++
++    def replay(self, activation, record):
++        self.activation.copy_(activation)
++        self.ids.copy_(record[0])
++        self.probabilities.copy_(record[1])
++        self.output.fill_(float("nan"))
++        self.graph.replay()
++        return self.output.clone()
++
++
++class Audit:
++    def __init__(self, decoder):
++        self.decoder = decoder
++        self.graphs = {}
++        self.rows = []
++
++    def observe(self, offset, step, index, residuals, layer, activations, selected, router, weights, expert):
++        alternate = layer.post_attention_layernorm(torch.cat(residuals)).flatten(0, 1)
++        scores, ids, probabilities = route(alternate, router, self.decoder.granite)
++        base_scores, base_ids, base_probabilities = selected
++        activation_delta = changed_values(alternate, activations)
++        score_delta = changed_values(scores, base_scores)
++        id_delta = (ids != base_ids).sum(-1)
++        probability_delta = changed_values(probabilities, base_probabilities)
++        members_changed = (ids.sort().values != base_ids.sort().values).any(-1)
++        base_values = base_scores.float() if self.decoder.granite else base_scores.softmax(-1, dtype=torch.float32)
++        bounds = base_values.topk(base_ids.shape[1] + 1).values
++        margin = (bounds[:, -2] - bounds[:, -1]).cpu().tolist()
++        affected = bool((activation_delta + score_delta + id_delta + probability_delta).any())
++        if affected:
++            if index not in self.graphs:
++                self.graphs[index] = FixedExpertGraph(activations, base_ids, base_probabilities,
++                                                      weights, self.decoder.block_m)
++            graph = self.graphs[index]
++            original_route = (base_ids, base_probabilities)
++            changed_route = (ids, probabilities)
++            baseline = graph.replay(activations, original_route)
++            value_only = graph.replay(alternate, original_route)
++            route_only = graph.replay(activations, changed_route)
++            both = graph.replay(alternate, changed_route)
++            again = graph.replay(activations, original_route)
++            assert not bool(changed_values(again, baseline).any())
++            assert not bool(changed_values(expert, baseline).any())
++            effects = [changed_values(other, baseline) for other in (value_only, route_only, both)]
++        else:
++            effects = (torch.zeros_like(activation_delta),) * 3
++        groups = torch.stack((activation_delta, score_delta, id_delta, probability_delta,
++                              members_changed.to(torch.int64), *effects)).T.cpu().tolist()
++        for request, (activated, score, ordered, probability, member, value, route_changes, combined) in enumerate(groups):
++            self.rows.append(dict(offset=offset, step=step, layer=index, request=request,
++                                  activation_elements_changed=activated, score_elements_changed=score,
++                                  ordered_id_slots_changed=ordered, probability_slots_changed=probability,
++                                  expert_set_changed=member, replayed=int(affected),
++                                  reference_topk_boundary_margin=margin[request],
++                                  expert_elements_value_only=value, expert_elements_route_only=route_changes,
++                                  expert_elements_both=combined))
++
++
++def advance_group(decoder, states, *, batch_norm, audit=None, offset=None, step=None):
++    frames = [decoder.inputs(state) for state in states]
++    for index, (layer, block, weights) in enumerate(decoder.layers):
++        attended = attention_by_weight(layer, frames)
++        scale = layer.residual_multiplier if decoder.granite else 1.0
++        residuals = [state.hidden + (output * scale if decoder.granite else output)
++                     for state, output in zip(frames, attended, strict=True)]
++        norm = layer.post_attention_layernorm
++        normalized = norm(torch.cat(residuals)) if batch_norm else torch.cat([norm(row) for row in residuals])
++        activations = normalized.flatten(0, 1)
++        router = block.router if decoder.granite else block.gate
++        selected = route(activations, router, decoder.granite)
++        expert = decode_slots(activations, *selected[1:], weights, decoder.block_m, method="direct_slots")
++        if audit is not None:
++            audit.observe(offset, step, index, residuals, layer, activations, selected, router, weights, expert)
++        for frame, residual, result in zip(frames, residuals, expert.split(1), strict=True):
++            decoder.finish_layer(layer, frame, residual, result)
++    return torch.cat([decoder.output(frame, state, last_only=True) for frame, state in zip(frames, states, strict=True)])
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--offsets", nargs=2, type=int, default=(150528, 234496))
++    parser.add_argument("--teacher-steps", type=int, default=16)
++    args = parser.parse_args()
++    if not 1 <= args.teacher_steps <= 32:
++        raise ValueError("Use one to 32 held decode steps")
++    lengths = (256, 384, 448, 576, 704, 832, 960, 1152)
++    spans = [length + args.teacher_steps for length in lengths]
++    model, tokens = load_inputs(args.model, args.corpus, max(args.offsets) + sum(spans))
++    ExpertPath(model, False)
++    decoder = LayerwiseDecoder(model, 32 if model.config.model_type == "granitemoe" else 16)
++    audit = Audit(decoder)
++    end_to_end = []
++    for offset in args.offsets:
++        starts = tuple(accumulate((offset, *spans[:-1])))
++        originals, alternates = [], []
++        teachers = [tokens[pos+length:pos+length+args.teacher_steps].cuda()
++                    for pos, length in zip(starts, lengths, strict=True)]
++        for pos, length in zip(starts, lengths, strict=True):
++            prompt = prompt_batch(tokens, pos, length, 1)
++            originals.append(prefill(model, prompt)[0])
++            alternates.append(prefill(model, prompt)[0])
++        for step in range(args.teacher_steps):
++            for reference, experimental, teacher in zip(originals, alternates, teachers, strict=True):
++                reference.token = experimental.token = teacher[step:step+1].reshape(1, 1)
++            first = advance_group(decoder, originals, batch_norm=False, audit=audit, offset=offset, step=step)
++            second = advance_group(decoder, alternates, batch_norm=True)
++            logits = changed_values(first, second).cpu().tolist()
++            greedy = (first.argmax(-1) != second.argmax(-1)).flatten().cpu().tolist()
++            for request, (logit_count, token_changed) in enumerate(zip(logits, greedy, strict=True)):
++                end_to_end.append(dict(offset=offset, step=step, request=request,
++                                       changed_logit_elements=logit_count, greedy_token_changed=int(token_changed)))
++        del originals, alternates
++    write_csv(args.output, audit.rows)
++    write_csv(args.output.with_suffix(".output.csv"), end_to_end)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_packed_router.py b/experiments/compact_moe_route/bench_packed_router.py
+new file mode 100644
+index 0000000..f774147
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_packed_router.py
+@@ -0,0 +1,231 @@
++"""Compare exact router decisions and post-projection batching on real decode activations."""
++
++import argparse
++from collections import defaultdict
++from itertools import accumulate
++from pathlib import Path
++
++import torch
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
++from experiments.compact_moe_route.bench_model import ExpertPath
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_output_workspace import time_graphs
++from experiments.compact_moe_route.bench_serving_workspace import advance, prefill
++from experiments.compact_moe_route.decode_router_selection import select_router_experts, singleton_router_logits
++from experiments.compact_moe_route.exact_decode_gemv import DecodeProjections
++
++
++def unpack(outputs, *, granite):
++    if granite:
++        ids, probabilities, logits = outputs
++    else:
++        logits, probabilities, ids = outputs
++    return logits, ids, probabilities
++
++
++def bitwise_matches(reference, output):
++    return int((reference.contiguous().view(torch.uint8) ==
++                output.contiguous().view(torch.uint8)).all(dim=-1).sum().item())
++
++
++def singleton_router_logits_into(rows, router):
++    output = rows[0].new_empty((len(rows), router.num_experts))
++    transposed = router.weight.T
++    for row, destination in zip(rows, output.split(1), strict=True):
++        torch.mm(row, transposed, out=destination)
++    return output
++
++
++def shared_router_logits(rows, router, driver, sharing, lanes):
++    packed = torch.cat(rows)
++    output = packed.new_empty((len(rows), 1, router.num_experts))
++    driver.apply(router.weight, packed.unsqueeze(1), None, output, sharing, 4, lane_count=lanes)
++    return packed, output.squeeze(1)
++
++
++def check_selectors(router, granite, offset, layer, logits):
++    experts = torch.arange(logits.shape[-1], device=logits.device)
++    boundary = router.num_experts - router.top_k
++    boundary_ties = torch.where((experts >= boundary - 1) & (experts < boundary + 3),
++                                boundary + 1, experts)
++    near = torch.full_like(logits, -4)
++    near[:, :router.top_k-1] = 4
++    near[:, router.top_k-1] = 0
++    near[:, router.top_k] = 2.0**-24
++    near_probs = near.softmax(dim=-1, dtype=torch.float32)
++    assert bool((near[:, router.top_k-1] < near[:, router.top_k]).all())
++    assert bool((near_probs[:, router.top_k-1] == near_probs[:, router.top_k]).all())
++    assert bool((near_probs[:, router.top_k+1] < near_probs[:, router.top_k]).all())
++    views = {
++        "real": logits,
++        "reversed": logits.flip(0).flip(1),
++        "all_equal": torch.zeros_like(logits),
++        "tied_boundary": boundary_ties.to(logits.dtype).expand_as(logits).contiguous(),
++        "signed_zeros": torch.where(experts % 2 == 0, torch.zeros_like(logits), -torch.zeros_like(logits)),
++        "softmax_rounding": near,
++        "softmax_rounding_reversed": near.flip(-1),
++    }
++    for case, scores in views.items():
++        for width in range(1, scores.shape[0] + 1):
++            selected = scores[:width]
++            reference = tuple(map(torch.cat, zip(*(select_router_experts(row, router, granite=granite)
++                                                   for row in selected.split(1)), strict=True)))
++            ids, probabilities = select_router_experts(selected, router, granite=granite)
++            id_rows = bitwise_matches(reference[0], ids)
++            probability_rows = bitwise_matches(reference[1], probabilities)
++            assert id_rows == width and probability_rows == width, (case, width, router.num_experts)
++            yield dict(offset=offset, layer=layer, width=width, case=case,
++                       exact_ids=id_rows, exact_probabilities=probability_rows)
++
++
++def check_cuda_graph_replay(router, granite, initial, other):
++    inputs = initial.clone()
++    graph, outputs = capture(lambda: select_router_experts(inputs, router, granite=granite))
++    for values in (initial, other, initial):
++        inputs.copy_(values)
++        outputs[0].fill_(-1)
++        outputs[1].fill_(float("nan"))
++        graph.replay()
++        reference = tuple(map(torch.cat, zip(*(select_router_experts(row, router, granite=granite)
++                                               for row in values.split(1)), strict=True)))
++        for expect, actual in zip(reference, outputs, strict=True):
++            assert bitwise_matches(expect, actual) == len(values)
++
++
++def benchmark(router, granite, rows, offset, layer, repeats, driver=None):
++    original_logits = torch.cat([unpack(router(row), granite=granite)[0] for row in rows])
++    unchanged_logits = singleton_router_logits(rows, router)
++    if granite:
++        unchanged_logits = unchanged_logits.float()
++    batched_logits = unpack(router(torch.cat(rows)), granite=granite)[0]
++    direct_logits = singleton_router_logits_into(rows, router)
++    if granite:
++        direct_logits = direct_logits.float()
++    assert bitwise_matches(original_logits, unchanged_logits) == len(rows)
++    exact_logits = {"native_batched": bitwise_matches(original_logits, batched_logits),
++                    "singleton_out": bitwise_matches(original_logits, direct_logits)}
++
++    def singletons():
++        results = [unpack(router(row), granite=granite)[1:] for row in rows]
++        return torch.cat(rows), *(torch.cat(parts) for parts in zip(*results, strict=True))
++
++    def reordered():
++        logits = singleton_router_logits(rows, router)
++        ids, probabilities = tuple(map(torch.cat, zip(*(select_router_experts(row, router, granite=granite)
++                                                         for row in logits.split(1)), strict=True)))
++        return torch.cat(rows), ids, probabilities
++
++    def batched():
++        logits = singleton_router_logits(rows, router)
++        ids, probabilities = select_router_experts(logits, router, granite=granite)
++        return torch.cat(rows), ids, probabilities
++
++    def singleton_out():
++        logits = singleton_router_logits_into(rows, router)
++        ids, probabilities = select_router_experts(logits, router, granite=granite)
++        return torch.cat(rows), ids, probabilities
++
++    def native():
++        activations = torch.cat(rows)
++        _, ids, probabilities = unpack(router(activations), granite=granite)
++        return activations, ids, probabilities
++
++    funcs = {"singleton": singletons, "reordered": reordered, "batched_selection": batched,
++             "singleton_out": singleton_out, "native_batched": native}
++    if driver is not None:
++        for sharing in (1, 2, 4):
++            for lanes in (8, 16, 32):
++                name = f"shared_rows{sharing}_lanes{lanes}"
++
++                def shared_route(sharing=sharing, lanes=lanes):
++                    packed, logits = shared_router_logits(rows, router, driver, sharing, lanes)
++                    ids, probabilities = select_router_experts(logits, router, granite=granite)
++                    return packed, ids, probabilities
++
++                _, scores = shared_router_logits(rows, router, driver, sharing, lanes)
++                exact_logits[name] = bitwise_matches(original_logits, scores.float() if granite else scores)
++                funcs[name] = shared_route
++    graphs = {name: capture(call) for name, call in funcs.items()}
++    graphs["singleton_repeat"] = graphs["singleton"]
++    for graph, _ in graphs.values():
++        graph.replay()
++    reference = graphs["singleton"][1]
++    exact_counts = {name: tuple(bitwise_matches(expected, actual)
++                                for expected, actual in zip(reference, output, strict=True))
++                    for name, (_, output) in graphs.items()}
++    assert all(exact_counts[name][0] == len(rows) for name in funcs)
++    assert all(exact_counts[name][1:] == (len(rows),) * 2 for name in ("reordered", "batched_selection"))
++    for block in range(repeats):
++        elapsed = time_graphs(graphs, 910 + block, 1, 64)
++        for name, kernel_us in elapsed.items():
++            _, ids, probabilities = exact_counts[name]
++            yield dict(offset=offset, layer=layer, width=len(rows), block=block, method=name,
++                       gpu_us=kernel_us, exact_logits=exact_logits.get(name, len(rows)),
++                       exact_ids=ids, exact_probabilities=probabilities)
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--offsets", type=int, nargs=2, default=(174080, 217088))
++    parser.add_argument("--repeats", type=int, default=8)
++    parser.add_argument("--gemv-library", type=Path, help="Also calibrate packed projection reduction widths")
++    args = parser.parse_args()
++    lengths = (256, 384, 512, 640, 896, 1024, 1280, 1536)
++    model, tokens = load_inputs(args.model, args.corpus, max(args.offsets) + sum(lengths))
++    ExpertPath(model, False)
++    granite = model.config.model_type == "granitemoe"
++    driver = DecodeProjections(args.gemv_library) if args.gemv_library else None
++    layer_count = len(model.model.layers)
++    timed_layers = (0, layer_count // 2, layer_count - 1)
++    routers = {index: (model.model.layers[index].block_sparse_moe.router if granite else
++                       model.model.layers[index].mlp.gate) for index in range(layer_count)}
++    timings, checks, saved_logits = [], [], {}
++    for offset in args.offsets:
++        activations = defaultdict(list)
++        handles = []
++        for index, router in routers.items():
++            def record(_module, values, index=index):
++                if values[0].shape == (1, model.config.hidden_size):
++                    activations[index].append(values[0].detach().clone())
++
++            handles.append(router.register_forward_pre_hook(record))
++        try:
++            for start, length in zip(accumulate((offset, *lengths)), lengths):
++                state, _ = prefill(model, prompt_batch(tokens, start, length, 1))
++                advance(model, state)
++                del state
++        finally:
++            for handle in handles:
++                handle.remove()
++        for index, router in routers.items():
++            rows = activations[index]
++            assert len(rows) == len(lengths)
++            scores = singleton_router_logits(rows, router)
++            if index not in timed_layers:
++                expected = [unpack(router(row), granite=granite) for row in rows]
++                expected_scores, expected_ids, expected_probs = tuple(map(torch.cat, zip(*expected, strict=True)))
++                assert bitwise_matches(expected_scores, scores.float() if granite else scores) == len(rows)
++                selected_ids, selected_probs = select_router_experts(scores, router, granite=granite)
++                assert bitwise_matches(expected_ids, selected_ids) == len(rows)
++                assert bitwise_matches(expected_probs, selected_probs) == len(rows)
++                checks.append(dict(offset=offset, layer=index, width=len(rows), case="all_layers_real",
++                                   exact_ids=len(rows), exact_probabilities=len(rows)))
++                continue
++            checks.extend(check_selectors(router, granite, offset, index, scores))
++            if index in saved_logits:
++                check_cuda_graph_replay(router, granite, saved_logits[index], scores)
++            saved_logits[index] = scores
++            for width in (1, 2, 4, 6, 8):
++                timings.extend(benchmark(router, granite, rows[:width], offset, index, args.repeats, driver))
++    write_csv(args.output, timings)
++    write_csv(args.output.with_suffix(".ties.csv"), checks)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_paged_expert_scratch.py b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+index c6c51b3..dfcce9e 100644
+--- a/experiments/compact_moe_route/bench_paged_expert_scratch.py
++++ b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+@@ -21 +21 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-         input_slot=None, output_slot=None, page_stride=None):
++         input_slot=None, output_slot=None, page_stride=None, source_norm=None):
+@@ -30,0 +31 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
++    inverse_rms, gamma = source_norm if source_norm is not None else (None, None)
+@@ -41 +42 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-        PAGE_STRIDE=stride,
++        PAGE_STRIDE=stride, row_inv_rms=inverse_rms, norm_gamma=gamma,
+@@ -48 +49,2 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-                  activation_slot=None, panel_slot=None, specialize_page_tables=False, page_stride=None):
++                  activation_slot=None, panel_slot=None, specialize_page_tables=False, page_stride=None,
++                  source_norm=None):
+@@ -64 +66,2 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, page_stride=page_stride)
++         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, page_stride=page_stride,
++         source_norm=source_norm)
+diff --git a/experiments/compact_moe_route/bench_private_tail_frontier.py b/experiments/compact_moe_route/bench_private_tail_frontier.py
+index b1f0e94..59336a4 100644
+--- a/experiments/compact_moe_route/bench_private_tail_frontier.py
++++ b/experiments/compact_moe_route/bench_private_tail_frontier.py
+@@ -19,0 +20 @@ from experiments.compact_moe_route.decode_slots import decode_slots
++from experiments.compact_moe_route.decode_router_selection import select_router_experts, singleton_router_logits
+@@ -35 +36,2 @@ class DecodeFrame:
+-def grouped_layers(decoder, frames, begin, end):
++def grouped_layers(decoder, frames, begin, end, attention_order=None, router_order="singleton",
++                   fused_selector=None):
+@@ -37,2 +39,27 @@ def grouped_layers(decoder, frames, begin, end):
+-        residuals, routed = zip(*(decoder.route(layer, block, state) for state in frames), strict=True)
+-        packed = tuple(torch.cat(tensors, dim=0) for tensors in zip(*routed, strict=True))
++        attentions = [None] * len(frames) if attention_order is None else attention_order(layer, frames)
++        if router_order != "singleton":
++            residuals, activations = zip(*(decoder.activate(layer, state, attention=attention)
++                                           for state, attention in zip(frames, attentions, strict=True)), strict=True)
++            del attentions
++            router = block.router if decoder.granite else block.gate
++            logits = singleton_router_logits(activations, router)
++            if router_order in ("fused-padded", "fused-short"):
++                if router.top_k != 8 or (not decoder.granite and router.norm_topk_prob):
++                    raise ValueError("The fused router requires top-8 without OLMoE renormalization")
++                ids, probabilities = fused_selector(logits, decoder.granite, router_order == "fused-short")
++            elif router_order == "batched":
++                ids, probabilities = select_router_experts(logits, router, granite=decoder.granite)
++            else:
++                selections = [select_router_experts(row, router, granite=decoder.granite)
++                              for row in logits.split(1)]
++                ids, probabilities = tuple(torch.cat(parts) for parts in zip(*selections, strict=True))
++                del selections
++            packed = torch.cat(activations, dim=0), ids, probabilities
++            del logits, activations, ids, probabilities
++        else:
++            routed_states = [decoder.route(layer, block, state, attention=attention)
++                             for state, attention in zip(frames, attentions, strict=True)]
++            del attentions
++            residuals, routed = zip(*routed_states, strict=True)
++            del routed_states
++            packed = tuple(torch.cat(tensors, dim=0) for tensors in zip(*routed, strict=True))
+@@ -42 +69,3 @@ def grouped_layers(decoder, frames, begin, end):
+-        del residuals, routed, packed, expert_output, residual, expert
++        del residuals, packed, expert_output, residual, expert
++        if router_order == "singleton":
++            del routed
+diff --git a/experiments/compact_moe_route/bench_private_tail_wave.py b/experiments/compact_moe_route/bench_private_tail_wave.py
+new file mode 100644
+index 0000000..9f6698d
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_private_tail_wave.py
+@@ -0,0 +1,675 @@
++"""Use physically released private KV tails in a cached continuation with live decodes."""
++
++import argparse
++from contextlib import ExitStack, nullcontext
++from dataclasses import dataclass
++from functools import partial
++from hashlib import sha256
++from itertools import accumulate
++from math import ceil
++from pathlib import Path
++from random import Random
++from time import perf_counter
++
++import torch
++import triton
++import triton.language as tl
++
++from experiments.compact_moe_route.bench_decode_workspace import decode_expert, load_inputs, prompt_batch
++from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, prefill_digest
++from experiments.compact_moe_route.bench_kv_suffix_reuse import snapshot_prefix
++from experiments.compact_moe_route.bench_kv_turn_wave import Launch
++from experiments.compact_moe_route.bench_model import ExpertPath
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_paged_expert_scratch import planned_route
++from experiments.compact_moe_route.bench_private_tail_frontier import DecodeFrame, SCENARIOS, SENTINEL, expert_layer, grouped_layers
++from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
++from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
++from experiments.compact_moe_route.decode_projection_order import PackedProjections, attention_by_weight
++from experiments.compact_moe_route.exact_decode_gemv import DecodeProjections, ExplicitWeightLoads
++from experiments.compact_moe_route.green_streams import current_context, green_streams
++from experiments.compact_moe_route.joint_route import prepare_joint_route
++from experiments.compact_moe_route.queue_host_delivery import QueueHostDelivery
++
++
++POLICIES = ("control", "full_fence", "early")
++LOAN_POLICIES = ("full_fence", "early")
++PAGE = 16
++SHAPES = {
++    **SCENARIOS,
++    "granite_conversation": (512, 386, (1578, 1075, 1230, 2920, 981, 2881, 2067, 3382), 4),
++    "granite_toolagent": (512, 422, (904, 3334, 2142, 3140, 1682, 1166, 2004, 1313), 7),
++    "granite31_conversation": (512, 797, (1110, 2018, 1373, 2005, 2542, 1463, 2135, 1395), 8),
++    "granite31_toolagent": (2560, 816, (945, 1064, 3553, 964, 2002, 3762, 1363, 916), 6),
++}
++
++
++@dataclass(frozen=True)
++class Geometry:
++    heads: int
++    dim: int
++    layers: int
++    hidden: int
++    unit: int
++    external_mib: int
++
++    @classmethod
++    def from_model(cls, model):
++        cfg = model.config
++        external = 2 if cfg.model_type == "granitemoe" and cfg.hidden_size == 1024 else 4
++        return cls(cfg.num_key_value_heads, getattr(cfg, "head_dim", None) or
++                   cfg.hidden_size // cfg.num_attention_heads, cfg.num_hidden_layers,
++                   cfg.hidden_size, cfg.intermediate_size, external)
++
++    @property
++    def last(self):
++        return self.layers - 1
++
++
++@triton.jit
++def _return_loan(storage, addresses, UNIT: tl.constexpr, VALUE: tl.constexpr):
++    base = tl.load(addresses + tl.program_id(0)).to(tl.int64)
++    columns = tl.arange(0, UNIT)
++    tl.store(storage + base + columns, VALUE)
++
++
++@dataclass(frozen=True)
++class Placement:
++    panel: int
++    activation_pages: torch.Tensor
++    panel_pages: torch.Tensor
++    loan: torch.Tensor
++
++
++@dataclass(frozen=True)
++class DecodeAndVocabulary:
++    decoder: torch.cuda.CUDAGraph
++    vocabulary: torch.cuda.CUDAGraph
++
++    def replay(self):
++        self.decoder.replay()
++        self.vocabulary.replay()
++
++
++class Arena:
++    def __init__(self, device, prefix, suffix, lengths, cut, fine_page, g):
++        external_base = g.external_mib * 2**19 + PAGE * g.layers * 2 * g.heads * g.dim
++        coarse = [ceil(total / PAGE) * PAGE for total in (prefix + suffix, *lengths)]
++        self.capacities = (coarse if fine_page is None
++                           else [coarse[0], *(ceil((length + 2) / fine_page) * fine_page for length in lengths)])
++        self.freed = sum(old - new for old, new in zip(coarse, self.capacities, strict=True)) * g.layers * 2 * g.heads * g.dim
++        external = external_base + self.freed
++        if any(length + 2 > capacity for length, capacity in zip(lengths, self.capacities[1:], strict=True)):
++            raise ValueError("Two decode steps must fit the donors' private last KV blocks")
++        norm_elements = suffix * g.hidden
++        bank_sizes = tuple(g.layers * 2 * g.heads * capacity * g.dim for capacity in self.capacities)
++        self.offsets = tuple(accumulate((external + norm_elements, *bank_sizes)))
++        self.data = torch.empty(self.offsets[-1], device=device, dtype=torch.float16)
++        self.norm = self.data[external:external + norm_elements].view(1, suffix, g.hidden)
++        self.banks = tuple(self.data[start:stop].view(g.layers, 2, 1, g.heads, capacity, g.dim)
++                           for start, stop, capacity in zip(self.offsets[:-1], self.offsets[1:], self.capacities, strict=True))
++        root = self.offsets[0]
++        arrival_capacity = self.capacities[0]
++        common = list(range(0, root, g.unit))
++        for plane in range(g.last * 2 * g.heads, g.layers * 2 * g.heads):
++            row = root + plane * arrival_capacity * g.dim
++            common.extend(range(row + prefix * g.dim, row + arrival_capacity * g.dim - g.unit + 1, g.unit))
++        tail = []
++        for base, length, capacity in zip(self.offsets[1:-1], lengths, self.capacities[1:], strict=True):
++            for plane in range(cut * 2 * g.heads):
++                row = base + plane * capacity * g.dim
++                tail.extend(range(row + (length + 2) * g.dim, row + capacity * g.dim - g.unit + 1, g.unit))
++        self.placements = {}
++        options = ((False, 128, common), (True, 256, common + tail))
++        if fine_page is not None:
++            columns = 256 if suffix * 8 * (g.unit + 256) <= len(common)*g.unit else 128
++            options = ((False, columns, common),)
++        for borrow, columns, offsets in options:
++            fc1 = suffix * 8
++            fc2 = ceil(suffix * 8 * columns / g.unit)
++            used = offsets[:fc1 + fc2]
++            if len(used) != fc1 + fc2:
++                raise ValueError("The expected fixed geometry does not fit its mapped pages")
++            page_ids = torch.tensor(used, dtype=torch.int64, device=device)
++            borrowed = used[len(common):]
++            self.placements[borrow] = Placement(columns, page_ids[:fc1], page_ids[fc1:],
++                                                torch.tensor(borrowed, dtype=torch.int64, device=device))
++
++
++def run_wave(a, b, streams, policy, order, *, profile=False):
++    a_stream, b_stream = streams
++    host = torch.cuda.current_stream()
++    start, finish = (torch.cuda.Event(enable_timing=True) for _ in range(2))
++    events = {name: torch.cuda.Event(enable_timing=True)
++              for name in ("a_ready", "release", "b1", "a_start_expert", "returned", "a_done", "b2_start", "b2")}
++    participants = len(b[1].outputs)
++
++    def replay(stage, label):
++        scope = torch.cuda.nvtx.range(f"tail-stage/{label}") if profile else nullcontext()
++        with scope:
++            stage.graph.replay()
++
++    with QueueHostDelivery((2,) * participants + (1,), streams) as delivery:
++        begin = perf_counter()
++        start.record()
++
++        def submit_a_front():
++            with torch.cuda.stream(a_stream):
++                a_stream.wait_event(start)
++                replay(a[0], "prefill_front")
++                events["a_ready"].record()
++
++        def submit_b_first():
++            with torch.cuda.stream(b_stream):
++                b_stream.wait_event(start)
++                replay(b[0], "decode_first_front")
++                events["release"].record()
++                replay(b[1], "decode_first_tail")
++                events["b1"].record()
++                delivery.publish([(i, 0, cohort.token) for i, (cohort, _) in enumerate(b[1].outputs)])
++
++        actions = (submit_a_front, submit_b_first) if order == "prefill_first" else (submit_b_first, submit_a_front)
++        for submit in actions:
++            submit()
++
++        with torch.cuda.stream(a_stream):
++            if policy in LOAN_POLICIES:
++                a_stream.wait_event(events["release" if policy == "early" else "b1"])
++            events["a_start_expert"].record()
++            replay(a[1], "prefill_expert")
++            events["returned"].record()
++            replay(a[2], "prefill_final")
++            events["a_done"].record()
++            delivery.publish([(participants, 0, a[2].outputs[0].token)])
++        with torch.cuda.stream(b_stream):
++            if policy in LOAN_POLICIES:
++                b_stream.wait_event(events["returned"])
++            events["b2_start"].record()
++            replay(b[2], "decode_second")
++            events["b2"].record()
++            delivery.publish([(i, 1, cohort.token) for i, (cohort, _) in enumerate(b[2].outputs)])
++        host.wait_event(events["a_done"])
++        host.wait_event(events["b2"])
++        finish.record()
++        finish.synchronize()
++        tokens, times = delivery.finish()
++
++    stamp = {label: start.elapsed_time(event) for label, event in events.items()}
++    return tokens, dict(**{f"{key}_gpu_ms": value for key, value in stamp.items()},
++                        makespan_gpu_ms=start.elapsed_time(finish),
++                        a_cpu_ttft_ms=(times[-1][0] - begin)*1000,
++                        b1_cpu_ms=(max(t[0] for t in times[:-1]) - begin)*1000,
++                        b2_cpu_ms=(max(t[1] for t in times[:-1]) - begin)*1000,
++                        incumbent_max_gap_ms=max((t[1]-t[0])*1000 for t in times[:-1]),
++                        makespan_cpu_ms=(max(t[-1] for t in times) - begin)*1000)
++
++
++@torch.inference_mode()
++def main():
++    with ExitStack() as runtime:
++        run(runtime)
++
++
++def capture_lane(stream, calls, context, runtime, *, pool=None):
++    pool = torch.cuda.graph_pool_handle() if pool is None else pool
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        for call in calls:
++            call()
++    stream.synchronize()
++
++    def release(graph):
++        scope = nullcontext() if context is None else current_context(context)
++        with scope:
++            graph.reset()
++
++    stages = []
++    scope = nullcontext() if context is None else current_context(context)
++    with scope:
++        for call in calls:
++            graph = torch.cuda.CUDAGraph()
++            runtime.callback(release, graph)
++            with torch.cuda.graph(graph, stream=stream, pool=pool):
++                output = call()
++            stages.append(Launch(graph, output))
++    return stages
++
++
++def run(runtime):
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--scenario", choices=SHAPES, required=True)
++    parser.add_argument("--offsets", type=int, nargs=2, default=(151552, 224256))
++    parser.add_argument("--blocks", type=int, default=20)
++    parser.add_argument("--policy", choices=("paired", *POLICIES), default="paired")
++    parser.add_argument("--native-cap-mib", type=int)
++    parser.add_argument("--decode-sms", type=int,
++                        help="Use disjoint Green Contexts and reserve this many SMs for decode")
++    parser.add_argument("--dense-expert", action="store_true",
++                        help="Use full-width experts as in the preceding prefill layers")
++    parser.add_argument("--attention-order", choices=("request", "weight"), default="request")
++    parser.add_argument("--decode-gemv-library", type=Path,
++                        help="Use a measured GEMV reduction for the grouped attention projections")
++    parser.add_argument("--decode-gemv-rows", type=int, choices=(1, 2, 4, 8), default=4)
++    parser.add_argument("--decode-gemv-tile", type=int, choices=(4, 8), default=4)
++    parser.add_argument("--decode-head-rows", type=int, choices=(1, 2, 4, 8),
++                        help="Use the exact vocabulary projection with this many rows per CTA")
++    parser.add_argument("--decode-head-load", choices=("once", "prefetch4_sync", "prefetch1_sync"))
++    parser.add_argument("--gemv-paired", choices=("all", "row-sharing", "head", "prefetch", "router", "router-fused"),
++                        help="Interleave attention or vocabulary projection CUDA Graphs")
++    parser.add_argument("--fused-selector-library", type=Path, help="Use the verified standalone CUDA selector")
++    parser.add_argument("--share-decode-logits", nargs="?", const="split", choices=("split", "joined"),
++                        help="Retain output banks across mutually exclusive decode Graphs")
++    parser.add_argument("--share-vocabulary-graphs", action="store_true",
++                        help="Capture the original vocabulary path once per step across attention variants")
++    parser.add_argument("--nsight", action="store_true")
++    parser.add_argument("--fine-page", type=int, choices=(1, 8),
++                        help="Give the control all memory returned by finer incumbent KV pages")
++    parser.add_argument("--duplicate-control", action="store_true",
++                        help="Include an independent capture of the same control in the paired run")
++    args = parser.parse_args()
++    prefix, suffix, lengths, cut = SHAPES[args.scenario]
++    span = prefix + suffix + sum(lengths)
++    if min(args.offsets) < 0 or abs(args.offsets[0]-args.offsets[1]) < span or args.blocks < 1:
++        parser.error("Use disjoint inputs and positive sample counts")
++    if args.native_cap_mib is not None and (args.policy == "paired" or args.native_cap_mib <= 0):
++        parser.error("Use a single policy and a positive native cap")
++    if args.fine_page is not None and args.policy != "control":
++        parser.error("Fine-page geometry is a separate no-loan control")
++    if args.dense_expert and (args.fine_page is not None or args.policy != "control"):
++        parser.error("The dense control uses the original coarse arena without a loan")
++    if args.decode_gemv_library is not None and (args.attention_order != "weight" or
++                                                 torch.cuda.get_device_capability() != (8, 9)):
++        parser.error("Use the measured Ada reduction with weight-ordered attention")
++    if args.gemv_paired and (args.decode_gemv_library is None or not args.dense_expert
++                             or (args.nsight and args.gemv_paired not in ("prefetch", "router", "router-fused"))):
++        parser.error("Pair exact GEMV paths with the dense prefill, or profile a single path")
++    if (args.gemv_paired == "router-fused") != (args.fused_selector_library is not None):
++        parser.error("Use an exact router library with the fused selector comparison")
++    if args.decode_head_rows is not None and (args.decode_gemv_library is None or args.gemv_paired):
++        parser.error("Select a head row count with the exact GEMV or use --gemv-paired head")
++    if args.decode_head_load is not None and args.decode_head_rows not in (4, 8):
++        parser.error("Use four or eight rows for the matched prefetch kernel")
++    if args.share_vocabulary_graphs and (
++        args.gemv_paired not in ("all", "row-sharing") or args.share_decode_logits
++    ):
++        parser.error("Compare the attention variants with the same dedicated vocabulary Graphs")
++    if args.duplicate_control and args.policy != "paired":
++        parser.error("Use duplicate controls only in a paired run")
++    model, corpus = load_inputs(args.model, args.corpus, max(args.offsets)+span)
++    shape = Geometry.from_model(model)
++    supported = {"granite": ("granitemoe", 1024), "granite31": ("granitemoe", 1536)}
++    expected_model = supported.get(args.scenario.split("_")[0], ("olmoe", 2048))
++    if (model.config.model_type, shape.hidden) != expected_model:
++        parser.error("Use the matching checkpoint for the scenario")
++    ExpertPath(model, False)
++    decoder = LayerwiseDecoder(model, 16)
++    memory = Arena(model.device, prefix, suffix, lengths, cut, args.fine_page, shape)
++    arrival_bank, *incumbent_banks = memory.banks
++    prompt = torch.empty((1, suffix), device=model.device, dtype=torch.int64)
++    seeds = torch.zeros((3, len(lengths), 1, 1), device=model.device, dtype=torch.int64)
++    logit_bank = None
++    logit_shape = (len(lengths), 1, 1, model.lm_head.out_features)
++    if args.share_decode_logits == "split":
++        logit_bank = tuple(torch.empty(logit_shape, device=model.device, dtype=model.dtype) for _ in range(2))
++    elif args.share_decode_logits == "joined":
++        logit_bank = torch.empty((2, *logit_shape), device=model.device, dtype=model.dtype).unbind(0)
++    shared_logit_bytes = 0 if logit_bank is None else sum(slab.nbytes for slab in logit_bank)
++    hidden_bank = (torch.zeros((2, len(lengths), 1, 1, shape.hidden), device=model.device, dtype=model.dtype)
++                   if args.share_vocabulary_graphs else None)
++
++    def image(offset):
++        full = prompt_batch(corpus, offset, prefix+suffix, 1)
++        original = snapshot_prefix(model, full[:, :prefix])
++        inc = []
++        for start, length in zip(accumulate((offset+prefix+suffix, *lengths)), lengths):
++            query = prompt_batch(corpus, start, length, 1)
++            state, _ = prefill(model, query)
++            kv = tuple((layer.keys.cpu(), layer.values.cpu()) for layer in state.cache.layers)
++            inc.append((kv, state.token.cpu()))
++        return original, full[:, prefix:].clone(), inc
++
++    images = [image(offset) for offset in args.offsets]
++
++    def preload(bank, saved):
++        bank.fill_(SENTINEL)
++        for pair, (keys, values) in zip(bank, saved, strict=True):
++            pair[0, ..., :keys.shape[-2], :].copy_(keys)
++            pair[1, ..., :values.shape[-2], :].copy_(values)
++
++    def restore(address):
++        saved, suffix_ids, incumbents = images[address]
++        preload(arrival_bank, saved)
++        prompt.copy_(suffix_ids)
++        for index, (bank, (kv, token)) in enumerate(zip(incumbent_banks, incumbents, strict=True)):
++            preload(bank, kv)
++            seeds[0, index].copy_(token)
++
++    def reference():
++        arrival, output = prefill(model, prompt, cache=bind_cache(arrival_bank, prefix))
++        states = [Cohort(seed.clone(), bind_cache(bank, length))
++                  for seed, bank, length in zip(seeds[0], incumbent_banks, lengths, strict=True)]
++        decode = [[prefill_digest(state, advance(model, state)) for state in states] for _ in range(2)]
++        return prefill_digest(arrival, output), decode
++
++    expected = []
++    for address in range(2):
++        restore(address)
++        expected.append(reference())
++    restore(0)
++
++    a_state, b_state = {}, {}
++    if args.decode_sms is None:
++        a_stream, b_stream = torch.cuda.Stream(), torch.cuda.Stream(priority=-1)
++        contexts, sm_counts = (None, None), ("", "")
++    else:
++        (a_stream, b_stream), sm_counts, contexts = runtime.enter_context(green_streams(args.decode_sms))
++    expert_output = torch.empty((suffix, shape.hidden), device=prompt.device, dtype=model.dtype)
++
++    def a_front():
++        cohort = Cohort(prompt, bind_cache(arrival_bank, prefix))
++        frames = decoder.inputs(cohort)
++        for index in range(shape.last-1):
++            expert_layer(decoder, frames, index)
++        layer, block, _ = decoder.layers[shape.last-1]
++        norm = layer.post_attention_layernorm
++
++        def normalize(residual):
++            x = residual.float()
++            reciprocal = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm.variance_epsilon)
++            x = x * reciprocal
++            a_state["reciprocal"] = reciprocal.flatten()
++            return torch.mul(norm.weight, x.to(residual.dtype), out=memory.norm)
++
++        residual, (_, ids, probs) = decoder.route(layer, block, frames, post_norm=normalize)
++        a_state.update(cohort=cohort, frames=frames, residual=residual, ids=ids, probs=probs)
++        return ()
++
++    def a_expert(borrow):
++        placement = memory.placements[borrow]
++        layer, _, weights = decoder.layers[shape.last-1]
++        ids, probs = a_state["ids"], a_state["probs"]
++        residual = a_state["residual"]
++        if args.dense_expert:
++            output = decode_expert(memory.norm.view(-1, shape.hidden), ids, probs, weights, 16, "mixed", False)
++            decoder.finish_layer(layer, a_state["frames"], residual, output)
++            return ()
++        route = prepare_joint_route(ids, ids[:0], weights[0].shape[0])
++        planned_route(residual.view(-1, shape.hidden), ids, probs, weights, expert_output, memory.data,
++                      memory.data, placement.panel, 16, page_elements=shape.unit, page_stride=1,
++                      activation_pages=placement.activation_pages, panel_pages=placement.panel_pages,
++                      route=route, source_norm=(a_state["reciprocal"], layer.post_attention_layernorm.weight))
++        if decoder.granite:
++            expert_output.mul_(layer.residual_multiplier)
++        residual.add_(expert_output.view_as(residual))
++        a_state["frames"].hidden = residual
++        arrival_bank[-1, ..., prefix+suffix:, :].fill_(SENTINEL)
++        if placement.loan.numel():
++            _return_loan[(placement.loan.numel(),)](memory.data, placement.loan, shape.unit, SENTINEL)
++        return ()
++
++    def a_final():
++        frames, cohort = a_state["frames"], a_state["cohort"]
++        expert_layer(decoder, frames, shape.last, last_only=True)
++        output = decoder.output(frames, cohort, last_only=True)
++        return cohort, output
++
++    projection_driver = (DecodeProjections(args.decode_gemv_library)
++                         if args.decode_gemv_library is not None else None)
++    if args.fused_selector_library is not None:
++        from experiments.compact_moe_route.fused_router_selection import Selector
++
++        fused_selector = Selector(args.fused_selector_library)
++    else:
++        fused_selector = None
++
++    def attention_method(layout):
++        if layout == "request":
++            return None
++        if layout == "weight":
++            return attention_by_weight
++        projections = PackedProjections(projection_driver, int(layout.removeprefix("rows")),
++                                        args.decode_gemv_tile)
++        return partial(attention_by_weight, projections=projections)
++
++    def b_front(step, stop, attention_order, router_order="singleton"):
++        cohorts = [Cohort(seed, bind_cache(bank, length+step))
++                   for seed, bank, length in zip(seeds[step], incumbent_banks, lengths, strict=True)]
++        frames = [decoder.inputs(cohort) for cohort in cohorts]
++        b_state[step] = DecodeFrame(cohorts, frames)
++        grouped_layers(decoder, frames, 0, stop, attention_order, router_order=router_order,
++                       fused_selector=fused_selector)
++        return ()
++
++    def b_tail(step, start, attention_order, head, router_order="singleton"):
++        current = b_state[step]
++        grouped_layers(decoder, current.inputs, start, shape.layers, attention_order, router_order=router_order,
++                       fused_selector=fused_selector)
++        if hidden_bank is not None:
++            for slot, (frame, cohort) in enumerate(zip(current.inputs, current.cohorts, strict=True)):
++                hidden_bank[step, slot].copy_(frame.hidden)
++                cohort.token = seeds[step+1, slot]
++            return tuple(current.cohorts)
++        if head is None:
++            projected = (decoder.output(frame, cohort, last_only=True)
++                         for frame, cohort in zip(current.inputs, current.cohorts, strict=True))
++        else:
++            normalized = [decoder.body.norm(frame.hidden)[:, -1:, :] for frame in current.inputs]
++            raw_logits, = head((model.lm_head,), normalized)
++            projected = (decoder.finish_output(cohort, result)
++                         for cohort, result in zip(current.cohorts, raw_logits, strict=True))
++        if logit_bank is None:
++            logits = tuple(projected)
++        else:
++            # The two steps are disjoint, and run_wave waits before another layout can use the bank.
++            logits = logit_bank[step].unbind(0)
++            for destination in logits:
++                destination.copy_(next(projected))
++        for slot, cohort in enumerate(current.cohorts):
++            seeds[step+1, slot].copy_(cohort.token)
++        return tuple(zip(current.cohorts, logits, strict=True))
++
++    def b_next(attention_order, head, router_order="singleton"):
++        b_front(1, 0, attention_order, router_order)
++        return b_tail(1, 0, attention_order, head, router_order)
++
++    def vocabulary_step(step):
++        outputs = []
++        for slot, hidden in enumerate(hidden_bank[step].unbind(0)):
++            token = seeds[step+1, slot]
++            cohort = Cohort(token, None)
++            normalized = decoder.body.norm(hidden)
++            logits = model.lm_head(normalized[:, -1:, :])
++            outputs.append(decoder.finish_output(cohort, logits))
++            token.copy_(cohort.token)
++        return tuple(outputs)
++
++    cap = None if args.native_cap_mib is None else args.native_cap_mib * 2**20
++
++    def apply_cap(phase):
++        torch.cuda.synchronize()
++        torch.cuda.empty_cache()
++        torch.cuda.reset_peak_memory_stats()
++        if cap is not None:
++            print(f"tail_wave_cap_phase {phase}", flush=True)
++            if torch.cuda.get_allocator_backend() != "native" or not 0 < cap <= torch.cuda.mem_get_info()[1]:
++                raise ValueError("Use a supported native CUDA cap")
++            if torch.cuda.memory_reserved() > cap:
++                raise torch.OutOfMemoryError("Resident cache and weights exceed the requested cap")
++            torch.cuda.set_per_process_memory_fraction(cap / torch.cuda.mem_get_info()[1])
++        return torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
++
++    capture_base_allocated, capture_base_reserved = apply_cap("capture")
++    policies = POLICIES if args.policy == "paired" else (args.policy,)
++    if args.duplicate_control:
++        policies += ("control_repeat",)
++    streams = a_stream, b_stream
++
++    def geometry(policy):
++        return "loan" if policy in LOAN_POLICIES else policy
++
++    a_graphs = {layout: capture_lane(a_stream, (a_front, lambda layout=layout: a_expert(layout == "loan"), a_final),
++                                    contexts[0], runtime)
++                for layout in dict.fromkeys(geometry(policy) for policy in policies)}
++    if args.gemv_paired == "head":
++        selected = f"rows{args.decode_gemv_rows}"
++        layouts = (selected, f"{selected}-head1", f"{selected}-head4")
++        repeated = f"{selected}_repeat"
++        comparisons = (*layouts, repeated)
++    elif args.gemv_paired == "prefetch":
++        selected = f"rows{args.decode_gemv_rows}"
++        four, eight = f"{selected}-head4", f"{selected}-head8"
++        layouts = (selected, four, f"{eight}-once", f"{eight}-prefetch4_sync")
++        repeated = f"{four}_repeat"
++        comparisons = (*layouts, repeated)
++    elif args.gemv_paired == "router":
++        selected = f"rows{args.decode_gemv_rows}-head4"
++        layouts = (selected, f"{selected}-reordered-router", f"{selected}-batched-router")
++        repeated = f"{selected}_repeat"
++        comparisons = (*layouts, repeated)
++    elif args.gemv_paired == "router-fused":
++        selected = f"rows{args.decode_gemv_rows}-head4"
++        layouts = tuple(f"{selected}-{mode}-router" for mode in ("batched", "fused-padded", "fused-short"))
++        repeated = f"{layouts[0]}_repeat"
++        comparisons = (*layouts, repeated)
++    elif args.gemv_paired:
++        layouts = ("request", "weight", "rows1", "rows2") if args.gemv_paired == "all" else ("rows1", "rows2")
++        repeated = "rows1_repeat"
++        comparisons = (*layouts, repeated)
++    else:
++        selected = args.attention_order if args.decode_gemv_library is None else f"rows{args.decode_gemv_rows}"
++        if args.decode_head_rows is not None:
++            selected += f"-head{args.decode_head_rows}"
++            if args.decode_head_load is not None:
++                selected += f"-{args.decode_head_load}"
++        layouts = comparisons = (selected,)
++    b_pool = torch.cuda.graph_pool_handle()
++    b_graphs = {}
++    if hidden_bank is not None:
++        vocabulary = capture_lane(b_stream, (lambda: vocabulary_step(0), lambda: vocabulary_step(1)),
++                                  contexts[1], runtime)
++    def decode_layout(layout):
++        projection, tag = layout.removesuffix("_repeat"), "singleton"
++        for candidate in ("reordered", "batched", "fused-padded", "fused-short"):
++            suffix_tag = f"-{candidate}-router"
++            if projection.endswith(suffix_tag):
++                projection, tag = projection.removesuffix(suffix_tag), candidate
++        attention, _, head_rows = projection.partition("-head")
++        rows, _, load = head_rows.partition("-")
++        return attention, rows, load, tag
++
++    for layout in layouts:
++        attention, rows, load, router_order = decode_layout(layout)
++        method = attention_method(attention)
++        driver = ExplicitWeightLoads(projection_driver, load) if load else projection_driver
++        head = PackedProjections(driver, int(rows), 4) if rows else None
++        stages = capture_lane(
++            b_stream, (lambda: b_front(0, cut, method, router_order),
++                       lambda: b_tail(0, cut, method, head, router_order),
++                       lambda: b_next(method, head, router_order)),
++            contexts[1], runtime, pool=b_pool)
++        if hidden_bank is not None:
++            stages = [stages[0], *(Launch(DecodeAndVocabulary(stage.graph, last.graph),
++                                         tuple(zip(stage.outputs, last.outputs, strict=True)))
++                                   for stage, last in zip(stages[1:], vocabulary, strict=True))]
++        b_graphs[layout] = stages
++    if args.gemv_paired:
++        b_graphs[repeated] = b_graphs[repeated.removesuffix("_repeat")]
++    if logit_bank is not None:
++        for step in range(2):
++            addresses = tuple(logit.data_ptr() for logit in logit_bank[step].unbind(0))
++            assert all(tuple(logit.data_ptr() for _, logit in lane[step + 1].outputs) == addresses
++                       for lane in b_graphs.values())
++    capture_reserved = torch.cuda.max_memory_reserved()
++    capture_allocated = torch.cuda.max_memory_allocated()
++    memory_stats = torch.cuda.memory_stats()
++    capture_small_pool = memory_stats["reserved_bytes.small_pool.peak"]
++    capture_large_pool = memory_stats["reserved_bytes.large_pool.peak"]
++    if cap is not None:
++        assert capture_reserved <= cap
++        torch.cuda.set_per_process_memory_fraction(1.)
++
++    def verify(address, policy, order, layout):
++        if hidden_bank is not None:
++            hidden_bank.fill_(float("nan"))
++        if logit_bank is not None:
++            for slab in logit_bank:
++                slab.fill_(float("nan"))
++        a = a_graphs[geometry(policy)]
++        b = b_graphs[layout]
++        tokens, _ = run_wave(a, b, streams, policy, order)
++        candidate = prefill_digest(*a[-1].outputs)
++        steps = [[prefill_digest(*pair) for pair in output.outputs] for output in b[1:]]
++        assert (candidate, steps) == expected[address], (address, policy)
++        inc_tokens = seeds[1:, :, 0, 0].T.cpu().tolist()
++        assert tokens == inc_tokens + [a[-1].outputs[0].token.cpu().view(-1).tolist()]
++        assert bool((arrival_bank[..., prefix+suffix:, :] == SENTINEL).all())
++        for bank, length in zip(incumbent_banks, lengths, strict=True):
++            assert bool((bank[..., length+2:, :] == SENTINEL).all())
++        return tokens
++
++    expected_tokens = {}
++    for address in (0, 1, 0):
++        for policy in policies:
++            for order in ("prefill_first", "decode_first"):
++                for layout in comparisons:
++                    restore(address)
++                    expected_tokens[address] = verify(address, policy, order, layout)
++
++    if args.nsight:
++        torch.cuda.cudart().cudaProfilerStart()
++    rows = []
++    rng = Random(873)
++    calls = [(policy, order, layout) for policy in policies for order in ("prefill_first", "decode_first")
++             for layout in comparisons]
++    for block in range(args.blocks):
++        for address in (block%2, 1-block%2):
++            rng.shuffle(calls)
++            for position, (policy, order, layout) in enumerate(calls):
++                restore(address)
++                replay_base_allocated, replay_base_reserved = apply_cap("replay")
++                a = a_graphs[geometry(policy)]
++                label = f"tail-wave/{args.scenario}/{policy}/{args.offsets[address]}/{order}/{block}/{layout}"
++                scope = torch.cuda.nvtx.range(label) if args.nsight else nullcontext()
++                with scope:
++                    tokens, stats = run_wave(a, b_graphs[layout], streams, policy, order, profile=args.nsight)
++                replay_reserved = torch.cuda.max_memory_reserved()
++                replay_allocated = torch.cuda.max_memory_allocated()
++                if cap is not None:
++                    assert replay_reserved <= cap
++                    torch.cuda.set_per_process_memory_fraction(1.)
++                assert tokens == expected_tokens[address]
++                decode_attention, head_rows, head_load, router_order = decode_layout(layout)
++                rows.append(dict(scenario=args.scenario, policy=policy, order=order, offset=args.offsets[address],
++                                 repeat=block, position=position, page_elements=shape.unit, release_layers=cut,
++                                 kv_incumbent_page=args.fine_page or PAGE, reused_fine_bytes=memory.freed*2,
++                                 private_tail_bytes=memory.placements[policy in LOAN_POLICIES].loan.numel()*shape.unit*2,
++                                 panel_cols=shape.hidden if args.dense_expert else memory.placements[policy in LOAN_POLICIES].panel,
++                                 projection_policy=layout,
++                                 attention_order="request" if decode_attention == "request" else "weight",
++                                 decode_gemv_rows=decode_attention.removeprefix("rows")
++                                 if decode_attention.startswith("rows") else "",
++                                 decode_gemv_tile=args.decode_gemv_tile if args.decode_gemv_library is not None else "",
++                                 decode_head_rows=head_rows, decode_head_load=head_load, router_order=router_order,
++                                 shared_logit_bytes=shared_logit_bytes,
++                                 shared_logit_layout=args.share_decode_logits or "",
++                                 shared_vocabulary_input_bytes=0 if hidden_bank is None else hidden_bank.nbytes,
++                                 prefill_sms=sm_counts[0], decode_sms=sm_counts[1], exact=True,
++                                 capture_base_allocated=capture_base_allocated,
++                                 capture_base_reserved=capture_base_reserved,
++                                 capture_allocated=capture_allocated, capture_reserved=capture_reserved,
++                                 capture_small_pool_reserved=capture_small_pool,
++                                 capture_large_pool_reserved=capture_large_pool,
++                                 replay_base_allocated=replay_base_allocated, replay_base_reserved=replay_base_reserved,
++                                 replay_allocated=replay_allocated,
++                                 replay_reserved=replay_reserved, native_cap_bytes=cap,
++                                 reference_sha256=sha256(repr(expected[address]).encode()).hexdigest(), **stats))
++    if args.nsight:
++        torch.cuda.cudart().cudaProfilerStop()
++    write_csv(args.output, rows)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 3232465..dfbbd95 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -157 +157 @@ class LayerwiseDecoder:
+-    def route(self, layer, block, state):
++    def activate(self, layer, state, *, post_norm=None, attention=None):
+@@ -159,5 +159,6 @@ class LayerwiseDecoder:
+-        attention, _ = layer.self_attn(
+-            hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
+-            position_ids=state.position, past_key_values=state.cache, use_cache=True,
+-            position_embeddings=state.rotary,
+-        )
++        if attention is None:
++            attention, _ = layer.self_attn(
++                hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
++                position_ids=state.position, past_key_values=state.cache, use_cache=True,
++                position_embeddings=state.rotary,
++            )
+@@ -165 +166,7 @@ class LayerwiseDecoder:
+-        activated = layer.post_attention_layernorm(residual).reshape(-1, residual.shape[-1])
++        if post_norm is None:
++            post_norm = layer.post_attention_layernorm
++        activated = post_norm(residual).reshape(-1, residual.shape[-1])
++        return residual, activated
++
++    def route(self, layer, block, state, *, post_norm=None, attention=None):
++        residual, activated = self.activate(layer, state, post_norm=post_norm, attention=attention)
+@@ -178,0 +186,3 @@ class LayerwiseDecoder:
++        return self.finish_output(cohort, logits)
++
++    def finish_output(self, cohort, logits):
+diff --git a/experiments/compact_moe_route/decode_projection_order.py b/experiments/compact_moe_route/decode_projection_order.py
+new file mode 100644
+index 0000000..599b540
+--- /dev/null
++++ b/experiments/compact_moe_route/decode_projection_order.py
+@@ -0,0 +1,62 @@
++"""Reorder unchanged one-row Q, K, V, and O projections across decode requests."""
++
++import torch
++
++from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
++from transformers.models.granitemoe import modeling_granitemoe
++from transformers.models.olmoe import modeling_olmoe
++
++
++def attention_by_weight(layer, states, *, projections=None):
++    attention = layer.self_attn
++    model_type = attention.config.model_type
++    model = {"olmoe": modeling_olmoe, "granitemoe": modeling_granitemoe}[model_type]
++    attend = ALL_ATTENTION_FUNCTIONS.get_interface(attention.config._attn_implementation,
++                                                  model.eager_attention_forward)
++    hidden = [layer.input_layernorm(state.hidden) for state in states]
++    if projections is None:
++        query = [attention.q_proj(item) for item in hidden]
++        key = [attention.k_proj(item) for item in hidden]
++        value = [attention.v_proj(item) for item in hidden]
++    else:
++        query, key, value = projections(
++            (attention.q_proj, attention.k_proj, attention.v_proj), hidden)
++    contexts = []
++    for state, q, k, v in zip(states, query, key, value, strict=True):
++        if model_type == "olmoe":
++            q, k = attention.q_norm(q), attention.k_norm(k)
++            clip = attention.config.clip_qkv
++            if clip is not None:
++                for item in (q, k, v):
++                    item.clamp_(-clip, clip)
++        shape = (*state.hidden.shape[:-1], -1, attention.head_dim)
++        q, k, v = (item.view(shape).transpose(1, 2) for item in (q, k, v))
++        q, k = model.apply_rotary_pos_emb(q, k, *state.rotary)
++        k, v = state.cache.update(k, v, attention.layer_idx)
++        kwargs = {}
++        if model_type == "olmoe":
++            kwargs["sliding_window"] = getattr(attention.config, "sliding_window", None)
++        weighted, _ = attend(attention, q, k, v, state.mask, dropout=0.0,
++                             scaling=attention.scaling, use_cache=True, **kwargs)
++        contexts.append(weighted.reshape(*state.hidden.shape[:-1], -1).contiguous())
++    if projections is None:
++        return [attention.o_proj(context) for context in contexts]
++    result, = projections((attention.o_proj,), contexts)
++    return result
++
++
++class PackedProjections:
++    def __init__(self, driver, rows, tile):
++        self.driver, self.rows, self.tile = driver, rows, tile
++
++    def __call__(self, modules, inputs):
++        packed = torch.cat(inputs, dim=0)
++        outputs = []
++        for module in modules:
++            if module.bias is not None:
++                raise ValueError("Use a measured bias-free projection")
++            buffer = torch.empty((*packed.shape[:-1], module.out_features),
++                                 dtype=packed.dtype, device=packed.device)
++            result = self.driver.apply(module.weight, packed, None, buffer, self.rows, self.tile)
++            outputs.append(result.split(1, dim=0))
++        return outputs
+diff --git a/experiments/compact_moe_route/decode_router_selection.py b/experiments/compact_moe_route/decode_router_selection.py
+new file mode 100644
+index 0000000..ba65a74
+--- /dev/null
++++ b/experiments/compact_moe_route/decode_router_selection.py
+@@ -0,0 +1,18 @@
++"""Batch the post-projection operations while preserving singleton FP16 GEMVs."""
++
++import torch
++from torch.nn import functional as F
++
++
++def select_router_experts(logits, router, *, granite):
++    if granite:
++        top_values, ids = logits.float().topk(router.top_k, dim=-1)
++        probabilities = top_values.softmax(dim=-1)
++    else:
++        top_values, ids = logits.softmax(dim=-1, dtype=torch.float32).topk(router.top_k, dim=-1)
++        probabilities = top_values / top_values.sum(dim=-1, keepdim=True) if router.norm_topk_prob else top_values
++    return ids, probabilities.to(logits.dtype)
++
++
++def singleton_router_logits(activations, router):
++    return torch.cat([F.linear(row, router.weight) for row in activations], dim=0)
+diff --git a/experiments/compact_moe_route/exact_decode_gemv.cu b/experiments/compact_moe_route/exact_decode_gemv.cu
+new file mode 100644
+index 0000000..1fc22f5
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_decode_gemv.cu
+@@ -0,0 +1,233 @@
++#include <cstdint>
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++namespace {
++
++__device__ __forceinline__ float measured_load(const __half* address) {
++    __half_raw encoded;
++    asm volatile("ld.global.ca.b16 %0, [%1];" : "=h"(encoded.x) : "l"(address));
++    return __half2float(__half(encoded));
++}
++
++template<int Lanes>
++__device__ __forceinline__ void load_four_coefficients(const __half* address, float (&coefficients)[4]) {
++    __half_raw first, second, third, fourth;
++    asm volatile(
++        "ld.global.ca.b16 %0, [%4];\n\t"
++        "ld.global.ca.b16 %1, [%5];\n\t"
++        "ld.global.ca.b16 %2, [%6];\n\t"
++        "ld.global.ca.b16 %3, [%7];"
++        : "=h"(first.x), "=h"(second.x), "=h"(third.x), "=h"(fourth.x)
++        : "l"(address), "l"(address + Lanes), "l"(address + 2 * Lanes), "l"(address + 3 * Lanes));
++    coefficients[0] = __half2float(__half(first));
++    coefficients[1] = __half2float(__half(second));
++    coefficients[2] = __half2float(__half(third));
++    coefficients[3] = __half2float(__half(fourth));
++}
++
++// Keep the per-row FP16 multiplication and summation order for all load variants.
++template<int Rows, int Lanes, int Outputs, int WeightLoads = 0>
++__global__ void decode_gemv(const __half* weights, const __half* inputs,
++                            const uintptr_t* input_pointers, __half* output,
++                            int input_width, int output_width, int batch) {
++    const int lane = threadIdx.x % Lanes;
++    const int output_col = blockIdx.x * Outputs + threadIdx.x / Lanes;
++    const bool valid = output_col < output_width;
++    const unsigned mask = __ballot_sync(0xffffffffu, valid);
++    if (!valid) {
++        return;
++    }
++    const int first_row = blockIdx.y * Rows;
++    const __half* row_inputs[Rows];
++    float accumulators[Rows] = {};
++
++    #pragma unroll
++    for (int row = 0; row < Rows; ++row) {
++        const int index = first_row + row;
++        row_inputs[row] = index >= batch ? nullptr : (input_pointers == nullptr
++            ? inputs + index * input_width
++            : reinterpret_cast<const __half*>(input_pointers[index]));
++    }
++
++    const __half* coefficients = weights + output_col * input_width;
++    if constexpr (WeightLoads >= 3) {
++        #pragma unroll 1
++        for (int k = lane; k < input_width; k += 4 * Lanes) {
++            float quartet[4];
++            if constexpr (WeightLoads == 5) {
++                quartet[0] = measured_load(coefficients + k);
++            } else {
++                load_four_coefficients<Lanes>(coefficients + k, quartet);
++            }
++            if constexpr (WeightLoads >= 4) {
++                asm volatile("bar.warp.sync %0;" :: "r"(mask) : "memory");
++            }
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                if constexpr (WeightLoads == 5) {
++                    if (i > 0) {
++                        quartet[i] = measured_load(coefficients + k + i * Lanes);
++                    }
++                }
++                #pragma unroll
++                for (int row = 0; row < Rows; ++row) {
++                    if (row_inputs[row] != nullptr) {
++                        accumulators[row] = __fmaf_rn(quartet[i],
++                            __half2float(row_inputs[row][k + i * Lanes]), accumulators[row]);
++                    }
++                }
++            }
++        }
++    } else {
++        #pragma unroll 4
++        for (int k = lane; k < input_width; k += Lanes) {
++            float coefficient;
++            if constexpr (WeightLoads == 0) {
++                coefficient = __half2float(coefficients[k]);
++            } else if constexpr (WeightLoads == 1) {
++                coefficient = measured_load(coefficients + k);
++            }
++            #pragma unroll
++            for (int row = 0; row < Rows; ++row) {
++                if (row_inputs[row] != nullptr) {
++                    if constexpr (WeightLoads == 2) {
++                        coefficient = measured_load(coefficients + k);
++                    }
++                    accumulators[row] = __fmaf_rn(coefficient, __half2float(row_inputs[row][k]), accumulators[row]);
++                }
++            }
++        }
++    }
++    #pragma unroll
++    for (int distance = Lanes / 2; distance > 0; distance /= 2) {
++        #pragma unroll
++        for (int row = 0; row < Rows; ++row) {
++            const float other = __shfl_down_sync(mask, accumulators[row], distance, Lanes);
++            accumulators[row] = __fadd_rn(accumulators[row], other);
++        }
++    }
++    if (lane == 0) {
++        #pragma unroll
++        for (int row = 0; row < Rows; ++row) {
++            if (first_row + row < batch) {
++                output[(first_row + row) * output_width + output_col] = __float2half_rn(accumulators[row]);
++            }
++        }
++    }
++}
++
++template<int Rows, int Lanes>
++void launch(const __half* weights, const __half* inputs, const uintptr_t* input_pointers,
++            __half* output, int input_width, int output_width, int batch, int outputs, cudaStream_t stream) {
++    const dim3 grid((output_width + outputs - 1) / outputs, (batch + Rows - 1) / Rows);
++    if (outputs == 4) {
++        decode_gemv<Rows, Lanes, 4><<<grid, Lanes * 4, 0, stream>>>(
++            weights, inputs, input_pointers, output, input_width, output_width, batch);
++    } else if (outputs == 8) {
++        decode_gemv<Rows, Lanes, 8><<<grid, Lanes * 8, 0, stream>>>(
++            weights, inputs, input_pointers, output, input_width, output_width, batch);
++    } else {
++        decode_gemv<Rows, Lanes, 16><<<grid, Lanes * 16, 0, stream>>>(
++            weights, inputs, input_pointers, output, input_width, output_width, batch);
++    }
++}
++
++template<int Rows>
++void launch_lanes(const __half* weights, const __half* inputs, const uintptr_t* input_pointers,
++                  __half* output, int input_width, int output_width, int batch, int lanes,
++                  int outputs, cudaStream_t stream) {
++    if (lanes == 8) {
++        launch<Rows, 8>(weights, inputs, input_pointers, output, input_width, output_width, batch, outputs, stream);
++    } else if (lanes == 16) {
++        launch<Rows, 16>(weights, inputs, input_pointers, output, input_width, output_width, batch, outputs, stream);
++    } else {
++        launch<Rows, 32>(weights, inputs, input_pointers, output, input_width, output_width, batch, outputs, stream);
++    }
++}
++
++}  // namespace
++
++extern "C" int launch_exact_decode_gemv(
++    const __half* weights, const __half* inputs, const uintptr_t* input_pointers, __half* output,
++    int input_width, int output_width, int batch, int rows, int lanes, int outputs, cudaStream_t stream) {
++    if ((lanes != 8 && lanes != 16 && lanes != 32) || (outputs != 4 && outputs != 8 && outputs != 16) ||
++        input_width <= 0 || output_width <= 0 || batch <= 0) {
++        return cudaErrorInvalidValue;
++    }
++    switch (rows) {
++        case 1:
++            launch_lanes<1>(weights, inputs, input_pointers, output, input_width, output_width, batch, lanes, outputs, stream);
++            break;
++        case 2:
++            launch_lanes<2>(weights, inputs, input_pointers, output, input_width, output_width, batch, lanes, outputs, stream);
++            break;
++        case 4:
++            launch_lanes<4>(weights, inputs, input_pointers, output, input_width, output_width, batch, lanes, outputs, stream);
++            break;
++        case 8:
++            launch_lanes<8>(weights, inputs, input_pointers, output, input_width, output_width, batch, lanes, outputs, stream);
++            break;
++        default:
++            return cudaErrorInvalidValue;
++    }
++    return cudaPeekAtLastError();
++}
++
++namespace {
++
++template<int Rows, int Lanes, int WeightLoads>
++void launch_measured(const __half* weights, const __half* inputs, __half* output,
++                     int input_width, int output_width, int batch, cudaStream_t stream) {
++    const dim3 grid((output_width + 3) / 4, (batch + Rows - 1) / Rows);
++    decode_gemv<Rows, Lanes, 4, WeightLoads><<<grid, Lanes * 4, 0, stream>>>(
++        weights, inputs, nullptr, output, input_width, output_width, batch);
++}
++
++template<int Rows, int WeightLoads>
++void launch_measured_lanes(const __half* weights, const __half* inputs, __half* output,
++                           int input_width, int output_width, int batch, int lanes, cudaStream_t stream) {
++    if (lanes == 8) {
++        launch_measured<Rows, 8, WeightLoads>(weights, inputs, output, input_width, output_width, batch, stream);
++    } else if (lanes == 16) {
++        launch_measured<Rows, 16, WeightLoads>(weights, inputs, output, input_width, output_width, batch, stream);
++    } else {
++        launch_measured<Rows, 32, WeightLoads>(weights, inputs, output, input_width, output_width, batch, stream);
++    }
++}
++
++template<int WeightLoads>
++void launch_measured_rows(const __half* weights, const __half* inputs, __half* output,
++                          int input_width, int output_width, int batch, int rows, int lanes, cudaStream_t stream) {
++    switch (rows) {
++        case 2: launch_measured_lanes<2, WeightLoads>(weights, inputs, output, input_width, output_width, batch, lanes, stream); break;
++        case 4: launch_measured_lanes<4, WeightLoads>(weights, inputs, output, input_width, output_width, batch, lanes, stream); break;
++        case 8: launch_measured_lanes<8, WeightLoads>(weights, inputs, output, input_width, output_width, batch, lanes, stream); break;
++    }
++}
++
++}  // namespace
++
++extern "C" int launch_measured_weight_load(
++    const __half* weights, const __half* inputs, __half* output, int input_width, int output_width,
++    int batch, int rows, int lanes, int repeats, cudaStream_t stream) {
++    if (inputs == nullptr || input_width <= 0 || output_width <= 0 || batch <= 0 ||
++        (rows != 2 && rows != 4 && rows != 8) || (lanes != 8 && lanes != 16 && lanes != 32)) {
++        return cudaErrorInvalidValue;
++    }
++    if (repeats <= 0 && repeats >= -2 && input_width % (4 * lanes) == 0) {
++        switch (repeats) {
++            case 0: launch_measured_rows<3>(weights, inputs, output, input_width, output_width, batch, rows, lanes, stream); break;
++            case -1: launch_measured_rows<4>(weights, inputs, output, input_width, output_width, batch, rows, lanes, stream); break;
++            case -2: launch_measured_rows<5>(weights, inputs, output, input_width, output_width, batch, rows, lanes, stream); break;
++        }
++    } else if (repeats == 1) {
++        launch_measured_rows<1>(weights, inputs, output, input_width, output_width, batch, rows, lanes, stream);
++    } else if (repeats == rows) {
++        launch_measured_rows<2>(weights, inputs, output, input_width, output_width, batch, rows, lanes, stream);
++    } else {
++        return cudaErrorInvalidValue;
++    }
++    return cudaPeekAtLastError();
++}
+diff --git a/experiments/compact_moe_route/exact_decode_gemv.py b/experiments/compact_moe_route/exact_decode_gemv.py
+new file mode 100644
+index 0000000..8238669
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_decode_gemv.py
+@@ -0,0 +1,67 @@
++"""Call the exact Ada decode reduction from the serving benchmark."""
++
++import ctypes
++
++import torch
++
++
++LANES = {(1024, 1024): 32, (512, 1024): 32, (1536, 1536): 16,
++         (512, 1536): 32, (2048, 2048): 16,
++         (50304, 2048): 16, (49155, 1024): 8, (49155, 1536): 8}
++
++
++class DecodeProjections:
++    def __init__(self, library):
++        self.library = ctypes.CDLL(str(library.resolve()))
++        self.launch = self.library.launch_exact_decode_gemv
++        pointer, integer = ctypes.c_void_p, ctypes.c_int
++        self.launch.argtypes = [pointer] * 4 + [integer] * 6 + [pointer]
++        self.launch.restype = integer
++
++    def apply(self, weight, inputs, pointers, output, rows, per_block, *, lane_count=None):
++        width, hidden = weight.shape
++        if not (weight.is_cuda and weight.is_contiguous() and weight.dtype == torch.float16 and
++                output.device == weight.device and output.is_contiguous() and output.dtype == torch.float16 and
++                output.shape == (output.shape[0], 1, width)):
++            raise ValueError("Use contiguous FP16 weights and output on one CUDA device")
++        if (inputs is None) == (pointers is None):
++            raise ValueError("Provide one input representation")
++        if inputs is not None and (
++            inputs.device != weight.device or inputs.dtype != torch.float16 or not inputs.is_contiguous() or
++            inputs.shape != (output.shape[0], 1, hidden)
++        ):
++            raise ValueError("Use contiguous [requests, 1, hidden] FP16 inputs")
++        if pointers is not None and (
++            pointers.device != weight.device or pointers.dtype != torch.int64 or not pointers.is_contiguous() or
++            pointers.shape != (output.shape[0],)
++        ):
++            raise ValueError("Use the benchmark's one-pointer-per-request device table")
++        lanes = LANES[width, hidden] if lane_count is None else lane_count
++        status = self.launch(weight.data_ptr(), 0 if inputs is None else inputs.data_ptr(),
++                             0 if pointers is None else pointers.data_ptr(), output.data_ptr(),
++                             hidden, width, output.shape[0], rows, lanes, per_block,
++                             torch.cuda.current_stream(weight.device).cuda_stream)
++        if status:
++            raise RuntimeError(f"decode_gemv launch returned CUDA status {status}")
++        return output
++
++
++class ExplicitWeightLoads:
++    def __init__(self, driver, mode):
++        self.launch = driver.library.launch_measured_weight_load
++        self.launch.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
++        self.launch.restype = ctypes.c_int
++        self.mode = mode
++
++    def apply(self, weight, inputs, pointers, output, rows, per_block):
++        width, hidden = weight.shape
++        if (pointers is not None or per_block != 4 or inputs is None or
++                inputs.shape != (output.shape[0], 1, hidden) or output.shape != (inputs.shape[0], 1, width)):
++            raise ValueError("Use the matched packed weight-load test geometry")
++        loads = {"once": 1, "prefetch4_sync": -1, "prefetch1_sync": -2}[self.mode]
++        status = self.launch(weight.data_ptr(), inputs.data_ptr(), output.data_ptr(), hidden, width,
++                             inputs.shape[0], rows, LANES[width, hidden], loads,
++                             torch.cuda.current_stream(weight.device).cuda_stream)
++        if status:
++            raise RuntimeError(f"Coefficient load test failed with CUDA status {status}")
++        return output
+diff --git a/experiments/compact_moe_route/fused_router_selection.py b/experiments/compact_moe_route/fused_router_selection.py
+new file mode 100644
+index 0000000..b011e49
+--- /dev/null
++++ b/experiments/compact_moe_route/fused_router_selection.py
+@@ -0,0 +1,40 @@
++"""Launch the standalone exact CUDA router selector."""
++
++import ctypes
++
++import torch
++
++
++class Selector:
++    def __init__(self, path):
++        self.library = ctypes.CDLL(str(path.resolve()))
++        self.launch = self.library.launch_exact_router_selection
++        self.normalize = self.library.launch_exact_router_normalization
++        pointer, integer = ctypes.c_void_p, ctypes.c_int
++        self.launch.argtypes = [pointer] * 3 + [integer] * 4 + [pointer]
++        self.normalize.argtypes = [pointer, pointer, integer, pointer]
++        self.launch.restype = self.normalize.restype = integer
++
++    def __call__(self, scores, granite, compact):
++        if scores.ndim != 2 or not scores.is_cuda or scores.dtype != torch.float16 or not scores.is_contiguous():
++            raise ValueError("Use a contiguous matrix of CUDA FP16 routing scores")
++        count, experts = scores.shape
++        ids = scores.new_empty((count, 8), dtype=torch.long)
++        probabilities = scores.new_empty(ids.shape)
++        stream = torch.cuda.current_stream(scores.device).cuda_stream
++        status = self.launch(scores.data_ptr(), ids.data_ptr(), probabilities.data_ptr(),
++                             count, experts, int(granite), int(compact), stream)
++        if status:
++            raise RuntimeError(f"Fused selector launch failed with CUDA status {status}")
++        return ids, probabilities
++
++    def normalized(self, scores):
++        if (scores.ndim != 2 or scores.shape[1] != 64 or not scores.is_cuda
++                or scores.dtype != torch.float16 or not scores.is_contiguous()):
++            raise ValueError("Use a contiguous matrix of OLMoE's 64-expert CUDA FP16 scores")
++        output = scores.new_empty(scores.shape, dtype=torch.float32)
++        stream = torch.cuda.current_stream(scores.device).cuda_stream
++        status = self.normalize(scores.data_ptr(), output.data_ptr(), len(scores), stream)
++        if status:
++            raise RuntimeError(f"Normalization probe failed with CUDA status {status}")
++        return output
+diff --git a/experiments/compact_moe_route/green_streams.py b/experiments/compact_moe_route/green_streams.py
+new file mode 100644
+index 0000000..f82176a
+--- /dev/null
++++ b/experiments/compact_moe_route/green_streams.py
+@@ -0,0 +1,64 @@
++"""Disjoint CUDA Green Context streams for the single-GPU serving experiments."""
++
++from contextlib import ExitStack, contextmanager
++
++import torch
++
++
++def _check(call, result):
++    error, *values = result
++    if int(error):
++        raise RuntimeError(f"{call} failed with {error.name}")
++    return values[0] if len(values) == 1 else tuple(values)
++
++
++@contextmanager
++def green_streams(decode_sms):
++    from cuda.bindings import driver
++
++    def checked(call, *args):
++        return _check(call.__name__, call(*args))
++
++    device_id = torch.cuda.current_device()
++    device = checked(driver.cuDeviceGet, device_id)
++    resource_type = driver.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM
++    all_sms = checked(driver.cuDeviceGetDevResource, device, resource_type)
++    if not 0 < decode_sms < all_sms.sm.smCount:
++        raise ValueError("The decode partition must leave SMs for prefill")
++    decode, count, prefill = checked(driver.cuDevSmResourceSplitByCount, 1, all_sms, 0, decode_sms)
++    if count != 1 or prefill.sm.smCount + decode[0].sm.smCount != all_sms.sm.smCount:
++        raise ValueError("The driver could not divide every SM between the two partitions")
++
++    with ExitStack() as lifetime:
++        def create_stream(resources, priority):
++            descriptor = checked(driver.cuDevResourceGenerateDesc, [resources], 1)
++            context = checked(driver.cuGreenCtxCreate, descriptor, device,
++                              driver.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM)
++            lifetime.callback(checked, driver.cuGreenCtxDestroy, context)
++            current = checked(driver.cuCtxFromGreenCtx, context)
++            stream = checked(driver.cuGreenCtxStreamCreate, context,
++                             driver.CUstream_flags.CU_STREAM_NON_BLOCKING, priority)
++            lifetime.callback(checked, driver.cuStreamDestroy, stream)
++            return torch.cuda.ExternalStream(int(stream), device_id), current
++
++        prefill_stream, prefill_context = create_stream(prefill, 0)
++        decode_stream, decode_context = create_stream(decode[0], -1)
++        streams = prefill_stream, decode_stream
++        try:
++            yield streams, (prefill.sm.smCount, decode[0].sm.smCount), (prefill_context, decode_context)
++        finally:
++            for stream in streams:
++                stream.synchronize()
++
++
++@contextmanager
++def current_context(context):
++    from cuda.bindings import driver
++
++    _check("cuCtxPushCurrent", driver.cuCtxPushCurrent(context))
++    try:
++        yield
++    finally:
++        popped = _check("cuCtxPopCurrent", driver.cuCtxPopCurrent())
++        if int(popped) != int(context):
++            raise RuntimeError("CUDA popped a different context than the scope had pushed")

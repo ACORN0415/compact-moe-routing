@@ -1,0 +1,7 @@
+model,offset,checked_layer_rows,checked_tokens,activation_elements_changed,score_elements_changed,ordered_id_slots_changed,probability_slots_changed,expert_set_changed,expert_elements_value_only,expert_elements_route_only,expert_elements_both,changed_output_logits,changed_greedy_tokens
+granite,150528,3072,128,33,17,0,3,0,33,3,33,89,0
+granite,234496,3072,128,22,16,0,2,0,22,2,22,88,0
+granite31,150528,4096,128,46,24,0,5,0,45,5,45,120,0
+granite31,234496,4096,128,40,33,0,3,0,40,3,40,117,1
+olmoe,150528,2048,128,19,8,0,2,0,19,2,19,82,0
+olmoe,234496,2048,128,24,11,0,3,0,24,3,24,83,0
