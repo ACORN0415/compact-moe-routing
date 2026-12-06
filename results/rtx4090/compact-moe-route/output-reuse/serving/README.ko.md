@@ -1630,6 +1630,19 @@ OLMoE는 네 조건의 전체 완료가 4.7–16.6% 빨랐고, Granite는 Tool/a
 
 재현에는 `bench_kv_turn_wave --second-arrival-ms 0 --schedule overlap|boundary --policy external|future_tokens --repeats 3`을 사용한다. 선행 요청 도착 200 ms 뒤 입력 블록을 삽입하는 LRU 모형에서 Granite 512블록, OLMoE 128블록을 적용했다. 접두부와 새 구간 분할, 패널, 외부 공간, GPU 상한 및 오프셋은 원본 실행 행에 있다.
 
+#### 트레이스 전체의 레이어 임대 용량
+
+같은 타임스탬프에 512토큰 이상 캐시된 접두부와 새 구간이 있는 두 요청을 짝지었다. 긴 쪽에서 512토큰 묶음 하나, 짧은 쪽에서 최대 512토큰의 미기록 KV를 가정했다. 행 폭에 맞춘 페이지 수에서 짧은 요청이 작업 공간 반환을 기다리기 전에 실행할 수 있는 레이어 수를 계산했다. 앞선 모델별 LRU에서 50·200·1,000 ms의 삽입 지연을 비교했고, 짧은 쪽의 상한을 뺀 결과도 원본에 포함했다.
+
+| 트레이스 · 모델, 삽입 지연 200 ms | 후보 요청 쌍 / 타임스탬프 | 절반 이상 레이어 독립 실행, FC1·FC2 임대 | FC1만 임대 | FC2만 임대 |
+| --- | ---: | ---: | ---: | ---: |
+| Conversation · Granite | 3,064 / 763 | 2,871 | 2,955 | 3,022 |
+| Conversation · OLMoE | 2,962 / 744 | 2,894 | 2,914 | 2,952 |
+| Tool/agent · Granite | 7,732 / 944 | 7,354 | 7,520 | 7,655 |
+| Tool/agent · OLMoE | 7,242 / 909 | 7,147 | 7,183 | 7,233 |
+
+같은 공개 시각에 요청이 세 개 이상 있으면 한 요청이 여러 쌍에 포함될 수 있다. 원본은 후보 타임스탬프 및 해당 조건을 만족하는 쌍이 하나 이상 있는 타임스탬프를 별도로 센다. FC1만 빌리려면 FC2 외부 영역 2 MiB가 필요하고, FC2만 빌리려면 Granite 4 MiB, OLMoE 8 MiB의 FC1 외부 영역이 필요하다. 집계는 캐시 모형과 레이어별 페이지 용량에 한정된다. 데이터에는 실제 동시 실행, 할당기 피크와 지연이 들어 있지 않다. [72개 용량 집계](kv-suffix-reuse/mooncake-peer-opportunities.csv) · [재현 코드](../../../../../experiments/compact_moe_route/analyze_cached_peer_trace.py)
+
 #### KV의 물리적 저장 순서 대조
 
 논리적인 attention KV 뷰는 그대로 두고, 물리적으로 헤드별 토큰을 연속 저장하는 경우와 한 토큰의 모든 KV 헤드를 연속 저장하는 경우를 교차했다. 후자는 한 레이어의 K 또는 V마다 하나의 연속 페이지를 빌린다. 페이지 ID의 논리 저장량은 Granite 1,536→192 B, OLMoE 2,048→128 B로 감소했다. CSV의 기존 `head_page_bytes`와 `head_suffix_unused_bytes`는 토큰 우선 저장에서 각각 K 또는 V 한 면의 페이지 길이와 남는 길이다. `maximum_loan_bytes`는 페이지 단위 최대 배정량이다. [실행 24개](kv-suffix-reuse/kv-physical-layout.csv) · [FlashDecoding++Next §V](https://doi.org/10.1109/TC.2025.3585339)
