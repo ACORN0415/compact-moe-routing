@@ -24,3 +24,9 @@ Mooncake FAST’25의 Conversation·ToolAgent 요청 도착 시각, 입출력 �
 블록 할당과 KV 공유는 PagedAttention의 방법이다. vToken은 토큰 단위로 생긴 빈 구간을 옮겨 블록을 반환한다. 기존 vLLM Paged Attention 커널은 마지막 블록의 무효 위치를 읽은 뒤 일부 값을 마스킹하므로, 모델이 해당 위치를 사용하지 않는다는 조건만으로 동시 쓰기가 안전해지지는 않는다. 실제 실행에서는 글로벌 읽기의 경계를 확인하거나 디코드와의 이벤트 순서를 보장해야 한다. [PagedAttention](https://arxiv.org/abs/2309.06180) · [vToken](https://arxiv.org/abs/2608.13263) · [vLLM 커널](https://github.com/vllm-project/vllm/blob/v0.8.5/csrc/attention/attention_kernels.cuh)
 
 `python -m experiments.compact_moe_route.analyze_private_tail_trace TRACE_DIR OUTPUT`으로 재현한다. CSV의 6,912행에는 블록 폭, 보호 길이, 빈 전체 블록 수, 동시 슬롯 수와 각 형상 결과가 있다.
+
+## 다음 토큰을 생성할 때 필요한 레이어
+
+마지막 레이어에서 attention이 KV를 기록한 뒤에는 다음 토큰의 logits에 필요한 마지막 위치만 전문가 경로를 실행해도 된다. 따라서 헤드 우선, 16토큰 블록, 보호 2토큰, 빈 블록 하나의 OLMoE 512토큰 표에서 2,018건·4,230건은 모두 마지막 레이어의 형상 기회이며 일반 다음 토큰 프리필의 모든 위치 전문가 계산이 줄었다는 뜻이 아니다. 마지막 레이어를 제외하면 이 두 수는 0이다. [프로젝트의 마지막 레이어 대조](../README.ko.md#마지막-레이어에서-첫-토큰에-필요한-전문가-계산만-실행)
+
+같은 모형에서 1,024토큰 묶음으로 올렸을 때 OLMoE의 실제 계산이 필요한 레이어에서 추가 형상이 가능해진 횟수는 Conversation 225회, ToolAgent 251회였다. 각 경우 마지막 레이어에만 해당한 추가 기회는 0회였다. `long-windows.csv`는 768·1,024·1,536개의 묶음과 마지막 레이어를 제외한 경우를 기록한다. `--targets 768 1024 1536`으로 재현한다.

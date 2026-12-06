@@ -77,17 +77,17 @@ def covered_layers(layers, needed, available, own_per_layer):
     return max(0, layers - layers_required)
 
 
-def study(trace, model, hidden, screen, slots, decode_ms):
+def study(trace, model, hidden, screen, slots, decode_ms, targets):
     """Grant the control whole idle blocks, future own KV and the full norm slab."""
     unit = lcm(model.intermediate, PANEL)
     for page, guard, layout, free_blocks, target, placement in product(
-        (1, 8, 16, 32), (2, 4), ("head_major", "token_major"), (0, 1, 4), (256, 512), ("operand", "pooled"),
+        (1, 8, 16, 32), (2, 4), ("head_major", "token_major"), (0, 1, 4), targets, ("operand", "pooled"),
     ):
         values_per_column = model.head_dim * (model.heads if layout == "token_major" else 1)
         planes = 2 if layout == "token_major" else 2 * model.heads
         complete_page = page * values_per_column // unit * unit * planes
         free_values = free_blocks * model.layers * complete_page
-        eligible = improved = late_layer = total_layers = with_incumbent = possible = 0
+        eligible = improved = late_layer = total_layers = urgent_layers = with_incumbent = possible = 0
         loan_count = []
         for request in screen:
             if request.suffix < target:
@@ -107,12 +107,14 @@ def study(trace, model, hidden, screen, slots, decode_ms):
             improved += new > old
             late_layer += new == model.layers and old != model.layers
             total_layers += new - old
+            urgent_layers += min(new, model.layers - 1) - min(old, model.layers - 1)
         yield dict(trace=trace, model=model.name, slots=slots, token_period_ms=decode_ms,
                    page_tokens=page, guard_tokens=guard, layout=layout, free_blocks=free_blocks,
                    target_tokens=target, panel_cols=PANEL, placement=placement,
                    requests=eligible, requests_with_incumbents=with_incumbent,
                    requests_with_loan=possible, requests_with_more_layers=improved,
                    requests_enabling_last_layer=late_layer, additional_layers=total_layers,
+                   additional_nonterminal_layers=urgent_layers,
                    median_loan_bytes=median(loan_count) if loan_count else 0,
                    max_loan_bytes=max(loan_count, default=0))
 
@@ -121,14 +123,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace_dir", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--targets", type=int, nargs="+", default=(256, 512))
     args = parser.parse_args()
+    if min(args.targets) < 1:
+        parser.error("Use positive expert window sizes")
     rows = []
     for name in ("conversation", "toolagent"):
         requests = load_trace(args.trace_dir / f"{name}_trace.jsonl")
         for model, hidden, coefficient in MODELS:
             for slots, decode_ms in product((4, 8), (12, 30, 60)):
                 screen = list(snapshots(requests, model, coefficient, slots, decode_ms))
-                rows.extend(study(name, model, hidden, screen, slots, decode_ms))
+                rows.extend(study(name, model, hidden, screen, slots, decode_ms, args.targets))
     write(args.output, rows)
 
 
