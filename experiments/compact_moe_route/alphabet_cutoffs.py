@@ -157,13 +157,17 @@ def tree_alphabet_assignment(words, index, valid, bits: tl.constexpr, rank_bits:
 
 
 @triton.jit
-def bounded_tree_assignment(arena, index, valid, bits: tl.constexpr, rank_bits: tl.constexpr,
-                             window: tl.constexpr, implicit_offsets: tl.constexpr):
+def bounded_tree_assignment(arena, ids, index, valid, bits: tl.constexpr, rank_bits: tl.constexpr,
+                             window: tl.constexpr, implicit_offsets: tl.constexpr, uses_router_ids: tl.constexpr):
     if tl.load(arena) != 0:
         expert, residue = tree_alphabet_assignment(arena + 1, index, valid, bits, rank_bits, window, 4, True, True,
                                                    implicit_offsets)
     else:
-        code = _unpack_row(arena + 1, index, valid, bits)
-        expert = (code >> rank_bits).to(tl.int32)
-        residue = (code & ((1 << rank_bits) - 1)).to(tl.int32)
+        if uses_router_ids:
+            expert = tl.load(ids + index, valid, 0).to(tl.int32)
+            residue = _unpack_row(arena + 1, index, valid, rank_bits).to(tl.int32)
+        else:
+            code = _unpack_row(arena + 1, index, valid, bits)
+            expert = (code >> rank_bits).to(tl.int32)
+            residue = (code & ((1 << rank_bits) - 1)).to(tl.int32)
     return expert, residue

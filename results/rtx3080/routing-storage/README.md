@@ -3981,3 +3981,74 @@ tree reduced both by 512 bytes.
 [Packed-offset graph replay](cutoff-local-alphabet-tree-implicit-graph.csv) ·
 [Granite checkpoint check](cutoff-local-alphabet-tree-implicit-granite.csv) ·
 [Qwen checkpoint check](cutoff-local-alphabet-tree-implicit-qwen.csv)
+
+#### Sub-plain graph allocation with borrowed router IDs
+
+The bounded tree can reserve an explicit assignment budget between the
+packed rank-residue size and the ordinary expert-plus-residue size. The
+arena contains one header word followed by the budgeted number of body
+words. The cutoff index and expert ends have their own allocations.
+A nonzero header gives the length of the existing windowed tree body.
+When that body exceeds the budget or the planner selects the ordinary
+route, the header is zero and the body stores only rank residues in
+token-slot order.
+
+On the residue path, both map expansion and fused combine read the
+expert from the router's original tensor and the residue from the
+arena. Searching the shared cutoff index then gives the row quotient.
+The same captured graph can change encoding as its routing changes.
+The caller supplies its original contiguous token-by-top-k ID tensor
+to lookup and keeps it unmodified from preparation through consumption.
+Reported route bytes include the arena, cutoff index and expert ends.
+The CSVs also record the bytes of the existing ID buffer, which has to
+remain live. The checkpoint CSVs include that dependency in
+`resident_index_bytes`. Any extended lifetime matters when the caller
+would otherwise release the ID buffer before consuming the route.
+
+Keeping the input and adding a query index follows the succinct
+index model. Here the input contains token-slot expert IDs, and
+the retained residue and rounded cutoffs recover the expert-major
+row. The bounded arena can switch between this lookup and the
+serialized tree during the same graph capture.
+[Succinct indexes over original read-only data](https://arxiv.org/abs/1108.2157)
+
+Use `prepare_alphabet_tree(..., bounded=True, assignment_budget_words=N)`
+to set the body capacity directly. The graph oracle's `fit` budget
+equals the expected tree size for encodable inputs. Its `below`
+budget is one word smaller, subject to the residue-size floor.
+The checkpoint benchmarks accept the capacity in bits per slot and
+round it up to a whole word.
+
+For Qwen layer 19 at 12,288 tokens, 2,048 slots per window and a
+2-bit residue, the old bounded route reserved 148,484 bytes.
+The fit budget reserves 136,392 bytes and can hold the tree
+for this trace. With the same allocation, the uniform control
+uses 50,180 bytes. Reducing the budget by one word switches the
+same trace to the residue body, which also uses 50,180 bytes.
+The original expert IDs occupy 393,216 bytes and are already
+present in the graph inputs.
+
+All 272 replays matched the expected body, both stable maps and
+FP16 combine, including the unaligned top-9 case. With the fit
+budget, 46 replays used the tree and 90 used residues. All 136
+below-budget replays used residues. The 128 cases shared with the
+previous graph suite each reserved fewer bytes with either budget.
+The largest reduction was 73,728 bytes.
+
+[Graph replay at the fit budget](cutoff-local-alphabet-tree-borrowed-graph-fit.csv) ·
+[Graph replay below the tree size](cutoff-local-alphabet-tree-borrowed-graph-below.csv)
+
+```sh
+for mode in fit below; do
+  flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_alphabet_tree_graph \
+    QWEN_JSONL --granite GRANITE_MODEL WIKITEXT_PARQUET --fused --implicit-offsets \
+    --cutoff smallest --budget "$mode" > "borrowed-graph-$mode.csv"
+done
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_qwen_tree_layer \
+  QWEN_JSONL QWEN_EXPERT_TENSOR_CACHE --sizes 12288 --implicit-offsets --tree-budget-bits 9 \
+  > borrowed-qwen.csv
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_bitmap \
+  GRANITE_MODEL WIKITEXT_PARQUET borrowed-granite.csv --sizes 2048 4096 \
+  --tree-windows 2048 16384 --tree-cutoff smallest --tree-implicit-offsets \
+  --tree-budget-bits 6.95 --quotient-bits 2 --bitmap-cutoffs 4 --allocation-only
+```

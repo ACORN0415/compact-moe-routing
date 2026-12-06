@@ -94,10 +94,10 @@ def maps(ids, route, *, output_dtype=torch.int32):
             return expand_packed_inverse(route, output, ids.shape[1], expert_order=False)
     elif isinstance(route, QuotientRoute):
         def select():
-            return expand_quotients(route, output, ids.shape[1], expert_order=True)
+            return expand_quotients(route, output, ids.shape[1], expert_order=True, ids=ids)
 
         def rank():
-            return expand_quotients(route, output, ids.shape[1], expert_order=False)
+            return expand_quotients(route, output, ids.shape[1], expert_order=False, ids=ids)
     elif isinstance(route, PlaneRoute):
         def select():
             return expand_planes(route, output, ids.shape[1], expert_order=True)

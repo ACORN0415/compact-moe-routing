@@ -16,7 +16,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import (
 from experiments.compact_moe_route.bucket_list import BucketListRoute, _coded_rank, _list_rank
 from experiments.compact_moe_route.packed_inverse import PackedInverseRoute, _unpack_row
 from experiments.compact_moe_route.plane_route import PlaneRoute, _plane_row
-from experiments.compact_moe_route.quotient_route import QuotientRoute, _quotient_row
+from experiments.compact_moe_route.quotient_route import QuotientRoute, _quotient_row, quotient_router_ids
 from experiments.compact_moe_route.rank_payload import RankPayloadRoute, _payload_rank, encode_rank_payload
 from experiments.compact_moe_route.tile_ticket import TicketRoute, _ticket_rows
 from moe_forward import Route, _combine_token_kernel, _route_index_dtype
@@ -303,7 +303,7 @@ def _combine_parallel(source, ids, inverse, probs, words, bases, out, source_str
     slot = tl.arange(0, slot_block)
     assignments = token * top_k + slot
     if rank_bits:
-        rows = _quotient_row(inverse, ends, words, quotient_directory, cutoff_highs, cutoff_samples,
+        rows = _quotient_row(inverse, ids, ends, words, quotient_directory, cutoff_highs, cutoff_samples,
                              assignments, slot < top_k, top_k, packed_bits, rank_bits, quotient_group,
                              quotient_stride, quotient_leaf, quotient_max, forecast_row_bits, slot_certificate,
                              relative_forecast, cutoff_bits, cutoff_bins, cutoff_high_words, cutoff_interval)
@@ -375,8 +375,9 @@ def combine_bitmap(source, ids, probs, route, *, block=256, num_warps=4, schedul
                 num_warps=num_warps,
             )
         elif isinstance(route, QuotientRoute):
+            router_ids = quotient_router_ids(route, ids, probs.device, tokens, top_k)
             _combine_parallel[grid](
-                source, None, route.words, probs, route.cutoffs, None, out, source.stride(0), 0,
+                source, router_ids, route.words, probs, route.cutoffs, None, out, source.stride(0), 0,
                 hidden, top_k, block, triton.next_power_of_2(top_k), schedule == "parallel_rows",
                 ends=route.offsets, packed_bits=route.bits, rank_bits=route.rank_bits,
                 quotient_directory=route.directory, quotient_group=route.group_tokens,

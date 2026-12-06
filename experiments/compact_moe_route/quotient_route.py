@@ -37,6 +37,19 @@ class QuotientRoute(NamedTuple):
     cutoff_bins: int = 0
     cutoff_interval: int = 32
 
+    @property
+    def uses_router_ids(self):
+        return bool(abs(self.cutoff_interval) & (1 << 23))
+
+
+def quotient_router_ids(route, ids, device, tokens, top_k):
+    if not route.uses_router_ids:
+        return None
+    if (ids is None or ids.device != device or not ids.is_contiguous() or ids.shape != (tokens, top_k)
+            or ids.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("this quotient route requires its original contiguous token-by-top-k router IDs")
+    return ids
+
 
 @triton.jit
 def _load_cutoff(cutoffs, position, active, cutoff_bits: tl.constexpr):
@@ -122,7 +135,7 @@ def _binary_quotient_row(words, ends, cutoffs, directory, index, valid, top_k: t
 
 
 @triton.jit
-def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid, top_k: tl.constexpr,
+def _quotient_row(words, ids, ends, cutoffs, directory, highs, samples, index, valid, top_k: tl.constexpr,
                   bits: tl.constexpr, rank_bits: tl.constexpr, group_tokens: tl.constexpr,
                   directory_stride: tl.constexpr, leaf_width: tl.constexpr, max_candidates: tl.constexpr,
                   forecast_row_bits: tl.constexpr, slot_certificate: tl.constexpr, relative_forecast: tl.constexpr,
@@ -135,8 +148,9 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
     else:
         interval: tl.constexpr = -cutoff_interval if cutoff_interval < 0 else cutoff_interval
         if (interval & 2097152) != 0:
-            expert, residue = bounded_tree_assignment(words, index, valid, bits, rank_bits, 1 << ((interval >> 11) & 31),
-                                                       (interval & 4194304) != 0)
+            expert, residue = bounded_tree_assignment(words, ids, index, valid, bits, rank_bits,
+                                                       1 << ((interval >> 11) & 31),
+                                                       (interval & 4194304) != 0, (interval & 8388608) != 0)
         elif (interval & 131072) != 0:
             expert, residue = tree_alphabet_assignment(words, index, valid, bits, rank_bits,
                                                        1 << ((interval >> 11) & 31),
@@ -195,7 +209,7 @@ def _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid,
 
 
 @triton.jit
-def _expand_quotients(words, ends, cutoffs, directory, highs, samples, destination, size: tl.constexpr,
+def _expand_quotients(words, ids, ends, cutoffs, directory, highs, samples, destination, size: tl.constexpr,
                       top_k: tl.constexpr, bits: tl.constexpr, rank_bits: tl.constexpr,
                       block: tl.constexpr, expert_order: tl.constexpr,
                       group_tokens: tl.constexpr, directory_stride: tl.constexpr, leaf_width: tl.constexpr,
@@ -205,7 +219,7 @@ def _expand_quotients(words, ends, cutoffs, directory, highs, samples, destinati
     max_candidates: tl.constexpr = tl.cdiv(group_tokens if group_tokens else size // top_k, 1 << rank_bits)
     index = tl.program_id(0) * block + tl.arange(0, block)
     valid = index < size
-    row = _quotient_row(words, ends, cutoffs, directory, highs, samples, index, valid, top_k,
+    row = _quotient_row(words, ids, ends, cutoffs, directory, highs, samples, index, valid, top_k,
                         bits, rank_bits, group_tokens, directory_stride, leaf_width, max_candidates,
                         forecast_row_bits, slot_certificate, relative_forecast, cutoff_bits,
                         cutoff_bins, cutoff_high_words, cutoff_interval)
@@ -215,12 +229,13 @@ def _expand_quotients(words, ends, cutoffs, directory, highs, samples, destinati
         tl.store(destination + index, row, valid)
 
 
-def expand_quotients(route, destination, top_k, *, expert_order):
+def expand_quotients(route, destination, top_k, *, expert_order, ids=None):
     block = 128
     size = destination.numel()
+    router_ids = quotient_router_ids(route, ids, destination.device, size // top_k, top_k)
     with torch.cuda.device(destination.device):
         _expand_quotients[(triton.cdiv(size, block),)](
-            route.words, route.offsets, route.cutoffs, route.directory, route.cutoff_highs,
+            route.words, router_ids, route.offsets, route.cutoffs, route.directory, route.cutoff_highs,
             route.cutoff_samples, destination, size, top_k,
             route.bits, route.rank_bits, block, expert_order, route.group_tokens,
             route.directory.shape[-1] if route.directory is not None else 0, route.leaf_width,

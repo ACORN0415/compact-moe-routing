@@ -301,7 +301,8 @@ def _emit_node(source, ids, words, inverse, group, node, start, active, root, le
 @triton.jit
 def _emit(source, ids, words, inverse, windows, offsets, totals, size: tl.constexpr,
           window: tl.constexpr, alphabet: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr,
-          separate: tl.constexpr, bounded: tl.constexpr, fused: tl.constexpr, implicit_offsets: tl.constexpr):
+          separate: tl.constexpr, bounded: tl.constexpr, fused: tl.constexpr, implicit_offsets: tl.constexpr,
+          budget_words: tl.constexpr):
     group, node = tl.program_id(0), tl.program_id(1)
     plan = windows + 5 * group
     active = tl.load(plan + 1)
@@ -309,11 +310,14 @@ def _emit(source, ids, words, inverse, windows, offsets, totals, size: tl.conste
     if bounded:
         compressed = tl.load(totals + 1) != 0
         used = tl.load(totals)
+        if budget_words:
+            compressed &= used <= budget_words
         # The first word selects the format and records the tree body length when recoded.
         tl.store(words, tl.where(compressed, used, 0), (group == 0) & (node == 0))
         words += 1
         active = tl.where(compressed, active, 0)
-        start = tl.where(compressed, start, group * (window * (expert_bits + rank_bits) // 32))
+        fallback_bits: tl.constexpr = rank_bits if budget_words else expert_bits + rank_bits
+        start = tl.where(compressed, start, group * (window * fallback_bits // 32))
     else:
         compressed = True
     local = tl.arange(0, window)
@@ -326,8 +330,20 @@ def _emit(source, ids, words, inverse, windows, offsets, totals, size: tl.conste
             else:
                 tl.store(words + 2 * group, start, compressed)
                 tl.store(words + 2 * group + 1, 0, compressed)
-            code = _code(source, ids, index, valid, expert_bits, rank_bits, separate)
-            _pack(words, start, local, expert_bits + rank_bits, code, valid)
+            if budget_words and not compressed:
+                if separate:
+                    # Residues already have the fallback layout.
+                    tile_words: tl.constexpr = window * rank_bits // 32
+                    addresses = start + tl.arange(0, triton.next_power_of_2(tile_words))
+                    mask = ((addresses < tl.cdiv(size * rank_bits, 32))
+                            & (addresses < start + tile_words))
+                    tl.store(words + addresses, tl.load(source + addresses, mask, 0), mask)
+                else:
+                    code = _unpack_row(source, index, valid, expert_bits + rank_bits)
+                    _pack(words, start, local, rank_bits, (code & ((1 << rank_bits) - 1)), valid)
+            else:
+                code = _code(source, ids, index, valid, expert_bits, rank_bits, separate)
+                _pack(words, start, local, expert_bits + rank_bits, code, valid)
     else:
         root_entry, left_entry, right_entry = tl.load(plan + 2), tl.load(plan + 3), tl.load(plan + 4)
         root, left, right = root_entry & 65535, left_entry & 65535, right_entry & 65535
@@ -370,12 +386,25 @@ def centered_cutoff_bytes(tokens, top_k, experts, rank_bits):
 
 
 def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=True, bounded=False, fused=False,
-                          cutoff="ef16", implicit_offsets=False):
-    """Build a centered CUDA tree with exact eager allocation or a graph-safe arena."""
+                          cutoff="ef16", implicit_offsets=False, assignment_budget_words=None):
+    """Build a centered CUDA tree with exact eager allocation or a graph-safe arena.
+
+    The optional assignment budget counts 32-bit words before the header and
+    cutoff index. Budgeted routes require the original, unchanged IDs at lookup.
+    """
     if ids.ndim != 2 or experts < 2 or not ids.numel() or not 1 <= ids.shape[1] <= min(experts, 32):
         raise ValueError("the shared cutoff route requires token-by-top-k IDs and at least two experts")
     if rank_bits not in (2, 3) or ids.numel() <= (1 << rank_bits):
         raise ValueError("centered trees require residue width 2 or 3 and at least one cutoff")
+    bits = (experts - 1).bit_length()
+    plain_words = triton.cdiv(ids.numel() * (bits + rank_bits), 32)
+    budget_words = 0
+    if assignment_budget_words is not None:
+        residue_words = triton.cdiv(ids.numel() * rank_bits, 32)
+        if (not bounded or type(assignment_budget_words) is not int
+                or not residue_words <= assignment_budget_words <= plain_words):
+            raise ValueError("a bounded assignment budget must fit at least the residues and at most the plain route")
+        budget_words = assignment_budget_words
     if cutoff == "smallest":
         ef16, bitmap4 = centered_cutoff_bytes(*ids.shape, experts, rank_bits)
         cutoff = "bitmap4" if bitmap4 < ef16 else "ef16"
@@ -390,9 +419,8 @@ def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=
         raise ValueError("cutoff must be ef16, bitmap4 or smallest")
     with torch.cuda.device(ids.device):
         plan = plan_alphabet_tree(ids, experts, rank_bits, window, implicit_offsets=implicit_offsets)
-        bits = (experts - 1).bit_length()
         if bounded:
-            words = 1 + triton.cdiv(ids.numel() * (bits + rank_bits), 32)
+            words = 1 + (budget_words or plain_words)
         else:
             words, compressed = plan.totals.tolist()
             if not compressed:
@@ -407,11 +435,13 @@ def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=
         _emit[(plan.offsets.numel(), 1 if fused else 7)](source, ids, arena,
                                         plan.inverse, plan.windows, plan.offsets, plan.totals,
                                         ids.numel(), window, 1 << bits, bits, rank_bits, separate_residues,
-                                        bounded, fused, implicit_offsets, num_warps=8)
+                                        bounded, fused, implicit_offsets, budget_words, num_warps=8)
     flags = abs(base.cutoff_interval) | ((window.bit_length() - 1) << 11)
     flags |= (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
     if bounded:
         flags |= 1 << 21
     if implicit_offsets:
         flags |= 1 << 22
+    if budget_words:
+        flags |= 1 << 23
     return base._replace(words=arena, cutoff_interval=-flags)
