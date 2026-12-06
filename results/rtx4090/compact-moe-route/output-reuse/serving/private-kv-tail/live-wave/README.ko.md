@@ -21,6 +21,8 @@ Conversation에서는 같은 꼬리를 쓰는 전체 스텝 이후 대조보다 
 
 같은 물리 조건의 격리 전문가 Graph에서 앞서 선택한 128·256열을 새 오프셋 두 개에서 24번씩 짝지었다. 임대 방식은 4개 조건에서 0.58–1.43% 빨랐고, 비임대 같은 일정 대조의 변화는 −0.04–+0.11%였다. [전문가 짝지은 기록](expert-paired.csv)
 
-기존 CachedAttention은 레이어별 KV 교체를 다른 연산과 겹친다. ConServe는 실행을 레이어 단위로 양보한다. 이 실험은 메모리 풀을 새로 키우지 않고, 다른 요청이 물리적으로 읽기를 마친 사유 KV의 일부를 반환 시점까지 임대했다. [CachedAttention](https://www.usenix.org/conference/atc24/presentation/gao-bin) · [ConServe](https://proceedings.mlr.press/v306/qiao26i.html)
+기존 CachedAttention은 레이어별 KV 교체를 다른 연산과 겹친다. ConServe는 실행을 레이어 단위로 양보한다. 이 실험은 메모리 풀을 새로 키우지 않고, 다른 요청이 물리적으로 읽기를 마친 사유 KV의 일부를 반환 시점까지 임대했다. [CachedAttention](https://www.usenix.org/conference/atc24/presentation/gao-bin-cost) · [ConServe](https://proceedings.mlr.press/v306/qiao26i.html)
+
+별도 프로세스에서 같은 native 예약 상한을 적용하고, 기존 요청의 KV 용량 단위를 8토큰 또는 1토큰으로 낮춰 절약한 바이트를 전용 작업 공간으로 옮겼다. 두 경우 모두 임대 없이 256열이 들어갔다. [동일 상한 및 세분화 대조](native-page/README.ko.md)
 
 `e14bbce`에 `git apply --unidiff-zero experiment.patch` 후 `bench_private_tail_wave`를 `--scenario conversation|toolagent --duplicate-control --blocks 12 --offsets 184320 252928`로 실행한다. 격리 비교는 `bba43a6`에 `expert-paired.patch`를 적용해 `bench_penultimate_tail_panel --paired-blocks 24 --offsets 191488 266240`로 재현한다.
