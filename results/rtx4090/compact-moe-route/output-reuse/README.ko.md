@@ -65,6 +65,12 @@ RTX 4090, driver 560.28.03, PyTorch 2.14.1+cu126, Triton 3.8.0, Transformers 5.2
 
 레이어 재현에는 `bench_output_workspace --route-ablation --split validation --candidates reuse:128:16` 또는 OLMoE의 `reuse:256:16`을 사용한다. 전체 모델은 `bench_output_workspace_model --route-ablation`과 같은 타일의 `fixed`·`reuse` 후보를 사용한다.
 
+## 예산을 유지한 두 FC2 패널의 교차 실행
+
+고정 폭 일정에서 기존 미기록 출력·외부 공간에 두 번째 패널이 들어가는 묶음에 한해, 다음 FC2를 실행하면서 앞 패널을 병합했다. 같은 두 주소를 직렬로 사용하는 대조와, 기존 폭 확대·적응형 일정도 측정했다. RTX 4090의 고정 폭에서 Granite 7/15, OLMoE 6/19 묶음에 두 번째 패널이 들어갔다. 선택한 폭 확대와 적응형 일정에는 같은 크기의 패널이 더 들어가는 묶음이 없었다. 출력 열 단위의 투영·병합 중첩에는 cuDNN의 별도 SM100 구현이 있다. [cuDNN 동기화 규약](https://docs.nvidia.com/cudnn/latest/operations/MoeGroupedMatmul/streaming_signal_contract)
+
+동일 패널과 토큰 묶음에서 두 스트림은 Granite 세 레이어 중 한 곳에서 1.2% 빨랐고 한 곳에서 19.0% 느렸다. OLMoE는 0.2–2.7% 빨랐다. 폭 확대는 Granite 세 레이어에서, OLMoE에서는 세 레이어 중 두 곳에서 이 교차 실행보다 빨랐다. 모든 비교가 예산 이내였고 FP16 출력은 비트 일치했다. 재현은 `9def53c`에 `git apply --unidiff-zero`로 패치를 적용한 뒤 `bench_output_workspace --panel-ablation --split validation`과 원본의 일정·타일·예산을 사용한다. [레이어 원본 30개](panel-overlap.csv) · [실험 패치](panel-overlap.patch)
+
 ## Nsight Systems 병합 커널 측정
 
 RTX 4090에서 같은 2,048토큰 프리필을 Nsight Systems 2024.4.2로 재실행했다. 모델당 독립 캡처 2회에 WikiText 구간 2개와 구간당 무작위 순서 반복 4회를 넣었다. 각 요청을 동기화된 NVTX 범위로 표시하고, 모든 전문가 레이어에서 실행된 `_combine_kernel`의 GPU 실행 시간을 더했다. 이 합계에는 CPU 런치 시간, 커널 사이의 대기 시간, FC2가 포함되지 않는다. 각 요청의 병합 호출 수가 레이어 수 × 토큰 묶음 수 × FC2 패널 수와 일치하는지 확인했다. 모든 정책에서 마지막 FP16 로짓은 무제한 경로와 비트 단위로 일치했다.

@@ -1,0 +1,94 @@
+diff --git a/experiments/compact_moe_route/bench_output_workspace.py b/experiments/compact_moe_route/bench_output_workspace.py
+index fe595bf..da1d29d 100644
+--- a/experiments/compact_moe_route/bench_output_workspace.py
++++ b/experiments/compact_moe_route/bench_output_workspace.py
+@@ -14 +14 @@ from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal,
+-from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace
++from experiments.compact_moe_route.workspace_output import plan_workspace, run_output_workspace, second_panel_location
+@@ -35 +35,2 @@ def time_graphs(graphs, seed, samples, replays):
+-def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablation, route_ablation=False):
++def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablation, route_ablation=False,
++            panel_ablation=False):
+@@ -41,0 +43,2 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
++    combine_stream = torch.cuda.Stream(device=a.device) if panel_ablation else None
++    panel_modes = {"reuse_panel_split": "split", "reuse_panel_overlap": "overlap"}
+@@ -57,0 +61,2 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
++            if policy == "reuse" and panel_ablation:
++                plans.update({(label, width, block_m): plan for label in panel_modes})
+@@ -67 +72,2 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
+-            def call(plan=plan, block_m=key[2], route_prepare=route_modes.get(key[0], "existing")):
++            def call(plan=plan, block_m=key[2], route_prepare=route_modes.get(key[0], "existing"),
++                     panel_pipeline=panel_modes.get(key[0], "serial")):
+@@ -71 +77,3 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
+-                                            donate_input=plan.donate_input, route_prepare=route_prepare)
++                                            donate_input=plan.donate_input, route_prepare=route_prepare,
++                                            panel_pipeline=panel_pipeline,
++                                            combine_stream=combine_stream if panel_pipeline == "overlap" else None)
+@@ -91,0 +100 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
++            eligible = sum(second_panel_location(chunk, plan) is not None for chunk in plan.chunks)
+@@ -96,0 +106 @@ def compare(inputs, weights, budgets, candidates, samples, replays, seed, ablati
++                "second_panel_eligible_chunks": eligible if panel_ablation else None,
+@@ -138,0 +149 @@ def main():
++    parser.add_argument("--panel-ablation", action="store_true")
+@@ -155 +166 @@ def main():
+-                                      args.replays, args.seed, args.ablation, args.route_ablation):
++                                      args.replays, args.seed, args.ablation, args.route_ablation, args.panel_ablation):
+diff --git a/experiments/compact_moe_route/workspace_output.py b/experiments/compact_moe_route/workspace_output.py
+index af072fe..f623caa 100644
+--- a/experiments/compact_moe_route/workspace_output.py
++++ b/experiments/compact_moe_route/workspace_output.py
+@@ -46,0 +47,15 @@ def workspace_sizes(count, top_k, intermediate, panel_cols):
++def second_panel_location(chunk, schedule):
++    """Find space for another panel without extending either live arena."""
++    tokens, hidden, intermediate, _, top_k = schedule.shape
++    if chunk.panel_cols >= hidden:
++        return None
++    activation, panel = workspace_sizes(chunk.stop - chunk.start, top_k, intermediate, chunk.panel_cols)
++    tail = 0 if schedule.donate_input else (tokens - chunk.stop) * hidden
++    for in_output, capacity in ((True, tail), (False, schedule.external_elements)):
++        used = activation * (chunk.activation_in_output == in_output) + panel * (chunk.panel_in_output == in_output)
++        start = align(used)
++        if start + panel <= capacity:
++            return in_output, start
++    return None
++
++
+@@ -156 +171,2 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+-                         external_scratch=None, fc1_block_n=None, route_store="sorted", route_prepare="existing"):
++                         external_scratch=None, fc1_block_n=None, route_store="sorted", route_prepare="existing",
++                         panel_pipeline="serial", combine_stream=None):
+@@ -194,0 +211,3 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
++    if (panel_pipeline not in ("serial", "split", "overlap") or (panel_pipeline == "overlap") != (combine_stream is not None)
++            or combine_stream is not None and combine_stream.device != a.device):
++        raise ValueError("The overlapped panel pipeline needs a CUDA stream on the activation device")
+@@ -228 +247,12 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+-            for col in range(0, hidden, panel_cols):
++            panels = (panel,)
++            if panel_pipeline != "serial":
++                second = second_panel_location(chunk, schedule)
++                if second is not None:
++                    in_output, offset = second
++                    storage = tail if in_output else external
++                    panel_shape = (count, panel_cols)
++                    panels += (storage[offset:offset + count * panel_cols].view(panel_shape),)
++            overlap = combine_stream is not None and len(panels) == 2
++            origin = torch.cuda.current_stream()
++            available = [None] * len(panels)
++            for index, col in enumerate(range(0, hidden, panel_cols)):
+@@ -230 +260,4 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+-                source = panel[:, :end - col]
++                bank = index % len(panels)
++                if overlap and available[bank] is not None:
++                    origin.wait_event(available[bank])
++                source = panels[bank][:, :end - col]
+@@ -233 +266,9 @@ def run_output_workspace(a, ids, probs, weights, schedule, block_m, *, donate_in
+-                combine(source, inverse, probs[start:stop], out=out[start:stop, col:end])
++                if overlap:
++                    combine_stream.wait_event(origin.record_event())
++                    with torch.cuda.stream(combine_stream):
++                        combine(source, inverse, probs[start:stop], out=out[start:stop, col:end])
++                        available[bank] = combine_stream.record_event()
++                else:
++                    combine(source, inverse, probs[start:stop], out=out[start:stop, col:end])
++            if overlap:
++                origin.wait_stream(combine_stream)
