@@ -1610,7 +1610,7 @@ Granite는 FC2를 외부로 옮기면 예약 피크를 유지하며 임대 내�
 | OLMoE · 확장 | 62.36 / 65.40 / 68.94 | 14,044 / 14,044 / 14,002 |
 | OLMoE · 확장 + 12 MiB | 63.72 / 65.61 / 67.34 | 13,980 / 13,992 / 13,966 |
 
-Granite의 기본 세그먼트에서만 임대는 성공하고 외부 두 풀은 실패했다. 두 12 MiB 설정에서는 외부 두 풀도 상한에 들어왔고, 같은 예약 피크에서 각각 0.60 ms와 2.42 ms 먼저 끝났다. OLMoE 확장 + 12 MiB에서는 같은 기하의 외부 두 풀보다 임대가 1.89 ms 먼저 끝났고 Graph 예약 피크가 12 MiB 작았다. 이 설정에서 타이밍을 측정할 수 있었던 18개 구성은 FP16 로짓·KV·후속 디코드가 모두 비트 일치했다. 설정 문자열은 원본에 기록했다. [PyTorch native 할당기 옵션](https://docs.pytorch.org/docs/2.14/notes/cuda.html#optimizing-memory-usage-with-pytorch-alloc-conf)
+Granite의 기본 세그먼트에서만 임대는 성공하고 외부 두 풀은 실패했다. 두 12 MiB 설정에서는 외부 두 풀도 상한에 들어왔고, 같은 예약 피크에서 각각 0.60 ms와 2.42 ms 먼저 끝났다. OLMoE 확장 + 12 MiB에서는 같은 기하의 외부 두 풀보다 임대가 1.89 ms 먼저 끝났고 Graph 예약 피크가 12 MiB 작았다. 전체 실험에서 타이밍을 측정할 수 있었던 18개 구성은 FP16 로짓·KV·후속 디코드가 모두 비트 일치했다. 설정 문자열은 원본에 기록했다. [PyTorch native 할당기 옵션](https://docs.pytorch.org/docs/2.14/notes/cuda.html#optimizing-memory-usage-with-pytorch-alloc-conf)
 
 #### 짧은 요청의 전문가 공간을 긴 요청에 넘기는 대조
 
@@ -1655,6 +1655,17 @@ OLMoE의 엄격한 상한은 개발에서 관측한 재사용 피크와 같은 �
 Nsight에서 Granite의 같은 기하인 KV 재사용과 페이지 외부는 FC1 24회·병합 76회, 합산 병합 0.209 ms로 같았다. OLMoE의 기존 공동 배치와 두 요청 KV는 FC1 16회로 같고 병합은 256→66회, 합산 병합은 0.431→0.365 ms였다. OLMoE 대조에서는 레이어별 패널 폭도 달라졌다. 성공한 38개 구성은 각 요청의 마지막 위치 전체 로짓, 유효 KV, 토큰과 4개 후속 디코드가 A→B→A에서 독립 eager 실행과 비트 일치했다. [Nsight 집계](kv-suffix-reuse/joint-resident-nsight.csv) · [커널 원본](kv-suffix-reuse/joint-resident-kernels/)
 
 재현에는 `bench_kv_scratch_handoff --panel-cols 128 --joint-scratch-mib 8|14`를 쓴다. 재사용은 `--policy joint_borrow`, 한 요청의 KV는 `joint_self`, 같은 기하를 Graph allocator로 실행하려면 `joint_pooled`을 지정한다. 명시적 외부 대조는 `joint_matched`와 `joint_paged`다. 체크포인트와 각 형상의 오프셋, native 상한은 원본 행에 있다.
+
+##### OLMoE의 엄격한 상한에서 입력과 순서를 바꾼 반복
+
+14,111 MiB를 유지하고, 새 입력 두 쌍에서 네 정책을 서로 반대 순서로 실행했다. 두 요청의 KV를 함께 쓰는 경로와 한 요청 KV는 모두 Graph 예약 피크 14,110 MiB였고, 기존 공동 배치는 14,090 MiB였다. 동일 기하의 외부 Graph 풀은 두 반복 모두 24 MiB 할당 시 캡처에 실패했다.
+
+| 별도 입력 쌍 | 기존 공동 배치 | 한 요청 KV | 두 요청 KV |
+| --- | ---: | ---: | ---: |
+| 165,888·226,560, 완료 ms | 45.53 | 45.64 | 46.22 |
+| 170,496·234,240, 완료 ms | 48.29 | 46.52 | 46.20 |
+
+새 입력에서 상한 내 실행 가능 여부는 재현됐다. 초기 검증에서 관측한 기존 공동 배치 대비 속도 이점은 새 입력 쌍마다 방향이 달랐다. 같은 기하의 외부 페이지와 외부 Graph 풀까지 프로파일하기 위해 별도로 14,160 MiB를 적용했다. 세 경로 모두 FC1 16회와 병합 66회였으며, 병합 합산 시간은 KV 임대 0.363 ms, 외부 페이지 0.359 ms, 외부 Graph 풀 0.351 ms였다. 이 캡처에서는 작업 공간 주소만 바꿨을 때 병합 시간 감소가 관측되지 않았다. 성공 구성은 모두 각 요청의 로짓·유효 KV·후속 디코드가 비트 일치했다. [11개 시도 원본](kv-suffix-reuse/joint-tight-repeat.csv) · [Nsight 집계](kv-suffix-reuse/joint-tight-repeat-nsight.csv) · [커널 이벤트](kv-suffix-reuse/joint-tight-repeat-kernels/)
 
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 

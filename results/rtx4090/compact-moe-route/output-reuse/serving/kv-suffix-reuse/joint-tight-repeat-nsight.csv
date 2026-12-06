@@ -1,0 +1,4 @@
+capture,model,policy,cut,span_ns,joint_stream,joint_pack_calls,joint_pack_ns,joint_indexed_kv_write_calls,joint_indexed_kv_write_ns,joint_route_metadata_calls,joint_route_metadata_ns,joint_fc1_calls,joint_fc1_ns,joint_fc2_calls,joint_fc2_ns,joint_combine_calls,joint_combine_ns
+olmoe-profile-joint_borrow,olmoe,joint_borrow,,47963476,13,16,43711,0,0,16,67042,16,22855534,66,8465306,66,363245
+olmoe-profile-joint_paged,olmoe,joint_paged,,49941437,13,16,46334,0,0,16,68414,16,21569423,66,11324029,66,358741
+olmoe-profile-joint_pooled,olmoe,joint_pooled,,46966745,13,16,45120,0,0,16,66690,16,19405421,66,8021875,66,351314
