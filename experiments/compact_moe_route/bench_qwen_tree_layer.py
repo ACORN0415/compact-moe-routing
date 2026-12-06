@@ -105,13 +105,15 @@ def main():
     parser.add_argument("--exchange-patch-divisors", type=int, nargs="+", choices=(8, 12, 16, 24, 32), default=())
     parser.add_argument("--anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     parser.add_argument("--balanced-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
+    parser.add_argument("--shifted-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     args = parser.parse_args()
     if args.tree_budget_bits is not None and not math.isfinite(args.tree_budget_bits):
         parser.error("--tree-budget-bits requires a finite budget")
     if args.checkpoint_fused and not (args.checkpoint_windows or args.packed_checkpoints or
                                      args.adaptive_checkpoints or args.promotion_divisors or args.shared_patch_divisors
                                      or args.tile_patch_divisors or args.coverage_patch_divisors or args.exchange_patch_divisors
-                                     or args.anchor_budget_eighths or args.balanced_anchor_budget_eighths):
+                                     or args.anchor_budget_eighths or args.balanced_anchor_budget_eighths
+                                     or args.shifted_anchor_budget_eighths):
         parser.error("--checkpoint-fused requires a checkpoint layout")
     if args.fetch_only:
         args.tensor_cache.mkdir(parents=True, exist_ok=True)
@@ -140,7 +142,8 @@ def main():
                                 coverage_patch_divisors=args.coverage_patch_divisors,
                                 exchange_patch_divisors=args.exchange_patch_divisors,
                                 anchor_budget_eighths=args.anchor_budget_eighths,
-                                balanced_anchor_budget_eighths=args.balanced_anchor_budget_eighths):
+                                balanced_anchor_budget_eighths=args.balanced_anchor_budget_eighths,
+                                shifted_anchor_budget_eighths=args.shifted_anchor_budget_eighths):
             row = {"model": "qwen3.6", "sample": topic, "offset": offset, "tokens": len(ids),
                    "layer": layer, "experts": experts, "activation_input": "synthetic", **measured}
             if writer is None:

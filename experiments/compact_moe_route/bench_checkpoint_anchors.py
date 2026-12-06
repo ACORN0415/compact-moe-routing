@@ -28,17 +28,42 @@ def anchor_modes(anchors, prediction):
     return np.minimum(absolute, residual), residual < absolute, signed
 
 
-def encode_anchors(anchors, prediction):
+def anchor_word_plan(anchors, prediction, *, shifted=False):
     codes, predicts, signed = anchor_modes(anchors, prediction)
+    widths = np.asarray(WIDTHS)[codes]
+    lengths = ((len(anchors) - 1) * widths + 31) // 32
+    tags = 2 * codes + predicts
+    biases = np.zeros(anchors.shape[1], dtype=np.int64)
+    if shifted and len(anchors) > 1:
+        error = anchors[1:] - prediction[1:]
+        biases = error.min(axis=0)
+        span = error.max(axis=0) - biases
+        shifted_codes = np.searchsorted(1 << np.asarray(WIDTHS), span, side="right")
+        shifted_widths = np.asarray((*WIDTHS, 32))[shifted_codes]
+        shifted_lengths = 1 + ((len(anchors) - 1) * shifted_widths + 31) // 32
+        use_shift = shifted_lengths < lengths
+        tags = np.where(use_shift, 7, tags)
+        widths = np.where(use_shift, shifted_widths, widths)
+        lengths = np.minimum(lengths, shifted_lengths)
+    return tags, widths, lengths, signed, biases
+
+
+def encode_anchors(anchors, prediction, *, shifted=False):
+    tags, widths, lengths, signed, biases = anchor_word_plan(anchors, prediction, shifted=shifted)
     directory = np.empty(anchors.shape[1], dtype=np.uint16)
     words = []
-    for expert, (size_class, predicted) in enumerate(zip(codes, predicts, strict=True)):
-        if len(words) > 8192 or (len(words) == 8192 and size_class):
+    for expert, (tag, width, length) in enumerate(zip(tags, widths, lengths, strict=True)):
+        if len(words) > 8192 or len(words) == 8192 and length:
             raise ValueError("anchor word offset exceeds the 13-bit directory field")
-        directory[expert] = ((len(words) & 8191) << 3) | (size_class << 1) | predicted
-        width = WIDTHS[size_class]
+        directory[expert] = ((len(words) & 8191) << 3) | tag
+        if tag == 7:
+            bias = int(biases[expert])
+            zigzag = -2 * bias - 1 if bias < 0 else 2 * bias
+            words.append((WIDTHS.index(width) << 17) | zigzag)
+            values = anchors[:, expert] - prediction[:, expert] - bias
+        else:
+            values = signed[:, expert] if tag & 1 else anchors[:, expert]
         if width:
-            values = signed[:, expert] if predicted else anchors[:, expert]
             per_word = 32 // width
             for start in range(1, len(values), per_word):
                 tile = values[start:start + per_word]
@@ -49,26 +74,36 @@ def encode_anchors(anchors, prediction):
 def decode_anchors(directory, words, prediction):
     anchors = np.zeros_like(prediction)
     for expert, descriptor in enumerate(directory.astype(int)):
-        width = WIDTHS[(descriptor >> 1) & 3]
         offset = descriptor >> 3
+        tag = descriptor & 7
+        if tag == 7:
+            header = int(words[offset])
+            offset += 1
+            width = WIDTHS[(header >> 17) & 3]
+            signed_bias = header & 131071
+            bias = -(signed_bias // 2) - 1 if signed_bias & 1 else signed_bias // 2
+        else:
+            width = WIDTHS[tag >> 1]
         for row in range(1, len(anchors)):
             bit = (row - 1) * width
             value = (int(words[offset + bit // 32]) >> (bit % 32)) & ((1 << width) - 1) if width else 0
-            if descriptor & 1:
+            if tag == 7:
+                value += prediction[row, expert] + bias
+            elif tag & 1:
                 error = -(value // 2) - 1 if value & 1 else value // 2
                 value = prediction[row, expert] + error
             anchors[row, expert] = value
     return anchors
 
 
-def compare(ids, experts):
+def compare(ids, experts, *, shifted=False):
     from experiments.compact_moe_route.bench_checkpoint_route import checkpoint_segment_counts
 
     counts = checkpoint_segment_counts(ids, experts).astype(np.int64).sum(axis=1)
     anchors = np.cumsum(counts, axis=0) - counts
     totals = counts.sum(axis=0)
     prediction = anchor_prediction(len(ids), totals)
-    directory, words = encode_anchors(anchors, prediction)
+    directory, words = encode_anchors(anchors, prediction, shifted=shifted)
     ends = np.cumsum(totals)
     decoded_prediction = anchor_prediction(len(ids), np.diff(ends, prepend=0))
     np.testing.assert_array_equal(anchors, decode_anchors(directory, words, decoded_prediction))
@@ -79,6 +114,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"), help="Capture Granite routes on CUDA")
+    parser.add_argument("--shifted", action="store_true", help="Allow a minimum-error header per expert")
     args = parser.parse_args()
     cases = [case for case in qwen_cases(args.qwen_trace) if len(case[-2]) == 12288]
     cases.extend(count_sample_density_cases())
@@ -88,7 +124,7 @@ def main():
     writer.writerow(("model", "sample", "offset", "layer", "tokens", "experts", "uint16_anchor_bytes",
                      "directory_bytes", "payload_bytes", "predictive_anchor_bytes"))
     for model, sample, offset, layer, ids, experts in cases:
-        writer.writerow((model, sample, offset, layer, len(ids), experts, *compare(ids, experts)))
+        writer.writerow((model, sample, offset, layer, len(ids), experts, *compare(ids, experts, shifted=args.shifted)))
 
 
 if __name__ == "__main__":

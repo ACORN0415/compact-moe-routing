@@ -5019,3 +5019,88 @@ flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_c
   --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
   --exchange-patch-divisors 16 --anchor-budget-eighths 5 6 --balanced-anchor-budget-eighths 5 6
 ```
+
+#### Shift the prediction residual before packing
+
+For each expert the planner already tests an absolute anchor and
+a ZigZag residual relative to the linear prediction derived from
+expert ends. The shifted option also finds the smallest residual
+over stored windows. It subtracts this minimum from each residual
+and packs the unsigned offsets in 0, 4 or 8 bits. The implicit zero
+anchor is outside this fit. The encoder selects the shifted stream
+when its word count, including a header, is strictly smaller than
+that of the previous choice.
+
+Directory tag 7 identifies the shifted stream. The header contains
+the ZigZag minimum in bits 0–16 and the width code above it. Each
+lookup reads the header and adds the unsigned offset and the linear
+prediction. Arena size, directory width and balanced fallback use
+the previous allocation. Reducing the packed demand can eliminate
+fallback for an entire route. A shifted expert also adds a header
+load to the packed query path.
+
+The encoding applies frame of reference to prediction errors.
+LeCo describes model-plus-residual compression, and L3 maps learned
+models and packed deltas to GPU storage and random access. Here the
+predictor comes from the route's existing expert ends and the
+per-expert choice is a word-budget calculation with a CUDA Graph
+fallback.
+[LeCo](https://people.iiis.tsinghua.edu.cn/~huanchen/publications/leco-sigmod24.pdf) ·
+[L3](https://people.iiis.tsinghua.edu.cn/~huanchen/publications/L3-sigmod26.pdf)
+
+| Input | Budget | Packed demand, balanced → shifted words | Fallbacks, balanced → shifted | Fallback token visits, balanced → shifted |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen, six 12,288-token routes | 5/8 | 10,950 → 9,966 | 4 → 0 | 294,912 → 0 |
+| Granite, six 2,048-token routes | 5/8 | 192 → 192 | 6 → 6 | 98,304 → 98,304 |
+| Synthetic, 12 density cases | 5/8 | 9,609 → 9,029 | 4 → 3 | 294,912 → 221,184 |
+| Synthetic, 12 density cases | 6/8 | 9,609 → 9,029 | 3 → 3 | 147,456 → 147,456 |
+
+Packed demand includes headers and sums the hypothetical stream
+lengths even for routes that use sampled anchors. The six Qwen
+payloads all fit the 1,792-word arena with shifting. The combined
+slot-exchange layouts hold the metadata at 34,868 bytes per Qwen
+route. The Granite rows have only four windows, so the extra header
+does not pay for a narrower payload there.
+
+All 408 RTX 3080 map comparisons matched both stable maps and
+expert ends. The 96 shifted rows preserved the paired balanced
+rows' metadata bytes, prepare peak, and patch allocation. The
+independent CPU reference matched the used directory and payload
+in packed and sampled modes.
+[Shifted anchor map and payload checks](token-window-checkpoint-shifted-maps.csv)
+
+All 1,364 CUDA Graph replays matched both stable maps and the
+fused combine output. The shifted layouts accounted for 496
+replays, of which 136 used sampled fallback. In a 24-window
+fixture, the shifted layout occupied exactly 14 words on one
+input and zero on the next in the same capture. The 14-word
+arena used packed anchors on both inputs. The balanced layout
+used sampled fallback on the input with the shifted residuals.
+[Shifted anchors under CUDA Graph replay](token-window-checkpoint-shifted-graph.csv)
+
+All 66 Qwen expert-projection rows matched FC1, FC2, combine and
+end-to-end output bitwise. Both layer-19 captures moved from sampled
+fallback to packed anchors at 5/8 in the staged and fused paths.
+The fused patch-exchange routes needed 1,780 and 1,779 words and
+preserved the paired prepare, FC1, combine and total allocator peaks.
+[Shifted anchors with Qwen expert projections](token-window-checkpoint-shifted-qwen.csv)
+
+All 396 Granite expert-projection rows matched the same four
+outputs. Two 4,096-token captures used 80 → 73 and 74 → 69
+words. Both still exceeded the 64-word arena, so every Granite
+capture kept its previous packed or sampled path. Paired memory
+peaks were identical for prepare, FC1, combine and total.
+[Shifted anchors with Granite expert projections](token-window-checkpoint-shifted-granite.csv)
+
+The speed run stopped at its baseline check. All 45 samples showed
+1–2% video decoder utilization, with 3–12% overall GPU utilization
+and no WSL-visible compute process.
+
+```sh
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 128 512 --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --balanced-anchor-budget-eighths 5 6 --shifted-anchor-budget-eighths 5 6
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --balanced-anchor-budget-eighths 5 6 --shifted-anchor-budget-eighths 5 6
+```
