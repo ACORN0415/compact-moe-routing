@@ -86,7 +86,7 @@ def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promot
                        shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(),
                        exchange_patch_divisors=(), anchor_budget_eighths=(), balanced_anchor_budget_eighths=(),
                        shifted_anchor_budget_eighths=(), byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=(),
-                       tokens=None):
+                       grouped_anchor_budget_eighths=(), tokens=None):
     for window in windows:
         yield str(window), dict(window_tokens=window)
     if packed:
@@ -96,7 +96,7 @@ def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promot
     anchor_layouts = {}
     policies = (("predictive", anchor_budget_eighths), ("balanced", balanced_anchor_budget_eighths),
                 ("shifted", shifted_anchor_budget_eighths), ("byte", byte_anchor_budget_eighths),
-                ("tail", tail_anchor_budget_eighths))
+                ("tail", tail_anchor_budget_eighths), ("grouped", grouped_anchor_budget_eighths))
     if any(budgets for _, budgets in policies):
         blocks = triton.cdiv(tokens, 512)
         sampled = experts * triton.cdiv((blocks - 1) // 4, 2)
@@ -105,8 +105,9 @@ def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promot
                 budget = (2 * blocks * experts * eighths // 8 - 2 * experts) // 4
                 name = f"{policy}_{eighths}of8"
                 options = dict(anchor_budget_words=max(sampled, min(8192, budget)), balanced_anchors=policy != "predictive",
-                               shifted_anchors=policy in ("shifted", "byte", "tail"), byte_anchors=policy in ("byte", "tail"),
-                               tail_scratch=policy == "tail")
+                               shifted_anchors=policy in ("shifted", "byte", "tail", "grouped"),
+                               byte_anchors=policy in ("byte", "tail", "grouped"),
+                               tail_scratch=policy in ("tail", "grouped"), grouped_anchors=policy == "grouped")
                 anchor_layouts[name] = options
                 yield name, dict(window_tokens=512, adaptive=True, **options)
     for divisor in promotion_divisors:

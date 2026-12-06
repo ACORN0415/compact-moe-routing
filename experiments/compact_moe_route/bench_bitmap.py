@@ -44,7 +44,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             checkpoint_fused=False, packed_checkpoints=False, adaptive_checkpoints=False, promotion_divisors=(),
             shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(), exchange_patch_divisors=(),
             anchor_budget_eighths=(), balanced_anchor_budget_eighths=(), shifted_anchor_budget_eighths=(), byte_anchor_budget_eighths=(),
-            tail_anchor_budget_eighths=()):
+            tail_anchor_budget_eighths=(), grouped_anchor_budget_eighths=()):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -66,7 +66,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             lambda window=window: prepare_windowed_inverse(ids, experts, tiles_per_window=window)
         )
     uses_anchors = any((anchor_budget_eighths, balanced_anchor_budget_eighths,
-                        shifted_anchor_budget_eighths, byte_anchor_budget_eighths, tail_anchor_budget_eighths))
+                        shifted_anchor_budget_eighths, byte_anchor_budget_eighths, tail_anchor_budget_eighths, grouped_anchor_budget_eighths))
     has_checkpoints = bool(checkpoint_windows or packed_checkpoints or adaptive_checkpoints
                            or promotion_divisors or shared_patch_divisors or tile_patch_divisors
                            or coverage_patch_divisors or exchange_patch_divisors or uses_anchors)
@@ -80,7 +80,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
                                           balanced_anchor_budget_eighths=balanced_anchor_budget_eighths,
                                           shifted_anchor_budget_eighths=shifted_anchor_budget_eighths,
                                           byte_anchor_budget_eighths=byte_anchor_budget_eighths,
-                                          tail_anchor_budget_eighths=tail_anchor_budget_eighths, tokens=ids.shape[0]):
+                                          tail_anchor_budget_eighths=tail_anchor_budget_eighths,
+                                          grouped_anchor_budget_eighths=grouped_anchor_budget_eighths, tokens=ids.shape[0]):
         prep = partial(prepare_checkpoints, ids, experts, **opts)
         preparations[f"checkpoint_{layout}"] = prep
         if checkpoint_fused:
@@ -432,6 +433,7 @@ def main():
     parser.add_argument("--shifted-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     parser.add_argument("--byte-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     parser.add_argument("--tail-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
+    parser.add_argument("--grouped-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     parser.add_argument("--allocation-only", action="store_true", help="Check outputs and allocator peaks without timing")
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
@@ -445,7 +447,7 @@ def main():
                                      or args.tile_patch_divisors or args.coverage_patch_divisors or args.exchange_patch_divisors
                                      or args.anchor_budget_eighths or args.balanced_anchor_budget_eighths
                                      or args.shifted_anchor_budget_eighths or args.byte_anchor_budget_eighths
-                                     or args.tail_anchor_budget_eighths):
+                                     or args.tail_anchor_budget_eighths or args.grouped_anchor_budget_eighths):
         parser.error("--checkpoint-fused requires a checkpoint layout")
     torch.backends.cuda.matmul.allow_tf32 = False
     model, weights, cases = capture_checkpoint(args.model, args.corpus, args.sizes)
@@ -486,7 +488,8 @@ def main():
                                         balanced_anchor_budget_eighths=args.balanced_anchor_budget_eighths,
                                         shifted_anchor_budget_eighths=args.shifted_anchor_budget_eighths,
                                         byte_anchor_budget_eighths=args.byte_anchor_budget_eighths,
-                                        tail_anchor_budget_eighths=args.tail_anchor_budget_eighths):
+                                        tail_anchor_budget_eighths=args.tail_anchor_budget_eighths,
+                                        grouped_anchor_budget_eighths=args.grouped_anchor_budget_eighths):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")

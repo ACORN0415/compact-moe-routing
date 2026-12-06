@@ -77,6 +77,39 @@ def encode_anchors(anchors, prediction, *, shifted=False, unit_bytes=4):
     return directory, np.frombuffer(stream, dtype="<u4" if unit_bytes == 4 else np.uint8)
 
 
+def encode_grouped_anchors(anchors, prediction):
+    tags, widths, _, signed, biases = anchor_storage_plan(anchors, prediction, shifted=True, unit_bytes=1)
+    shifted = tags == 7
+    groups = np.where(shifted, 7 + np.searchsorted(WIDTHS, widths), tags)
+    directory = groups.astype(np.uint16)
+    if len(anchors) == 1:
+        directory[:] = np.arange(len(groups), dtype=np.uint16) << 4
+        return directory, np.empty(0, dtype=np.uint8)
+    descriptors = bytearray()
+    stream = bytearray()
+    for group in range(10):
+        members = np.flatnonzero(groups == group)
+        start = 40 + len(stream)
+        descriptors.extend((start | (len(members) << 16)).to_bytes(4, "little"))
+        if not len(members):
+            continue
+        directory[members] |= np.arange(len(members), dtype=np.uint16) << 4
+        if group >= 7:
+            for bias in biases[members]:
+                header = int(-2 * bias - 1 if bias < 0 else 2 * bias)
+                stream.extend(header.to_bytes(3, "little"))
+            values = anchors[1:, members] - prediction[1:, members] - biases[members]
+        else:
+            values = (signed if group & 1 else anchors)[1:, members]
+        width = int(widths[members[0]])
+        if width > 0:
+            row_bytes = (len(members) * width + 7) // 8
+            for row in values:
+                bits = sum(int(value) << (rank * width) for rank, value in enumerate(row))
+                stream.extend(bits.to_bytes(row_bytes, "little"))
+    return directory, np.frombuffer(descriptors + stream, dtype=np.uint8)
+
+
 def decode_anchors(directory, payload, prediction, *, unit_bytes=4):
     anchors = np.zeros_like(prediction)
     stream = payload.tobytes()
@@ -120,21 +153,84 @@ def compare(ids, experts, *, shifted=False):
     return anchors.size * 2, directory.nbytes, words.nbytes, directory.nbytes + words.nbytes
 
 
+def sector_visits(widths, fixed_bytes, starts, strides_bits, rows):
+    """Count distinct sectors per window across all experts, ignoring cache reuse."""
+    fixed = set(np.asarray(fixed_bytes, dtype=np.int64) // 32)
+    total = 0
+    for row in range(rows):
+        addresses = starts + row * strides_bits // 8
+        first = set(addresses[widths > 0] // 32)
+        second = set((addresses[widths == 16] + 1) // 32)
+        total += len(fixed | first | second)
+    return total
+
+
+def compare_grouped_sectors(ids, experts, budget):
+    from experiments.compact_moe_route.bench_checkpoint_route import checkpoint_segment_counts
+    from experiments.compact_moe_route.bench_routing_storage import checkpoint_layouts
+    from experiments.compact_moe_route.checkpoint_route import anchor_address_unit
+
+    counts = checkpoint_segment_counts(ids, experts).astype(np.int64).sum(axis=1)
+    anchors = np.cumsum(counts, axis=0) - counts
+    prediction = anchor_prediction(len(ids), counts.sum(axis=0))
+    rows = len(anchors) - 1
+    layouts = dict(checkpoint_layouts(experts, (), tail_anchor_budget_eighths=(budget,), tokens=len(ids)))
+    capacity_words = layouts[f"tail_{budget}of8"]["anchor_budget_words"]
+    capacity = 4 * capacity_words
+    baseline_unit = anchor_address_unit(capacity_words)
+    tags, widths, lengths, _, _ = anchor_storage_plan(anchors, prediction, shifted=True, unit_bytes=baseline_unit)
+    lengths *= baseline_unit
+    baseline_bytes = int(lengths.sum())
+    baseline_sectors = None
+    if baseline_bytes <= capacity:
+        offsets = np.cumsum(lengths) - lengths
+        shifted = tags == 7
+        header_bytes = 3 if baseline_unit == 1 else 4
+        fixed_bytes = (offsets[shifted, None] + np.arange(header_bytes)).ravel()
+        baseline_sectors = sector_visits(widths, fixed_bytes, offsets + header_bytes * shifted, widths, rows)
+
+    directory, packed = encode_grouped_anchors(anchors, prediction)
+    grouped_bytes = len(packed)
+    grouped_sectors = None
+    if rows and grouped_bytes <= capacity:
+        groups, ranks = directory & 15, directory >> 4
+        descriptors = packed[:40].view('<u4')[groups].astype(np.int64)
+        shifted = groups >= 7
+        width_codes = np.where(shifted, groups - 7, groups >> 1)
+        widths = np.asarray(WIDTHS)[width_codes]
+        offsets, sizes = descriptors & 65535, descriptors >> 16
+        headers = offsets + 3 * ranks
+        header_loads = (headers[shifted, None] + np.arange(3)).ravel()
+        group_loads = (4 * groups[shifted | (widths > 0), None] + np.arange(4)).ravel()
+        fixed_bytes = np.concatenate((group_loads, header_loads))
+        starts = offsets + 3 * sizes * shifted + ranks * widths // 8
+        strides_bits = ((sizes * widths + 7) // 8) * 8
+        grouped_sectors = sector_visits(widths, fixed_bytes, starts, strides_bits, rows)
+    return capacity, baseline_bytes, grouped_bytes, baseline_sectors, grouped_sectors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"), help="Capture Granite routes on CUDA")
     parser.add_argument("--shifted", action="store_true", help="Allow a minimum-error header per expert")
+    parser.add_argument("--grouped-sectors", type=int, choices=(5, 6, 7), metavar="BUDGET_EIGHTHS")
     args = parser.parse_args()
     cases = [case for case in qwen_cases(args.qwen_trace) if len(case[-2]) == 12288]
     cases.extend(count_sample_density_cases())
     if args.granite:
         cases.extend(granite_cases(*args.granite, device="cuda"))
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    writer.writerow(("model", "sample", "offset", "layer", "tokens", "experts", "uint16_anchor_bytes",
-                     "directory_bytes", "payload_bytes", "predictive_anchor_bytes"))
+    header = ("model", "sample", "offset", "layer", "tokens", "experts")
+    if args.grouped_sectors:
+        writer.writerow((*header, "arena_bytes", "tail_required_bytes", "grouped_required_bytes",
+                         "tail_logical_sectors", "grouped_logical_sectors"))
+    else:
+        writer.writerow((*header, "uint16_anchor_bytes", "directory_bytes", "payload_bytes", "predictive_anchor_bytes"))
     for model, sample, offset, layer, ids, experts in cases:
-        writer.writerow((model, sample, offset, layer, len(ids), experts, *compare(ids, experts, shifted=args.shifted)))
+        metrics = (compare_grouped_sectors(ids, experts, args.grouped_sectors) if args.grouped_sectors
+                   else compare(ids, experts, shifted=args.shifted))
+        writer.writerow((model, sample, offset, layer, len(ids), experts, *metrics))
 
 
 if __name__ == "__main__":

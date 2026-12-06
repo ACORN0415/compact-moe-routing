@@ -5284,3 +5284,77 @@ competing GPU workloads are unsuitable for comparing speed.
 flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_prepare_pairs QWEN_JSONL \
   --granite GRANITE_MODEL CORPUS_PARQUET --synthetic
 ```
+
+#### Group anchors by width and store each group in window order
+
+A checkpoint lookup needs the anchor at one window for many
+experts. The tail layout stores all windows of each expert
+together. The grouped layout keeps each expert's chosen exact
+encoding, sorts experts by encoding and width, then stores each
+window across the members of a group. The 16-bit expert directory
+entry stores the group and the expert's rank within it. A 40-byte
+table in the same arena gives each group's start and size. Within
+a shifted group, the three-byte per-expert biases precede its
+window data. A writer owns the two nibbles of each full byte,
+and an odd group has one zero padding nibble per window.
+
+The group table counts against the same arena budget as the
+tail layout. Preparation uses the same eight-bit tail counts
+with one extra byte per expert to identify partners that share
+a byte. If the grouped payload exceeds the budget, the route
+uses the balanced samples and recounts the intervening windows.
+
+SIMD-BP128 uses vertical bit packing to place values read
+together within a uniform-width block. Here the groups follow
+expert-specific anchor widths, with direct lookup by window and
+expert rank and a sampled fallback sized by the route's budget.
+[Lemire and Boytsov, Decoding Billions of Integers per Second Through Vectorization](https://arxiv.org/abs/1209.2137)
+
+At the 5/8 budget, the logical address model summed the unique
+32-byte anchor sectors touched across experts for each window.
+The model includes the packed values, bias headers and, when
+used, the group table. It excludes the shared expert directory
+and ignores cache reuse and individual warp instructions.
+
+| Input | Cases packed in both layouts | Tail sectors | Grouped sectors |
+| --- | ---: | ---: | ---: |
+| Qwen, 12,288 tokens | 6 of 6 | 26,347 | 2,931 |
+| Synthetic, varying expert counts and density | 9 of 12 | 21,575 | 2,109 |
+| Granite, 2,048 tokens | 0 of 6 | | |
+
+For Qwen the payload grew by a median of 48 bytes inside its
+existing arena. All six Granite cases fit in the 96-byte arena
+with expert-major anchors and fell back with the group table.
+The modeled sector counts describe addresses, with speed and
+hardware traffic left to measurement.
+[Grouped anchor sector model](token-window-checkpoint-grouped-anchors-sectors.csv)
+[NVIDIA CUDA Best Practices Guide, coalesced access](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#coalesced-access-to-global-memory)
+
+All 408 RTX 3080 map comparisons matched the stable maps and
+expert ends. The independent encoder also reproduced the group
+descriptors, every used byte, and the balanced samples when the
+arena was too small. Resident route metadata matched the tail
+layout for every paired case.
+
+| Input with patch exchange, 5/8 budget | Resident bytes (median) | Prepare peak, tail → grouped (median bytes) | Tail → grouped fallbacks |
+| --- | ---: | ---: | ---: |
+| Qwen, 12,288 tokens | 34,868 | 41,984 → 42,496 | 0 → 0 |
+| Granite, 2,048 tokens | 844 | 3,584 → 4,096 | 0 → 6 |
+| Synthetic density cases | 13,108 | 16,640 → 17,152 | 3 → 3 |
+
+At 6/8 the larger Qwen arena uses halfword-aligned streams in
+the tail layout. The grouped layout uses byte addresses in its
+table and needs 184 fewer bytes of payload at the median. Four
+of six Granite routes still fall back at this budget.
+[Grouped anchor map and allocation checks](token-window-checkpoint-grouped-anchors-maps.csv)
+
+```sh
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_anchors QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --grouped-sectors 5
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 128 512 --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --tail-anchor-budget-eighths 5 6 --grouped-anchor-budget-eighths 5 6
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --tail-anchor-budget-eighths 5 6 --grouped-anchor-budget-eighths 5 6
+```

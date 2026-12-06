@@ -13,12 +13,14 @@ import triton
 from experiments.compact_moe_route.alphabet_tree_builder import prepare_alphabet_tree
 from experiments.compact_moe_route.bench import bytes_used, capture
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
-from experiments.compact_moe_route.bench_checkpoint_anchors import anchor_prediction, anchor_storage_plan, encode_anchors
+from experiments.compact_moe_route.bench_checkpoint_anchors import (
+    anchor_prediction, anchor_storage_plan, encode_anchors, encode_grouped_anchors,
+)
 from experiments.compact_moe_route.bench_routing_storage import checkpoint_layouts, maps, time_batched
 from experiments.compact_moe_route.bench_sparse_cutoffs import count_sample_density_cases
 from experiments.compact_moe_route.bitmap_route import combine_bitmap, prepare_bitmap
 from experiments.compact_moe_route.check_cutoffs import granite_cases, qwen_cases
-from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, anchor_address_unit, combine_checkpoints, prepare_checkpoints
+from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, combine_checkpoints, prepare_checkpoints
 from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
 from moe_forward import combine, prepare_route
 
@@ -197,7 +199,11 @@ def check_anchor_payload(ids, route, anchors, totals):
     prediction = anchor_prediction(len(ids), totals)
     unit_bytes = route.anchor_unit_bytes
     tags, _, lengths, _, _ = anchor_storage_plan(anchors, prediction, shifted=route.shifted_anchors, unit_bytes=unit_bytes)
-    required = int(lengths.sum())
+    if route.grouped_anchors:
+        descriptors, packed = encode_grouped_anchors(anchors, prediction)
+        required = len(packed)
+    else:
+        required = int(lengths.sum())
     capacity = route.anchors.numel()
     directory = route.anchor_directory.cpu().numpy()
     assert directory[-1] == required
@@ -219,7 +225,8 @@ def check_anchor_payload(ids, route, anchors, totals):
             packed = (padded[::2] | (padded[1::2] << 16)).ravel()
         np.testing.assert_array_equal(directory[:-1], 0)
     else:
-        descriptors, packed = encode_anchors(anchors, prediction, shifted=route.shifted_anchors, unit_bytes=unit_bytes)
+        if not route.grouped_anchors:
+            descriptors, packed = encode_anchors(anchors, prediction, shifted=route.shifted_anchors, unit_bytes=unit_bytes)
         np.testing.assert_array_equal(directory[:-1], descriptors)
     actual = route.anchors.view(torch.uint8) if not fallback and unit_bytes < 4 else route.anchors
     np.testing.assert_array_equal(actual[:len(packed)].cpu().numpy(), packed)
@@ -334,7 +341,7 @@ def check_route(ids, route, expected, *, tile_aware=False, coverage_aware=False,
 def preparations(ids, experts, windows, packed_checkpoints=False, adaptive_checkpoints=False, promotion_divisors=(),
                  shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(), exchange_patch_divisors=(),
                  anchor_budget_eighths=(), balanced_anchor_budget_eighths=(), shifted_anchor_budget_eighths=(),
-                 byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=()):
+                 byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=(), grouped_anchor_budget_eighths=()):
     residue_words = triton.cdiv(ids.numel() * 2, 32)
     calls = {
         "mixed_arrays": partial(prepare_route, ids, experts, index_layout="mixed", kernel_sort=True),
@@ -353,7 +360,8 @@ def preparations(ids, experts, windows, packed_checkpoints=False, adaptive_check
                                  balanced_anchor_budget_eighths=balanced_anchor_budget_eighths,
                                  shifted_anchor_budget_eighths=shifted_anchor_budget_eighths,
                                  byte_anchor_budget_eighths=byte_anchor_budget_eighths,
-                                 tail_anchor_budget_eighths=tail_anchor_budget_eighths, tokens=ids.shape[0])
+                                 tail_anchor_budget_eighths=tail_anchor_budget_eighths,
+                                 grouped_anchor_budget_eighths=grouped_anchor_budget_eighths, tokens=ids.shape[0])
     calls.update({f"checkpoint_{name}": partial(prepare_checkpoints, ids, experts, **opts) for name, opts in layouts})
     return calls
 
@@ -361,16 +369,16 @@ def preparations(ids, experts, windows, packed_checkpoints=False, adaptive_check
 def compare(ids, experts, windows, timing, packed_checkpoints=False, adaptive_checkpoints=False,
             promotion_divisors=(), shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(),
             exchange_patch_divisors=(), anchor_budget_eighths=(), balanced_anchor_budget_eighths=(), shifted_anchor_budget_eighths=(),
-            byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=()):
+            byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=(), grouped_anchor_budget_eighths=()):
     expected = stable_maps(ids, experts)
     calls = preparations(ids, experts, windows, packed_checkpoints, adaptive_checkpoints, promotion_divisors,
                          shared_patch_divisors, tile_patch_divisors, coverage_patch_divisors, exchange_patch_divisors,
                          anchor_budget_eighths, balanced_anchor_budget_eighths, shifted_anchor_budget_eighths,
-                         byte_anchor_budget_eighths, tail_anchor_budget_eighths)
+                         byte_anchor_budget_eighths, tail_anchor_budget_eighths, grouped_anchor_budget_eighths)
     reranked = tile_patch_divisors or coverage_patch_divisors or exchange_patch_divisors
     patched = promotion_divisors or shared_patch_divisors or reranked
     uses_anchors = any((anchor_budget_eighths, balanced_anchor_budget_eighths,
-                        shifted_anchor_budget_eighths, byte_anchor_budget_eighths, tail_anchor_budget_eighths))
+                        shifted_anchor_budget_eighths, byte_anchor_budget_eighths, tail_anchor_budget_eighths, grouped_anchor_budget_eighths))
     selects, ranks, rows = {}, {}, {}
     for name, prepare in calls.items():
         route = prepare()
@@ -405,7 +413,7 @@ def compare(ids, experts, windows, timing, packed_checkpoints=False, adaptive_ch
 def compare_combine(ids, experts, windows, hidden, packed_checkpoints=False, adaptive_checkpoints=False,
                     promotion_divisors=(), shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(),
                     exchange_patch_divisors=(), anchor_budget_eighths=(), balanced_anchor_budget_eighths=(), shifted_anchor_budget_eighths=(),
-                    byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=()):
+                    byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=(), grouped_anchor_budget_eighths=()):
     """Measure ordered combine in two independently interleaved passes."""
     device = ids.device
     rng = torch.Generator(device=device).manual_seed(17)
@@ -417,7 +425,7 @@ def compare_combine(ids, experts, windows, hidden, packed_checkpoints=False, ada
                                       promotion_divisors, shared_patch_divisors, tile_patch_divisors,
                                       coverage_patch_divisors, exchange_patch_divisors, anchor_budget_eighths,
                                       balanced_anchor_budget_eighths, shifted_anchor_budget_eighths, byte_anchor_budget_eighths,
-                                      tail_anchor_budget_eighths).items():
+                                      tail_anchor_budget_eighths, grouped_anchor_budget_eighths).items():
         route = prepare()
         routes[name] = route
         if isinstance(route, CheckpointRoute):
@@ -450,7 +458,7 @@ def compare_combine(ids, experts, windows, hidden, packed_checkpoints=False, ada
 def graph_check(ids, experts, windows, fused_combine=False, packed_checkpoints=False, adaptive_checkpoints=False,
                 promotion_divisors=(), shared_patch_divisors=(), tile_patch_divisors=(),
                 coverage_patch_divisors=(), constant_variant=False, *, exchange_patch_divisors=(), anchor_budget_eighths=(),
-                balanced_anchor_budget_eighths=(), shifted_anchor_budget_eighths=(), byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=()):
+                balanced_anchor_budget_eighths=(), shifted_anchor_budget_eighths=(), byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=(), grouped_anchor_budget_eighths=()):
     """Build and consume each checkpoint layout as the capture input changes."""
     if constant_variant:
         variant = torch.arange(ids.shape[1], dtype=ids.dtype, device=ids.device).expand_as(ids).contiguous()
@@ -471,10 +479,11 @@ def graph_check(ids, experts, windows, fused_combine=False, packed_checkpoints=F
                                  balanced_anchor_budget_eighths=balanced_anchor_budget_eighths,
                                  shifted_anchor_budget_eighths=shifted_anchor_budget_eighths,
                                  byte_anchor_budget_eighths=byte_anchor_budget_eighths,
-                                 tail_anchor_budget_eighths=tail_anchor_budget_eighths, tokens=ids.shape[0])
+                                 tail_anchor_budget_eighths=tail_anchor_budget_eighths,
+                                 grouped_anchor_budget_eighths=grouped_anchor_budget_eighths, tokens=ids.shape[0])
     uses_shared = shared_patch_divisors or tile_patch_divisors or coverage_patch_divisors or exchange_patch_divisors
     uses_anchors = any((anchor_budget_eighths, balanced_anchor_budget_eighths,
-                        shifted_anchor_budget_eighths, byte_anchor_budget_eighths, tail_anchor_budget_eighths))
+                        shifted_anchor_budget_eighths, byte_anchor_budget_eighths, tail_anchor_budget_eighths, grouped_anchor_budget_eighths))
     for name, opts in layouts:
         def replay():
             route = prepare_checkpoints(live, experts, **opts)
@@ -485,7 +494,7 @@ def graph_check(ids, experts, windows, fused_combine=False, packed_checkpoints=F
                      else combine(values, ranked, probs, token_tiles=True))
             patch_used = route.patch_offsets[-1:] if route.patch_offsets is not None else None
             anchor_used = route.anchor_directory[-1:] if route.anchor_directory is not None else None
-            return route.offsets, selected, ranked, mixed, patch_used, anchor_used
+            return route.offsets, selected, ranked, mixed, patch_used, anchor_used, route.anchor_unit_bytes
 
         graph, observed = capture(replay)
         for replay_index, i in enumerate((0, 1, 0, 1), start=1):
@@ -506,7 +515,7 @@ def graph_check(ids, experts, windows, fused_combine=False, packed_checkpoints=F
                 result["used_patch_slots"] = int(observed[4].item()) if observed[4] is not None else None
             if uses_anchors:
                 budget = opts.get("anchor_budget_words")
-                unit = (anchor_address_unit(budget) if opts.get("byte_anchors") else 4) if budget is not None else None
+                unit = observed[6] if budget is not None else None
                 required = int(observed[5].item()) * unit if observed[5] is not None else None
                 result.update(anchor_budget_words=budget, anchor_required_bytes=required, anchor_unit_bytes=unit,
                               anchor_required_words=triton.cdiv(required, 4) if required is not None else None,
@@ -537,6 +546,7 @@ def main():
     parser.add_argument("--shifted-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     parser.add_argument("--byte-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     parser.add_argument("--tail-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
+    parser.add_argument("--grouped-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     args = parser.parse_args()
     if args.fused_combine and not args.graph:
         parser.error("--fused-combine requires --graph")
@@ -546,11 +556,12 @@ def main():
                    exchange_patch_divisors=args.exchange_patch_divisors, anchor_budget_eighths=args.anchor_budget_eighths,
                    balanced_anchor_budget_eighths=args.balanced_anchor_budget_eighths,
                    shifted_anchor_budget_eighths=args.shifted_anchor_budget_eighths, byte_anchor_budget_eighths=args.byte_anchor_budget_eighths,
-                   tail_anchor_budget_eighths=args.tail_anchor_budget_eighths)
+                   tail_anchor_budget_eighths=args.tail_anchor_budget_eighths,
+                   grouped_anchor_budget_eighths=args.grouped_anchor_budget_eighths)
     uses_shared = bool(args.shared_patch_divisors or args.tile_patch_divisors
                        or args.coverage_patch_divisors or args.exchange_patch_divisors)
     uses_anchors = any((args.anchor_budget_eighths, args.balanced_anchor_budget_eighths,
-                        args.shifted_anchor_budget_eighths, args.byte_anchor_budget_eighths, args.tail_anchor_budget_eighths))
+                        args.shifted_anchor_budget_eighths, args.byte_anchor_budget_eighths, args.tail_anchor_budget_eighths, args.grouped_anchor_budget_eighths))
     cases = [case for case in qwen_cases(args.qwen_trace) if len(case[-2]) == 12288]
     if args.granite:
         cases.extend(granite_cases(*args.granite, device="cuda"))
@@ -568,18 +579,31 @@ def main():
         if uses_anchors:
             switch = (np.arange(4096)[:, None] // 2048) * 8 + np.arange(8)
             cases.append(("synthetic", "anchor_capacity_switch", 0, 0, switch, 16))
-        if args.balanced_anchor_budget_eighths or args.shifted_anchor_budget_eighths or args.byte_anchor_budget_eighths or args.tail_anchor_budget_eighths:
+        if args.balanced_anchor_budget_eighths or args.shifted_anchor_budget_eighths or args.byte_anchor_budget_eighths or args.tail_anchor_budget_eighths or args.grouped_anchor_budget_eighths:
             switch = (np.arange(3583)[:, None] // 1792) * 8 + np.arange(8)
             cases.append(("synthetic", "anchor_odd_tail_switch", 0, 0, switch, 17))
-        if args.shifted_anchor_budget_eighths or args.byte_anchor_budget_eighths or args.tail_anchor_budget_eighths:
+        if args.shifted_anchor_budget_eighths or args.byte_anchor_budget_eighths or args.tail_anchor_budget_eighths or args.grouped_anchor_budget_eighths:
             error = np.r_[0, -160 + 37 * (np.arange(1, 24) % 2), 0]
             counts = 256 + np.diff(error)
             shifted = (np.arange(512)[None, :] >= counts[:, None]).reshape(-1, 1)
             cases.append(("synthetic", "shifted_anchor_switch", 0, 0, shifted, 2))
-        if args.byte_anchor_budget_eighths or args.tail_anchor_budget_eighths:
+        if args.byte_anchor_budget_eighths or args.tail_anchor_budget_eighths or args.grouped_anchor_budget_eighths:
             counts = ((144, 144, 112, 112), (128, 128, 128, 128), (128, 128, 128, 128), (112, 112, 144, 144))
             groups = np.concatenate([np.repeat(np.arange(4), row) for row in counts])
             cases.append(("synthetic", "byte_anchor_switch", 0, 0, 2 * groups[:, None] + np.arange(2), 8))
+        if args.grouped_anchor_budget_eighths:
+            errors = np.zeros((25, 3), dtype=np.int64)
+            errors[1:-1] = -96 + (np.arange(23)[:, None] % 2) * np.array((0, 7, 37))
+            counts = 256 + np.diff(errors, axis=0)
+            second = np.arange(512)[None, :, None] >= counts[:, None, :]
+            shifted = 2 * np.arange(3) + second.reshape(-1, 3)
+            cases.append(("synthetic", "grouped_shifted_ranges", 0, 0, shifted, 7))
+
+            errors[1:-1] = -80 + (np.arange(23)[:, None] % 2) * 7
+            counts = np.diff(errors, axis=0) + np.array((100, 72, 69))
+            counts = np.column_stack((counts, 512 - counts.sum(axis=1)))
+            odd_nibbles = np.concatenate([np.repeat(np.arange(4), row) for row in counts])[:, None]
+            cases.append(("synthetic", "grouped_odd_nibble", 0, 0, odd_nibbles, 5))
     writer = None
     for model, sample, offset, layer, array, experts in cases:
         ids = torch.as_tensor(array.copy(), device="cuda", dtype=torch.int32)
