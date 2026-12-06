@@ -73,6 +73,18 @@ RTX 4090에서 같은 2,048토큰 프리필을 Nsight Systems 2024.4.2로 재실
 
 같은 묶음·타일의 외부 전용 경로 대비 쌍별 감소율 중앙값은 Granite +0.23%, OLMoE −0.03%였다. 예산 안에서 더 큰 토큰 묶음을 처리하면서 병합 호출 수가 줄었고, 개별 호출 중앙값은 Granite에서 같고 OLMoE에서 소폭 늘었다. 무제한 경로의 병합 GPU 시간 합계가 가장 낮았다. [요청별 Nsight 집계 CSV](combine-nsight.csv) · [SQLite 집계 코드](../../../../experiments/compact_moe_route/summarize_output_workspace_trace.py)
 
+## 논문 기여의 실측 범위
+
+vLLM의 Triton MoE는 수명이 겹치지 않는 전문가 중간 버퍼를 같은 작업 공간에 둔다. Pex는 입력과 출력의 일부만 실체화하는 실행을 계획하고, vMCU는 텐서 구간의 수명과 커널 타일을 함께 관리한다. 이 구현에서는 **앞쪽 토큰 출력을 완성할 때마다 줄어드는 미기록 출력 공간에 FC1과 FC2를 어떻게 배치할지, 그리고 다음에 몇 토큰을 실행할지를 함께 선택**한다. 같은 타일의 고정 분할과 같은 묶음의 외부 공간을 모두 비교해 묶음 크기의 효과와 배치의 피크 효과를 확인했다. [vLLM Triton 전문가 작업 공간](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/model_executor/layers/fused_moe/experts/triton_moe.py#L849-L855) · [Pex](https://arxiv.org/abs/2211.17246) · [vMCU](https://arxiv.org/abs/2406.06542)
+
+| 검증한 방법 | 효과와 조건 |
+| --- | --- |
+| 미기록 출력에 FC1·FC2를 배치하고 토큰 묶음을 선택 | 같은 묶음과 타일에서 레이어 추가 피크가 Granite 4.5 MiB 조건 43.0%, OLMoE 8.5 MiB 조건 42.1% 감소했다. 같은 타일의 고정 분할 대비 지연 개선은 묶음 수가 줄어드는 엄격한 예산에서 나타났다. |
+| 캐시가 있는 프리필의 미기록 KV에 전문가 작업 공간 배치 | RTX 4090에서 실제 native 상한을 유지하고 외부 경로도 패널·scratch를 튜닝했다. 별도 입력의 Granite는 16.2%·18.3%, OLMoE는 약 36%의 append 지연 감소를 보였다. [외부 묶음 경계 대조](serving/kv-suffix-reuse/native-cap-window-frontier.csv) |
+| 두 요청을 공동 배치하고 두 KV의 다음 레이어 공간을 함께 사용 | OLMoE 14,111 MiB에서 같은 레이어별 묶음과 패널의 외부 Graph 풀은 반복해서 캡처에 실패했고 임대는 완료됐다. 입력을 바꾼 반복에서 기존 공동 배치 대비 지연의 우열은 갈렸다. Granite의 별도 요청 임대에서는 할당기 세그먼트 조정으로 같은 외부 묶음도 상한에 들어왔다. [공동 배치 반복](serving/kv-suffix-reuse/joint-tight-repeat.csv) · [세그먼트 대조](serving/kv-suffix-reuse/peer-allocator-sensitivity.csv) |
+
+FlashDecoding++Next는 활성값과 KV에 통합 공간을 쓰고 Ostinato는 유휴 프리필 공간을 디코드 전문가 가중치에 빌려준다. LayeredPrefill과 Quilt는 각각 레이어 그룹 단위의 LLM 서빙과 텐서 수명 기반의 추론 스케줄을 다룬다. 여기서 측정한 공동 배치는 각 요청의 유효 접두부를 보존하며, 두 attention이 현재 레이어를 쓴 뒤 다음 레이어의 미기록 KV를 한 전문가 작업 공간으로 사용한다. [FlashDecoding++Next](https://doi.org/10.1109/TC.2025.3585339) · [Ostinato](https://arxiv.org/html/2611.11533v2#S3.SS4) · [LayeredPrefill](https://proceedings.mlsys.org/paper_files/paper/2026/hash/c0f460c6d63599ea870ba9db63dc96a9-Abstract-Conference.html) · [Quilt](https://doi.org/10.1016/j.sysarc.2026.103696)
+
 ## 재현
 
 [체크포인트와 WikiText 준비](../README.ko.md#재현) 후 저장소 루트에서 실행한다. 개발 CSV에는 `--samples 3 --replays 2`, 검증 CSV에는 `--samples 5 --replays 3`을 사용한다. [레이어 벤치마크](../../../../experiments/compact_moe_route/bench_output_workspace.py) · [전체 모델 벤치마크](../../../../experiments/compact_moe_route/bench_output_workspace_model.py)
