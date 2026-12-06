@@ -14,3 +14,5 @@ RTX 4090의 128개 SM을 프리필과 디코드에 배정했다. CUDA 12.6 드�
 Granite 3.0 1B A400M Instruct의 실제 가중치와 [Mooncake Conversation](../../private-kv-tail/live-wave/granite/README.ko.md)에서 가져온 512+386토큰 추가, 기존 요청 여덟 개를 사용했다. 독립 입력 두 개와 GPU 제출 순서 두 가지의 탐색 시간 80개에서 공개 토큰이 일치했다. 두 제출 순서 각각의 A→B→A 재생에서 새 요청과 기존 두 디코드의 FP16 logits, 쓰기 완료 KV 및 보호값도 eager 기준과 일치했다. 네 독립 프로세스가 같은 3,508 MiB native 상한에서 캡처·재생 최대 예약량 3,452 MiB, 캡처 최대 할당량 3,545,952,256 B를 기록했다. 표는 조건당 20개 중앙값이다. [실행 원본](model-status.csv)
 
 `e14bbce`에 `git apply --unidiff-zero experiment.patch`를 적용한다. 모델은 `bench_private_tail_wave MODEL CORPUS OUTPUT --scenario granite_conversation --policy control --dense-expert --native-cap-mib 3508 --blocks 5 --offsets 216064 258048`로 실행하고 분할은 `--decode-sms 32|64|96`을 추가한다. 마이크로 비교는 `bench_green_stream_probe --capture-mode driver --operations triton|pointwise|blas --decode-sms 32|64|96`이다. 설치된 CUDA Python 바인딩과 CUDA 12.6 드라이버를 사용했다.
+
+같은 96/32 배정을 독립 입력의 Granite 두 모델과 OLMoE에 적용했다. 여섯 조건 모두 새 요청과 기존 요청의 두 번째 토큰 중앙값을 앞당겼으며, 일부 조건에서 기존 요청의 토큰 간격은 늘었다. [독립 입력 원본과 프로세스 메모리](../holdout/README.ko.md)
