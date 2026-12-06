@@ -12,3 +12,5 @@
 Granite 3.1에서 128행 PyTorch와 warp 정규화만 적용한 경로의 실제 예약 피크는 둘 다 6,516 MiB였다. 각 실행에서 두 프롬프트를 두 번씩 재생한 지연 중앙값은 90.88→70.12 ms였다. 같은 상한에서 정확한 PyTorch 대조도 실행 가능했고, 측정한 차이는 동일 실제 피크의 실행 시간이다. [Granite 3.1 타일 원본](granite31.6524.128.striped.cap.csv) · [같은 상한의 warp 원본](../released/granite31.6524.warp_norm.cap.csv) · [전체 시도](status.csv)
 
 [기존 실험 코드](../README.ko.md)에서 `bench_exact_prefill_norm_model --include-striped --stripe-rows 256`을 사용한다. 독립 예약 상한에는 `--only striped --stripe-rows 128|256|512 --native-cap-mib MIB`를 전달한다.
+
+[실행 순서를 뒤집은 동일 피크 대조](counterbalanced/README.ko.md)를 새 프롬프트로 반복했다.

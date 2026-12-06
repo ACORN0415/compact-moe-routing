@@ -1,0 +1,9 @@
+scenario,cap_mib,order,position,method,exit
+granite31,6524,0,0,striped,0
+granite31,6524,0,1,warp_norm,0
+granite31,6524,1,0,warp_norm,0
+granite31,6524,1,1,striped,0
+granite,2732,0,0,torch,0
+granite,2732,0,1,warp_norm,0
+granite,2732,1,0,warp_norm,0
+granite,2732,1,1,torch,0
