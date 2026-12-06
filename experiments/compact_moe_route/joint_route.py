@@ -8,6 +8,41 @@ from moe_forward import Route, _route_index_dtype, prepare_route
 
 
 @triton.jit
+def _small_route_expert_rank(ids, tokens, offsets, inverse, COUNT: tl.constexpr, EXPERTS: tl.constexpr,
+                             TOP_K: tl.constexpr, ROWS: tl.constexpr, GROUP: tl.constexpr):
+    rows = tl.arange(0, ROWS)
+    experts = tl.program_id(0) * GROUP + tl.arange(0, GROUP)
+    source = tl.load(ids + rows, rows < COUNT, other=EXPERTS).to(tl.int32)
+    earlier = source[None, :] < experts[:, None]
+    hits = (source[None, :] == experts[:, None]).to(tl.int32)
+    base = tl.sum(earlier.to(tl.int32), axis=1)
+    rank = tl.cumsum(hits, axis=1)
+    position = base[:, None] + rank - 1
+    assigned = (hits != 0) & (experts[:, None] < EXPERTS)
+    tl.store(tokens + position, rows[None, :] // TOP_K, assigned)
+    tl.store(inverse + tl.broadcast_to(rows[None, :], (GROUP, ROWS)), position, assigned)
+    tl.store(offsets + experts, base + tl.sum(hits, axis=1), experts < EXPERTS)
+
+
+def prepare_small_rank_route(ids, experts, *, group=1):
+    """Produce stable mixed maps for up to 512 valid assignments in one launch."""
+    if (ids.ndim != 2 or ids.shape[1] == 0 or not ids.is_cuda or not ids.is_contiguous()
+            or ids.dtype not in (torch.int32, torch.int64) or not 1 <= experts <= 128
+            or not 1 <= ids.numel() <= 512 or group not in (1, 4)):
+        raise ValueError("Expected a contiguous CUDA route with 1–512 assignments and 1–128 experts")
+    count = ids.numel()
+    tokens = torch.empty(count, device=ids.device, dtype=torch.uint16)
+    offsets = torch.empty(experts, device=ids.device, dtype=torch.int32)
+    inverse = torch.empty(count, device=ids.device, dtype=_route_index_dtype(count, "mixed"))
+    with torch.cuda.device(ids.device):
+        _small_route_expert_rank[(triton.cdiv(experts, group),)](
+            ids, tokens, offsets, inverse, count, experts, ids.shape[1], max(16, triton.next_power_of_2(count)),
+            group, num_warps=4 if group == 4 or count > 128 else 1,
+        )
+    return Route(tokens, offsets, inverse)
+
+
+@triton.jit
 def _cohort_ids(first, second, assignment, FIRST: tl.constexpr, COUNT: tl.constexpr, EXPERTS: tl.constexpr):
     right = assignment >= FIRST
     base = tl.where(right, second, first)
