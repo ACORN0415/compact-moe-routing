@@ -1540,6 +1540,23 @@ OLMoE에서 관측한 예약 피크 사이의 14,595 MiB를 native 상한으로 
 
 재현에는 별도 작업 트리의 `53fb8dc`에 [실험 패치](kv-suffix-reuse/peer-compact-layout.patch)를 `git apply --unidiff-zero`로 적용한다. `bench_kv_turn_wave`의 원본 행과 같이 접두부 2,048, 앞 요청 512+512, 뒤 요청 128, 패널 256, 기존 요청 KV 길이 512·768·1,024·1,536, 입력 오프셋 81,920·237,568을 썼다. `--policy peer_compact|peer_final|peer_external --second-arrival-ms 0 --repeats 3`을 지정한다. 외부 예산은 Granite M32에서 2 MiB, OLMoE M16에서 4 MiB다.
 
+#### 다음 요청의 앞 레이어를 임대와 겹쳐 실행
+
+첫 요청의 캐시 접두부는 2,560토큰이고 새 구간은 512토큰이다. 둘째 요청은 2,048토큰 접두부에 256토큰을 추가한다. 첫 요청은 둘째 요청의 뒤쪽 레이어에서 아직 기록하지 않은 KV 열에 FC1과 FC2 작업 공간을 둔다. 둘째 요청은 독립 스트림과 Graph 풀에서 Granite의 첫 12개 레이어 또는 OLMoE의 첫 11개 레이어를 진행한다. 나머지 레이어는 첫 요청 전체 Graph의 완료 이벤트를 기다린다. 임대 범위에서 기존 접두부와 디코드 예비 열은 제외했다. 비교 경로는 자기 KV, 같은 512토큰 묶음의 외부 scratch, 그리고 같은 임대와 두 풀을 가진 직렬 실행이다.
+
+| 모델 | 직렬 임대 → 레이어 겹침 임대, 두 요청 완료 ms | 레이어 겹침 자기 KV / 같은 묶음 외부 ms | 대기 없는 같은 묶음 외부 ms | 관측 Graph 예약 피크 MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Granite | 25.03→24.35 | 25.33 / 21.86 | 18.40 | 3,162 |
+| OLMoE | 65.51→62.38 | 70.09 / 63.88 | 61.35 | 14,808 |
+
+같은 묶음의 외부 scratch에서 임대로 바꾸면 Graph 추가 할당이 Granite 약 4 MiB, OLMoE 약 6 MiB 줄었다. 표의 모든 대조에서 Graph 예약 피크는 모델별로 같았다. 이 첫 비교는 실제 할당 상한을 걸기 전의 관측이다. 통상 재생과 시간 측정 뒤의 두 요청 마지막 위치 로짓·토큰·KV 및 각 네 단계의 후속 디코드는 A→B→A의 독립 eager 참조와 비트 일치했다. 각 정책에서 별도의 중간 검사로 두 번째 요청의 완료된 앞 레이어와 미기록 영역을 확인했다. [작은 형상 2개, 본 비교 12개, 프로파일 4개](kv-suffix-reuse/peer-wavefront.csv)
+
+Nsight에서 같은 임대를 직렬에서 겹침으로 바꾸면 실제 두 스트림의 커널 중첩이 Granite 5.66 ms, OLMoE 9.49 ms 생겼고, 첫 요청과 둘째 요청의 뒤 레이어는 겹치지 않았다. 두 요청의 프로파일 구간은 각각 25.20→21.59 ms, 70.72→57.76 ms였다. 첫 요청의 병합 호출 수는 96회와 128회로 같았고, 합산 병합 시간은 각각 0.216→0.249 ms, 0.269→0.499 ms였다. 겹침으로 완료 구간이 짧아져도 병합 자체는 빨라지지 않았다. [Nsight 단계별 집계](kv-suffix-reuse/peer-wavefront-nsight.csv) · [커널 구간 원본](kv-suffix-reuse/peer-wavefront-kernels/)
+
+LayeredPrefill은 연속 레이어 그룹 사이에 디코드를 배치하며, Quilt는 레이어 그룹 사이의 텐서 수명과 피크를 기준으로 메모리 풀과 스케줄을 구성한다. 이 실험은 동시에 준비된 두 캐시 요청에서 둘째 요청의 미기록 뒤 레이어 KV를 빌리고, 이미 분리된 앞 레이어를 먼저 실행할 때의 비용을 계측한다. [LayeredPrefill](https://proceedings.mlsys.org/paper_files/paper/2026/hash/c0f460c6d63599ea870ba9db63dc96a9-Abstract-Conference.html) · [Quilt](https://doi.org/10.1016/j.sysarc.2026.103696)
+
+재현에는 `bench_kv_peer_wavefront --prefixes 2560 2048 --suffixes 512 256 --offsets 71680 229376`을 사용한다. Granite는 `--cut 12 --block-m 32 --scratch-mib 2`, OLMoE는 `--cut 11 --block-m 16 --scratch-mib 4`다. 각 행의 `--policy`와 `--order`를 지정한다. Nsight Systems는 `--cuda-graph-trace=node --capture-range=cudaProfilerApi --export=sqlite`와 벤치마크의 `--nsight`를 쓴다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)
