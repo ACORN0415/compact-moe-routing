@@ -1,0 +1,5 @@
+case,mode,retired_window
+olmoe2k,spill3_joint,1024
+olmoe2k,hidden2_attention_reuse,1024
+olmoe2k,hidden2_panel_attention_reuse,1024
+olmoe2k,external3,1024

@@ -1,0 +1,10 @@
+case,control,candidate,exit
+olmoe2k,spill3_joint,hidden2_panel_attention_reuse,0
+olmoe2k,external3,hidden2_panel_attention_reuse,0
+olmoe4k,spill5_joint,hidden2_attention_reuse,0
+olmoe4k,spill5_joint,hidden4_attention_reuse,0
+olmoe4k,external5,hidden2_attention_reuse,0
+granite4k,spill5_joint,hidden2_attention_reuse,0
+granite4k,external5,hidden2_attention_reuse,0
+granite31_4k,spill5_joint,hidden2_attention_reuse,0
+granite31_4k,external5,hidden2_attention_reuse,0

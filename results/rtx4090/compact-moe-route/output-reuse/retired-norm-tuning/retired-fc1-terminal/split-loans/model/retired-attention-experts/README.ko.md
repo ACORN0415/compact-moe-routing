@@ -43,6 +43,8 @@ OLMoE 2,048토큰에서는 체크포인트를 로드하기 전부터 PyTorch nat
 
 ## 관련 방식과 재현
 
+두 요청이 동시에 실행되는 경우와 Nsight 타임라인은 [동시 실행 검증](live/README.ko.md)에 있다.
+
 OpenXLA는 텐서 수명을 기준으로 버퍼를 배정한다. Ostinato는 프리필용 공간을 디코드 전문가 가중치에 빌려준다. Tideway는 프리필과 디코드 사이에 가중치와 활성값을 위한 VRAM 구획을 바꾼다. 이 실험에서는 같은 레이어의 잔차 합산 뒤에 확보된 두 FP16 텐서에서 FC1 행 분할과 FC2 패널의 크기를 결정한다. [OpenXLA](https://openxla.org/xla/hlo_to_thunks#buffer_assignment) · [Ostinato §3.4](https://arxiv.org/html/2611.11533v2#S3.SS4) · [Tideway §4.2](https://arxiv.org/html/2611.14848v1#S4.SS2)
 
 `d77d7af`에 [이전 프리필 패치](../live-split-loans/experiment.patch)와 [이 패치](experiment.patch)를 순서대로 적용한다. `bench_retired_norm_model`에서 `--budget 8.5 --tiled-route --sweep-chunks 512 --terminal-fc1 --layer-scratch --offsets 204800 271360 --verify-expert-tiles --samples 1 --replays 1`을 사용한다. 2,048토큰은 `--spill-windows 536 672 840 --no-spill-three-budget 11.25 --retired-attention-window 1024`, 4,096토큰은 `--spill-windows 536 672 840 1024 1024 --no-spill-three-budget 13.25`에 `--retired-attention-window 2048` 또는 `1024`를 사용한다. `--only hidden2_attention_reuse`나 `hidden4_attention_reuse`로 재사용 일정을 선택한다. 대조는 같은 이름의 마지막 부분을 `fresh`, `release`, `inplace`로 바꾼다. 한 유형의 버퍼만 빌리는 일정은 `--retired-hidden-window 1024`와 `hidden2_hidden_reuse` 또는 `hidden4_hidden_reuse`를 사용한다.

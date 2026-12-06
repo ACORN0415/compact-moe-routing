@@ -1,0 +1,4 @@
+case,mode,retired_window
+granite4k,spill5_joint,2048
+granite4k,hidden2_attention_reuse,2048
+granite4k,external5,2048

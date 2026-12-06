@@ -1,0 +1,5 @@
+case,mode,retired_window
+olmoe4k,spill5_joint,2048
+olmoe4k,hidden2_attention_reuse,2048
+olmoe4k,hidden4_attention_reuse,1024
+olmoe4k,external5,2048
