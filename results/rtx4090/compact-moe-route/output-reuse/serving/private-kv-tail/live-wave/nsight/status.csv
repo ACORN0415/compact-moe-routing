@@ -1,0 +1,13 @@
+scenario,case,exit
+conversation,dense,0
+conversation,control,0
+conversation,early,0
+toolagent,dense,0
+toolagent,control,0
+toolagent,early,0
+granite_conversation,control,0
+granite_conversation,early,0
+granite_conversation,full_fence,0
+granite31_conversation,control,0
+granite31_conversation,early,0
+granite31_conversation,full_fence,0

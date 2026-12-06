@@ -29,4 +29,6 @@ Granite 3.0과 Granite 3.1의 실제 가중치와 캐시에서도 조기 반환�
 
 OLMoE의 16토큰 배치를 유지하고 앞 레이어와 Graph 풀을 공유한 비임대 경로도 같은 두 상한에서 FC2 2,048열을 실행했다. 잔차에 출력을 직접 쓰는 방식도 별도 버퍼 일부를 256열에 배정할 수 있었다. [16토큰 배치의 작업 공간 대조](phase-controls/README.ko.md)
 
+Nsight에서 Granite와 OLMoE의 256열 경로가 128열보다 병합의 GPU 시간을 줄이는 것을 확인했다. Granite에서는 함께 실행한 FC1이 길어져 전문가 단계 전체는 짧아지지 않았다. [Nsight Graph 단계와 전문가 커널 원본](nsight/README.ko.md)
+
 `e14bbce`에 `git apply --unidiff-zero experiment.patch` 후 `bench_private_tail_wave`를 `--scenario conversation|toolagent --duplicate-control --blocks 12 --offsets 184320 252928`로 실행한다. 격리 비교는 `bba43a6`에 `expert-paired.patch`를 적용해 `bench_penultimate_tail_panel --paired-blocks 24 --offsets 191488 266240`로 재현한다.
