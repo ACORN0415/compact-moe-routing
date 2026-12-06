@@ -276,7 +276,7 @@ index c5ea59f4c6cb503bb7a970fafc111bcaa5cf50f0..ea9e0fbe9d730dfdf36a7372e68e3434
                          result = stem.with_suffix(".exact.csv")
 diff --git a/summarize_lookahead.py b/summarize_lookahead.py
 new file mode 100644
-index 0000000000000000000000000000000000000000..890de39946a0689eb63685a05f46d04b6bb856e4
+index 0000000000000000000000000000000000000000..8db80231ae517bc8a274e2d76575b07a4a40520d
 --- /dev/null
 +++ b/summarize_lookahead.py
 @@ -0,0 +1,126 @@
@@ -325,7 +325,7 @@ index 0000000000000000000000000000000000000000..890de39946a0689eb63685a05f46d04b
 +            raise ValueError(f"Native allocator cap exceeded: {stem}")
 +        for phase, data in (("timed", timed), ("exact", exact)):
 +            raw.append(dict(**identity, phase=phase, **{k: v for k, v in data.items() if k != "offset"}))
-+        arrivals = timed["queue_arrival_ms"]
++        arrivals = timed.get("queue_arrival_ms", "")
 +        matched_timing = timed["queue_matched_timing"] == "True"
 +        if matched_timing == bool(arrivals):
 +            raise ValueError(f"Matched timing should use an all-ready frozen admission ledger: {stem}")
