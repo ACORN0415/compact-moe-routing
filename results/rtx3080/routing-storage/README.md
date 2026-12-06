@@ -5362,6 +5362,14 @@ combine and full-layer peaks. Qwen lookups borrow the router's
 393,216-byte array of expert IDs, as does the tail layout.
 [Grouped anchors with real Qwen layer weights](token-window-checkpoint-grouped-anchors-qwen.csv)
 
+The Granite real-weight run matched all 396 comparisons bitwise
+through the same four stages. At the 5/8 budget, all 48 grouped
+comparisons fell back across the 2,048- and 4,096-token cases.
+The paired tail layout stayed packed. Resident metadata and
+FC1, combine and full-layer peaks matched across the pairs.
+Grouped preparation used 512 extra bytes per comparison.
+[Grouped anchors with real Granite layer weights](token-window-checkpoint-grouped-anchors-granite.csv)
+
 ```sh
 flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_anchors QWEN_JSONL \
   --granite GRANITE_MODEL CORPUS_PARQUET --grouped-sectors 5
@@ -5374,6 +5382,10 @@ flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_c
 flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_qwen_tree_layer QWEN_JSONL QWEN_LAYER \
   --sizes 12288 --implicit-offsets --tree-budget-bits 9 --checkpoint-windows 128 512 --checkpoint-fused \
   --adaptive-checkpoints --exchange-patch-divisors 16 --tail-anchor-budget-eighths 5 --grouped-anchor-budget-eighths 5
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL CORPUS_PARQUET GRANITE_CSV \
+  --sizes 2048 4096 --tree-windows 2048 16384 --tree-cutoff smallest --tree-implicit-offsets --tree-budget-bits 6.95 \
+  --checkpoint-windows 128 512 --checkpoint-fused --adaptive-checkpoints --exchange-patch-divisors 16 \
+  --tail-anchor-budget-eighths 5 --grouped-anchor-budget-eighths 5 --quotient-bits 2 --bitmap-cutoffs 4 --allocation-only
 ```
 
 GPU use rose from 8% to 31% in the eight samples taken before
