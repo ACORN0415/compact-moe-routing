@@ -29,3 +29,5 @@ ExactLoop는 루프 모델에서 PyTorch 축소 순서와 반올림을 재현했
 `203f149`에 패치를 적용한다. CUDA 12.6의 `nvcc -O3 -arch=sm_89 --fmad=false -shared -Xcompiler=-fPIC`로 `exact_prefill_norm.cu`를 빌드한다. `bench_exact_prefill_norm`은 라이브러리와 출력 CSV를 받는다. `bench_exact_prefill_norm_model`에는 체크포인트, WikiText parquet, 라이브러리, 출력 CSV, `--budget-mib 4.5|8.5 --chunk 568|512`를 전달한다. 초기 방법은 `--keep-activation-reference`를 지정한다. 독립 예약 상한은 `--only METHOD --native-cap-mib MIB`, 프로파일은 `--blocks 1 --nsight`를 사용한다.
 
 [4,096·8,192토큰 모델 전체 대조](long-prefill/README.ko.md)에서 프롬프트 길이와 예약 상한을 바꿔 재검증했다.
+
+[타일 단위의 정확한 PyTorch 대조](striped-control/README.ko.md)를 추가했다. 6,524 MiB에서 128행 대조도 실행됐고 warp 경로와 동일한 실제 예약 피크에서 시간을 비교했다.
