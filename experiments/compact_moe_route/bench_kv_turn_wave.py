@@ -116,21 +116,34 @@ def schedule_order(schedule, counts, request_order):
     return (first[0], decode[0], *first[1:], decode[1], second[0], decode[2], *second[1:], decode[3])
 
 
-def replay_dependencies(schedule, names):
+def replay_dependencies(schedule, names, *, prefill_barriers=None, decode_barriers=None):
     if schedule == "overlap":
         return {}
     if schedule != "paired_overlap":
         return dict(zip(names[1:], names[:-1], strict=True))
     append = [name for name in names if name.startswith("append_")]
     decode = [name for name in names if name.startswith("decode_")]
-    # Each lane stays in FIFO order and waits for the other lane's preceding stage.
-    return dict(zip(append[1:], decode[:len(append) - 1], strict=True)) | dict(zip(decode[1:], append))
+    # Stage 1 starts without a barrier. Each later barrier waits for the
+    # opposite lane's preceding stage. Intra-lane dependencies are stream FIFO.
+    prefill_pairs = tuple(zip(append[1:], decode))
+    decode_pairs = tuple(zip(decode[1:], append))
+    selected = {}
+    for pairs, barriers in ((prefill_pairs, prefill_barriers), (decode_pairs, decode_barriers)):
+        indices = range(2, len(pairs) + 2) if barriers is None else barriers
+        for stage in indices:
+            if not 2 <= stage <= len(pairs) + 1:
+                raise ValueError(f"Stage {stage} has no preceding stage on the opposite lane")
+            name, other = pairs[stage - 2]
+            selected[name] = other
+    return selected
 
 
 def replay_wave(schedule, append, decode, prefill_stream, decode_stream, participants, delay_ms,
-                counts, request_order, *, profile_label=None, verify_peer=None):
+                counts, request_order, *, profile_label=None, verify_peer=None, prefill_barriers=None,
+                decode_barriers=None):
     names = schedule_order(schedule, counts, request_order)
-    dependencies = replay_dependencies(schedule, names)
+    dependencies = replay_dependencies(schedule, names, prefill_barriers=prefill_barriers,
+                                       decode_barriers=decode_barriers)
     append_names = tuple(f"append_{request}_{i}" for request, chunks in enumerate(counts) for i in range(chunks))
     job = dict(zip(append_names, append, strict=True))
     job.update({f"decode_{step}": stage for step, stage in enumerate(decode)})
@@ -224,6 +237,10 @@ def main():
     parser.add_argument("--second-arrival-ms", type=float, default=8)
     parser.add_argument("--policy", choices=POLICIES, required=True)
     parser.add_argument("--schedule", choices=SCHEDULES, required=True)
+    parser.add_argument("--prefill-barriers", type=int, nargs="*",
+                        help="One-based prefill stages that wait for the previous decode stage")
+    parser.add_argument("--decode-barriers", type=int, nargs="*",
+                        help="One-based decode stages after the prelude that wait for the previous prefill stage")
     parser.add_argument("--nsight", action="store_true")
     parser.add_argument("--repeats", type=int, default=5)
     args = parser.parse_args()
@@ -231,6 +248,9 @@ def main():
     sizes = (args.chunks, args.peer_chunks or args.chunks)
     counts = tuple(map(len, sizes))
     request_order = (0, 1) if args.append_order == "first_then_second" else (1, 0)
+    barrier_options = {"prefill_barriers": args.prefill_barriers, "decode_barriers": args.decode_barriers}
+    if args.schedule != "paired_overlap" and any(value is not None for value in barrier_options.values()):
+        parser.error("Selective stage barriers use the paired_overlap launch order")
     if (any(n not in (1, 2) for n in counts) or not 2 <= count <= 8
             or min(args.prefix, args.repeats, *sizes[0], *sizes[1], *args.incumbent_prefixes) < 1
             or args.second_arrival_ms < 0 or args.policy == "future_tokens" and max(counts) != 2):
@@ -239,6 +259,11 @@ def main():
         parser.error("The two continuations must already be admitted")
     if args.policy in PEER and (request_order != (0, 1) or counts[0] != 2):
         parser.error("A peer loan requires two first-turn chunks before the peer writes")
+    try:
+        dependencies = replay_dependencies(args.schedule, schedule_order(args.schedule, counts, request_order),
+                                           **barrier_options)
+    except ValueError as error:
+        parser.error(str(error))
     ends = tuple(args.prefix + sum(chunks) for chunks in sizes)
     fixtures_size = sum(ends) + sum(args.incumbent_prefixes)
     if min(args.offsets) < 0 or abs(args.offsets[0] - args.offsets[1]) < fixtures_size:
@@ -409,7 +434,8 @@ def main():
                 assert torch.isnan(aperture).all().item()
 
         ids, _ = replay_wave(args.schedule, a, d, prefill_stream, decode_stream, count, args.second_arrival_ms,
-                             counts, request_order, verify_peer=verify_peer if request_order == (0, 1) else None)
+                             counts, request_order, verify_peer=verify_peer if request_order == (0, 1) else None,
+                             **barrier_options)
         actual = signature((stage.outputs for stage in a), (stage.outputs for stage in d))
         mismatches = [i for i, (x, y) in enumerate(zip(actual, references[address], strict=True)) if x != y]
         if mismatches:
@@ -426,7 +452,7 @@ def main():
             apply_cap()
             torch.cuda.reset_peak_memory_stats()
             new_ids, timing = replay_wave(args.schedule, a, d, prefill_stream, decode_stream, count,
-                                          args.second_arrival_ms, counts, request_order)
+                                          args.second_arrival_ms, counts, request_order, **barrier_options)
             assert new_ids == ids
             all_timing.append({"address": address, **timing})
             replay_peak = tuple(max(x, y) for x, y in zip(replay_peak,
@@ -442,7 +468,7 @@ def main():
         label = f"kv-turn-wave/{cfg.model_type}/{args.schedule}/{args.policy}/{args.offsets[1]}"
         with capture_range(True):
             replay_wave(args.schedule, a, d, prefill_stream, decode_stream, count,
-                        args.second_arrival_ms, counts, request_order, profile_label=label)
+                        args.second_arrival_ms, counts, request_order, profile_label=label, **barrier_options)
     def two_fixture_median(value):
         return sum(median(value(run) for run in all_timing if run["address"] == group) for group in (0, 1)) / 2
 
@@ -451,6 +477,7 @@ def main():
     write_csv(args.output, [{
         "model": cfg.model_type, "append_order": args.append_order, "peer_loan_active": peer_window is not None, "schedule": args.schedule, "policy": args.policy,
         "prefix": args.prefix, "chunks": "|".join(map(str, sizes[0])), "peer_chunks": "|".join(map(str, sizes[1])),
+        "stage_dependencies": json.dumps(dependencies),
         "peer_suffix_bytes": layers * 2 * heads * peer_tail * dim * backing[1].element_size(),
         "first_turn_final_windows": "|".join(str(window.tokens) for window in final_plan),
         "incumbent_prefixes": "|".join(map(str, args.incumbent_prefixes)), "decode_steps": STEPS,
