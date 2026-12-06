@@ -32,6 +32,19 @@ Granite 검증 레이어 0·12·23에서 4.5 MiB 계획 한도와 0–1 MiB 여�
 
 기본 설정에서 외부 작업 공간 요청은 각각 3,649,536 B와 3,145,728 B였다. 둘 다 직전까지 비활성이던 4,194,304 B 블록의 시작 주소를 받아 블록 전체 크기가 할당량에 반영됐다. 0.25 MiB 여유분에서는 같은 차이가 남았고, 0.5 MiB부터 세 레이어 모두 계획 바이트와 피크가 일치했다. 확장 세그먼트 설정에서는 30개 조건 모두 일치했다. 오프셋 128 B는 두 설정에서 512 B 블록을 사용하며 계획에도 그 단위를 반영했다. 이 계측의 대상은 한 레이어의 eager 추가 할당이다. 전체 모델의 Graph 예약량은 앞의 native 상한 실험에서 별도로 측정했다. 모든 전문가 출력은 FP16 기준과 비트 일치했다. [블록별 원본](granite-512-allocator-blocks.csv) · [PyTorch v2.14.1 블록 분할 기준](https://github.com/pytorch/pytorch/blob/v2.14.1/c10/cuda/CUDACachingAllocator.cpp#L3435-L3452)
 
+## 실제 전문가 분포로 같은 수의 묶음 경계 선택
+
+2,048토큰의 실제 체크포인트 입력에서, 준비된 top-k 배정은 그대로 두고 묶음 경계만 옮겼다. 기존 고정 열 폭과 묶음 개수, 레이어 예산을 유지했다. 개발 입력 실측 비용을 쓰는 대조, 실제 활성 M 타일 수가 개발 평균에서 벗어난 만큼 비용을 보정하는 경로, 활성 M 타일 합만 최소화하는 경로를 비교했다. 두 분포 기반 일정은 자기 입력에서 고른 일정과 다른 입력에서 옮긴 일정 모두 실행했다. 비용 보정의 고정 계수는 0.5다. [레이어 원본 84개](route-aware-windows.csv)
+
+| 모델 | 실제 타일 수만 최소화했을 때 활성 M 타일 감소 | 실측 비용을 분포로 보정한 경로의 전체 지연 감소 | 같은 기하 대조의 A/A 변화 |
+| --- | ---: | ---: | ---: |
+| Granite | 1.12% | −2.55% | −3.11% |
+| OLMoE | 1.30% | +1.28% | −0.25% |
+
+각 값은 검증 입력의 세 레이어에서 쌍별 중앙값이다. 분포 보정 경로에서 검증 입력을 직접 보고 고르면 활성 타일이 Granite 0.40%, OLMoE 0.24% 줄었다. OLMoE는 실제 라우팅을 보지 않는 가장 큰 묶음 일정이 검증 세 레이어 모두에서 더 빨랐다. 모든 레이어의 추가 할당 피크는 예산 이내였고, 입력 A→B→A의 FP16 출력이 비트 일치했다. 계획 CPU 시간은 별도 기록했으며 CUDA Graph 지연에는 포함하지 않았다. 이 결과로 실시간 경계 선택의 이득을 확인하지 못했다.
+
+SonicMoE는 배정 자체를 고려해 타일 낭비를 줄이고, DA-MoE는 실제 전문가 분포로 실행 커널을 고른다. 현재 대조는 배정 순서와 커널을 유지한 채 연속 토큰 경계를 선택한다. 재현에는 `bench_route_aware_windows`에 기존 개발 비용표와 Granite `--budget 4.5 --panel-cols 128`, OLMoE `--budget 8.5 --panel-cols 256`을 사용한다. [SonicMoE](https://arxiv.org/abs/2512.14080) · [Decoding the Skew](https://arxiv.org/abs/2607.23099)
+
 ## 재현
 
 별도 작업 트리의 `cc8fc7c`에 [실험 패치](profiled-schedules.patch)를 `git apply --unidiff-zero`로 적용한다. `bench_profiled_workspace <model> <corpus> <output>`으로 개발 비용표를 만든다. 같은 진입점에 `--costs <calibration.csv> --budget-mib 4.5|8.5 --seed 947|953`을 지정해 검증한다. 메모리 감사에는 `--isolate-memory --sizes 512`를 더했다. 두 모델에서 패널 최소 폭 128, M 타일 16을 유지했다. [Granite 비용표](granite-calibration.csv) · [OLMoE 비용표](olmoe-calibration.csv)
