@@ -5358,3 +5358,16 @@ flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_c
   --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
   --exchange-patch-divisors 16 --tail-anchor-budget-eighths 5 6 --grouped-anchor-budget-eighths 5 6
 ```
+
+GPU use rose from 8% to 31% in the eight samples taken before
+the paired run. The benchmark deferred the speed comparison.
+CUDA Graph capture and replay passed a smoke check for all four
+stages, with the elapsed values discarded.
+[Desktop samples before grouped anchor timing](token-window-checkpoint-grouped-anchors-desktop.csv)
+
+```sh
+for stage in prepare select rank combine; do
+  flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_prepare_pairs QWEN_JSONL \
+    --granite GRANITE_MODEL CORPUS_PARQUET --synthetic --grouped --stage "$stage"
+done
+```

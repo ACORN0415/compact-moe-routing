@@ -599,7 +599,7 @@ def main():
             shifted = 2 * np.arange(3) + second.reshape(-1, 3)
             cases.append(("synthetic", "grouped_shifted_ranges", 0, 0, shifted, 7))
 
-            errors[1:-1] = -80 + (np.arange(23)[:, None] % 2) * 7
+            errors[1:-1] = -40 + (np.arange(23)[:, None] % 2) * 7
             counts = np.diff(errors, axis=0) + np.array((100, 72, 69))
             counts = np.column_stack((counts, 512 - counts.sum(axis=1)))
             odd_nibbles = np.concatenate([np.repeat(np.arange(4), row) for row in counts])[:, None]
