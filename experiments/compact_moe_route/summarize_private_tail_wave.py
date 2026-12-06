@@ -68,7 +68,8 @@ def summarize(database):
                 if len(correlations) != 1:
                     raise ValueError(f"Expected one Graph launch in {tag} {label}")
                 kernels = db.execute("""
-                    SELECT k.start, k.end, k.streamId, s.value, k.gridX, k.gridY, k.gridZ, k.registersPerThread
+                    SELECT k.start, k.end, k.streamId, s.value, k.gridX, k.gridY, k.gridZ, k.registersPerThread,
+                           coalesce(k.contextId, 0), coalesce(k.greenContextId, 0)
                     FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON k.shortName = s.id
                     WHERE k.correlationId = ? ORDER BY k.start
                 """, correlations[0]).fetchall()
@@ -92,7 +93,8 @@ def summarize(database):
             identity = dict(profile=database.stem, scenario=scenario, policy=policy, offset=offset,
                             order=order, repeat=repeat, panel_cols=panel)
             raw = [dict(**identity, ordinal=i, phase=label.get(i, "other"), begin_ns=k[0], end_ns=k[1],
-                        stream=k[2], kernel=k[3], grid_x=k[4], grid_y=k[5], grid_z=k[6], registers=k[7])
+                        stream=k[2], kernel=k[3], grid_x=k[4], grid_y=k[5], grid_z=k[6], registers=k[7],
+                        context_id=k[8], green_context_id=k[9])
                    for i, k in enumerate(expert)]
 
             def active(kernels):
@@ -103,6 +105,8 @@ def summarize(database):
                 intervals = active(kernels)
                 stage_rows.append(dict(**identity, stage=stage, kernel_count=len(kernels),
                                        kernel_start_ns=intervals[0][0], kernel_end_ns=intervals[-1][1],
+                                       context_ids="|".join(map(str, sorted({k[8] for k in kernels}))),
+                                       green_context_ids="|".join(map(str, sorted({k[9] for k in kernels}))),
                                        sum_kernel_ns=sum(k[1]-k[0] for k in kernels),
                                        active_ns=sum(b-a for a,b in intervals),
                                        overlaps_prefill_expert_ns=intersection(intervals, active(expert)),

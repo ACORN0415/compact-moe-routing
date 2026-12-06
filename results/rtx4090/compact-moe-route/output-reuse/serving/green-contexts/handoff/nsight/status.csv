@@ -1,0 +1,11 @@
+scenario,mode,cap_mib,exit
+granite_conversation,shared,3508,0
+granite_conversation,partition,3508,0
+granite_conversation,full_after_a,3508,0
+granite_conversation,full_now,3508,0
+granite_conversation,asymmetric,3508,0
+toolagent,shared,15218,0
+toolagent,partition,15218,0
+toolagent,full_after_a,15218,0
+toolagent,full_now,15218,0
+toolagent,asymmetric,15218,0

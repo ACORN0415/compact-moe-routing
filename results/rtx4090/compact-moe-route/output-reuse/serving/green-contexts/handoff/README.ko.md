@@ -20,3 +20,5 @@ Bullet은 프리필만 SM 수를 제한하는 설정을 평가했고, DuetServe�
 두 B2 Graph를 함께 예약하는 캡처는 각각 Granite 3,474 MiB와 OLMoE 15,208 MiB였다. 별도 프로세스에서 한 B2 Graph만 갖는 대조보다 캡처 예약량이 22 MiB 높았고, 재생의 최대 예약량 차이는 24 MiB였다. OLMoE에서 15,186·15,188·15,194·15,202 MiB는 두 번째 스트림의 Q 투영 준비에서 20 MiB 할당에 실패했고, 15,218 MiB는 통과했다. Granite는 3,508 MiB 상한 아래에서 통과했다. 480개 시간 측정 및 별도의 두 순서 A→B→A 검증에서 같은 입력의 출력·KV 기준이 일치했다. [상한 시도](status.csv)
 
 `e14bbce`에서 `git apply --unidiff-zero experiment.patch`를 적용한다. `bench_private_tail_wave MODEL CORPUS OUTPUT --scenario granite_conversation|toolagent --policy control --dense-expert --decode-sms 32 --handoff compare --blocks 6 --offsets 219136 255488` 및 표의 native 상한으로 실행한다. 프리필만 제한하는 대조는 `--handoff` 대신 `--asymmetric-decode`를 주고 SM 수를 32·64·96으로 지정한다.
+
+Nsight에서 프리필 및 첫 디코드는 각기 다른 Green Context, 전체 SM으로 넘긴 두 번째 디코드는 기본 context에서 실행됨을 확인했다. [Graph 단계와 GPU 커널](nsight/README.ko.md)
