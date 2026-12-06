@@ -53,3 +53,5 @@ vLLM에는 softmax와 top-k를 융합하는 CUDA 구현이 있다. 이 실험의
 [전문가 입력·출력 잔차의 독립 대조](expert-boundary/README.ko.md)는 병합 및 잔차 커널 시간을 함께 재고 두 융합의 효과를 분리했다.
 
 [배치 RMSNorm 수치 차이의 원인 대조](norm-route-crossover/README.ko.md)는 실제 변경을 전문가 입력과 라우팅 확률로 나눠 재생했다.
+
+[동시 서빙에서 정확한 라우터·정규화의 조합](composed-entry/README.ko.md)은 세 체크포인트에서 두 번째 토큰 완료 시점과 동시 프리필 첫 토큰 지연을 함께 측정했다.

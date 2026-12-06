@@ -211,8 +211,9 @@ def summarize(database, *, profile_expert_entry=False, profile_norm_banks=False,
                     for index in expert_entry_positions(kernels, phases, geometry, expected_layers[stage], router_order):
                         phases[index] = "expert_entry"
                 if profile_norm_banks and decode:
-                    if router_order not in ("fused-entry-direct", "fused-entry-inputnorm", "fused-entry-allnorm"):
-                        raise ValueError("Use the paired exact norm-bank profile")
+                    if router_order not in ("batched", "fused-padded", "fused-entry-direct",
+                                            "fused-entry-inputnorm", "fused-entry-allnorm"):
+                        raise ValueError("Expected paired PyTorch or exact normalization paths")
                     for index, tag in norm_projection_positions(kernels, phases, geometry, router_order):
                         phases[index] = tag
                 if profile_expert_epilogue and decode:
