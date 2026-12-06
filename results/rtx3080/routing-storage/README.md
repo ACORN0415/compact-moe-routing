@@ -5189,3 +5189,76 @@ flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_c
   --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
   --exchange-patch-divisors 16 --shifted-anchor-budget-eighths 5 6 --byte-anchor-budget-eighths 5 6
 ```
+
+#### Reconstruct anchors from an eight-bit tail count during preparation
+
+An adaptive checkpoint word already gives the expert's cumulative
+count through the first 384 tokens of its window, including when
+the word contains a promotion tag. The builder stores the count
+of the last 128 tokens in temporary one-byte entries. Each token
+can visit a given expert at most once, so the count fits in a byte.
+The sum of the checkpoint prefix and the tail count gives the
+entire window count. An exclusive scan across windows reconstructs
+the exact anchor sequence and a reduction supplies the expert total.
+
+The anchor planner and emitter each reconstruct this sequence on
+chip. The emitter rereads the checkpoint words and tail counts
+for its scan. The temporary 16-bit anchor matrix and its dedicated
+per-expert scan kernel are removed from preparation. The emitter
+writes the same packed or sampled payload for FC1 and combine.
+
+Rank9 similarly reconstructs ranks from hierarchical counters.
+Here the builder reconstructs per-expert anchors from an existing
+checkpoint prefix and a bounded tail count, and only the
+reconstruction scratch changes.
+[Broadword Implementation of Rank/Select Queries](https://vigna.di.unimi.it/papers/P4.7.pdf)
+
+| Input with patch exchange | Anchor budget | Resident metadata median (bytes) | Prepare peak median, byte anchors → tail scratch (bytes) |
+| --- | ---: | ---: | ---: |
+| Qwen, six 12,288-token routes | 5/8 | 34,868 | 48,128 → 41,984 |
+| Qwen, six 12,288-token routes | 6/8 | 36,404 | 49,664 → 43,520 |
+| Granite, six 2,048-token routes | 5/8 | 844 | 3,584 → 3,584 |
+| Synthetic, 12 density cases | 5/8 | 13,108 | 18,944 → 16,640 |
+| Synthetic, 12 density cases | 6/8 | 13,684 | 19,712 → 17,408 |
+
+All 408 RTX 3080 map comparisons matched both stable maps and
+expert ends. The reference also checked the checkpoint words,
+anchor directory, used payload and patch words. All 96 tail-scratch
+rows kept the paired byte layout's metadata size and fallback
+selection. The Qwen scratch falls from 12,288 to 6,144 bytes. For
+2,048-token Granite it falls from 256 to 128 bytes, which uses the
+same allocator size class. The measured peak reduction for each
+pair matches the scratch difference after rounding allocations to
+512 bytes.
+[Tail-scratch anchor and map checks](token-window-checkpoint-tail-scratch-maps.csv)
+
+All 1,408 CUDA Graph replays, including 512 with tail scratch, matched
+the reference. The cases included 65,536 tokens assigned to a single
+expert, an odd number of experts with a partial last window, and live
+inputs that switch between packed anchors and sampled fallback.
+[Tail-scratch graph replays](token-window-checkpoint-tail-scratch-graph.csv)
+
+Bitwise real-weight checks compared FC1, expert output, combine and
+the full layer. Qwen matched across 66 cases and Granite across 396.
+For the paired methods, metadata and the measured FC1, combine and
+full-layer peaks were unchanged. Qwen preparation saved 6,144 bytes
+per paired case. Both 2,048- and 4,096-token Granite expert runs
+had identical preparation peaks.
+[Qwen real-weight checks](token-window-checkpoint-tail-scratch-qwen.csv)
+[Granite real-weight checks](token-window-checkpoint-tail-scratch-granite.csv)
+
+```sh
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 128 512 --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --byte-anchor-budget-eighths 5 6 --tail-anchor-budget-eighths 5 6
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --byte-anchor-budget-eighths 5 6 --tail-anchor-budget-eighths 5 6
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_qwen_tree_layer QWEN_JSONL QWEN_LAYER \
+  --sizes 12288 --implicit-offsets --tree-budget-bits 9 --checkpoint-windows 128 512 --checkpoint-fused \
+  --adaptive-checkpoints --exchange-patch-divisors 16 --byte-anchor-budget-eighths 5 --tail-anchor-budget-eighths 5
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_bitmap GRANITE_MODEL CORPUS_PARQUET GRANITE_CSV \
+  --sizes 2048 4096 --tree-windows 2048 16384 --tree-cutoff smallest --tree-implicit-offsets --tree-budget-bits 6.95 \
+  --checkpoint-windows 128 512 --checkpoint-fused --adaptive-checkpoints --exchange-patch-divisors 16 \
+  --byte-anchor-budget-eighths 5 --tail-anchor-budget-eighths 5 --quotient-bits 2 --bitmap-cutoffs 4 --allocation-only
+```

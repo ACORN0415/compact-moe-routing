@@ -85,7 +85,8 @@ def _rank_map(ids, words, bases, destination, size: tl.constexpr, top_k: tl.cons
 def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promotion_divisors=(),
                        shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(),
                        exchange_patch_divisors=(), anchor_budget_eighths=(), balanced_anchor_budget_eighths=(),
-                       shifted_anchor_budget_eighths=(), byte_anchor_budget_eighths=(), tokens=None):
+                       shifted_anchor_budget_eighths=(), byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=(),
+                       tokens=None):
     for window in windows:
         yield str(window), dict(window_tokens=window)
     if packed:
@@ -93,17 +94,19 @@ def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promot
     if adaptive:
         yield "adaptive_512", dict(window_tokens=512, adaptive=True)
     anchor_layouts = {}
-    if anchor_budget_eighths or balanced_anchor_budget_eighths or shifted_anchor_budget_eighths or byte_anchor_budget_eighths:
+    policies = (("predictive", anchor_budget_eighths), ("balanced", balanced_anchor_budget_eighths),
+                ("shifted", shifted_anchor_budget_eighths), ("byte", byte_anchor_budget_eighths),
+                ("tail", tail_anchor_budget_eighths))
+    if any(budgets for _, budgets in policies):
         blocks = triton.cdiv(tokens, 512)
         sampled = experts * triton.cdiv((blocks - 1) // 4, 2)
-        policies = (("predictive", anchor_budget_eighths), ("balanced", balanced_anchor_budget_eighths),
-                    ("shifted", shifted_anchor_budget_eighths), ("byte", byte_anchor_budget_eighths))
         for policy, budgets in policies:
             for eighths in budgets:
                 budget = (2 * blocks * experts * eighths // 8 - 2 * experts) // 4
                 name = f"{policy}_{eighths}of8"
                 options = dict(anchor_budget_words=max(sampled, min(8192, budget)), balanced_anchors=policy != "predictive",
-                               shifted_anchors=policy in ("shifted", "byte"), byte_anchors=policy == "byte")
+                               shifted_anchors=policy in ("shifted", "byte", "tail"), byte_anchors=policy in ("byte", "tail"),
+                               tail_scratch=policy == "tail")
                 anchor_layouts[name] = options
                 yield name, dict(window_tokens=512, adaptive=True, **options)
     for divisor in promotion_divisors:
