@@ -1,0 +1,16 @@
+source,arm,pairs,wins,median_reduction_pct,median_absolute_delta_pct,fc2_calls,combine_calls,layer_peak_added_bytes
+granite-smoke.csv,columns_repeat,8,4,-0.018818,0.316668,17,17,4672512
+granite-smoke.csv,disjoint,8,5,0.076997,0.228944,17,12,8735744
+granite-smoke.csv,retired,8,7,0.546033,0.616305,17,12,4672512
+granite.csv,columns_repeat,96,53,0.092684,3.848949,17,17,4672512
+granite.csv,disjoint,96,45,-0.066455,6.517625,17,12,8735744
+granite.csv,retired,96,61,0.42901,7.195274,17,12,4672512
+granite31.csv,columns_repeat,96,43,-0.052064,8.003647,21,21,4672512
+granite31.csv,disjoint,96,56,0.102632,6.744893,21,18,8735744
+granite31.csv,retired,96,59,0.309616,6.514282,21,18,4672512
+olmoe-smoke.csv,columns_repeat,8,4,-9.551639,20.969179,17,17,8406016
+olmoe-smoke.csv,disjoint,8,4,0.506974,17.772822,17,12,14697472
+olmoe-smoke.csv,retired,8,3,-2.510086,3.709645,17,12,8406016
+olmoe.csv,columns_repeat,96,50,1.146939,9.515291,17,17,8406016
+olmoe.csv,disjoint,96,47,-0.405274,8.51052,17,12,14697472
+olmoe.csv,retired,96,46,-0.191627,7.985113,17,12,8406016

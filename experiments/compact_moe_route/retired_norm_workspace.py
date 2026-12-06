@@ -8,6 +8,7 @@ import triton
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.joint_route import _prepare_workspace_route
 from experiments.compact_moe_route.workspace_output import align, round_allocation
+from experiments.compact_moe_route.workspace_retired_fc1 import finish_band
 from moe_forward import _combine_kernel, _route_small, Route
 
 
@@ -62,7 +63,8 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
     return Schedule(tuple(stripes), metadata, peak_external, capacity)
 
 
-def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *, tiled_route=False):
+def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *,
+                     tiled_route=False, terminal_bands=None, disjoint_terminal=None, audit_terminal=False):
     """Write a residual in place and use only rows whose FC1 has completed.
 
     The caller owns the contiguous RMSNorm activation and its routed inputs.
@@ -77,7 +79,7 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
     route = Route(token_ids, ends, inverse)
     config = {"BLOCK_M": block_m}
     with torch.cuda.device(a.device):
-        for stripe in plan.stripes:
+        for number, stripe in enumerate(plan.stripes):
             first, end, width = stripe.first, stripe.end, stripe.width
             rows = end - first
             assignments = rows * top_k
@@ -97,7 +99,8 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
                 dead = a[stripe.norm_start:end].view(-1)
                 panel_storage = dead[:assignments * width]
             panel = panel_storage.view(assignments, width)
-            for col in range(0, hidden, width):
+            terminal = terminal_bands[number] if terminal_bands is not None else None
+            for col in range(0, terminal.column if terminal is not None else hidden, width):
                 stop = min(hidden, col + width)
                 source = panel[:, :stop - col]
                 grouped_gemm_direct(activation, down[..., col:stop], ends, out=source, config=config)
@@ -109,4 +112,8 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
                     residual=destination, RESIDUAL_SCALE=scale, RESIDUAL_STRIDE=destination.stride(0),
                     DONATE_RESIDUAL=True,
                 )
+            if terminal is not None:
+                finish_band(activation, down, ends, inverse[:assignments], probabilities[first:end],
+                            residual[first:end], panel_storage, terminal, width, block_m, 128, scale,
+                            disjoint_storage=disjoint_terminal, audit=audit_terminal)
     return residual

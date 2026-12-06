@@ -219,7 +219,8 @@ def _combine_kernel(source, inverse, probabilities, output, total,
                     prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0,
                     COLUMN_MAJOR_ROWS: tl.constexpr = 0, source_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
                     SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0,
-                    secondary_output=None):
+                    secondary_output=None, secondary_rows_source=None,
+                    SOURCE_SPLIT_ROWS: tl.constexpr = 0):
     pid, lanes = tl.program_id(0), tl.arange(0, block)
     if COLUMN_MAJOR_ROWS:
         token = tl.full((block,), 0, tl.int32) + pid % COLUMN_MAJOR_ROWS
@@ -265,6 +266,11 @@ def _combine_kernel(source, inverse, probabilities, output, total,
         elif source_pages is not None:
             source_cell = _page_row_address(source, source_pages, row64, source_stride, live,
                                             PAGE_ELEMENTS, PAGE_STRIDE) + column
+        elif secondary_rows_source is not None:
+            later = row64 >= SOURCE_SPLIT_ROWS
+            base = tl.where(later, secondary_rows_source, source)
+            local_row = tl.where(later, row64 - SOURCE_SPLIT_ROWS, row64)
+            source_cell = base + local_row * source_stride + column
         elif prefix_source is not None:
             prefix = column < PREFIX_COLUMNS
             decode_row = row64 >= first_rows

@@ -254,11 +254,11 @@ def _swizzle(pid, num_slots, N, BLOCK_N: tl.constexpr, GROUP_M: tl.constexpr):
 
 
 @triton.jit
-def _load_bounds(offs_ptr, expert, M):
+def _load_bounds(offs_ptr, expert, M, SORTED_ROW_START: tl.constexpr = 0):
     start = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
     end = tl.load(offs_ptr + expert)
-    start = tl.minimum(tl.maximum(start, 0), M)
-    end = tl.minimum(tl.maximum(end, start), M)
+    start = tl.minimum(tl.maximum(start - SORTED_ROW_START, 0), M)
+    end = tl.minimum(tl.maximum(end - SORTED_ROW_START, start), M)
     return start, end
 
 
@@ -279,20 +279,20 @@ def grouped_gemm_direct_kernel(
         output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
         input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None,
         PAGE_STRIDE: tl.constexpr = 0, prefix_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0,
-        PREFIX_COLUMNS: tl.constexpr = 0):
+        PREFIX_COLUMNS: tl.constexpr = 0, SORTED_ROW_START: tl.constexpr = 0):
     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
     if tile_owners is None:
         e_idx = tl.arange(0, BLOCK_E)
         live = e_idx < E
         starts = tl.load(offs_ptr + e_idx - 1, mask=live & (e_idx > 0), other=0)
-        starts = tl.minimum(tl.maximum(starts, 0), M)
+        starts = tl.minimum(tl.maximum(starts - SORTED_ROW_START, 0), M)
         first_slot = starts // BLOCK_M + e_idx
         # Find the last expert that has reached its first slot.
         expert = tl.sum((live & (first_slot <= slot)).to(tl.int32), axis=0) - 1
         own_first = tl.sum(tl.where(e_idx == expert, first_slot, 0), axis=0)
     else:
         expert = tl.load(tile_owners + slot)
-    start, end = _load_bounds(offs_ptr, expert, M)
+    start, end = _load_bounds(offs_ptr, expert, M, SORTED_ROW_START)
     if tile_owners is not None:
         own_first = start // BLOCK_M + expert
     row_start = start + (slot - own_first) * BLOCK_M
