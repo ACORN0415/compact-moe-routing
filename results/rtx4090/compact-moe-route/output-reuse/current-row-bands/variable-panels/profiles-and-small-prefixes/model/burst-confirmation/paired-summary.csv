@@ -1,0 +1,7 @@
+source,method,pairs,wins,median_latency_reduction_pct,median_absolute_delta_pct,baseline_panels_per_layer,panels_per_layer,eager_peak_allocated_bytes,graph_peak_allocated_bytes,graph_peak_reserved_bytes
+granite-128-1931.csv,bands,32,31,3.9754,3.9754,37,26,2686301184,2695218176,2734686208
+granite-128-1931.csv,split_repeat,32,15,-0.1486,0.9482,37,37,2686301184,2695218176,2734686208
+granite-128-2719.csv,bands,32,31,3.442,3.5919,37,26,2686301184,2695218176,2734686208
+granite-128-2719.csv,split_repeat,32,14,-0.3107,1.1025,37,37,2686301184,2695218176,2734686208
+granite-512-1931.csv,bands,32,32,3.4477,3.4477,66,45,2712725504,2721642496,2850029568
+granite-512-1931.csv,split_repeat,32,14,-0.3731,0.8417,66,66,2712725504,2721642496,2850029568

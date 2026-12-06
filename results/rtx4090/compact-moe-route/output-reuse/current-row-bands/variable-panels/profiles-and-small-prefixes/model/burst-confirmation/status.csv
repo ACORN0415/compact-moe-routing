@@ -1,0 +1,4 @@
+scenario,tokens,cap_mib,seed,exit
+granite,128,0.40,1931,0
+granite,128,0.40,2719,0
+granite,512,1.25,1931,0
