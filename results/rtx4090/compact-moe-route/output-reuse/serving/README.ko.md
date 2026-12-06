@@ -1774,6 +1774,19 @@ OLMoE는 별도 프로세스의 두 입력군에서 각각 6.8%, 9.7% 빨랐다.
 
 개별 실행은 `bench_kv_scratch_handoff --policy joint_routed_packed --joint-route-block 256`, 교차 재생은 `--policy joint --paired-packed-route --paired-joint-replays 12`를 사용한다. 입력 주소·패널·M 타일·상한은 원본에 있다.
 
+##### 실제 모델의 고정 접두부 배치 디코드
+
+두 모델에서 스트림당 64토큰의 WikiText KV를 만든 후 한 디코드 스텝을 비교했다. 동일한 attention·FP16 전문가 커널을 사용하고 라우팅 준비만 전환했다. 두 입력마다 두 Graph의 순서를 섞어 12쌍을 기록했다. 참조와 각 후보를 실행하기 전에 새 KV 위치를 NaN으로 채웠고, 입력을 A→B→A로 바꾸면서 전체 logits·greedy 토큰·KV가 비트 일치하는지 확인했다. 모든 배치의 eager 추가 할당·예약 피크는 같았다. [배치 디코드 교차 재생 480개](kv-suffix-reuse/joint-route-decode-paired.csv)
+
+| 모델 | 배치 | 두 입력의 쌍별 지연 감소 | 고정 1스텝 처리량, 기존 → 타일 tokens/s |
+| --- | ---: | ---: | --- |
+| Granite | 96 | 14.58%·11.42% | 10,935→12,916 · 11,225→12,447 |
+| Granite | 128 | 1.09%·6.52% | 15,211→15,584 · 14,655→15,748 |
+| OLMoE | 96 | 1.65%·2.45% | 3,355→3,429 · 3,425→3,488 |
+| OLMoE | 128 | 1.08%·1.33% | 4,411→4,477 · 4,480→4,528 |
+
+라우팅이 실제로 바뀌는 것은 top-8의 배치 96·128이다. 배치 1·8·64는 두 설정 모두 같은 커널을 실행했지만 쌍별 중앙값 차이가 Granite 최대 7.25%, OLMoE 최대 8.68%까지 관측됐다. 타일 정렬을 쓰는 여덟 비교에서 지연 감소 방향은 같았으나, 작은 차이는 이 변동 범위 안에 있다. 배치 96의 Granite 변화는 이 실행에서 가장 컸다. 처리량은 각 Graph의 고정 한 스텝으로 산정했다. 재현에는 `bench_joint_route_decode <model> <corpus> <output>`을 사용한다.
+
 ### 운영 트레이스에서 캐시 접두부와 새 구간 길이
 
 Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)
