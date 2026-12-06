@@ -1,0 +1,339 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e4b8a14..4024d50 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -97 +97 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+@@ -140,0 +141,2 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++    if row_inv_rms is not None:
++        row_scale = tl.load(row_inv_rms + safe_rows, mask_m, 0)
+@@ -146,0 +149,4 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++        if row_inv_rms is not None:
++            gamma = tl.load(norm_gamma + k * BLOCK_K + rk, rk < k_left, 0).to(tl.float32)
++            rounded = (a.to(tl.float32) * row_scale[:, None]).to(tl.float16)
++            a = (rounded.to(tl.float32) * gamma[None, :]).to(tl.float16)
+@@ -282 +288 @@ def grouped_gemm_direct_kernel(
+-        PREFIX_COLUMNS: tl.constexpr = 0):
++        PREFIX_COLUMNS: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+@@ -323 +329,2 @@ def grouped_gemm_direct_kernel(
+-                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
++                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS,
++                   row_inv_rms=row_inv_rms, norm_gamma=norm_gamma)
+@@ -451 +458 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-                        token_assignment_top_k=1, _indexed_lease=None):
++                        token_assignment_top_k=1, _indexed_lease=None, source_norm=None):
+@@ -499,0 +507,10 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
++    row_inv_rms, norm_gamma = (None, None) if source_norm is None else source_norm
++    if source_norm is not None and (
++        not swiglu or token_ids is None or secondary_a is not None or _indexed_workspace is not None
++        or a.ndim != 2 or a.dtype != torch.float16 or (weight_scales is not None or activation_scales is not None)
++        or row_inv_rms.shape != (a.shape[0],) or norm_gamma.shape != (a.shape[1],)
++        or row_inv_rms.dtype != torch.float32 or norm_gamma.dtype != torch.float16
++        or row_inv_rms.device != a.device or norm_gamma.device != a.device
++        or not row_inv_rms.is_contiguous() or not norm_gamma.is_contiguous()
++    ):
++        raise ValueError("Expected FP16 gathered FC1 with a per-row FP32 inverse RMS and FP16 scale")
+@@ -558 +575 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-            output_assignment_rows=output_assignment_rows,
++            output_assignment_rows=output_assignment_rows, row_inv_rms=row_inv_rms, norm_gamma=norm_gamma,
+diff --git a/experiments/compact_moe_route/bench_retired_norm_model.py b/experiments/compact_moe_route/bench_retired_norm_model.py
+index 1aa60d7..98078eb 100644
+--- a/experiments/compact_moe_route/bench_retired_norm_model.py
++++ b/experiments/compact_moe_route/bench_retired_norm_model.py
+@@ -19 +19 @@ from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefil
+-from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
++from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, restore_norm, run_retired_norm
+@@ -39,0 +40,11 @@ def paired_samples(graphs, blocks, restore):
++def norm_with_shared_float_buffer(module, residual):
++    """Keep the pinned FP32 reduction and FP16 conversion around its weight multiply."""
++    workspace = residual.float()
++    workspace.pow_(2)
++    inverse = workspace.mean(-1, keepdim=True)
++    inverse.add_(module.variance_epsilon).rsqrt_()
++    workspace.copy_(residual)
++    workspace.mul_(inverse)
++    return module.weight * workspace.to(residual.dtype), inverse
++
++
+@@ -41 +52 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            paired_blocks):
++            paired_blocks, donation_inplace, layer_scratch, all_logits, compact_norm):
+@@ -52 +63 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-    def forward(plan):
++    def forward(plan, mode, *, all_positions=False):
+@@ -55,2 +66,12 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            return prefill(model, prompt, cache=state.cache)
+-        scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
++            if not all_positions:
++                return prefill(model, prompt, cache=state.cache)
++            result = model(prompt, past_key_values=state.cache, use_cache=True, logits_to_keep=0)
++            return Cohort(result.logits.argmax(dim=-1), result.past_key_values), result.logits
++        recompute = mode.startswith("renorm_")
++        rebuild_in_panel = mode.startswith("panel_rebuild_")
++        expanded = rebuild_in_panel or mode.startswith("expanded_")
++        inline = mode.startswith(("expanded_", "inline_slab_"))
++        slab = expanded or inline or mode.startswith("slab_")
++        late_scratch = layer_scratch or recompute or expanded
++        if not late_scratch:
++            scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
+@@ -62,0 +84,22 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
++        inv_rms = None
++
++        def normalize(residual):
++            nonlocal inv_rms
++            norm = layer.post_attention_layernorm
++            if compact_norm:
++                result, inverse = norm_with_shared_float_buffer(norm, residual)
++                inv_rms = inverse if slab else None
++                return result
++            x = residual.float()
++            inv_rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm.variance_epsilon)
++            x = x * inv_rms
++            return norm.weight * x.to(residual.dtype)
++
++        def normalize_attention(residual):
++            output, _ = norm_with_shared_float_buffer(layer.input_layernorm, residual)
++            return output
++
++        def restore_window(first, end):
++            return restore_norm(residual.view(-1, hidden)[first:end], inv_rms.view(-1)[first:end],
++                                layer.post_attention_layernorm.weight, activation[:end - first])
++
+@@ -64,2 +107,21 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            residual, (activation, ids, probs) = decoder.route(layer, block, inputs)
+-            if direct_donation:
++            residual, (activation, ids, probs) = decoder.route(
++                layer, block, inputs, pre_norm=normalize_attention if compact_norm else None,
++                post_norm=normalize if slab or compact_norm else None,
++            )
++            if donation_inplace:
++                inputs.hidden = residual
++            if expanded:
++                activation = None
++            if recompute:
++                del activation
++            if late_scratch:
++                scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
++            if recompute:
++                scale = layer.residual_multiplier if decoder.granite else 1.0
++                run_retired_norm(None, ids, probs, weights, residual.view(-1, hidden), plan, block_m, scale,
++                                 scratch, maps, tiled_route=tiled_route,
++                                 recompute_norm=lambda first, end: layer.post_attention_layernorm(
++                                     residual.view(-1, hidden)[first:end],
++                                 ))
++                inputs.hidden = residual
++            elif direct_donation:
+@@ -70 +132,7 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-                decoder.finish_layer(layer, inputs, residual, expert_output)
++                if donation_inplace:
++                    if decoder.granite:
++                        expert_output.mul_(layer.residual_multiplier)
++                    residual.add_(expert_output.view_as(residual))
++                else:
++                    decoder.finish_layer(layer, inputs, residual, expert_output)
++                del expert_output
+@@ -72,0 +141 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
++                norm_parameters = (inv_rms.view(-1), layer.post_attention_layernorm.weight) if slab else None
+@@ -74,3 +143,12 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-                                                  plan, block_m, scale, scratch, maps,
+-                                                  tiled_route=tiled_route).view_as(residual)
+-        logits = decoder.output(inputs, state, last_only=True)
++                                                  plan, block_m, scale, scratch, maps, tiled_route=tiled_route,
++                                                  recompute_norm=restore_window if slab and not expanded and not inline else None,
++                                                  inline_norm=norm_parameters if inline else None,
++                                                  panel_rebuild=norm_parameters if rebuild_in_panel else None).view_as(residual)
++                del norm_parameters
++            inv_rms = None
++            if late_scratch:
++                del scratch
++            if not recompute:
++                del activation
++            del ids, probs, residual
++        logits = decoder.output(inputs, state, last_only=not all_positions)
+@@ -102 +180 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        warm = forward(plan)
++        warm = forward(plan, mode)
+@@ -104 +182 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        result, stats = measure(lambda: forward(plan), mode, False, True)
++        result, stats = measure(lambda: forward(plan, mode), mode, False, True)
+@@ -111 +189 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-            graphs[mode] = capture(lambda: forward(plan))
++            graphs[mode] = capture(lambda: forward(plan, mode))
+@@ -118,0 +197,2 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
++        scale_bytes = round_allocation(tokens * 4) if mode.startswith(("slab_", "inline_slab_", "expanded_", "panel_rebuild_")) else 0
++        window_bytes = round_allocation(max(sizes) * hidden * 2) if mode.startswith("renorm_") else 0
+@@ -120 +200,4 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-                    layer_peak_estimate_bytes=plan.allocated_bytes, metadata_allocation_bytes=meta,
++                    layer_peak_estimate_bytes=plan.allocated_bytes + scale_bytes + window_bytes,
++                    metadata_allocation_bytes=meta, norm_rebuild_scale_bytes=scale_bytes,
++                    normalized_window_bytes=window_bytes,
++                    per_layer_scratch=layer_scratch or bool(window_bytes) or mode.startswith(("expanded_", "panel_rebuild_")),
+@@ -128,2 +211,2 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-                    replay_peak_reserved_bytes=replay_peak[1], tiled_route=tiled_route,
+-                    logits_and_kv_exact=True, profiled=profile, **memory[mode])
++                    replay_peak_reserved_bytes=replay_peak[1], tiled_route=tiled_route, compact_norm=compact_norm,
++                    logits_and_kv_exact=True, all_position_logits_checked=all_logits, profiled=profile, **memory[mode])
+@@ -133 +216 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+-        expected = prefill_digest(*forward(None))
++        expected = prefill_digest(*forward(None, None))
+@@ -167,0 +251,8 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
++    if all_logits:
++        for address in range(len(prompt_bank)):
++            restore(address)
++            expected = prefill_digest(*forward(None, None, all_positions=True))
++            for mode, plan in schedules.items():
++                restore(address)
++                assert prefill_digest(*forward(plan, mode, all_positions=True)) == expected, (mode, address)
++
+@@ -183,0 +275 @@ def main():
++    parser.add_argument("--control-budget", type=float, help="Independent external budget for retained norm modes")
+@@ -188,0 +281,11 @@ def main():
++    parser.add_argument("--donation-inplace", action="store_true")
++    parser.add_argument("--layer-scratch", action="store_true")
++    parser.add_argument("--compact-norm", action="store_true",
++                        help="Use the same FP32 buffer for squares and scale in both decoder RMSNorms")
++    parser.add_argument("--validate-all-logits", action="store_true",
++                        help="Also check untimed eager outputs at all prompt positions")
++    parser.add_argument("--renorm-chunks", type=int, nargs="+")
++    parser.add_argument("--slab-chunks", type=int, nargs="+")
++    parser.add_argument("--inline-slab-chunks", type=int, nargs="+")
++    parser.add_argument("--expanded-chunks", type=int, nargs="+")
++    parser.add_argument("--panel-rebuild-chunks", type=int, nargs="+")
+@@ -195,2 +298,4 @@ def main():
+-    parser.add_argument("--only", metavar="MODE")
+-    parser.add_argument("--pair", nargs=2, metavar=("LOCAL", "CANDIDATE"))
++    select = parser.add_mutually_exclusive_group()
++    select.add_argument("--only", metavar="MODE")
++    select.add_argument("--modes", nargs="+")
++    select.add_argument("--pair", nargs=2, metavar=("CONTROL", "CANDIDATE"))
+@@ -203 +308 @@ def main():
+-    if args.pair and (args.only or args.native_cap_mib or args.nsight
++    if args.pair and (args.native_cap_mib or args.nsight
+@@ -217,0 +323 @@ def main():
++    control_budget = budget if args.control_budget is None else int(args.control_budget * 2**20)
+@@ -220 +326 @@ def main():
+-        return plan_retired_norm(*shape, chunk, budget, mode, tiled_route=args.tiled_route)
++        return plan_retired_norm(*shape, chunk, control_budget, mode, tiled_route=args.tiled_route)
+@@ -230 +336,21 @@ def main():
+-        schedules[f"donate_{width}"] = plan_workspace(*shape, width, budget, reuse=False, donate_input=True)
++        schedules[f"donate_{width}"] = plan_workspace(*shape, width, control_budget, reuse=False, donate_input=True)
++    for chunk in args.renorm_chunks or ():
++        full_norm = round_allocation(args.tokens * hidden * 2)
++        window_norm = round_allocation(chunk * hidden * 2)
++        schedules[f"renorm_{chunk}"] = plan_retired_norm(*shape, chunk, budget + full_norm - window_norm,
++                                                        "external", tiled_route=args.tiled_route)
++    for tag, chunks in (("slab", args.slab_chunks), ("inline_slab", args.inline_slab_chunks)):
++        for chunk in chunks or ():
++            scale_bytes = round_allocation(args.tokens * 4)
++            schedules[f"{tag}_{chunk}"] = plan_retired_norm(*shape, chunk, control_budget - scale_bytes, "slab",
++                                                          tiled_route=args.tiled_route)
++    for tag, chunks in (("expanded", args.expanded_chunks), ("panel_rebuild", args.panel_rebuild_chunks)):
++        for chunk in chunks or ():
++            full_norm = round_allocation(args.tokens * hidden * 2)
++            scale_bytes = round_allocation(args.tokens * 4)
++            schedule = plan_retired_norm(*shape, chunk, budget + full_norm - scale_bytes, "external",
++                                         tiled_route=args.tiled_route)
++            if tag == "panel_rebuild" and any(stripe.width * config.num_experts_per_tok < hidden
++                                               for stripe in schedule.stripes):
++                parser.error("Every panel must be large enough for the normalized pre-FC1 stripe")
++            schedules[f"{tag}_{chunk}"] = schedule
+@@ -234,0 +361,4 @@ def main():
++    if args.modes:
++        if any(mode not in schedules for mode in args.modes):
++            parser.error("Select supplied schedule names")
++        schedules = {mode: schedules[mode] for mode in args.modes}
+@@ -241 +371 @@ def main():
+-    rows = [dict(model=config.model_type, offset=args.offsets[row["address"]], expert_cap_bytes=budget,
++    rows = [dict(model=config.model_type, offset=args.offsets[row["address"]], expert_cap_bytes=budget, retained_norm_cap_bytes=control_budget,
+@@ -244 +374,2 @@ def main():
+-                               args.tiled_route, args.paired_blocks if args.pair else 0)]
++                               args.tiled_route, args.paired_blocks if args.pair else 0, args.donation_inplace, args.layer_scratch,
++                               args.validate_all_logits, args.compact_norm)]
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 3232465..e2a5bb8 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -157 +157 @@ class LayerwiseDecoder:
+-    def route(self, layer, block, state):
++    def route(self, layer, block, state, *, pre_norm=None, post_norm=None):
+@@ -158,0 +159,2 @@ class LayerwiseDecoder:
++        if pre_norm is None:
++            pre_norm = layer.input_layernorm
+@@ -160 +162 @@ class LayerwiseDecoder:
+-            hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
++            hidden_states=pre_norm(hidden), attention_mask=state.mask,
+@@ -165 +167,3 @@ class LayerwiseDecoder:
+-        activated = layer.post_attention_layernorm(residual).reshape(-1, residual.shape[-1])
++        if post_norm is None:
++            post_norm = layer.post_attention_layernorm
++        activated = post_norm(residual).reshape(-1, residual.shape[-1])
+diff --git a/experiments/compact_moe_route/retired_norm_workspace.py b/experiments/compact_moe_route/retired_norm_workspace.py
+index d11b4a7..bc28318 100644
+--- a/experiments/compact_moe_route/retired_norm_workspace.py
++++ b/experiments/compact_moe_route/retired_norm_workspace.py
+@@ -6,0 +7 @@ import triton
++import triton.language as tl
+@@ -37 +38,2 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+-    max_assignments = 8192 if tiled_route else 4096
++    expert_block = max(2, triton.next_power_of_2(experts))
++    max_assignments = min(65536, 256 * (8192 // expert_block)) if tiled_route else 4096
+@@ -39 +41 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+-            or mode not in ("local", "prefix", "external", "matched") or column_tile not in (64, 128)):
++            or mode not in ("local", "prefix", "external", "matched", "slab") or column_tile not in (64, 128)):
+@@ -54 +56,2 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+-        norm_width = (end - norm_start) * hidden // (assignments * column_tile) * column_tile
++        norm_end = tokens if mode == "slab" else end
++        norm_width = (norm_end - norm_start) * hidden // (assignments * column_tile) * column_tile
+@@ -65 +68,22 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+-def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *, tiled_route=False):
++@triton.jit
++def _restore_norm(residual, inv_rms, weight, destination, HIDDEN: tl.constexpr,
++                  COUNT: tl.constexpr, TILE: tl.constexpr):
++    elements = tl.program_id(0) * TILE + tl.arange(0, TILE)
++    keep = elements < COUNT
++    x = tl.load(residual + elements, keep, 0).to(tl.float32)
++    scale = tl.load(inv_rms + elements // HIDDEN, keep, 0)
++    normalized = (x * scale).to(tl.float16)
++    gamma = tl.load(weight + elements % HIDDEN).to(tl.float32)
++    tl.store(destination + elements, normalized.to(tl.float32) * gamma, keep)
++
++
++def restore_norm(residual, inv_rms, weight, destination):
++    rows, hidden = residual.shape
++    tile = 1024
++    _restore_norm[(triton.cdiv(rows * hidden, tile),)](residual, inv_rms, weight, destination,
++                                                      hidden, rows * hidden, tile)
++    return destination
++
++
++def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *,
++                     tiled_route=False, recompute_norm=None, inline_norm=None, panel_rebuild=None):
+@@ -79 +103 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+-    with torch.cuda.device(a.device):
++    with torch.cuda.device(residual.device):
+@@ -91,2 +115,17 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+-            grouped_gemm_direct(a[first:end], up, ends, out=activation, token_ids=token_ids[:assignments],
+-                                swiglu=True, config=config)
++            source_norm = None
++            if panel_rebuild is not None:
++                inv_rms, gamma = panel_rebuild
++                offset = align(assignments * intermediate)
++                target = scratch[offset:offset + rows * hidden].view(rows, hidden)
++                normalized = restore_norm(residual[first:end], inv_rms[first:end], gamma, target)
++            elif inline_norm is not None and (first or a is None):
++                inv_rms, gamma = inline_norm
++                normalized = residual[first:end]
++                source_norm = inv_rms[first:end], gamma
++            elif recompute_norm is None or (a is not None and first == 0):
++                normalized = a[first:end]
++            else:
++                normalized = recompute_norm(first, end)
++            grouped_gemm_direct(normalized, up, ends, out=activation, token_ids=token_ids[:assignments],
++                                swiglu=True, config=config, source_norm=source_norm)
++            del normalized
+@@ -97 +136,3 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+-                dead = a[stripe.norm_start:end].view(-1)
++                reconstitute = recompute_norm is not None or inline_norm is not None
++                norm_end = a.shape[0] if reconstitute else end
++                dead = a[stripe.norm_start:norm_end].view(-1)
