@@ -4210,3 +4210,15 @@ outputs bitwise. Isolated combine peak fell by 32,768 bytes at
 2,048 tokens and 65,536 bytes at 4,096 tokens, across all four
 checkpoint widths. The paired whole-block peaks were equal.
 [Granite fused checkpoint verification](token-window-checkpoint-fused-granite.csv)
+
+The WSL2 timing preflight sampled the RTX 3080 under the shared
+lock with no routing kernels running. All 45 samples showed
+activity on the video decoder. The sole 3% aggregate GPU sample
+also showed 3% video decode. The SM clock stayed at 210 MHz
+with the idle clock reason active. NVML exposed no compute
+processes in any sample and could not attribute the decoding
+activity to a Windows process. No speed data was collected in
+that interval. The interleaved combine benchmark is available
+as `bench_checkpoint_route --combine-timing`.
+[Recorded GPU engine activity](token-window-checkpoint-timing-preflight.csv) ·
+[NVIDIA CUDA on WSL limitations](https://docs.nvidia.com/cuda/wsl-user-guide/#known-limitations-for-linux-cuda-applications)
