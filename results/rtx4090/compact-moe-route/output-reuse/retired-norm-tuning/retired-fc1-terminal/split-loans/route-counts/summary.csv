@@ -1,0 +1,13 @@
+checkpoint,arm,prompts_times_layers,useful_ctas_median,launched_ctas_median,logical_expert_weight_bytes_median,active_m_row_slots_median,unpadded_m_rows_median
+granite,spill3_joint,6,4274.0,4480.0,201326592.0,17096.0,16384.0
+granite,spill4,6,4338.0,4608.0,268435456.0,17352.0,16384.0
+granite,tuned,6,4336.0,4608.0,268435456.0,17344.0,16384.0
+granite,tuned_terminal,6,4336.0,4608.0,268435456.0,17344.0,16384.0
+granite31,spill3_joint,6,4328.0,4576.0,369623040.0,17312.0,16384.0
+granite31,spill4,6,4404.0,4736.0,486014976.0,17616.0,16384.0
+granite31,tuned,6,4404.0,4736.0,479723520.0,17616.0,16384.0
+granite31,tuned_terminal,6,4404.0,4736.0,479723520.0,17616.0,16384.0
+olmoe,spill3_joint,6,8944.0,9728.0,1602224128.0,17888.0,16384.0
+olmoe,spill4,6,9160.0,10240.0,2122317824.0,18320.0,16384.0
+olmoe,tuned,6,9152.0,10240.0,2122317824.0,18304.0,16384.0
+olmoe,tuned_terminal,6,9152.0,10240.0,2122317824.0,18304.0,16384.0
