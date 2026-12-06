@@ -13,6 +13,8 @@ RTX 4090의 실제 FP16 Granite 3.0과 OLMoE에서 24개 요청을 처리했다.
 
 세 경로가 모델·입력별로 같은 전체 CPU 토큰열을 반환했다. 각 시간 실행의 실제 입장·디코드 순서를 별도로 재생해 총 288개 요청의 첫 logits, 각 디코드 logits·토큰 및 최종 유효 KV가 기준과 비트 일치함을 확인했다. [Granite 원본 및 재생](granite.csv.gz) · [OLMoE 원본 및 재생](olmoe.csv.gz) · [실행 상태](status.csv)
 
+[교차 순서로 두 번 더 측정한 결과](confirmation/README.ko.md)는 조건별 세 쌍의 처리량 범위, p95와 NVML 피크를 기록한다.
+
 `09f5ae8`에서 `git apply --unidiff-zero experiment.patch`를 적용하고 [커널을 빌드한다](../../README.ko.md). 각 입력의 [Granite 114688](granite-114688-oracle.json.gz), [Granite 204800](granite-204800-oracle.json.gz), [OLMoE 114688](olmoe-114688-oracle.json.gz), [OLMoE 204800](olmoe-204800-oracle.json.gz) 기준 JSON을 풀고 `bench_kv_graph_indexed MODEL CORPUS OUTPUT ORACLE`에 다음 설정을 사용한다.
 
 - 두 모델 모두 `--mode direct --prefill-policy arena_big_borrow --lanes 2 --survivor-decode overlap --decode-on-prefill-stream --share-shape-pools --match-static-output-copies --slots 8 --kv-overflow layer_pages --layer-page-runs 0 --short-limit 1024 --long-slot-count 2 --complete-queue --queue-decode-plan direct_slots --steps 31`을 사용한다.

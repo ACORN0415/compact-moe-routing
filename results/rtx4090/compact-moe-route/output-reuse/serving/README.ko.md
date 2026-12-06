@@ -10,6 +10,9 @@ RTX 4090에서 Granite 3.0 1B A400M Instruct와 OLMoE-1B-7B-0924-Instruct를 FP1
 - [원래 예약 상한에서 기존 디코드의 어휘 출력층을 바꾼 교차 대조](decode-linear/weight-sharing/serving/shared-output-graphs/README.ko.md) · [어휘 출력층과 병합의 Nsight Systems 측정](decode-linear/weight-sharing/head/serving/nsight/README.ko.md)
 - [CUDA Green Contexts를 적용한 세 모델의 프리필·디코드 동시 실행](green-contexts/holdout/README.ko.md) · [Azure 도착 시각을 재생한 처리량과 프로세스 피크](decode-linear/weight-sharing/serving/trace-queue/README.ko.md)
 - [OLMoE의 어휘 가중치 제자리 재배치](decode-linear/weight-sharing/head/striped/serving/README.ko.md) · [계수 선행 로드의 전체 모델 대조](decode-linear/weight-sharing/head/prefetch/serving/README.ko.md)
+- [한 CUDA Graph의 노드 캐시와 실행 객체 복제 비용](decode-linear/weight-sharing/graph-update/cached-serving/README.ko.md)
+
+GC-MoE는 H20·B300에서 Green Context로 전문가 병렬 디스패치와 FP8·FP4 전문가 연산을 분리하고, 토큰 링의 준비 신호로 두 단계를 겹친다. ExpertPlex는 여러 GPU에서 프리필과 디코드의 전문가 타일을 공유 실행하며, DuetServe는 단일 GPU에서 지연 예측에 따라 자원 분할을 선택한다. 이 저장소의 RTX 4090 실험은 단일 GPU의 프리필·디코드 사이에서 FP16 모델과 예약 상한을 고정해 분할, 인계 또는 커널 교체의 효과를 각각 측정한다. [GC-MoE](https://arxiv.org/html/2611.04222v1) · [ExpertPlex](https://arxiv.org/html/2607.18002v1) · [DuetServe](https://arxiv.org/html/2511.04791v1)
 
 ## 단일 단계의 반복 디코드
 
@@ -217,6 +220,8 @@ OLMoE에서는 기존 KV 32개 할당을 allocator 이벤트로 추적했다. �
 - **첫 슬롯 소유**는 CTA 그리드를 배정으로 구성하고, 각 전문가에 처음 나타난 슬롯만 그 전문가의 전체 배정을 묶어 실행한다. 전문가 스캔과 같은 임시 워드, 배정 순서 및 GEMM을 사용한다.
 
 정렬을 생략한 슬롯별 실행에는 이 저장소의 W8A16 정순 커널과 vLLM의 작은 배치 경로가 선례로 있다. MonoMoE도 작은 배치에서 전문가별 토큰 배열을 실체화하지 않는 접근을 FP8 Hopper에서 다룬다. 여기서의 비교 변수는 같은 FP16 GEMM·병합에서 원본 슬롯을 직접 실행하거나, 양쪽 투영의 CTA 안에서 동일 전문가 배정을 압축하는 방식이다. [vLLM 정렬 생략](https://docs.vllm.ai/en/v0.20.1/api/vllm/model_executor/layers/fused_moe/fused_moe/) · [MonoMoE](https://arxiv.org/abs/2609.04244)
+
+8×H200의 BF16 텐서 병렬 연구에서도 작은 배치에 토큰 순서 레이아웃을 사용했다. Blackwell용 cuDNN FROST의 COMBINE은 FC2에 가중치 곱과 원자적 덧셈을 통합한다. 문서상 FROST는 각 기여를 출력 형식으로 변환한 후 순서가 정해지지 않은 덧셈을 수행한다. 여기서 FP16 정확성은 FC2 결과를 FP16으로 한 번 반올림하고, 토큰의 원래 순서에서 FP32 FMA로 합친 뒤 한 번 저장하는 기준에 맞춰 검사했다. [Layout and Fusion Trade-offs](https://openreview.net/pdf/646bd7a5b99d1629cdd6e823b1b7dc94e63649df.pdf) · [cuDNN MoE COMBINE](https://docs.nvidia.com/cudnn/operations/MoeGroupedMatmul/#frost-combine-support)
 
 첫 번째 실제 디코드 스텝의 처음·중간·마지막 레이어를 두 입력 구간에서 추출했다. 동일 M16, 128열과 K32로 개별 전문가 경로를 CUDA Graph에 담아 반복했다. 추가 피크는 그래프가 준비된 상태에서 별도 eager 호출의 상주량 증가분이다. 초기 입력과 가중치는 이미 상주한다.
 
