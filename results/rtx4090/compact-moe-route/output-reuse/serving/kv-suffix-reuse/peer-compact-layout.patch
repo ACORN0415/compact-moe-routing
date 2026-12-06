@@ -1,0 +1,123 @@
+diff --git a/experiments/compact_moe_route/bench_kv_turn_wave.py b/experiments/compact_moe_route/bench_kv_turn_wave.py
+index bf2cc4a..9c51bf4 100644
+--- a/experiments/compact_moe_route/bench_kv_turn_wave.py
++++ b/experiments/compact_moe_route/bench_kv_turn_wave.py
+@@ -31 +31 @@ SCHEDULES = ("drain_decode_first", "ready_first", "boundary", "overlap")
+-PEER = ("peer_final", "peer_external")
++PEER = ("peer_final", "peer_external", "peer_compact")
+@@ -63,0 +64,39 @@ class PeerSuffixBank(SuffixBank):
++class CompactPeerPrefix:
++    """Keep the admitted peer's live prefix packed above a temporary continuous workspace."""
++
++    def __init__(self, storage, prefix, suffix, work_elements):
++        layers, pairs, batch, heads, capacity, dim = storage.shape
++        rows = layers * pairs * batch * heads
++        flat = storage.view(-1)
++        self.prefix = prefix
++        self.end = prefix + suffix
++        self.spare_elements = rows * suffix * dim
++        self.free = flat[:rows * (capacity - prefix) * dim]
++        if work_elements > self.spare_elements:
++            raise ValueError("The peer's future KV cannot fit the matched windows")
++        self.workspace = self.free[:work_elements]
++        self.compact = flat[self.free.numel():].view(layers, pairs, batch, heads, prefix, dim)
++        self.compact_rows = self.compact.view(rows, prefix, dim)
++        self.expanded = storage.view(rows, capacity, dim)
++
++    def restore(self, saved):
++        for target, (key, value) in zip(self.compact, saved, strict=True):
++            target[0].copy_(key)
++            target[1].copy_(value)
++        self.free.fill_(float("nan"))
++
++    def expand(self, external):
++        rows, prefix, dim = self.compact_rows.shape
++        batch_heads = min(rows, external.numel() // (prefix * dim))
++        if batch_heads < 1:
++            raise ValueError("The fallback workspace must fit one prefix head for expansion")
++        stage = external[:batch_heads * prefix * dim].view(batch_heads, prefix, dim)
++        # Copy a whole group before writing any heads that may overlap their own source.
++        for start in range(0, rows, batch_heads):
++            stop = min(start + batch_heads, rows)
++            tile = stage[:stop - start]
++            tile.copy_(self.compact_rows[start:stop])
++            self.expanded[start:stop, :prefix].copy_(tile)
++        self.expanded[:, self.end:].fill_(TAIL_SENTINEL)
++
++
+@@ -278,4 +317,10 @@ def main():
+-    if args.policy == "peer_external" and peer_window is not None:
+-        elements = max(elements, max(sum(workspace_sizes(window.tokens, cfg.num_experts_per_tok,
+-                                                            cfg.intermediate_size, panel))
+-                                     for window in chunks[peer_window].plan))
++    compact = None
++    if peer_window is not None and args.policy in ("peer_external", "peer_compact"):
++        needed = max(sum(workspace_sizes(window.tokens, cfg.num_experts_per_tok, cfg.intermediate_size, panel))
++                     for window in chunks[peer_window].plan)
++        if args.policy == "peer_external":
++            elements = max(elements, needed)
++        else:
++            compact = CompactPeerPrefix(backing[1], args.prefix, peer_tail, needed)
++            if elements < args.prefix * dim:
++                parser.error("Compact peer expansion needs room for one full prefix head")
+@@ -300,2 +345,5 @@ def main():
+-        for bank, saved in zip(fields, prefix, strict=True):
+-            restore_prefix(bank, saved)
++        for owner, (bank, saved) in enumerate(zip(fields, prefix, strict=True)):
++            if owner == 1 and compact is not None:
++                compact.restore(saved)
++            else:
++                restore_prefix(bank, saved)
+@@ -313,2 +361,2 @@ def main():
+-        if workspace and args.policy == "peer_external" and index == peer_window:
+-            path.policy = "external_same_chunks"
++        if compact is not None and index == counts[0]:
++            compact.expand(path.external)
+@@ -319 +367,9 @@ def main():
+-        state, logits = prefill(model, prompt, cache=cache)
++        external = path.external
++        if workspace and args.policy in ("peer_external", "peer_compact") and index == peer_window:
++            path.policy = "external_same_chunks"
++            if compact is not None:
++                path.external = compact.workspace
++        try:
++            state, logits = prefill(model, prompt, cache=cache)
++        finally:
++            path.external = external
+@@ -338,0 +395,9 @@ def main():
++    restore(0)
++    common = torch.cuda.memory_allocated()
++    path.setup(mode)
++
++    def peer_continuation(output):
++        path.policy = None
++        state, logits = prefill(model, output[1], cache=bind_cache(backing[1], ends[1]))
++        return digest((logits, state.token, backing[1]))
++
+@@ -344 +409 @@ def main():
+-        references.append(signature(a, d))
++        references.append((signature(a, d), peer_continuation(a[-1])))
+@@ -347,2 +411,0 @@ def main():
+-    common = torch.cuda.memory_allocated()
+-    path.setup(mode)
+@@ -381 +444 @@ def main():
+-        peer_prefix = digest((backing[1][..., :args.prefix, :],))
++        peer_prefix = digest((compact.compact if compact is not None else backing[1][..., :args.prefix, :],))
+@@ -383,0 +447,5 @@ def main():
++            if compact is not None:
++                assert digest((compact.compact,)) == peer_prefix
++                assert torch.isnan(compact.free[compact.workspace.numel():]).all().item()
++                assert not torch.isnan(compact.workspace).all().item()
++                return
+@@ -402 +470,2 @@ def main():
+-        mismatches = [i for i, (x, y) in enumerate(zip(actual, references[address], strict=True)) if x != y]
++        expected, next_peer = references[address]
++        mismatches = [i for i, (x, y) in enumerate(zip(actual, expected, strict=True)) if x != y]
+@@ -407,0 +477 @@ def main():
++        assert peer_continuation(a[-1].outputs) == next_peer
+@@ -441,0 +512,5 @@ def main():
++        "compact_peer_scratch_bytes": compact.workspace.nbytes if compact is not None else 0,
++        "compact_prefix_bytes": compact.compact.nbytes if compact is not None else 0,
++        "compact_expansion_head_batch": min(compact.expanded.shape[0], path.external.numel() // (args.prefix * dim))
++        if compact is not None else 0,
++        "peer_followup_decode_exact": 3,
