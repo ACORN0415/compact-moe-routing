@@ -6,8 +6,9 @@ import torch
 import triton
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
+from experiments.compact_moe_route.joint_route import _prepare_workspace_route
 from experiments.compact_moe_route.workspace_output import align, round_allocation
-from moe_forward import _combine_kernel, _route_small
+from moe_forward import _combine_kernel, _route_small, Route
 
 
 @dataclass(frozen=True)
@@ -30,9 +31,11 @@ class Schedule:
         return self.metadata_bytes + round_allocation(2 * self.external_elements)
 
 
-def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budget, mode, *, column_tile=128):
+def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budget, mode, *, column_tile=128,
+                      tiled_route=False):
     """Keep FC1 in one external buffer and place FC2 after its input is dead."""
-    if (not 0 < chunk <= tokens or not 1 <= chunk * top_k <= 4096
+    max_assignments = 8192 if tiled_route else 4096
+    if (not 0 < chunk <= tokens or not 1 <= chunk * top_k <= max_assignments
             or mode not in ("local", "prefix", "external", "matched") or column_tile not in (64, 128)):
         raise ValueError("Expected a supported chunk, panel mode and column tile")
     capacity = chunk * top_k
@@ -59,7 +62,7 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
     return Schedule(tuple(stripes), metadata, peak_external, capacity)
 
 
-def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps):
+def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *, tiled_route=False):
     """Write a residual in place and use only rows whose FC1 has completed.
 
     The caller owns the contiguous RMSNorm activation and its routed inputs.
@@ -71,6 +74,7 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
     experts, intermediate, hidden = down.shape
     top_k = ids.shape[1]
     token_ids, ends, inverse = maps
+    route = Route(token_ids, ends, inverse)
     config = {"BLOCK_M": block_m}
     with torch.cuda.device(a.device):
         for stripe in plan.stripes:
@@ -78,8 +82,12 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
             rows = end - first
             assignments = rows * top_k
             activation = scratch[:assignments * intermediate].view(assignments, intermediate)
-            _route_small[(1,)](ids[first:end], token_ids, ends, inverse, None, assignments, experts, top_k,
-                               max(16, triton.next_power_of_2(assignments)), max(2, triton.next_power_of_2(experts)))
+            chunk_ids = ids[first:end]
+            if not tiled_route or not _prepare_workspace_route(chunk_ids, route, activation):
+                if assignments > 4096:
+                    raise ValueError("This larger window requires tiled route preparation")
+                _route_small[(1,)](chunk_ids, token_ids, ends, inverse, None, assignments, experts, top_k,
+                                   max(16, triton.next_power_of_2(assignments)), max(2, triton.next_power_of_2(experts)))
             grouped_gemm_direct(a[first:end], up, ends, out=activation, token_ids=token_ids[:assignments],
                                 swiglu=True, config=config)
             if stripe.norm_start is None:
