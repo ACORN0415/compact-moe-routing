@@ -4473,3 +4473,94 @@ outputs bitwise. The four-slot route uses 960 bytes at 2,048
 tokens and 1,792 bytes at 4,096 tokens. Fusing combine removes
 32,768 or 65,536 bytes from the isolated combine peak.
 [Checkpoint patches with Granite expert projections](token-window-checkpoint-promoted-granite.csv)
+
+#### Share a fixed patch capacity across token blocks
+
+The shared layout replaces the fixed-size patch table in each
+512-token block with one route-wide arena and a 16-bit offset
+directory. Each block still tags up to 31 candidates in
+descending order of odd-segment routing traffic. When demand
+exceeds the shared capacity, the allocator finds the largest
+common quota that fits after clipping each block to its
+candidate count. It grants the remaining slots to requesting
+blocks in block order. If all candidates fit, each block
+receives its full requested count. A shared budget of `kB`
+slots can retain each block's first `min(k, n_i)` candidates,
+where `n_i` is that block's demand. The quota is at least
+`k` because those grants already fit the budget.
+
+A prefix scan assigns offsets to the granted counts. A second
+histogram reads the even segments of blocks with nonzero grants
+and writes their admitted patches. Tags outside the grant are
+cleared, leaving their exact coarse checkpoints. The arena is
+fixed-size for CUDA Graph replay and the offset directory
+records its used prefix. Odd lookups read the block offset and
+the one-based local patch tag. No slot references the unused
+suffix.
+
+Prefix-sum stream compaction provides the placement primitive.
+The allocator here applies a bounded common quota before the
+scan, using the original router IDs for candidates that miss
+the budget.
+[Parallel Prefix Sum with CUDA](https://developer.nvidia.com/gpugems/gpugems3/part-vi-gpu-computing/chapter-39-parallel-prefix-sum-scan-cuda)
+
+With `B = ceil(T/512)` blocks and divisor `D`, the arena reserves
+`K = min(B * min(E, 31), ceil(BE/D))` slots. Route bytes are
+`6EB + 4E + 4K + 2(B+1)`, plus the
+retained router IDs. Pass `--shared-patch-divisors 12 16` to
+the checkpoint benchmarks. Use `--promotion-divisors 8 16`
+for the block-local comparisons.
+
+| Routing and layout | Reserved slots | Route bytes | Prepare peak (B) | Tiles with an extra recount |
+|---|---:|---:|---:|---:|
+| Qwen, block-local D8 | 744 | 40,864 | 40,960 | 0 / 9,216 |
+| Qwen, shared D12 | 512 | 39,986 | 40,448 | 0 / 9,216 |
+| Qwen, block-local D16 | 384 | 39,424 | 39,424 | 835 / 9,216 |
+| Qwen, shared D16 | 384 | 39,474 | 39,936 | 750 / 9,216 |
+| Granite, block-local D8 | 16 | 960 | 2,048 | 732 / 1,536 |
+| Granite, shared D12 | 11 | 950 | 2,560 | 736 / 1,536 |
+| Granite, block-local D16 | 8 | 928 | 2,048 | 760 / 1,536 |
+| Granite, shared D16 | 8 | 938 | 2,560 | 760 / 1,536 |
+
+The table covers six 12,288-token Qwen captures and six
+2,048-token Granite captures. At D12, Qwen keeps the same
+1,532 patches across the six captures while reserving 232
+fewer slots per capture. The 512-slot arena exceeds the
+maximum observed request of 495. With 384 slots, sharing
+retains 16 additional patches across the six Qwen captures
+and saves 85 extra recounts. Granite's eight-slot results
+match in patch count and recounts. Its extra offset allocation
+adds 512 bytes to preparation peak.
+
+An offline allocation by count-proportional prefix rounding
+gave 1,005 extra recount tiles at the same 384-slot Qwen budget.
+The common quota gives 750. The CPU comparison uses the same
+per-block candidate order in both policies.
+
+All 312 map comparisons matched the expert ends and both
+stable maps. The 48 shared cases also matched independent
+NumPy descriptors, anchors, offsets and the used patch prefix,
+including clustered inputs that saturate the arena.
+[Shared checkpoint allocation and map verification](token-window-checkpoint-shared-maps.csv)
+
+All 560 CUDA Graph replays matched the reference, including
+224 with a shared arena. On the alternating dense and bursty
+input, the 12-slot arena replays with 12 and eight active
+slots in turn. The nine-slot arena similarly switches between
+nine and eight. Both modes use the same captured pointers.
+[Shared checkpoint CUDA Graph replay](token-window-checkpoint-shared-graph.csv)
+
+All 66 Qwen expert-block rows matched FC1, FC2, combine and
+complete output bitwise. They use layer-19 checkpoint weights
+and captured route decisions with seeded activations and
+routing probabilities. Fusing the shared patch lookup removes
+393,216 bytes of staged inverse allocation from the isolated
+combine peak at both tested capacities.
+[Shared checkpoints with Qwen expert projections](token-window-checkpoint-shared-qwen.csv)
+
+All 396 Granite expert-block rows matched the reference
+outputs bitwise. Shared D12 uses 950 metadata bytes at
+2,048 tokens and 1,770 bytes at 4,096 tokens. Fused combine
+removes 32,768 or 65,536 bytes from the isolated combine peak
+at those sizes.
+[Shared checkpoints with Granite expert projections](token-window-checkpoint-shared-granite.csv)
