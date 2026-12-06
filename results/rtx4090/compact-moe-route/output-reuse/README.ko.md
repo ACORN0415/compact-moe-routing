@@ -233,3 +233,5 @@ python -m experiments.compact_moe_route.summarize_output_workspace_trace \
 ```
 
 [현재 출력 행의 미기록 열에 FC2 슬롯 배치](current-row-bands/README.ko.md)와 [공유 메모리에서 FC2 슬롯 병합](serving/warp-fc2-combine/README.ko.md)을 별도로 측정했다.
+
+[정확한 프리필 RMSNorm의 시간, 추가 할당과 독립 Graph 상한](exact-prefill-rms/README.ko.md)도 비교했다.

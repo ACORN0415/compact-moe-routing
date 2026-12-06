@@ -1,0 +1,10 @@
+scenario,cap_mib,method,phase,requested_mib,exception,component,failing_expression
+olmoe,13714,compact,graph_capture,16.00,out of memory,normalization,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+olmoe,13714,warp_norm,graph_capture,16.00,out of memory,normalization,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+olmoe,13714,warp_donated,graph_capture,16.00,out of memory,normalization,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+granite,2724,torch,graph_capture,20.00,out of memory,other,"return torch.cat((-x2, x1), dim=-1)"
+granite,2724,compact,graph_capture,20.00,out of memory,other,"return torch.cat((-x2, x1), dim=-1)"
+granite,2724,warp_norm,graph_capture,20.00,out of memory,other,"return torch.cat((-x2, x1), dim=-1)"
+granite,2724,warp_donated,graph_capture,20.00,out of memory,other,"return torch.cat((-x2, x1), dim=-1)"
+granite31,6524,torch,graph_capture,12.00,out of memory,normalization,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+granite31,6524,compact,graph_capture,20.00,out of memory,other,"return torch.cat((-x2, x1), dim=-1)"

@@ -1,0 +1,702 @@
+diff --git a/experiments/compact_moe_route/bench_exact_prefill_norm.py b/experiments/compact_moe_route/bench_exact_prefill_norm.py
+new file mode 100644
+index 0000000..b94e40d
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_exact_prefill_norm.py
+@@ -0,0 +1,138 @@
++"""Validate prompt RMSNorm bits and measure allocator and CUDA Graph differences."""
++
++import argparse
++from pathlib import Path
++from random import Random
++from statistics import median
++
++import torch
++
++from experiments.compact_moe_route.bench_checkpoint import peak_bytes
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.exact_prefill_norm import ExactPrefillNorm, compact_norm
++
++
++def stock_norm(value, weight, epsilon):
++    work = value.float()
++    inverse = (work.pow(2).mean(-1, keepdim=True) + epsilon).rsqrt()
++    return weight * (work * inverse).to(value.dtype), inverse
++
++
++def exact_bits(expected, actual):
++    as_integer = torch.int32 if expected.dtype == torch.float32 else torch.int16
++    return torch.equal(expected.view(as_integer), actual.view(as_integer))
++
++
++def verify(reference, value):
++    assert all(a is b is None or (a is not None and b is not None and exact_bits(a, b))
++               for a, b in zip(reference, value, strict=True))
++
++
++def fixture(hidden, rows, device):
++    x = torch.randn((rows, hidden), device=device).mul_(0.8).half()
++    y = torch.randn_like(x).mul_(0.7)
++    x[0].zero_()
++    y[0].zero_()
++    x[1, :4] = x.new_tensor((-65504, 65504, -2**-24, 2**-24))
++    gain = 1 + torch.rand(hidden, device=device, dtype=torch.float16)
++    return x, y, gain
++
++
++def check(driver, hidden, rows, epsilon, scale):
++    x, y, gain = fixture(hidden, rows, "cuda")
++    reference_norm, reference_inv = stock_norm(x, gain, epsilon)
++    residual = x + y * scale
++    expected, expected_inv = stock_norm(residual, gain, epsilon)
++    for warps in (4, 8):
++        verify((None, reference_norm, reference_inv.view(-1)),
++               driver(x, gain, epsilon, audit=True, warps=warps))
++        t = driver(x, gain, epsilon, attention=y, scale=scale, audit=True, warps=warps)
++        verify((residual, expected, expected_inv.view(-1)), t)
++    verify((reference_norm, reference_inv), compact_norm(x, gain, epsilon))
++    verify((expected, expected_inv), compact_norm(residual, gain, epsilon))
++    return 6
++
++
++def replay_pairs(driver, hidden, rows, epsilon, scale, blocks, loops):
++    x, y, gain = fixture(hidden, rows, "cuda")
++    a = x.clone()
++    b = y.clone()
++
++    def restore(inputs=(x, y)):
++        a.copy_(inputs[0])
++        b.copy_(inputs[1])
++
++    def normed(norm):
++        residual = a + b * scale
++        normalized, _ = norm(residual, gain, epsilon)
++        return residual, normalized
++
++    methods = {"torch": lambda: normed(stock_norm), "compact": lambda: normed(compact_norm)}
++    for warps in (4, 8):
++        methods[f"fused_w{warps}"] = lambda warps=warps: driver(
++            a, gain, epsilon, attention=b, scale=scale, warps=warps,
++        )[:2]
++        methods[f"donated_w{warps}"] = lambda warps=warps: driver(
++            a, gain, epsilon, attention=b, scale=scale, warps=warps, donate=True,
++        )[:2]
++    graphs, memory = {}, {}
++    for method, launch in methods.items():
++        restore()
++        memory[method] = peak_bytes(launch)
++        restore()
++        launch()
++        restore()
++        graph = torch.cuda.CUDAGraph()
++        with torch.cuda.graph(graph):
++            output = launch()
++        graphs[method] = graph, output
++    changed = fixture(hidden, rows, "cuda")[:2]
++    for active in ((x, y), changed, (x, y)):
++        restore(active)
++        baseline = normed(stock_norm)
++        for graph, output in graphs.values():
++            restore(active)
++            graph.replay()
++            verify(baseline, output)
++
++    order = list(methods)
++    rng = Random(5315)
++    for block in range(blocks):
++        rng.shuffle(order)
++        for method in order:
++            timings = []
++            for _ in range(loops):
++                restore()
++                start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
++                start.record()
++                graphs[method][0].replay()
++                end.record()
++                timings.append((start, end))
++            timings[-1][1].synchronize()
++            yield dict(method=method, block=block,
++                       gpu_us=median(a.elapsed_time(b)*1000 for a,b in timings),
++                       native_additional_bytes=memory[method], changed_input_replays=3, bitwise_equal=1)
++
++
++@torch.inference_mode()
++def main():
++    cli = argparse.ArgumentParser(description=__doc__)
++    cli.add_argument("library", type=Path)
++    cli.add_argument("output", type=Path)
++    cli.add_argument("--blocks", type=int, default=8)
++    cli.add_argument("--replays", type=int, default=10)
++    args = cli.parse_args()
++    torch.manual_seed(1457)
++    driver = ExactPrefillNorm(args.library)
++    observations = []
++    for hidden, epsilon, scale in ((1024, 1e-5, 0.22), (1536, 1e-5, 0.22), (2048, 1e-5, 1.0)):
++        checks = sum(check(driver, hidden, tokens, epsilon, scale)
++                     for tokens in (16, 17, 63, 512, 2048, 8192))
++        for rows in (512, 2048, 8192):
++            for row in replay_pairs(driver, hidden, rows, epsilon, scale, args.blocks, args.replays):
++                observations.append(dict(hidden=hidden, rows=rows, checks=checks, **row))
++    write_csv(args.output, observations)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_exact_prefill_norm_model.py b/experiments/compact_moe_route/bench_exact_prefill_norm_model.py
+new file mode 100644
+index 0000000..575c64c
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_exact_prefill_norm_model.py
+@@ -0,0 +1,217 @@
++"""Measure complete FP16 prefill with exact RMSNorm storage and arithmetic controls."""
++
++import argparse
++from contextlib import nullcontext
++from pathlib import Path
++from random import Random
++from time import perf_counter
++
++import torch
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
++from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, prefill_digest
++from experiments.compact_moe_route.bench_model import ExpertPath, measure
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_output_workspace_model import capture_range
++from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
++from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
++from experiments.compact_moe_route.exact_prefill_norm import ExactPrefillNorm, compact_norm, striped_compact_norm
++from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
++
++
++ARMS = ("torch", "torch_repeat", "compact", "warp_norm", "warp_fused", "warp_donated")
++
++
++class PrefillNormDecoder(LayerwiseDecoder):
++    def __init__(self, model, normalizer, warps):
++        super().__init__(model, 16)
++        self.normalizer = normalizer
++        self.warps = warps
++
++    def normalize(self, layer_norm, value, mode, stripe=None):
++        if mode.startswith("torch"):
++            return layer_norm(value)
++        if mode == "compact":
++            return compact_norm(value, layer_norm.weight, layer_norm.variance_epsilon)[0]
++        if mode == "striped":
++            return striped_compact_norm(value, layer_norm.weight, layer_norm.variance_epsilon, stripe)
++        return self.normalizer(value, layer_norm.weight, layer_norm.variance_epsilon, warps=self.warps)[1]
++
++    def expert_input(self, layer, block, state, mode, stripe=None):
++        before = state.hidden
++        attention, _ = layer.self_attn(
++            hidden_states=self.normalize(layer.input_layernorm, before, mode, stripe),
++            attention_mask=state.mask, position_ids=state.position, past_key_values=state.cache, use_cache=True,
++            position_embeddings=state.rotary,
++        )
++        scale = layer.residual_multiplier if self.granite else 1.0
++        norm = layer.post_attention_layernorm
++        if mode in ("warp_fused", "warp_donated"):
++            residual, activated, _ = self.normalizer(
++                before, norm.weight, norm.variance_epsilon, attention=attention, scale=scale,
++                donate=mode == "warp_donated", warps=self.warps,
++            )
++        else:
++            residual = before + (attention * scale if self.granite else attention)
++            activated = self.normalize(norm, residual, mode, stripe)
++        rows = activated.reshape(-1, activated.shape[-1])
++        if self.granite:
++            ids, probs, _ = block.router(rows)
++        else:
++            _, probs, ids = block.gate(rows)
++        return residual, rows, ids, probs, scale
++
++    def finish(self, state, cohort, mode, stripe=None):
++        normalized = self.normalize(self.body.norm, state.hidden, mode, stripe)
++        logits = self.model.lm_head(normalized[:, -1:, :])
++        if self.granite:
++            logits = logits / self.model.config.logits_scaling
++        cohort.token = logits.argmax(dim=-1)
++        return logits
++
++
++def observations(model, prompts, norm, args):
++    cfg = model.config
++    model_type = cfg.model_type
++    decoder = PrefillNormDecoder(model, norm, args.warps)
++    experts, intermediate, hidden = decoder.layers[0][2][1].shape
++    tokens = prompts[0].shape[1]
++    layers = len(decoder.layers)
++    budget = int(args.budget_mib * 2**20)
++    geometry = (tokens, hidden, intermediate, experts, cfg.num_experts_per_tok)
++    plan = plan_retired_norm(*geometry, args.chunk, budget, "prefix", tiled_route=True)
++    head_dim = getattr(cfg, "head_dim", None) or hidden // cfg.num_attention_heads
++    backing = torch.empty((layers, 2, 1, cfg.num_key_value_heads, tokens, head_dim),
++                          device=model.device, dtype=model.dtype)
++    prompt = prompts[0].clone()
++    arms = [args.only] if args.only else list(ARMS)
++    if args.include_striped and args.only is None:
++        arms.append("striped")
++
++    def forward(mode):
++        cohort = Cohort(prompt, bind_cache(backing, 0))
++        state = decoder.inputs(cohort)
++        scratch = backing.new_empty((plan.external_elements,))
++        norm_stripe = backing.new_empty((min(tokens, args.stripe_rows), hidden), dtype=torch.float32) if mode == "striped" else None
++        maps = (prompt.new_empty((plan.route_capacity,), dtype=torch.uint16),
++                prompt.new_empty((experts,), dtype=torch.int32),
++                prompt.new_empty((plan.route_capacity,), dtype=torch.uint16))
++        for layer, block, weights in decoder.layers:
++            residual, activation, ids, probs, scale = decoder.expert_input(layer, block, state, mode, norm_stripe)
++            if not args.keep_activation_reference:
++                state.hidden = residual
++            run_retired_norm(activation, ids, probs, weights, residual.view(-1, hidden), plan, 16, scale,
++                             scratch, maps, tiled_route=True)
++            if args.keep_activation_reference:
++                state.hidden = residual
++            else:
++                del activation, ids, probs
++        return cohort, decoder.finish(state, cohort, mode, norm_stripe)
++
++    def restore(address):
++        prompt.copy_(prompts[address])
++        backing.fill_(float("nan"))
++
++    baseline = []
++    for address in range(len(prompts)):
++        restore(address)
++        baseline.append(prefill_digest(*prefill(model, prompt, cache=bind_cache(backing, 0))))
++
++    eager = {}
++    for mode in arms:
++        restore(0)
++        result, stats = measure(lambda: forward(mode), mode, False, True)
++        assert prefill_digest(*result) == baseline[0], f"{mode}: eager prefill differs"
++        eager[mode] = {f"eager_{name}": val for name, val in stats.items() if name.endswith("_bytes")}
++        del result
++
++    limit = args.native_cap_mib * 2**20 if args.native_cap_mib else None
++    torch.cuda.synchronize()
++    torch.cuda.empty_cache()
++    if limit is not None:
++        torch.cuda.set_per_process_memory_fraction(limit / torch.cuda.mem_get_info()[1])
++    torch.cuda.reset_peak_memory_stats()
++    graphs = {}
++    print("prefill_stage graph_capture", flush=True)
++    for mode in arms:
++        restore(0)
++        graphs[mode] = capture(lambda mode=mode: forward(mode))
++    capture_reserved = torch.cuda.max_memory_reserved()
++    capture_allocated = torch.cuda.max_memory_allocated()
++    assert limit is None or capture_reserved <= limit
++
++    for address in (0, 1, 0):
++        for mode, (graph, state) in graphs.items():
++            restore(address)
++            graph.replay()
++            assert prefill_digest(*state) == baseline[address], f"{mode}: Graph prefill differs after input change"
++
++    print("prefill_stage timed_replay", flush=True)
++    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
++    generator = Random(7734)
++    with capture_range(args.nsight):
++        for block in range(args.blocks):
++            for address in (block % 2, 1 - block % 2):
++                ordering = arms.copy()
++                generator.shuffle(ordering)
++                for position, mode in enumerate(ordering):
++                    restore(address)
++                    torch.cuda.synchronize()
++                    torch.cuda.reset_peak_memory_stats()
++                    label = f"prefill-norm/{model_type}/{args.offsets[address]}/{block}/{mode}"
++                    with torch.cuda.nvtx.range(label) if args.nsight else nullcontext():
++                        t0 = perf_counter()
++                        start.record()
++                        graphs[mode][0].replay()
++                        end.record()
++                        end.synchronize()
++                        host_ms = (perf_counter() - t0)*1000
++                    gpu_ms = start.elapsed_time(end)
++                    replay_reserved = torch.cuda.max_memory_reserved()
++                    assert limit is None or replay_reserved <= limit
++                    yield dict(model=model_type, tokens=tokens, expert_chunk=args.chunk, layers=layers,
++                               block=block, offset=args.offsets[address], position=position, method=mode,
++                               gpu_ms=gpu_ms, host_ms=host_ms, tokens_per_s=tokens*1000/gpu_ms, exact=1,
++                               expert_cap_bytes=budget, native_cap_bytes=limit or "", warp_rows=args.warps,
++                               keep_activation_reference=int(args.keep_activation_reference),
++                               stripe_rows=args.stripe_rows if mode == "striped" else "",
++                               capture_reserved_bytes=capture_reserved, capture_allocated_bytes=capture_allocated,
++                               replay_reserved_bytes=replay_reserved, replay_allocated_bytes=torch.cuda.max_memory_allocated(),
++                               **eager[mode])
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("library", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--budget-mib", type=float, required=True)
++    parser.add_argument("--chunk", type=int, required=True)
++    parser.add_argument("--tokens", type=int, default=2048)
++    parser.add_argument("--offsets", type=int, nargs=2, default=(180224, 237568))
++    parser.add_argument("--warps", type=int, choices=(4, 8), default=4)
++    parser.add_argument("--blocks", type=int, default=8)
++    parser.add_argument("--nsight", action="store_true")
++    parser.add_argument("--only", choices=(*ARMS, "striped"))
++    parser.add_argument("--include-striped", action="store_true")
++    parser.add_argument("--stripe-rows", type=int, choices=(128, 256, 512), default=256)
++    parser.add_argument("--native-cap-mib", type=int)
++    parser.add_argument("--keep-activation-reference", action="store_true",
++                        help="Reproduce the original capture lifetime control")
++    args = parser.parse_args()
++    if args.native_cap_mib and args.only is None:
++        parser.error("Use one mode per process when enforcing a native cap")
++    if abs(args.offsets[1]-args.offsets[0]) < args.tokens:
++        parser.error("Use disjoint prompt offsets")
++    model, corpus = load_inputs(args.model, args.corpus, max(args.offsets)+args.tokens)
++    ExpertPath(model, False)
++    prompts = [prompt_batch(corpus, offset, args.tokens, 1) for offset in args.offsets]
++    norm = ExactPrefillNorm(args.library)
++    write_csv(args.output, list(observations(model, prompts, norm, args)))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/exact_prefill_norm.cu b/experiments/compact_moe_route/exact_prefill_norm.cu
+new file mode 100644
+index 0000000..244c815
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_prefill_norm.cu
+@@ -0,0 +1,113 @@
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <cstddef>
++
++namespace {
++
++struct alignas(8) Half4 {
++    __half value[4];
++};
++
++template<int Hidden, int Warps, bool AddResidual>
++__global__ void exact_prefill_norm(const Half4* input, const Half4* attention, const Half4* weight,
++                                   Half4* residual, Half4* norm, float* inverse, int rows,
++                                   float residual_scale, float epsilon) {
++    const int row = blockIdx.x * Warps + threadIdx.x / 32;
++    if (row >= rows) {
++        return;
++    }
++    constexpr int Width = Hidden / 4;
++    constexpr int Packs = Width / 32;
++    const int lane = threadIdx.x % 32;
++    const std::size_t row_offset = static_cast<std::size_t>(row) * Width;
++    Half4 saved[Packs];
++    float accumulation[4] = {};
++    // The contiguous FP32 PyTorch reduction for these prompt rows uses
++    // four independent accumulators per thread and one warp per row.
++    #pragma unroll
++    for (int pack = 0; pack < Packs; ++pack) {
++        const std::size_t index = row_offset + pack * 32 + lane;
++        Half4 values = input[index];
++        if constexpr (AddResidual) {
++            const Half4 update = attention[index];
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const __half scaled = __float2half_rn(__fmul_rn(residual_scale, __half2float(update.value[i])));
++                values.value[i] = __hadd_rn(values.value[i], scaled);
++            }
++            residual[index] = values;
++        }
++        saved[pack] = values;
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float value = __half2float(values.value[i]);
++            accumulation[i] = __fadd_rn(accumulation[i], __fmul_rn(value, value));
++        }
++    }
++    float total = __fadd_rn(__fadd_rn(__fadd_rn(accumulation[0], accumulation[1]), accumulation[2]), accumulation[3]);
++    #pragma unroll
++    for (int step = 16; step > 0; step /= 2) {
++        total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, step));
++    }
++    float scale = 0.0f;
++    if (lane == 0) {
++        const float mean = __fmul_rn(total, 1.0f / Hidden);
++        scale = rsqrtf(__fadd_rn(mean, epsilon));
++        if (inverse) {
++            inverse[row] = scale;
++        }
++    }
++    scale = __shfl_sync(0xffffffffu, scale, 0);
++    #pragma unroll
++    for (int pack = 0; pack < Packs; ++pack) {
++        const int column = pack * 32 + lane;
++        const Half4 gamma = weight[column];
++        Half4 values;
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const __half scaled = __float2half_rn(__fmul_rn(__half2float(saved[pack].value[i]), scale));
++            values.value[i] = __hmul_rn(gamma.value[i], scaled);
++        }
++        norm[row_offset + column] = values;
++    }
++}
++
++template<int Hidden, int Warps>
++void dispatch(const Half4* input, const Half4* attention, const Half4* weight, Half4* residual, Half4* norm,
++              float* inverse, int rows, float residual_scale, float epsilon, cudaStream_t stream) {
++    const int blocks = 1 + (rows - 1) / Warps;
++    if (attention) {
++        exact_prefill_norm<Hidden, Warps, true><<<blocks, Warps * 32, 0, stream>>>(
++            input, attention, weight, residual, norm, inverse, rows, residual_scale, epsilon);
++    } else {
++        exact_prefill_norm<Hidden, Warps, false><<<blocks, Warps * 32, 0, stream>>>(
++            input, nullptr, weight, nullptr, norm, inverse, rows, 1.0f, epsilon);
++    }
++}
++
++template<int Hidden>
++void launch(const Half4* input, const Half4* attention, const Half4* weight, Half4* residual, Half4* norm,
++            float* inverse, int rows, int warps, float residual_scale, float epsilon, cudaStream_t stream) {
++    if (warps == 4) {
++        dispatch<Hidden, 4>(input, attention, weight, residual, norm, inverse, rows, residual_scale, epsilon, stream);
++    } else {
++        dispatch<Hidden, 8>(input, attention, weight, residual, norm, inverse, rows, residual_scale, epsilon, stream);
++    }
++}
++
++}  // namespace
++
++extern "C" int launch_exact_prefill_norm(const Half4* input, const Half4* attention, const Half4* weight,
++                                          Half4* residual, Half4* norm, float* inverse, int rows, int hidden,
++                                          int warps, float scale, float epsilon, cudaStream_t stream) {
++    if (rows < 16 || (warps != 4 && warps != 8) || (attention && !residual)) {
++        return cudaErrorInvalidValue;
++    }
++    switch (hidden) {
++        case 1024: launch<1024>(input, attention, weight, residual, norm, inverse, rows, warps, scale, epsilon, stream); break;
++        case 1536: launch<1536>(input, attention, weight, residual, norm, inverse, rows, warps, scale, epsilon, stream); break;
++        case 2048: launch<2048>(input, attention, weight, residual, norm, inverse, rows, warps, scale, epsilon, stream); break;
++        default: return cudaErrorInvalidValue;
++    }
++    return cudaPeekAtLastError();
++}
+diff --git a/experiments/compact_moe_route/exact_prefill_norm.py b/experiments/compact_moe_route/exact_prefill_norm.py
+new file mode 100644
+index 0000000..5232eb8
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_prefill_norm.py
+@@ -0,0 +1,84 @@
++"""Pin PyTorch's contiguous FP32 prompt reduction without a dense FP32 buffer."""
++
++import ctypes
++from math import isfinite
++from pathlib import Path
++
++import torch
++
++
++class ExactPrefillNorm:
++    def __init__(self, library):
++        self.library = ctypes.CDLL(str(Path(library).resolve()))
++        self.launch = self.library.launch_exact_prefill_norm
++        ptr = ctypes.c_void_p
++        self.launch.argtypes = [ptr] * 6 + [ctypes.c_int] * 3 + [ctypes.c_float] * 2 + [ptr]
++        self.launch.restype = ctypes.c_int
++
++    def __call__(self, value, weight, epsilon, *, attention=None, scale=1.0, donate=False, audit=False, warps=4):
++        hidden = value.shape[-1]
++        rows = value.numel() // hidden
++        if (not value.is_cuda or not value.is_contiguous() or value.dtype != torch.float16
++                or not 16 <= rows < 2**31 or hidden not in (1024, 1536, 2048)
++                or weight.shape != (hidden,) or warps not in (4, 8)
++                or not (isfinite(scale) and isfinite(epsilon) and epsilon > 0)):
++            raise ValueError("Expected finite parameters and aligned contiguous FP16 prompt rows")
++        if attention is not None and (attention.shape != value.shape
++                                      or value.untyped_storage().data_ptr() == attention.untyped_storage().data_ptr()):
++            raise ValueError("Expected distinct state and attention storage with equal shape")
++        if any(item.device != value.device or item.dtype != value.dtype or item.data_ptr() % 8
++               or not item.is_contiguous() for item in (value, weight, attention) if item is not None):
++            raise ValueError("Expected matching aligned CUDA FP16 operands")
++        if donate and (attention is None or not torch.is_inference_mode_enabled()
++                       or value.requires_grad or attention.requires_grad
++                       or weight.untyped_storage().data_ptr() in
++                       (value.untyped_storage().data_ptr(), attention.untyped_storage().data_ptr())):
++            raise ValueError("Only donate exclusive attention and state storage in inference mode")
++        residual = None
++        if attention is not None:
++            residual = value if donate else torch.empty_like(value)
++        normalized = attention if donate else torch.empty_like(value)
++        inverse = value.new_empty((rows,), dtype=torch.float32) if audit else None
++
++        def pointer(tensor):
++            return tensor.data_ptr() if tensor is not None else None
++
++        with torch.cuda.device(value.device):
++            code = self.launch(*map(pointer, (value, attention, weight, residual, normalized, inverse)),
++                               rows, hidden, warps, scale, epsilon, torch.cuda.current_stream().cuda_stream)
++        if code:
++            raise RuntimeError(f"Exact prefill RMSNorm failed to launch with CUDA status {code}")
++        return residual, normalized, inverse
++
++
++def compact_norm(value, weight, epsilon):
++    work = value.float()
++    work.square_()
++    inverse = (work.mean(-1, keepdim=True) + epsilon).rsqrt()
++    work.copy_(value).mul_(inverse)
++    return weight * work.to(value.dtype), inverse
++
++
++def striped_compact_norm(value, weight, epsilon, scratch):
++    """Run the same ATen row reduction using one reusable FP32 stripe."""
++    hidden = value.shape[-1]
++    flat = value.view(-1, hidden)
++    out = torch.empty_like(flat)
++    stripe = scratch.shape[0]
++    if (scratch.ndim != 2 or scratch.shape[1] != hidden or scratch.device != value.device
++            or scratch.dtype != torch.float32 or not scratch.is_contiguous()
++            or stripe < 16 or flat.shape[0] < 16):
++        raise ValueError("Expected a contiguous FP32 stripe for prompt rows")
++    for start in range(0, flat.shape[0], stripe):
++        remaining = flat.shape[0] - start
++        # A short final stripe would select PyTorch's singleton reduction geometry.
++        if remaining < 16:
++            raise ValueError("Choose a stripe size that leaves at least 16 rows in the last stripe")
++        data = flat[start:start+stripe]
++        work = scratch[:data.shape[0]]
++        dest = out[start:start+stripe]
++        work.copy_(data).square_()
++        inverse = work.mean(-1, keepdim=True).add_(epsilon).rsqrt_()
++        work.copy_(data).mul_(inverse)
++        dest.copy_(work).mul_(weight)
++    return out.view_as(value)
+diff --git a/experiments/compact_moe_route/summarize_exact_prefill_norm.py b/experiments/compact_moe_route/summarize_exact_prefill_norm.py
+new file mode 100644
+index 0000000..2674669
+--- /dev/null
++++ b/experiments/compact_moe_route/summarize_exact_prefill_norm.py
+@@ -0,0 +1,120 @@
++"""Collect verified prefill RMSNorm stages from an Nsight Systems SQLite export."""
++
++import argparse
++from collections import defaultdict
++import csv
++import gzip
++from math import ceil
++from pathlib import Path
++import sqlite3
++
++
++def classify(kernels, method, layer_count, tokens, model):
++    norms, fixed = {}, {}
++    if method.startswith("warp"):
++        for i, item in enumerate(kernels):
++            if item["kernel"] == "exact_prefill_norm":
++                norms[i] = "residual_rms" if "(bool)1>" in item["demangled"] else "rms"
++        expected_fused = layer_count if method in ("warp_fused", "warp_donated") else 0
++        if len(norms) != 2*layer_count+1 or sum(v=="residual_rms" for v in norms.values()) != expected_fused:
++            raise ValueError(f"Exact normalization counts differ for {method}")
++    else:
++        compact = method == "compact"
++        means = [i for i,k in enumerate(kernels)
++                 if ("MeanOps<float, float, float, float>" in k["demangled"]
++                     and k["block_x"] == 32 and k["block_y"] == 16 and k["grid_x"] == ceil(tokens/16))]
++        if model == "olmoe" and len(means) == 4*layer_count+1:
++            # The same geometry is used for attention Q and K normalization.
++            # Their reductions lie between the input and post-attention norms.
++            means = [i for position,i in enumerate(means) if position % 4 in (0,3)]
++        if len(means) != 2*layer_count+1:
++            raise ValueError(f"Baseline normalization counts differ for {method}: {len(means)}")
++        for mean in means:
++            if ("pow_tensor_scalar_kernel_impl<float, float>" not in kernels[mean-1]["demangled"]
++                    or "rsqrt_kernel_cuda" not in kernels[mean+2]["demangled"]):
++                raise ValueError(f"Unexpected normalization kernels preceding mean {mean}")
++            for i in range(mean-2, mean+(7 if compact else 6)):
++                norms[i] = "rms"
++    use_next_as_fc1 = False
++    for i, kernel in enumerate(kernels):
++        kind = kernel["kernel"]
++        if kind in ("_route_small", "_joint_route_maps"):
++            fixed[i], use_next_as_fc1 = "expert_route", True
++        elif kind in ("_joint_route_histogram", "_joint_route_prefix"):
++            fixed[i] = "expert_route"
++        elif kind == "grouped_gemm_direct_kernel":
++            fixed[i], use_next_as_fc1 = ("fc1" if use_next_as_fc1 else "fc2"), False
++        elif kind == "_combine_kernel":
++            fixed[i] = "combine"
++    if fixed.keys() & norms.keys():
++        raise ValueError("Expert and RMSNorm kernels overlap in the trace")
++    return norms | fixed
++
++
++def summarize(database):
++    with database.with_suffix(".csv").open(newline="") as f:
++        observed = {(r["model"], r["offset"], r["block"], r["method"]): r for r in csv.DictReader(f)}
++    with sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True) as db:
++        db.row_factory = sqlite3.Row
++        ranges = db.execute("""
++            SELECT n.start, n.end, n.globalTid, coalesce(n.text, s.value) AS label
++            FROM NVTX_EVENTS n LEFT JOIN StringIds s ON n.textId=s.id
++            WHERE n.end IS NOT NULL AND coalesce(n.text, s.value) LIKE 'prefill-norm/%'
++            ORDER BY n.start
++        """)
++        seen = set()
++        for start, end, thread, label in ranges:
++            _, model, offset, block, method = label.split("/")
++            key = model, offset, block, method
++            r = observed[key]
++            if key in seen or r["exact"] != "1":
++                raise ValueError(f"Profile does not identify a unique exact recorded replay for {label}")
++            seen.add(key)
++            calls = db.execute("""
++                SELECT correlationId FROM CUPTI_ACTIVITY_KIND_RUNTIME r JOIN StringIds s ON r.nameId=s.id
++                WHERE r.start >= ? AND r.end <= ? AND r.globalTid = ? AND s.value LIKE 'cudaGraphLaunch%'
++            """, (start,end,thread)).fetchall()
++            if len(calls)!=1:
++                raise ValueError(f"Expected one graph launch for {label}")
++            kernels = db.execute("""
++                SELECT k.start AS start_ns, k.end AS end_ns, k.streamId AS stream, s.value AS kernel,
++                       d.value AS demangled, k.gridX AS grid_x, k.blockX AS block_x, k.blockY AS block_y
++                FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id=k.shortName
++                JOIN StringIds d ON d.id=k.demangledName
++                WHERE k.correlationId=? ORDER BY k.start
++            """,calls[0]).fetchall()
++            if not kernels or len({k["stream"] for k in kernels}) != 1:
++                raise ValueError(f"Expected single-stream kernels for {label}")
++            phases = classify(kernels, method, int(r["layers"]), int(r["tokens"]), model)
++            phase_times = defaultdict(list)
++            identity = dict(model=model, offset=offset, block=block, method=method)
++            span = kernels[-1]["end_ns"]-kernels[0]["start_ns"]
++            for i, kernel in enumerate(kernels):
++                phase = phases.get(i, "other")
++                phase_times[phase].append(kernel["end_ns"]-kernel["start_ns"])
++            scope = [dict(**identity, phase=p, calls=len(t), sum_kernel_ns=sum(t), gpu_span_ns=span)
++                     for p,t in phase_times.items()]
++            raw = [dict(**identity, index=i, phase=p, **dict(kernels[i])) for i,p in sorted(phases.items())]
++            yield scope, raw
++        if seen!=observed.keys():
++            raise ValueError(f"Missing profiled ranges in {database}")
++
++
++def main():
++    cli = argparse.ArgumentParser(description=__doc__)
++    cli.add_argument("phases", type=Path)
++    cli.add_argument("kernels", type=Path)
++    cli.add_argument("database", type=Path)
++    args = cli.parse_args()
++    captured = list(summarize(args.database))
++    for index, output in enumerate((args.phases, args.kernels)):
++        rows = [row for scope in captured for row in scope[index]]
++        opener = gzip.open if output.suffix == ".gz" else open
++        with opener(output,"wt",newline="") as f:
++            dest = csv.DictWriter(f, rows[0].keys(), lineterminator="\n")
++            dest.writeheader()
++            dest.writerows(rows)
++
++
++if __name__ == "__main__":
++    main()
