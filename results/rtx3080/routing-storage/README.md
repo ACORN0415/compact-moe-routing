@@ -3644,3 +3644,44 @@ CUDA replay times remain unmeasured for the bounded tree.
 
 [RTX 3080 replay verification](cutoff-local-alphabet-tree-centered-graph.csv) ·
 [Fixed-capacity route and allocation peaks](cutoff-local-alphabet-tree-bounded-builder.csv)
+
+#### Fuse tree emission with a packed population scan
+
+The original CUDA emitter launches seven blocks per window, one
+per possible node. Each present node reads the window's assignments.
+The fused emitter uses one block. It classifies each slot into one of
+four possible leaf ranges and emits both levels from a single inclusive scan.
+The input to the scan is one in the field for that slot's leaf
+and zero in the other fields. At 2,048 slots, each counter occupies
+12 bits. At 16,384 slots, each occupies 15 bits. All four counters
+fit in a 64-bit word, and the largest population fits in its
+field without carrying into the next one.
+
+The branch ordinal is the sum of the counters under that branch.
+The branch bitmap rank comes from the counters on its right side,
+and each leaf code uses its own counter. The scan changes preparation
+only. It emits the same centered samples, descriptors and assignment
+codes, so consumers still use the same CUDA decoder.
+For a complete depth-two tree, the original kernel has two scans
+per branch and one per leaf. The fused kernel derives those outputs
+from its one 64-bit scan.
+Packed fields with carry-free cumulative sums are a standard
+broadword technique.
+[Vigna, Broadword Implementation of Rank/Select Queries](https://vigna.di.unimi.it/ftp/papers/Broadword.pdf)
+
+Use `prepare_alphabet_tree(..., fused=True)` or add `--fused` to
+the eager and graph verification commands. The eager benchmark
+compares both emitters when that option is present. Fewer blocks and
+less repeated input work can lower traffic. With six windows at
+16,384 slots, one block per window also exposes less parallel work.
+
+All 64 complete routes in the eager comparison emitted the CPU
+reference words and reproduced both maps and FP16 combine. The
+two emitters had equal resident bytes and preparation allocator
+peaks on every pair, including fixed-capacity construction.
+The fused emitter reproduced all 96 previous CUDA graph rows.
+It also passed 32 additional graph replays on skewed synthetic
+inputs constructed to exercise four-leaf trees at both window sizes.
+
+[RTX 3080 fused-emitter construction and allocation checks](cutoff-local-alphabet-tree-fused-builder.csv) ·
+[Fused-emitter graph checks](cutoff-local-alphabet-tree-fused-graph.csv)

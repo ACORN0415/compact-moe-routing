@@ -169,9 +169,123 @@ def _code(source, ids, index, valid, expert_bits: tl.constexpr, rank_bits: tl.co
 
 
 @triton.jit
+def _emit_branch(words, start, count, low, high, ordinal, population, inside, take_high):
+    tl.store(words + start, count.to(tl.uint32) | 0x80000000)
+    tl.store(words + start + 1, low)
+    tl.store(words + start + 2, high)
+    tl.atomic_or(words + start + 3 + ordinal // 32, tl.full(ordinal.shape, 1, tl.uint32) << (ordinal % 32),
+                 take_high, sem="relaxed")
+    middle = (ordinal % 256) == 128
+    tail = (ordinal == count - 1) & ((ordinal % 256) < 128)
+    sample = ordinal // 256
+    prefix_value = population - tl.where(middle, take_high.to(tl.int32), 0)
+    tl.atomic_or(words + start + 3 + 2 * tl.cdiv(count, 64) + sample // 2,
+                 prefix_value.to(tl.uint32) << (16 * (sample % 2)),
+                 inside & (middle | tail), sem="relaxed")
+
+
+@triton.jit
+def _emit_window(words, prefix, start, root, left, right, active, label, residue, valid, local,
+                 window: tl.constexpr, rank_bits: tl.constexpr):
+    if root == 0:
+        leaf_width = _width(active - 1)
+        tl.store(words + start, leaf_width)
+        _pack(words, start + 1, local, leaf_width + rank_bits, ((label << rank_bits) | residue).to(tl.uint32), valid)
+    else:
+        on_left = label < root
+        leaf = tl.where(on_left, ((left > 0) & (label >= left)).to(tl.int32),
+                        2 + ((right > 0) & (label >= right)).to(tl.int32))
+        # Four independent counters fit in a word without carrying into a neighboring field.
+        counter_bits: tl.constexpr = 15 if window == 16384 else 12
+        counter_mask: tl.constexpr = (1 << counter_bits) - 1
+        unit = tl.full(local.shape, 1, tl.uint64) << (leaf * counter_bits)
+        counts = tl.cumsum(tl.where(valid, unit, 0))
+        pop0 = (counts & counter_mask).to(tl.int32)
+        pop1 = ((counts >> counter_bits) & counter_mask).to(tl.int32)
+        pop2 = ((counts >> (2 * counter_bits)) & counter_mask).to(tl.int32)
+        pop3 = ((counts >> (3 * counter_bits)) & counter_mask).to(tl.int32)
+        count = _before(prefix, active)
+        left_count = _before(prefix, root)
+        low = start + _branch_words(count)
+        high = low + _child_words(prefix, 0, root, left, rank_bits)
+        _emit_branch(words, start, count, low, high, local, pop2 + pop3, valid, valid & ~on_left)
+
+        first1 = tl.where(left > 0, left, root)
+        first3 = tl.where(right > 0, right, active)
+        leaf0 = low + tl.where(left > 0, _branch_words(left_count), 0)
+        leaf1 = leaf0 + _leaf_words(_before(prefix, first1), first1, rank_bits)
+        leaf2 = high + tl.where(right > 0, _branch_words(count - left_count), 0)
+        leaf3 = leaf2 + _leaf_words(_before(prefix, first3) - left_count, first3 - root, rank_bits)
+        if left > 0:
+            _emit_branch(words, low, left_count, leaf0, leaf1, pop0 + pop1 - 1, pop1,
+                         valid & on_left, valid & (leaf == 1))
+        if right > 0:
+            _emit_branch(words, high, count - left_count, leaf2, leaf3, pop2 + pop3 - 1, pop3,
+                         valid & ~on_left, valid & (leaf == 3))
+
+        width0 = _width(first1 - 1)
+        width1 = _width(tl.maximum(root - first1 - 1, 0))
+        width2 = _width(first3 - root - 1)
+        width3 = _width(tl.maximum(active - first3 - 1, 0))
+        tl.store(words + leaf0, width0)
+        tl.store(words + leaf1, width1 | (first1 << 8), left > 0)
+        tl.store(words + leaf2, width2 | (root << 8))
+        tl.store(words + leaf3, width3 | (first3 << 8), right > 0)
+        low_half = leaf < 2
+        first = tl.where(low_half, tl.where(leaf == 0, 0, first1), tl.where(leaf == 2, root, first3))
+        offset = tl.where(low_half, tl.where(leaf == 0, leaf0, leaf1), tl.where(leaf == 2, leaf2, leaf3))
+        width = tl.where(low_half, tl.where(leaf == 0, width0, width1), tl.where(leaf == 2, width2, width3))
+        ordinal = ((counts >> (leaf * counter_bits)) & counter_mask).to(tl.int32) - 1
+        value = (((label - first) << rank_bits) | residue).to(tl.uint32)
+        _pack(words, offset + 1, ordinal, width + rank_bits, value, valid)
+
+
+@triton.jit
+def _emit_node(source, ids, words, prefix, inverse, group, node, start, active, root, left, right, index, valid,
+               alphabet: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr, separate: tl.constexpr):
+    # Resolve the at-most-two edges from the root in heap order.
+    first, last, cut = tl.full((), 0, tl.int32), active, root
+    present = (node == 0) | (root > 0)
+    if node > 0:
+        root_left = (node == 1) | (node == 3) | (node == 4)
+        start += _branch_words(_before(prefix, active))
+        start += tl.where(root_left, 0, _child_words(prefix, 0, root, left, rank_bits))
+        first = tl.where(root_left, 0, root)
+        last = tl.where(root_left, root, active)
+        cut = tl.where(root_left, left, right)
+        if node >= 3:
+            present &= cut > 0
+            start += _branch_words(_before(prefix, last) - _before(prefix, first))
+            child_left = (node == 3) | (node == 5)
+            start += tl.where(child_left, 0, _leaf_words(_before(prefix, cut) - _before(prefix, first),
+                                                        cut - first, rank_bits))
+            first = tl.where(child_left, first, cut)
+            last = tl.where(child_left, cut, last)
+            cut = tl.full((), 0, tl.int32)
+    if present:
+        code = _code(source, ids, index, valid, expert_bits, rank_bits, separate)
+        expert = code >> rank_bits
+        label = tl.load(inverse + alphabet * group + expert, valid, 0).to(tl.int32)
+        inside = valid & (label >= first) & (label < last)
+        ordinal = tl.cumsum(inside.to(tl.int32)) - 1
+        if cut == 0:
+            width = _width(last - first - 1)
+            tl.store(words + start, width | (first << 8))
+            value = (((label - first) << rank_bits) | (code & ((1 << rank_bits) - 1))).to(tl.uint32)
+            _pack(words, start + 1, ordinal, width + rank_bits, value, inside)
+        else:
+            count = _before(prefix, last) - _before(prefix, first)
+            low = start + _branch_words(count)
+            high = low + _child_words(prefix, first, cut, tl.where(node == 0, left, 0), rank_bits)
+            take_high = inside & (label >= cut)
+            population = tl.cumsum(take_high.to(tl.int32))
+            _emit_branch(words, start, count, low, high, ordinal, population, inside, take_high)
+
+
+@triton.jit
 def _emit(source, ids, words, prefix, labels, inverse, windows, offsets, totals, size: tl.constexpr,
           window: tl.constexpr, alphabet: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr,
-          separate: tl.constexpr, bounded: tl.constexpr):
+          separate: tl.constexpr, bounded: tl.constexpr, fused: tl.constexpr):
     group, node = tl.program_id(0), tl.program_id(1)
     plan = windows + 5 * group
     active = tl.load(plan + 1)
@@ -206,57 +320,18 @@ def _emit(source, ids, words, prefix, labels, inverse, windows, offsets, totals,
             symbol = tl.arange(0, alphabet)
             mapped = tl.load(labels + group * alphabet + symbol, symbol < active, 0)
             tl.store(words.to(tl.pointer_type(tl.uint8)) + dictionary + symbol, mapped, symbol < active)
-        # Resolve the at-most-two edges from the root in heap order.
-        first, last, cut = tl.full((), 0, tl.int32), active, root
-        present = (node == 0) | (root > 0)
-        if node > 0:
-            root_left = (node == 1) | (node == 3) | (node == 4)
-            start += _branch_words(_before(prefix, active))
-            start += tl.where(root_left, 0, _child_words(prefix, 0, root, left, rank_bits))
-            first = tl.where(root_left, 0, root)
-            last = tl.where(root_left, root, active)
-            cut = tl.where(root_left, left, right)
-            if node >= 3:
-                present &= cut > 0
-                start += _branch_words(_before(prefix, last) - _before(prefix, first))
-                child_left = (node == 3) | (node == 5)
-                start += tl.where(child_left, 0, _leaf_words(_before(prefix, cut) - _before(prefix, first),
-                                                            cut - first, rank_bits))
-                first = tl.where(child_left, first, cut)
-                last = tl.where(child_left, cut, last)
-                cut = tl.full((), 0, tl.int32)
-        if present:
+        if fused:
             code = _code(source, ids, index, valid, expert_bits, rank_bits, separate)
             expert = code >> rank_bits
             label = tl.load(inverse + alphabet * group + expert, valid, 0).to(tl.int32)
-            inside = valid & (label >= first) & (label < last)
-            ordinal = tl.cumsum(inside.to(tl.int32)) - 1
-            if cut == 0:
-                width = _width(last - first - 1)
-                tl.store(words + start, width | (first << 8))
-                value = (((label - first) << rank_bits) | (code & ((1 << rank_bits) - 1))).to(tl.uint32)
-                _pack(words, start + 1, ordinal, width + rank_bits, value, inside)
-            else:
-                count = _before(prefix, last) - _before(prefix, first)
-                low = start + _branch_words(count)
-                high = low + _child_words(prefix, first, cut, tl.where(node == 0, left, 0), rank_bits)
-                tl.store(words + start, count.to(tl.uint32) | 0x80000000)
-                tl.store(words + start + 1, low)
-                tl.store(words + start + 2, high)
-                take_high = inside & (label >= cut)
-                tl.atomic_or(words + start + 3 + ordinal // 32, tl.full((window,), 1, tl.uint32) << (ordinal % 32),
-                             take_high, sem="relaxed")
-                population = tl.cumsum(take_high.to(tl.int32))
-                middle = (ordinal % 256) == 128
-                tail = (ordinal == count - 1) & ((ordinal % 256) < 128)
-                sample = ordinal // 256
-                prefix_value = population - tl.where(middle, take_high.to(tl.int32), 0)
-                tl.atomic_or(words + start + 3 + 2 * tl.cdiv(count, 64) + sample // 2,
-                             prefix_value.to(tl.uint32) << (16 * (sample % 2)),
-                             inside & (middle | tail), sem="relaxed")
+            _emit_window(words, prefix, start, root, left, right, active, label,
+                         code & ((1 << rank_bits) - 1), valid, local, window, rank_bits)
+        else:
+            _emit_node(source, ids, words, prefix, inverse, group, node, start, active, root, left, right,
+                       index, valid, alphabet, expert_bits, rank_bits, separate)
 
 
-def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=True, bounded=False):
+def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=True, bounded=False, fused=False):
     """Build a centered CUDA tree with exact eager allocation or a graph-safe arena."""
     if ids.ndim != 2 or experts < 2 or not ids.numel() or not 1 <= ids.shape[1] <= min(experts, 32):
         raise ValueError("the shared cutoff route requires token-by-top-k IDs and at least two experts")
@@ -280,10 +355,10 @@ def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=
             base = prepare_windowed_inverse(ids, experts, **options)
             source = base.words
         arena = torch.zeros(words, device=ids.device, dtype=torch.uint32)
-        _emit[(plan.offsets.numel(), 7)](source, ids, arena, plan.prefix,
+        _emit[(plan.offsets.numel(), 1 if fused else 7)](source, ids, arena, plan.prefix,
                                         plan.labels, plan.inverse, plan.windows, plan.offsets, plan.totals,
                                         ids.numel(), window, 1 << bits, bits, rank_bits, separate_residues,
-                                        bounded, num_warps=8)
+                                        bounded, fused, num_warps=8)
     flags = abs(base.cutoff_interval) | ((window.bit_length() - 1) << 11)
     flags |= (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
     if bounded:

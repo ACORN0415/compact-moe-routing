@@ -66,25 +66,30 @@ def check_plan(ids, experts, bits, window, cuda):
 def check_routes(x, experts, bits, window, payload, reference, args):
     options = dict(rank_bits=bits, tiles_per_window=8, ef_cutoffs=16, ef_bidirectional=True,
                    ef_count_samples=True, ef_low_probes=8)
-    builders = (
-        partial(prepare_windowed_inverse, x, experts, **options),
-        partial(prepare_alphabet_cutoffs, x, experts, rank_bits=bits, window=window, separate_residues=True),
-        partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window, separate_residues=False),
-        partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window),
-    )
+    tree = partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window)
+    builders = {
+        "ef16": partial(prepare_windowed_inverse, x, experts, **options),
+        "flat": partial(prepare_alphabet_cutoffs, x, experts, rank_bits=bits, window=window, separate_residues=True),
+        "tree_full": partial(tree, separate_residues=False),
+        "tree": tree,
+    }
     if args.bounded:
-        builders += (partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window, bounded=True),)
+        builders["tree_bounded"] = partial(tree, bounded=True)
+    if args.fused:
+        builders["tree_fused"] = partial(tree, fused=True)
+        if args.bounded:
+            builders["tree_fused_bounded"] = partial(tree, fused=True, bounded=True)
     sizes = []
     plain_words = words_for(x.numel(), (experts - 1).bit_length() + bits)
     expected_payload = torch.from_numpy(payload)
     source, probabilities, tokens, ranks, expected = reference
-    for index, build in enumerate(builders):
+    for name, build in builders.items():
         route = build()
-        if index == 4:
+        if name.endswith("_bounded"):
             header = len(payload) if len(payload) < plain_words else 0
             assert route.words[0].item() == header
             torch.testing.assert_close(route.words[1:1 + len(payload)].cpu(), expected_payload, atol=0, rtol=0)
-        elif index >= 2:
+        elif name.startswith("tree"):
             torch.testing.assert_close(route.words.cpu(), expected_payload, atol=0, rtol=0)
         select, lookup = maps(x, route)
         torch.testing.assert_close(select(), tokens, atol=0, rtol=0)
@@ -93,13 +98,17 @@ def check_routes(x, experts, bits, window, payload, reference, args):
         torch.testing.assert_close(fused, expected, atol=0, rtol=0)
         sizes.append(bytes_used(route))
     del route, select, lookup, fused
-    peaks = tuple(peak_bytes(build) for build in builders) if args.prepare_peak else ()
-    times = eager_times(dict(enumerate(builders))) if args.timing else {}
+    peaks = tuple(peak_bytes(build) for build in builders.values()) if args.prepare_peak else ()
+    times = eager_times(builders) if args.timing else {}
     graph_times = {}
     if args.graph_timing:
         flat_bounded = partial(prepare_alphabet_cutoffs, x, experts, rank_bits=bits, window=window,
                                separate_residues=True, bounded=True)
-        graph_times = time_batched({"ef16": builders[0], "flat": flat_bounded, "tree": builders[-1]}, 47)
+        graph_builders = {"ef16": builders["ef16"], "flat_bounded": flat_bounded,
+                          "tree_bounded": builders["tree_bounded"]}
+        if args.fused:
+            graph_builders["tree_fused_bounded"] = builders["tree_fused_bounded"]
+        graph_times = time_batched(graph_builders, 47)
     return (*sizes, True, *peaks, *times.values(), *graph_times.values())
 
 
@@ -111,6 +120,7 @@ def main():
     parser.add_argument("--prepare-peak", action="store_true", help="Record CUDA preparation allocator peaks")
     parser.add_argument("--timing", action="store_true", help="Record preparation times on an idle GPU")
     parser.add_argument("--bounded", action="store_true", help="Include the fixed-capacity tree route")
+    parser.add_argument("--fused", action="store_true", help="Compare the packed population scan emitter")
     parser.add_argument("--graph-timing", action="store_true", help="Time replay of graph-capturable preparations")
     args = parser.parse_args()
     if args.graph_timing and not args.bounded:
@@ -126,19 +136,25 @@ def main():
         cases.extend(count_sample_density_cases())
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits", "window", "windows",
-              "recoded_windows", "plain_assignment_bytes", "assignment_bytes", "live_plan_bytes", "plan_exact",
-              "ef16_bytes", "flat_bytes", "tree_full_bytes", "tree_bytes")
+              "recoded_windows", "plain_assignment_bytes", "assignment_bytes", "live_plan_bytes", "plan_exact")
     names = ("ef16", "flat", "tree_full", "tree")
     if args.bounded:
         names += ("tree_bounded",)
-        fields += ("tree_bounded_bytes",)
+    if args.fused:
+        names += ("tree_fused",)
+        if args.bounded:
+            names += ("tree_fused_bounded",)
+    fields += tuple(f"{name}_bytes" for name in names)
     fields += ("route_exact",)
     if args.prepare_peak:
         fields += tuple(f"{name}_prepare_peak_bytes" for name in names)
     if args.timing:
         fields += tuple(f"{name}_prepare_us" for name in names)
     if args.graph_timing:
-        fields += tuple(f"{name}_graph_prepare_us" for name in ("ef16", "flat_bounded", "tree_bounded"))
+        graph_names = ("ef16", "flat_bounded", "tree_bounded")
+        if args.fused:
+            graph_names += ("tree_fused_bounded",)
+        fields += tuple(f"{name}_graph_prepare_us" for name in graph_names)
     writer.writerow(fields)
     for model, sample, offset, layer, ids, experts in cases:
         x = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)

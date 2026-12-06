@@ -10,7 +10,7 @@ import torch
 
 from experiments.compact_moe_route.alphabet_tree_builder import prepare_alphabet_tree
 from experiments.compact_moe_route.bench import bytes_used
-from experiments.compact_moe_route.bench_alphabet_tree import check_tree, words_for
+from experiments.compact_moe_route.bench_alphabet_tree import check_tree, tree_plan, words_for
 from experiments.compact_moe_route.bench_routing_storage import maps
 from experiments.compact_moe_route.bench_sparse_cutoffs import count_sample_density_cases
 from experiments.compact_moe_route.bitmap_route import combine_bitmap
@@ -22,7 +22,24 @@ def uniform_like(ids, experts):
     return (np.arange(ids.size, dtype=np.int32) % experts).reshape(ids.shape)
 
 
-def check_graph(ids, experts, bits, window):
+def four_leaf_inputs():
+    profiles = (
+        (2048, (3, 35, 7, 211), (1024, 128, 128, 4)),
+        (16384, (7, 128, 92, 29), (16384, 2048, 2, 1)),
+    )
+    for window, sizes, weights in profiles:
+        rng = np.random.default_rng(0)
+        frequency = np.repeat(weights, sizes)
+        counts = 1 + rng.multinomial(window - 256, frequency / frequency.sum())
+        for bits in (2, 3):
+            _, root, low, high = tree_plan(np.sort(counts)[::-1], bits, 2, 256, compact=True)
+            assert root and low[1] and high[1]
+        ids = np.repeat(np.arange(256, dtype=np.int32), counts)
+        rng.shuffle(ids)
+        yield f"four_leaf_{window}", ids[:, None], 256, (2, 3)
+
+
+def check_graph(ids, experts, bits, window, fused_emitter=False):
     plain = uniform_like(ids, experts)
     payloads = [check_tree(a, experts, bits, window, 2, 256, compact=True, centered=True) for a in (plain, ids)]
     if any(payloads[0][1][1:]):
@@ -39,7 +56,7 @@ def check_graph(ids, experts, bits, window):
         references.append(((order // a.shape[-1]).int(), ranks, combine(source, ranks, probs, token_tiles=True)))
 
     def emit():
-        route = prepare_alphabet_tree(x, experts, rank_bits=bits, window=window, bounded=True)
+        route = prepare_alphabet_tree(x, experts, rank_bits=bits, window=window, bounded=True, fused=fused_emitter)
         select, rank = maps(x, route)
         tokens = select().clone()
         ranks = rank().clone()
@@ -76,6 +93,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
+    parser.add_argument("--fused", action="store_true", help="Use one packed population scan per window")
     args = parser.parse_args()
     qwen = {layer: ids for _, _, offset, layer, ids, _ in qwen_cases(args.qwen_trace)
             if offset == 64 and len(ids) == 12288}
@@ -87,6 +105,8 @@ def main():
     if args.granite:
         for _, sample, offset, layer, ids, experts in granite_cases(*args.granite, device="cuda"):
             cases.append((f"granite_{sample}_{offset}_layer{layer}", ids, experts, (2,)))
+    if args.fused:
+        cases.extend(four_leaf_inputs())
 
     writer = csv.writer(sys.stdout, lineterminator="\n")
     writer.writerow(("case", "tokens", "top_k", "experts", "rank_bits", "window", "replay", "input", "mode",
@@ -94,7 +114,7 @@ def main():
     for name, ids, experts, widths in cases:
         for bits in widths:
             for window in (2048, 16384):
-                for result in check_graph(ids, experts, bits, window):
+                for result in check_graph(ids, experts, bits, window, args.fused):
                     writer.writerow((name, *ids.shape, experts, bits, window, *result))
         sys.stdout.flush()
 
