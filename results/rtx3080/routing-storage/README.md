@@ -5262,3 +5262,25 @@ flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_b
   --checkpoint-windows 128 512 --checkpoint-fused --adaptive-checkpoints --exchange-patch-divisors 16 \
   --byte-anchor-budget-eighths 5 --tail-anchor-budget-eighths 5 --quotient-bits 2 --bitmap-cutoffs 4 --allocation-only
 ```
+
+After the exact checks released the GPU lock, the WSL baseline
+recorded 45 samples. Forty-four showed 34–40% GPU use, and the
+remaining sample showed 0%. Video decode was 7–15% and encode
+was 0% throughout. No compute process was visible to WSL.
+Eight follow-up samples showed 39–42% GPU use and 11–12% video
+decode. This load left the preparation speed comparison pending.
+[RTX 3080 desktop baseline](token-window-checkpoint-tail-scratch-desktop.csv)
+[Follow-up desktop samples](token-window-checkpoint-tail-scratch-desktop-followup.csv)
+
+The paired benchmark can record preparation on a lightly loaded
+Windows desktop. It rotates and reverses the order of the byte
+layout, tail scratch and a second graph of the byte layout. The
+second graph measures same-code variance. Each timing averages
+64 builds within one CUDA Graph and the CSV retains the six
+timings and GPU telemetry for each round. Samples with known
+competing GPU workloads are unsuitable for comparing speed.
+
+```sh
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_prepare_pairs QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --synthetic
+```

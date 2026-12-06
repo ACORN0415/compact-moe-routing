@@ -217,30 +217,35 @@ def bucket_list_config(text):
     return tokens, rows
 
 
+def capture_batched_timing(call, repeats):
+    """Return a replay timer with events and all repeats inside the graph."""
+    call()
+    start = torch.cuda.Event(enable_timing=True, external=True)
+    end = torch.cuda.Event(enable_timing=True, external=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        start.record()
+        for _ in range(repeats):
+            call()
+        end.record()
+
+    def replay():
+        graph.replay()
+        end.synchronize()
+        return start.elapsed_time(end) * 1000 / repeats
+
+    return replay
+
+
 def time_batched(calls, seed, repeats=32):
-    """Record timing events and all repeats inside each graph."""
-    graphs = {}
-    for name, call in calls.items():
-        call()
-        start = torch.cuda.Event(enable_timing=True, external=True)
-        end = torch.cuda.Event(enable_timing=True, external=True)
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            start.record()
-            for _ in range(repeats):
-                call()
-            end.record()
-        graphs[name] = graph, start, end
+    graphs = {name: capture_batched_timing(call, repeats) for name, call in calls.items()}
     samples = {name: [] for name in graphs}
     rng = random.Random(seed)
     for _ in range(9):
         replay_order = list(graphs)
         rng.shuffle(replay_order)
         for name in replay_order:
-            graph, start, end = graphs[name]
-            graph.replay()
-            end.synchronize()
-            samples[name].append(start.elapsed_time(end) * 1000 / repeats)
+            samples[name].append(graphs[name]())
     return {name: statistics.median(values) for name, values in samples.items()}
 
 
