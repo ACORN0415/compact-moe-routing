@@ -1,0 +1,1244 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e4b8a14..4024d50 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -97 +97 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+@@ -140,0 +141,2 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++    if row_inv_rms is not None:
++        row_scale = tl.load(row_inv_rms + safe_rows, mask_m, 0)
+@@ -146,0 +149,4 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
++        if row_inv_rms is not None:
++            gamma = tl.load(norm_gamma + k * BLOCK_K + rk, rk < k_left, 0).to(tl.float32)
++            rounded = (a.to(tl.float32) * row_scale[:, None]).to(tl.float16)
++            a = (rounded.to(tl.float32) * gamma[None, :]).to(tl.float16)
+@@ -282 +288 @@ def grouped_gemm_direct_kernel(
+-        PREFIX_COLUMNS: tl.constexpr = 0):
++        PREFIX_COLUMNS: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+@@ -323 +329,2 @@ def grouped_gemm_direct_kernel(
+-                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
++                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS,
++                   row_inv_rms=row_inv_rms, norm_gamma=norm_gamma)
+@@ -451 +458 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-                        token_assignment_top_k=1, _indexed_lease=None):
++                        token_assignment_top_k=1, _indexed_lease=None, source_norm=None):
+@@ -499,0 +507,10 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
++    row_inv_rms, norm_gamma = (None, None) if source_norm is None else source_norm
++    if source_norm is not None and (
++        not swiglu or token_ids is None or secondary_a is not None or _indexed_workspace is not None
++        or a.ndim != 2 or a.dtype != torch.float16 or (weight_scales is not None or activation_scales is not None)
++        or row_inv_rms.shape != (a.shape[0],) or norm_gamma.shape != (a.shape[1],)
++        or row_inv_rms.dtype != torch.float32 or norm_gamma.dtype != torch.float16
++        or row_inv_rms.device != a.device or norm_gamma.device != a.device
++        or not row_inv_rms.is_contiguous() or not norm_gamma.is_contiguous()
++    ):
++        raise ValueError("Expected FP16 gathered FC1 with a per-row FP32 inverse RMS and FP16 scale")
+@@ -558 +575 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+-            output_assignment_rows=output_assignment_rows,
++            output_assignment_rows=output_assignment_rows, row_inv_rms=row_inv_rms, norm_gamma=norm_gamma,
+diff --git a/experiments/compact_moe_route/bench_paged_expert_scratch.py b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+index c6c51b3..dfcce9e 100644
+--- a/experiments/compact_moe_route/bench_paged_expert_scratch.py
++++ b/experiments/compact_moe_route/bench_paged_expert_scratch.py
+@@ -21 +21 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-         input_slot=None, output_slot=None, page_stride=None):
++         input_slot=None, output_slot=None, page_stride=None, source_norm=None):
+@@ -30,0 +31 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
++    inverse_rms, gamma = source_norm if source_norm is not None else (None, None)
+@@ -41 +42 @@ def gemm(a, b, out, offsets, rows, cols, inner, *, token_ids=None, input_rows=0,
+-        PAGE_STRIDE=stride,
++        PAGE_STRIDE=stride, row_inv_rms=inverse_rms, norm_gamma=gamma,
+@@ -48 +49,2 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-                  activation_slot=None, panel_slot=None, specialize_page_tables=False, page_stride=None):
++                  activation_slot=None, panel_slot=None, specialize_page_tables=False, page_stride=None,
++                  source_norm=None):
+@@ -64 +66,2 @@ def planned_route(activation, ids, probabilities, weights, out, activated, panel
+-         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, page_stride=page_stride)
++         page_elements=page_elements, block_m=block_m, output_slot=activation_slot, page_stride=page_stride,
++         source_norm=source_norm)
+diff --git a/experiments/compact_moe_route/bench_private_tail_frontier.py b/experiments/compact_moe_route/bench_private_tail_frontier.py
+index b1f0e94..50b0d92 100644
+--- a/experiments/compact_moe_route/bench_private_tail_frontier.py
++++ b/experiments/compact_moe_route/bench_private_tail_frontier.py
+@@ -35 +35 @@ class DecodeFrame:
+-def grouped_layers(decoder, frames, begin, end):
++def grouped_layers(decoder, frames, begin, end, attention_order=None):
+@@ -37 +37,9 @@ def grouped_layers(decoder, frames, begin, end):
+-        residuals, routed = zip(*(decoder.route(layer, block, state) for state in frames), strict=True)
++        if attention_order is None:
++            routed_states = [decoder.route(layer, block, state) for state in frames]
++        else:
++            outputs = attention_order(layer, frames)
++            routed_states = [decoder.route(layer, block, state, attention=attention)
++                             for state, attention in zip(frames, outputs, strict=True)]
++            del outputs
++        residuals, routed = zip(*routed_states, strict=True)
++        del routed_states
+diff --git a/experiments/compact_moe_route/bench_private_tail_wave.py b/experiments/compact_moe_route/bench_private_tail_wave.py
+new file mode 100644
+index 0000000..d97977b
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_private_tail_wave.py
+@@ -0,0 +1,601 @@
++"""Use physically released private KV tails in a cached continuation with live decodes."""
++
++import argparse
++from contextlib import ExitStack, nullcontext
++from dataclasses import dataclass
++from functools import partial
++from hashlib import sha256
++from itertools import accumulate
++from math import ceil
++from pathlib import Path
++from random import Random
++from time import perf_counter
++
++import torch
++import triton
++import triton.language as tl
++
++from experiments.compact_moe_route.bench_decode_workspace import decode_expert, load_inputs, prompt_batch
++from experiments.compact_moe_route.bench_kv_graph_capacity import bind_cache, prefill_digest
++from experiments.compact_moe_route.bench_kv_suffix_reuse import snapshot_prefix
++from experiments.compact_moe_route.bench_kv_turn_wave import Launch
++from experiments.compact_moe_route.bench_model import ExpertPath
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_paged_expert_scratch import planned_route
++from experiments.compact_moe_route.bench_private_tail_frontier import DecodeFrame, SCENARIOS, SENTINEL, expert_layer, grouped_layers
++from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
++from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
++from experiments.compact_moe_route.decode_projection_order import PackedProjections, attention_by_weight
++from experiments.compact_moe_route.exact_decode_gemv import DecodeProjections
++from experiments.compact_moe_route.green_streams import current_context, green_streams
++from experiments.compact_moe_route.joint_route import prepare_joint_route
++from experiments.compact_moe_route.queue_host_delivery import QueueHostDelivery
++
++
++POLICIES = ("control", "full_fence", "early")
++LOAN_POLICIES = ("full_fence", "early")
++PAGE = 16
++SHAPES = {
++    **SCENARIOS,
++    "granite_conversation": (512, 386, (1578, 1075, 1230, 2920, 981, 2881, 2067, 3382), 4),
++    "granite_toolagent": (512, 422, (904, 3334, 2142, 3140, 1682, 1166, 2004, 1313), 7),
++    "granite31_conversation": (512, 797, (1110, 2018, 1373, 2005, 2542, 1463, 2135, 1395), 8),
++    "granite31_toolagent": (2560, 816, (945, 1064, 3553, 964, 2002, 3762, 1363, 916), 6),
++}
++
++
++@dataclass(frozen=True)
++class Geometry:
++    heads: int
++    dim: int
++    layers: int
++    hidden: int
++    unit: int
++    external_mib: int
++
++    @classmethod
++    def from_model(cls, model):
++        cfg = model.config
++        external = 2 if cfg.model_type == "granitemoe" and cfg.hidden_size == 1024 else 4
++        return cls(cfg.num_key_value_heads, getattr(cfg, "head_dim", None) or
++                   cfg.hidden_size // cfg.num_attention_heads, cfg.num_hidden_layers,
++                   cfg.hidden_size, cfg.intermediate_size, external)
++
++    @property
++    def last(self):
++        return self.layers - 1
++
++
++@triton.jit
++def _return_loan(storage, addresses, UNIT: tl.constexpr, VALUE: tl.constexpr):
++    base = tl.load(addresses + tl.program_id(0)).to(tl.int64)
++    columns = tl.arange(0, UNIT)
++    tl.store(storage + base + columns, VALUE)
++
++
++@dataclass(frozen=True)
++class Placement:
++    panel: int
++    activation_pages: torch.Tensor
++    panel_pages: torch.Tensor
++    loan: torch.Tensor
++
++
++class Arena:
++    def __init__(self, device, prefix, suffix, lengths, cut, fine_page, g):
++        external_base = g.external_mib * 2**19 + PAGE * g.layers * 2 * g.heads * g.dim
++        coarse = [ceil(total / PAGE) * PAGE for total in (prefix + suffix, *lengths)]
++        self.capacities = (coarse if fine_page is None
++                           else [coarse[0], *(ceil((length + 2) / fine_page) * fine_page for length in lengths)])
++        self.freed = sum(old - new for old, new in zip(coarse, self.capacities, strict=True)) * g.layers * 2 * g.heads * g.dim
++        external = external_base + self.freed
++        if any(length + 2 > capacity for length, capacity in zip(lengths, self.capacities[1:], strict=True)):
++            raise ValueError("Two decode steps must fit the donors' private last KV blocks")
++        norm_elements = suffix * g.hidden
++        bank_sizes = tuple(g.layers * 2 * g.heads * capacity * g.dim for capacity in self.capacities)
++        self.offsets = tuple(accumulate((external + norm_elements, *bank_sizes)))
++        self.data = torch.empty(self.offsets[-1], device=device, dtype=torch.float16)
++        self.norm = self.data[external:external + norm_elements].view(1, suffix, g.hidden)
++        self.banks = tuple(self.data[start:stop].view(g.layers, 2, 1, g.heads, capacity, g.dim)
++                           for start, stop, capacity in zip(self.offsets[:-1], self.offsets[1:], self.capacities, strict=True))
++        root = self.offsets[0]
++        arrival_capacity = self.capacities[0]
++        common = list(range(0, root, g.unit))
++        for plane in range(g.last * 2 * g.heads, g.layers * 2 * g.heads):
++            row = root + plane * arrival_capacity * g.dim
++            common.extend(range(row + prefix * g.dim, row + arrival_capacity * g.dim - g.unit + 1, g.unit))
++        tail = []
++        for base, length, capacity in zip(self.offsets[1:-1], lengths, self.capacities[1:], strict=True):
++            for plane in range(cut * 2 * g.heads):
++                row = base + plane * capacity * g.dim
++                tail.extend(range(row + (length + 2) * g.dim, row + capacity * g.dim - g.unit + 1, g.unit))
++        self.placements = {}
++        options = ((False, 128, common), (True, 256, common + tail))
++        if fine_page is not None:
++            columns = 256 if suffix * 8 * (g.unit + 256) <= len(common)*g.unit else 128
++            options = ((False, columns, common),)
++        for borrow, columns, offsets in options:
++            fc1 = suffix * 8
++            fc2 = ceil(suffix * 8 * columns / g.unit)
++            used = offsets[:fc1 + fc2]
++            if len(used) != fc1 + fc2:
++                raise ValueError("The expected fixed geometry does not fit its mapped pages")
++            page_ids = torch.tensor(used, dtype=torch.int64, device=device)
++            borrowed = used[len(common):]
++            self.placements[borrow] = Placement(columns, page_ids[:fc1], page_ids[fc1:],
++                                                torch.tensor(borrowed, dtype=torch.int64, device=device))
++
++
++def run_wave(a, b, streams, policy, order, *, profile=False):
++    a_stream, b_stream = streams
++    host = torch.cuda.current_stream()
++    start, finish = (torch.cuda.Event(enable_timing=True) for _ in range(2))
++    events = {name: torch.cuda.Event(enable_timing=True)
++              for name in ("a_ready", "release", "b1", "a_start_expert", "returned", "a_done", "b2_start", "b2")}
++    participants = len(b[1].outputs)
++
++    def replay(stage, label):
++        scope = torch.cuda.nvtx.range(f"tail-stage/{label}") if profile else nullcontext()
++        with scope:
++            stage.graph.replay()
++
++    with QueueHostDelivery((2,) * participants + (1,), streams) as delivery:
++        begin = perf_counter()
++        start.record()
++
++        def submit_a_front():
++            with torch.cuda.stream(a_stream):
++                a_stream.wait_event(start)
++                replay(a[0], "prefill_front")
++                events["a_ready"].record()
++
++        def submit_b_first():
++            with torch.cuda.stream(b_stream):
++                b_stream.wait_event(start)
++                replay(b[0], "decode_first_front")
++                events["release"].record()
++                replay(b[1], "decode_first_tail")
++                events["b1"].record()
++                delivery.publish([(i, 0, cohort.token) for i, (cohort, _) in enumerate(b[1].outputs)])
++
++        actions = (submit_a_front, submit_b_first) if order == "prefill_first" else (submit_b_first, submit_a_front)
++        for submit in actions:
++            submit()
++
++        with torch.cuda.stream(a_stream):
++            if policy in LOAN_POLICIES:
++                a_stream.wait_event(events["release" if policy == "early" else "b1"])
++            events["a_start_expert"].record()
++            replay(a[1], "prefill_expert")
++            events["returned"].record()
++            replay(a[2], "prefill_final")
++            events["a_done"].record()
++            delivery.publish([(participants, 0, a[2].outputs[0].token)])
++        with torch.cuda.stream(b_stream):
++            if policy in LOAN_POLICIES:
++                b_stream.wait_event(events["returned"])
++            events["b2_start"].record()
++            replay(b[2], "decode_second")
++            events["b2"].record()
++            delivery.publish([(i, 1, cohort.token) for i, (cohort, _) in enumerate(b[2].outputs)])
++        host.wait_event(events["a_done"])
++        host.wait_event(events["b2"])
++        finish.record()
++        finish.synchronize()
++        tokens, times = delivery.finish()
++
++    stamp = {label: start.elapsed_time(event) for label, event in events.items()}
++    return tokens, dict(**{f"{key}_gpu_ms": value for key, value in stamp.items()},
++                        makespan_gpu_ms=start.elapsed_time(finish),
++                        a_cpu_ttft_ms=(times[-1][0] - begin)*1000,
++                        b1_cpu_ms=(max(t[0] for t in times[:-1]) - begin)*1000,
++                        b2_cpu_ms=(max(t[1] for t in times[:-1]) - begin)*1000,
++                        incumbent_max_gap_ms=max((t[1]-t[0])*1000 for t in times[:-1]),
++                        makespan_cpu_ms=(max(t[-1] for t in times) - begin)*1000)
++
++
++@torch.inference_mode()
++def main():
++    with ExitStack() as runtime:
++        run(runtime)
++
++
++def capture_lane(stream, calls, context, runtime, *, pool=None, keep_graph=False):
++    pool = torch.cuda.graph_pool_handle() if pool is None else pool
++    stream.wait_stream(torch.cuda.current_stream())
++    with torch.cuda.stream(stream):
++        for call in calls:
++            call()
++    stream.synchronize()
++
++    def release(graph):
++        scope = nullcontext() if context is None else current_context(context)
++        with scope:
++            graph.reset()
++
++    stages = []
++    scope = nullcontext() if context is None else current_context(context)
++    with scope:
++        for call in calls:
++            graph = torch.cuda.CUDAGraph(keep_graph=keep_graph)
++            runtime.callback(release, graph)
++            with torch.cuda.graph(graph, stream=stream, pool=pool):
++                output = call()
++            if keep_graph:
++                graph.instantiate()
++            stages.append(Launch(graph, output))
++    return stages
++
++
++def run(runtime):
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("model", type=Path)
++    parser.add_argument("corpus", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--scenario", choices=SHAPES, required=True)
++    parser.add_argument("--offsets", type=int, nargs=2, default=(151552, 224256))
++    parser.add_argument("--blocks", type=int, default=20)
++    parser.add_argument("--policy", choices=("paired", *POLICIES), default="paired")
++    parser.add_argument("--native-cap-mib", type=int)
++    parser.add_argument("--decode-sms", type=int,
++                        help="Use disjoint Green Contexts and reserve this many SMs for decode")
++    parser.add_argument("--dense-expert", action="store_true",
++                        help="Use full-width experts as in the preceding prefill layers")
++    parser.add_argument("--attention-order", choices=("request", "weight"), default="request")
++    parser.add_argument("--decode-gemv-library", type=Path,
++                        help="Use a measured GEMV reduction for the grouped attention projections")
++    parser.add_argument("--decode-gemv-rows", type=int, choices=(1, 2, 4, 8), default=4)
++    parser.add_argument("--decode-gemv-tile", type=int, choices=(4, 8), default=4)
++    parser.add_argument("--decode-head-rows", type=int, choices=(1, 2, 4, 8),
++                        help="Use the exact vocabulary projection with this many rows per CTA")
++    parser.add_argument("--gemv-paired", choices=("all", "row-sharing", "head"),
++                        help="Interleave attention or vocabulary projection CUDA Graphs")
++    parser.add_argument("--retarget-gemv", choices=("attention", "head"),
++                        help="Vary the row grouping on a single captured decode sequence")
++    parser.add_argument("--nsight", action="store_true")
++    parser.add_argument("--fine-page", type=int, choices=(1, 8),
++                        help="Give the control all memory returned by finer incumbent KV pages")
++    parser.add_argument("--duplicate-control", action="store_true",
++                        help="Include an independent capture of the same control in the paired run")
++    args = parser.parse_args()
++    prefix, suffix, lengths, cut = SHAPES[args.scenario]
++    span = prefix + suffix + sum(lengths)
++    if min(args.offsets) < 0 or abs(args.offsets[0]-args.offsets[1]) < span or args.blocks < 1:
++        parser.error("Use disjoint inputs and positive sample counts")
++    if args.native_cap_mib is not None and (args.policy == "paired" or args.native_cap_mib <= 0):
++        parser.error("Use a single policy and a positive native cap")
++    if args.fine_page is not None and args.policy != "control":
++        parser.error("Fine-page geometry is a separate no-loan control")
++    if args.dense_expert and (args.fine_page is not None or args.policy != "control"):
++        parser.error("The dense control uses the original coarse arena without a loan")
++    if args.decode_gemv_library is not None and (args.attention_order != "weight" or
++                                                 torch.cuda.get_device_capability() != (8, 9)):
++        parser.error("Use the measured Ada reduction with weight-ordered attention")
++    if args.gemv_paired and (args.decode_gemv_library is None or not args.dense_expert or args.nsight):
++        parser.error("Pair exact GEMV paths with the dense prefill, or profile a single path")
++    if args.decode_head_rows is not None and (args.decode_gemv_library is None or args.gemv_paired):
++        parser.error("Select a head row count with the exact GEMV or use --gemv-paired head")
++    if args.retarget_gemv and (
++        args.decode_gemv_library is None or args.gemv_paired or args.decode_head_rows is not None
++        or not args.dense_expert or args.nsight
++    ):
++        parser.error("Retarget the exact GEMV with the dense prefill in one timing-only capture")
++    if args.duplicate_control and args.policy != "paired":
++        parser.error("Use duplicate controls only in a paired run")
++    model, corpus = load_inputs(args.model, args.corpus, max(args.offsets)+span)
++    shape = Geometry.from_model(model)
++    supported = {"granite": ("granitemoe", 1024), "granite31": ("granitemoe", 1536)}
++    expected_model = supported.get(args.scenario.split("_")[0], ("olmoe", 2048))
++    if (model.config.model_type, shape.hidden) != expected_model:
++        parser.error("Use the matching checkpoint for the scenario")
++    ExpertPath(model, False)
++    decoder = LayerwiseDecoder(model, 16)
++    memory = Arena(model.device, prefix, suffix, lengths, cut, args.fine_page, shape)
++    arrival_bank, *incumbent_banks = memory.banks
++    prompt = torch.empty((1, suffix), device=model.device, dtype=torch.int64)
++    seeds = torch.zeros((3, len(lengths), 1, 1), device=model.device, dtype=torch.int64)
++
++    def image(offset):
++        full = prompt_batch(corpus, offset, prefix+suffix, 1)
++        original = snapshot_prefix(model, full[:, :prefix])
++        inc = []
++        for start, length in zip(accumulate((offset+prefix+suffix, *lengths)), lengths):
++            query = prompt_batch(corpus, start, length, 1)
++            state, _ = prefill(model, query)
++            kv = tuple((layer.keys.cpu(), layer.values.cpu()) for layer in state.cache.layers)
++            inc.append((kv, state.token.cpu()))
++        return original, full[:, prefix:].clone(), inc
++
++    images = [image(offset) for offset in args.offsets]
++
++    def preload(bank, saved):
++        bank.fill_(SENTINEL)
++        for pair, (keys, values) in zip(bank, saved, strict=True):
++            pair[0, ..., :keys.shape[-2], :].copy_(keys)
++            pair[1, ..., :values.shape[-2], :].copy_(values)
++
++    def restore(address):
++        saved, suffix_ids, incumbents = images[address]
++        preload(arrival_bank, saved)
++        prompt.copy_(suffix_ids)
++        for index, (bank, (kv, token)) in enumerate(zip(incumbent_banks, incumbents, strict=True)):
++            preload(bank, kv)
++            seeds[0, index].copy_(token)
++
++    def reference():
++        arrival, output = prefill(model, prompt, cache=bind_cache(arrival_bank, prefix))
++        states = [Cohort(seed.clone(), bind_cache(bank, length))
++                  for seed, bank, length in zip(seeds[0], incumbent_banks, lengths, strict=True)]
++        decode = [[prefill_digest(state, advance(model, state)) for state in states] for _ in range(2)]
++        return prefill_digest(arrival, output), decode
++
++    expected = []
++    for address in range(2):
++        restore(address)
++        expected.append(reference())
++    restore(0)
++
++    a_state, b_state = {}, {}
++    if args.decode_sms is None:
++        a_stream, b_stream = torch.cuda.Stream(), torch.cuda.Stream(priority=-1)
++        contexts, sm_counts = (None, None), ("", "")
++    else:
++        (a_stream, b_stream), sm_counts, contexts = runtime.enter_context(green_streams(args.decode_sms))
++    expert_output = torch.empty((suffix, shape.hidden), device=prompt.device, dtype=model.dtype)
++
++    def a_front():
++        cohort = Cohort(prompt, bind_cache(arrival_bank, prefix))
++        frames = decoder.inputs(cohort)
++        for index in range(shape.last-1):
++            expert_layer(decoder, frames, index)
++        layer, block, _ = decoder.layers[shape.last-1]
++        norm = layer.post_attention_layernorm
++
++        def normalize(residual):
++            x = residual.float()
++            reciprocal = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm.variance_epsilon)
++            x = x * reciprocal
++            a_state["reciprocal"] = reciprocal.flatten()
++            return torch.mul(norm.weight, x.to(residual.dtype), out=memory.norm)
++
++        residual, (_, ids, probs) = decoder.route(layer, block, frames, post_norm=normalize)
++        a_state.update(cohort=cohort, frames=frames, residual=residual, ids=ids, probs=probs)
++        return ()
++
++    def a_expert(borrow):
++        placement = memory.placements[borrow]
++        layer, _, weights = decoder.layers[shape.last-1]
++        ids, probs = a_state["ids"], a_state["probs"]
++        residual = a_state["residual"]
++        if args.dense_expert:
++            output = decode_expert(memory.norm.view(-1, shape.hidden), ids, probs, weights, 16, "mixed", False)
++            decoder.finish_layer(layer, a_state["frames"], residual, output)
++            return ()
++        route = prepare_joint_route(ids, ids[:0], weights[0].shape[0])
++        planned_route(residual.view(-1, shape.hidden), ids, probs, weights, expert_output, memory.data,
++                      memory.data, placement.panel, 16, page_elements=shape.unit, page_stride=1,
++                      activation_pages=placement.activation_pages, panel_pages=placement.panel_pages,
++                      route=route, source_norm=(a_state["reciprocal"], layer.post_attention_layernorm.weight))
++        if decoder.granite:
++            expert_output.mul_(layer.residual_multiplier)
++        residual.add_(expert_output.view_as(residual))
++        a_state["frames"].hidden = residual
++        arrival_bank[-1, ..., prefix+suffix:, :].fill_(SENTINEL)
++        if placement.loan.numel():
++            _return_loan[(placement.loan.numel(),)](memory.data, placement.loan, shape.unit, SENTINEL)
++        return ()
++
++    def a_final():
++        frames, cohort = a_state["frames"], a_state["cohort"]
++        expert_layer(decoder, frames, shape.last, last_only=True)
++        output = decoder.output(frames, cohort, last_only=True)
++        return cohort, output
++
++    projection_driver = (DecodeProjections(args.decode_gemv_library)
++                         if args.decode_gemv_library is not None else None)
++
++    def attention_method(layout):
++        if layout == "request":
++            return None
++        if layout == "weight":
++            return attention_by_weight
++        projections = PackedProjections(projection_driver, int(layout.removeprefix("rows")),
++                                        args.decode_gemv_tile)
++        return partial(attention_by_weight, projections=projections)
++
++    def b_front(step, stop, attention_order):
++        cohorts = [Cohort(seed, bind_cache(bank, length+step))
++                   for seed, bank, length in zip(seeds[step], incumbent_banks, lengths, strict=True)]
++        frames = [decoder.inputs(cohort) for cohort in cohorts]
++        b_state[step] = DecodeFrame(cohorts, frames)
++        grouped_layers(decoder, frames, 0, stop, attention_order)
++        return ()
++
++    def b_tail(step, start, attention_order, head):
++        current = b_state[step]
++        grouped_layers(decoder, current.inputs, start, shape.layers, attention_order)
++        if head is None:
++            logits = [decoder.output(frame, cohort, last_only=True)
++                      for frame, cohort in zip(current.inputs, current.cohorts, strict=True)]
++        else:
++            normalized = [decoder.body.norm(frame.hidden)[:, -1:, :] for frame in current.inputs]
++            raw_logits, = head((model.lm_head,), normalized)
++            logits = [decoder.finish_output(cohort, result)
++                      for cohort, result in zip(current.cohorts, raw_logits, strict=True)]
++        for slot, cohort in enumerate(current.cohorts):
++            seeds[step+1, slot].copy_(cohort.token)
++        return tuple(zip(current.cohorts, logits, strict=True))
++
++    def b_next(attention_order, head):
++        b_front(1, 0, attention_order)
++        return b_tail(1, 0, attention_order, head)
++
++    cap = None if args.native_cap_mib is None else args.native_cap_mib * 2**20
++
++    def apply_cap(phase):
++        torch.cuda.synchronize()
++        torch.cuda.empty_cache()
++        torch.cuda.reset_peak_memory_stats()
++        if cap is not None:
++            print(f"tail_wave_cap_phase {phase}", flush=True)
++            if torch.cuda.get_allocator_backend() != "native" or not 0 < cap <= torch.cuda.mem_get_info()[1]:
++                raise ValueError("Use a supported native CUDA cap")
++            if torch.cuda.memory_reserved() > cap:
++                raise torch.OutOfMemoryError("Resident cache and weights exceed the requested cap")
++            torch.cuda.set_per_process_memory_fraction(cap / torch.cuda.mem_get_info()[1])
++        return torch.cuda.memory_allocated(), torch.cuda.memory_reserved()
++
++    capture_base_allocated, capture_base_reserved = apply_cap("capture")
++    policies = POLICIES if args.policy == "paired" else (args.policy,)
++    if args.duplicate_control:
++        policies += ("control_repeat",)
++    streams = a_stream, b_stream
++
++    def geometry(policy):
++        return "loan" if policy in LOAN_POLICIES else policy
++
++    a_graphs = {layout: capture_lane(a_stream, (a_front, lambda layout=layout: a_expert(layout == "loan"), a_final),
++                                    contexts[0], runtime)
++                for layout in dict.fromkeys(geometry(policy) for policy in policies)}
++    if args.gemv_paired == "head":
++        selected = f"rows{args.decode_gemv_rows}"
++        layouts = (selected, f"{selected}-head1", f"{selected}-head4")
++        repeated = f"{selected}_repeat"
++        comparisons = (*layouts, repeated)
++    elif args.gemv_paired:
++        layouts = ("request", "weight", "rows1", "rows2") if args.gemv_paired == "all" else ("rows1", "rows2")
++        repeated = "rows1_repeat"
++        comparisons = (*layouts, repeated)
++    elif args.retarget_gemv == "attention":
++        layouts, comparisons = ("rows1",), ("rows1", "rows2", "rows1_repeat")
++    elif args.retarget_gemv == "head":
++        prefix_policy = f"rows{args.decode_gemv_rows}"
++        original = f"{prefix_policy}-head1"
++        layouts, comparisons = (original,), (original, f"{prefix_policy}-head4", f"{original}_repeat")
++    else:
++        selected = args.attention_order if args.decode_gemv_library is None else f"rows{args.decode_gemv_rows}"
++        if args.decode_head_rows is not None:
++            selected += f"-head{args.decode_head_rows}"
++        layouts = comparisons = (selected,)
++    b_pool = torch.cuda.graph_pool_handle()
++    b_graphs = {}
++    for layout in layouts:
++        attention, _, head_rows = layout.partition("-head")
++        method = attention_method(attention)
++        head = PackedProjections(projection_driver, int(head_rows), 4) if head_rows else None
++        b_graphs[layout] = capture_lane(
++            b_stream, (lambda: b_front(0, cut, method), lambda: b_tail(0, cut, method, head),
++                       lambda: b_next(method, head)),
++            contexts[1], runtime, pool=b_pool, keep_graph=args.retarget_gemv is not None)
++    if args.gemv_paired:
++        b_graphs[repeated] = b_graphs[repeated.removesuffix("_repeat")]
++    capture_reserved = torch.cuda.max_memory_reserved()
++    capture_allocated = torch.cuda.max_memory_allocated()
++    if cap is not None:
++        assert capture_reserved <= cap
++        torch.cuda.set_per_process_memory_fraction(1.)
++
++    if args.retarget_gemv:
++        from experiments.compact_moe_route.bench_update_exact_decode_graph import GraphKernelEdit
++
++        editor = GraphKernelEdit(projection_driver)
++        retargeted = b_graphs[layouts[0]]
++        if args.retarget_gemv == "attention":
++            counts = (4 * cut, 4 * (shape.layers - cut), 4 * shape.layers)
++            widths = (1, shape.hidden)
++        else:
++            counts = (0, 1, 1)
++            widths = (model.lm_head.out_features,) * 2
++
++    def select_b(layout):
++        if not args.retarget_gemv:
++            return b_graphs[layout], 0.0
++        if args.retarget_gemv == "attention":
++            rows = 2 if layout == "rows2" else 1
++        else:
++            rows = 4 if layout.endswith("-head4") else 1
++        start = perf_counter()
++        scope = nullcontext() if contexts[1] is None else current_context(contexts[1])
++        with scope:
++            for stage, count in zip(retargeted, counts, strict=True):
++                if count:
++                    editor.apply(stage.graph, 1, rows, len(lengths), widths, count)
++        return retargeted, (perf_counter() - start) * 1000
++
++    def verify(address, policy, order, layout):
++        a = a_graphs[geometry(policy)]
++        b, _ = select_b(layout)
++        if args.retarget_gemv:
++            for stage in b[1:]:
++                for _, logits in stage.outputs:
++                    logits.fill_(float("nan"))
++        tokens, _ = run_wave(a, b, streams, policy, order)
++        candidate = prefill_digest(*a[-1].outputs)
++        steps = [[prefill_digest(*pair) for pair in output.outputs] for output in b[1:]]
++        assert (candidate, steps) == expected[address], (address, policy)
++        inc_tokens = seeds[1:, :, 0, 0].T.cpu().tolist()
++        assert tokens == inc_tokens + [a[-1].outputs[0].token.cpu().view(-1).tolist()]
++        assert bool((arrival_bank[..., prefix+suffix:, :] == SENTINEL).all())
++        for bank, length in zip(incumbent_banks, lengths, strict=True):
++            assert bool((bank[..., length+2:, :] == SENTINEL).all())
++        return tokens
++
++    expected_tokens = {}
++    for address in (0, 1, 0):
++        for policy in policies:
++            for order in ("prefill_first", "decode_first"):
++                for layout in comparisons:
++                    restore(address)
++                    expected_tokens[address] = verify(address, policy, order, layout)
++
++    if args.nsight:
++        torch.cuda.cudart().cudaProfilerStart()
++    rows = []
++    rng = Random(873)
++    calls = [(policy, order, layout) for policy in policies for order in ("prefill_first", "decode_first")
++             for layout in comparisons]
++    for block in range(args.blocks):
++        for address in (block%2, 1-block%2):
++            rng.shuffle(calls)
++            for position, (policy, order, layout) in enumerate(calls):
++                restore(address)
++                replay_base_allocated, replay_base_reserved = apply_cap("replay")
++                a = a_graphs[geometry(policy)]
++                b, update_ms = select_b(layout)
++                label = f"tail-wave/{args.scenario}/{policy}/{args.offsets[address]}/{order}/{block}"
++                scope = torch.cuda.nvtx.range(label) if args.nsight else nullcontext()
++                with scope:
++                    tokens, stats = run_wave(a, b, streams, policy, order, profile=args.nsight)
++                replay_reserved = torch.cuda.max_memory_reserved()
++                replay_allocated = torch.cuda.max_memory_allocated()
++                if cap is not None:
++                    assert replay_reserved <= cap
++                    torch.cuda.set_per_process_memory_fraction(1.)
++                assert tokens == expected_tokens[address]
++                rows.append(dict(scenario=args.scenario, policy=policy, order=order, offset=args.offsets[address],
++                                 repeat=block, position=position, page_elements=shape.unit, release_layers=cut,
++                                 kv_incumbent_page=args.fine_page or PAGE, reused_fine_bytes=memory.freed*2,
++                                 private_tail_bytes=memory.placements[policy in LOAN_POLICIES].loan.numel()*shape.unit*2,
++                                 panel_cols=shape.hidden if args.dense_expert else memory.placements[policy in LOAN_POLICIES].panel,
++                                 projection_policy=layout,
++                                 attention_order="request" if layout == "request" else "weight",
++                                 decode_gemv_rows=layout.split("-", 1)[0].split("_", 1)[0].removeprefix("rows")
++                                 if layout.startswith("rows") else "",
++                                 decode_gemv_tile=args.decode_gemv_tile if args.decode_gemv_library is not None else "",
++                                 decode_head_rows=layout.partition("-head")[2].removesuffix("_repeat"),
++                                 retarget_gemv=args.retarget_gemv or "", graph_update_cpu_ms=update_ms,
++                                 prefill_sms=sm_counts[0], decode_sms=sm_counts[1], exact=True,
++                                 capture_base_allocated=capture_base_allocated,
++                                 capture_base_reserved=capture_base_reserved,
++                                 capture_allocated=capture_allocated, capture_reserved=capture_reserved,
++                                 replay_base_allocated=replay_base_allocated, replay_base_reserved=replay_base_reserved,
++                                 replay_allocated=replay_allocated,
++                                 replay_reserved=replay_reserved, native_cap_bytes=cap,
++                                 reference_sha256=sha256(repr(expected[address]).encode()).hexdigest(), **stats))
++    if args.nsight:
++        torch.cuda.cudart().cudaProfilerStop()
++    write_csv(args.output, rows)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 3232465..c286f71 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -157 +157 @@ class LayerwiseDecoder:
+-    def route(self, layer, block, state):
++    def route(self, layer, block, state, *, post_norm=None, attention=None):
+@@ -159,5 +159,6 @@ class LayerwiseDecoder:
+-        attention, _ = layer.self_attn(
+-            hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
+-            position_ids=state.position, past_key_values=state.cache, use_cache=True,
+-            position_embeddings=state.rotary,
+-        )
++        if attention is None:
++            attention, _ = layer.self_attn(
++                hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
++                position_ids=state.position, past_key_values=state.cache, use_cache=True,
++                position_embeddings=state.rotary,
++            )
+@@ -165 +166,3 @@ class LayerwiseDecoder:
+-        activated = layer.post_attention_layernorm(residual).reshape(-1, residual.shape[-1])
++        if post_norm is None:
++            post_norm = layer.post_attention_layernorm
++        activated = post_norm(residual).reshape(-1, residual.shape[-1])
+@@ -178,0 +182,3 @@ class LayerwiseDecoder:
++        return self.finish_output(cohort, logits)
++
++    def finish_output(self, cohort, logits):
+diff --git a/experiments/compact_moe_route/bench_update_exact_decode_graph.py b/experiments/compact_moe_route/bench_update_exact_decode_graph.py
+new file mode 100644
+index 0000000..55003bb
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_update_exact_decode_graph.py
+@@ -0,0 +1,95 @@
++"""Probe exact kernel geometry updates on one captured CUDA Graph and its buffers."""
++
++import argparse
++import ctypes
++from pathlib import Path
++from random import Random
++from time import perf_counter
++
++import torch
++from torch.nn import functional as F
++
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.exact_decode_gemv import DecodeProjections
++
++
++class GraphKernelEdit:
++    def __init__(self, driver):
++        self.update = driver.library.retarget_exact_decode_graph
++        self.update.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_int] * 6
++        self.update.restype = ctypes.c_int
++
++    def apply(self, graph, before, after, batch, width_range, count):
++        status = self.update(graph.raw_cuda_graph(), graph.raw_cuda_graph_exec(),
++                             before, after, batch, *width_range, count)
++        if status:
++            raise RuntimeError(f"CUDA Graph projection update returned status {status}")
++
++
++def measure(driver, updater, width, hidden, batch):
++    source = torch.empty((batch, 1, hidden), device="cuda", dtype=torch.float16)
++    weights = torch.randn((width, hidden), device="cuda", dtype=torch.float16)
++    destination = torch.empty((batch, 1, width), device="cuda", dtype=torch.float16)
++    source.normal_()
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    graphs = {}
++    for label, rows in (("row1_static", 1), ("row4_static", 4), ("mutable", 1)):
++        with torch.cuda.stream(stream):
++            driver.apply(weights, source, None, destination, rows, 4)
++        stream.synchronize()
++        graph = torch.cuda.CUDAGraph(keep_graph=True)
++        with torch.cuda.graph(graph, stream=stream):
++            driver.apply(weights, source, None, destination, rows, 4)
++        graph.instantiate()
++        graphs[label] = graph
++    cases = [("row1_static", None), ("row4_static", None),
++             ("row1_update", 1), ("row4_update", 4)]
++    random = Random(1207)
++    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++    for offset in range(2):
++        source.normal_()
++        reference = torch.cat([F.linear(item.unsqueeze(0), weights) for item in source], dim=0)
++        torch.cuda.synchronize()
++        for block in range(32):
++            random.shuffle(cases)
++            for label, selected in cases:
++                graph = graphs[label if selected is None else "mutable"]
++                t0 = perf_counter()
++                if selected is not None:
++                    updater.apply(graph, 1, selected, batch, (width, width), 1)
++                update_us = (perf_counter() - t0) * 1e6
++                destination.fill_(float("nan"))
++                start.record()
++                with torch.cuda.nvtx.range(f"retarget/{width}/{hidden}/{batch}/{offset}/{block}/{label}"):
++                    graph.replay()
++                end.record()
++                end.synchronize()
++                changed = (destination.view(torch.int16) != reference.view(torch.int16)).count_nonzero().item()
++                if changed:
++                    raise AssertionError((width, hidden, batch, offset, label, changed))
++                yield dict(width=width, hidden=hidden, batch=batch, offset=offset, block=block,
++                           policy=label, gpu_us=start.elapsed_time(end) * 1000, update_us=update_us,
++                           elements=destination.numel(), mismatch=changed)
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("library", type=Path)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    if torch.cuda.get_device_capability() != (8, 9):
++        parser.error("Use the calibrated RTX 4090 reduction")
++    torch.manual_seed(721)
++    driver = DecodeProjections(args.library)
++    updater = GraphKernelEdit(driver)
++    records = []
++    for width, hidden in ((1024, 1024), (49155, 1024), (50304, 2048)):
++        for batch in (6, 8):
++            records.extend(measure(driver, updater, width, hidden, batch))
++    write_csv(args.output, records)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/decode_projection_order.py b/experiments/compact_moe_route/decode_projection_order.py
+new file mode 100644
+index 0000000..599b540
+--- /dev/null
++++ b/experiments/compact_moe_route/decode_projection_order.py
+@@ -0,0 +1,62 @@
++"""Reorder unchanged one-row Q, K, V, and O projections across decode requests."""
++
++import torch
++
++from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
++from transformers.models.granitemoe import modeling_granitemoe
++from transformers.models.olmoe import modeling_olmoe
++
++
++def attention_by_weight(layer, states, *, projections=None):
++    attention = layer.self_attn
++    model_type = attention.config.model_type
++    model = {"olmoe": modeling_olmoe, "granitemoe": modeling_granitemoe}[model_type]
++    attend = ALL_ATTENTION_FUNCTIONS.get_interface(attention.config._attn_implementation,
++                                                  model.eager_attention_forward)
++    hidden = [layer.input_layernorm(state.hidden) for state in states]
++    if projections is None:
++        query = [attention.q_proj(item) for item in hidden]
++        key = [attention.k_proj(item) for item in hidden]
++        value = [attention.v_proj(item) for item in hidden]
++    else:
++        query, key, value = projections(
++            (attention.q_proj, attention.k_proj, attention.v_proj), hidden)
++    contexts = []
++    for state, q, k, v in zip(states, query, key, value, strict=True):
++        if model_type == "olmoe":
++            q, k = attention.q_norm(q), attention.k_norm(k)
++            clip = attention.config.clip_qkv
++            if clip is not None:
++                for item in (q, k, v):
++                    item.clamp_(-clip, clip)
++        shape = (*state.hidden.shape[:-1], -1, attention.head_dim)
++        q, k, v = (item.view(shape).transpose(1, 2) for item in (q, k, v))
++        q, k = model.apply_rotary_pos_emb(q, k, *state.rotary)
++        k, v = state.cache.update(k, v, attention.layer_idx)
++        kwargs = {}
++        if model_type == "olmoe":
++            kwargs["sliding_window"] = getattr(attention.config, "sliding_window", None)
++        weighted, _ = attend(attention, q, k, v, state.mask, dropout=0.0,
++                             scaling=attention.scaling, use_cache=True, **kwargs)
++        contexts.append(weighted.reshape(*state.hidden.shape[:-1], -1).contiguous())
++    if projections is None:
++        return [attention.o_proj(context) for context in contexts]
++    result, = projections((attention.o_proj,), contexts)
++    return result
++
++
++class PackedProjections:
++    def __init__(self, driver, rows, tile):
++        self.driver, self.rows, self.tile = driver, rows, tile
++
++    def __call__(self, modules, inputs):
++        packed = torch.cat(inputs, dim=0)
++        outputs = []
++        for module in modules:
++            if module.bias is not None:
++                raise ValueError("Use a measured bias-free projection")
++            buffer = torch.empty((*packed.shape[:-1], module.out_features),
++                                 dtype=packed.dtype, device=packed.device)
++            result = self.driver.apply(module.weight, packed, None, buffer, self.rows, self.tile)
++            outputs.append(result.split(1, dim=0))
++        return outputs
+diff --git a/experiments/compact_moe_route/exact_decode_gemv.cu b/experiments/compact_moe_route/exact_decode_gemv.cu
+new file mode 100644
+index 0000000..3cc59d5
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_decode_gemv.cu
+@@ -0,0 +1,236 @@
++#include <cstdint>
++#include <vector>
++
++#include <cuda.h>
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++namespace {
++
++template<int Rows, int Lanes, int Outputs>
++__global__ void decode_gemv(const __half* weights, const __half* inputs,
++                            const uintptr_t* input_pointers, __half* output,
++                            int input_width, int output_width, int batch) {
++    const int lane = threadIdx.x % Lanes;
++    const int output_col = blockIdx.x * Outputs + threadIdx.x / Lanes;
++    const bool valid = output_col < output_width;
++    const unsigned mask = __ballot_sync(0xffffffffu, valid);
++    if (!valid) {
++        return;
++    }
++    const int first_row = blockIdx.y * Rows;
++    const __half* row_inputs[Rows];
++    float accumulators[Rows] = {};
++
++    #pragma unroll
++    for (int row = 0; row < Rows; ++row) {
++        const int index = first_row + row;
++        row_inputs[row] = index >= batch ? nullptr : (input_pointers == nullptr
++            ? inputs + index * input_width
++            : reinterpret_cast<const __half*>(input_pointers[index]));
++    }
++
++    const __half* coefficients = weights + output_col * input_width;
++    #pragma unroll 4
++    for (int k = lane; k < input_width; k += Lanes) {
++        const float coefficient = __half2float(coefficients[k]);
++        #pragma unroll
++        for (int row = 0; row < Rows; ++row) {
++            if (row_inputs[row] != nullptr) {
++                accumulators[row] = __fmaf_rn(coefficient, __half2float(row_inputs[row][k]), accumulators[row]);
++            }
++        }
++    }
++    #pragma unroll
++    for (int distance = Lanes / 2; distance > 0; distance /= 2) {
++        #pragma unroll
++        for (int row = 0; row < Rows; ++row) {
++            const float other = __shfl_down_sync(mask, accumulators[row], distance, Lanes);
++            accumulators[row] = __fadd_rn(accumulators[row], other);
++        }
++    }
++    if (lane == 0) {
++        #pragma unroll
++        for (int row = 0; row < Rows; ++row) {
++            if (first_row + row < batch) {
++                output[(first_row + row) * output_width + output_col] = __float2half_rn(accumulators[row]);
++            }
++        }
++    }
++}
++
++template<int Rows, int Lanes>
++void launch(const __half* weights, const __half* inputs, const uintptr_t* input_pointers,
++            __half* output, int input_width, int output_width, int batch, int outputs, cudaStream_t stream) {
++    const dim3 grid((output_width + outputs - 1) / outputs, (batch + Rows - 1) / Rows);
++    if (outputs == 4) {
++        decode_gemv<Rows, Lanes, 4><<<grid, Lanes * 4, 0, stream>>>(
++            weights, inputs, input_pointers, output, input_width, output_width, batch);
++    } else if (outputs == 8) {
++        decode_gemv<Rows, Lanes, 8><<<grid, Lanes * 8, 0, stream>>>(
++            weights, inputs, input_pointers, output, input_width, output_width, batch);
++    } else {
++        decode_gemv<Rows, Lanes, 16><<<grid, Lanes * 16, 0, stream>>>(
++            weights, inputs, input_pointers, output, input_width, output_width, batch);
++    }
++}
++
++template<int Rows>
++void launch_lanes(const __half* weights, const __half* inputs, const uintptr_t* input_pointers,
++                  __half* output, int input_width, int output_width, int batch, int lanes,
++                  int outputs, cudaStream_t stream) {
++    if (lanes == 8) {
++        launch<Rows, 8>(weights, inputs, input_pointers, output, input_width, output_width, batch, outputs, stream);
++    } else if (lanes == 16) {
++        launch<Rows, 16>(weights, inputs, input_pointers, output, input_width, output_width, batch, outputs, stream);
++    } else {
++        launch<Rows, 32>(weights, inputs, input_pointers, output, input_width, output_width, batch, outputs, stream);
++    }
++}
++
++}  // namespace
++
++extern "C" int launch_exact_decode_gemv(
++    const __half* weights, const __half* inputs, const uintptr_t* input_pointers, __half* output,
++    int input_width, int output_width, int batch, int rows, int lanes, int outputs, cudaStream_t stream) {
++    if ((lanes != 8 && lanes != 16 && lanes != 32) || (outputs != 4 && outputs != 8 && outputs != 16) ||
++        input_width <= 0 || output_width <= 0 || batch <= 0) {
++        return cudaErrorInvalidValue;
++    }
++    switch (rows) {
++        case 1:
++            launch_lanes<1>(weights, inputs, input_pointers, output, input_width, output_width, batch, lanes, outputs, stream);
++            break;
++        case 2:
++            launch_lanes<2>(weights, inputs, input_pointers, output, input_width, output_width, batch, lanes, outputs, stream);
++            break;
++        case 4:
++            launch_lanes<4>(weights, inputs, input_pointers, output, input_width, output_width, batch, lanes, outputs, stream);
++            break;
++        case 8:
++            launch_lanes<8>(weights, inputs, input_pointers, output, input_width, output_width, batch, lanes, outputs, stream);
++            break;
++        default:
++            return cudaErrorInvalidValue;
++    }
++    return cudaPeekAtLastError();
++}
++
++namespace {
++
++struct KernelPair {
++    CUfunction original = nullptr;
++    CUfunction replacement = nullptr;
++};
++
++template<int Rows, int Lanes, int Outputs>
++const void* symbol() {
++    return reinterpret_cast<const void*>(decode_gemv<Rows, Lanes, Outputs>);
++}
++
++template<int Lanes, int Outputs>
++const void* row_symbol(int rows) {
++    switch (rows) {
++        case 1: return symbol<1, Lanes, Outputs>();
++        case 2: return symbol<2, Lanes, Outputs>();
++        case 4: return symbol<4, Lanes, Outputs>();
++        case 8: return symbol<8, Lanes, Outputs>();
++        default: return nullptr;
++    }
++}
++
++template<int Lanes, int Outputs>
++cudaError_t get_pair(int original_rows, int replacement_rows, KernelPair& pair) {
++    auto before = row_symbol<Lanes, Outputs>(original_rows);
++    auto after = row_symbol<Lanes, Outputs>(replacement_rows);
++    if (before == nullptr || after == nullptr) {
++        return cudaErrorInvalidValue;
++    }
++    auto result = cudaGetFuncBySymbol(&pair.original, before);
++    if (result != cudaSuccess) {
++        return result;
++    }
++    return cudaGetFuncBySymbol(&pair.replacement, after);
++}
++
++struct Edit {
++    CUgraphNode node;
++    CUDA_KERNEL_NODE_PARAMS params;
++};
++
++}  // namespace
++
++// The original graph and its kernel arguments are borrowed, and only the executable is changed.
++extern "C" int retarget_exact_decode_graph(
++    CUgraph graph, CUgraphExec executable, int original_rows, int rows, int batch,
++    int minimum_width, int maximum_width, int expected) {
++    if (batch <= 0 || expected <= 0 || minimum_width <= 0 || maximum_width < minimum_width) {
++        return CUDA_ERROR_INVALID_VALUE;
++    }
++    KernelPair options[9];
++    const cudaError_t resolved[] = {
++        get_pair<8, 4>(original_rows, rows, options[0]), get_pair<8, 8>(original_rows, rows, options[1]),
++        get_pair<8, 16>(original_rows, rows, options[2]), get_pair<16, 4>(original_rows, rows, options[3]),
++        get_pair<16, 8>(original_rows, rows, options[4]), get_pair<16, 16>(original_rows, rows, options[5]),
++        get_pair<32, 4>(original_rows, rows, options[6]), get_pair<32, 8>(original_rows, rows, options[7]),
++        get_pair<32, 16>(original_rows, rows, options[8]),
++    };
++    for (auto result : resolved) {
++        if (result != cudaSuccess) {
++            return result;
++        }
++    }
++    size_t count = 0;
++    auto result = cuGraphGetNodes(graph, nullptr, &count);
++    if (result != CUDA_SUCCESS) {
++        return result;
++    }
++    std::vector<CUgraphNode> nodes(count);
++    result = cuGraphGetNodes(graph, nodes.data(), &count);
++    if (result != CUDA_SUCCESS) {
++        return result;
++    }
++    std::vector<Edit> edits;
++    for (auto node : nodes) {
++        CUgraphNodeType type;
++        result = cuGraphNodeGetType(node, &type);
++        if (result != CUDA_SUCCESS) {
++            return result;
++        }
++        if (type != CU_GRAPH_NODE_TYPE_KERNEL) {
++            continue;
++        }
++        CUDA_KERNEL_NODE_PARAMS params{};
++        result = cuGraphKernelNodeGetParams(node, &params);
++        if (result != CUDA_SUCCESS) {
++            return result;
++        }
++        for (auto pair : options) {
++            if (params.func != pair.original) {
++                continue;
++            }
++            if (params.kernelParams == nullptr || params.kernelParams[5] == nullptr ||
++                params.kernelParams[6] == nullptr || *static_cast<const int*>(params.kernelParams[6]) != batch ||
++                params.gridDimY != (batch + original_rows - 1) / original_rows) {
++                return CUDA_ERROR_INVALID_VALUE;
++            }
++            const int width = *static_cast<const int*>(params.kernelParams[5]);
++            if (minimum_width <= width && width <= maximum_width) {
++                params.func = pair.replacement;
++                params.gridDimY = (batch + rows - 1) / rows;
++                edits.push_back({node, params});
++            }
++            break;
++        }
++    }
++    if (edits.size() != size_t(expected)) {
++        return CUDA_ERROR_INVALID_VALUE;
++    }
++    for (const auto& edit : edits) {
++        result = cuGraphExecKernelNodeSetParams(executable, edit.node, &edit.params);
++        if (result != CUDA_SUCCESS) {
++            return result;
++        }
++    }
++    return CUDA_SUCCESS;
++}
+diff --git a/experiments/compact_moe_route/exact_decode_gemv.py b/experiments/compact_moe_route/exact_decode_gemv.py
+new file mode 100644
+index 0000000..f72f689
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_decode_gemv.py
+@@ -0,0 +1,45 @@
++"""Call the exact Ada decode reduction from the serving benchmark."""
++
++import ctypes
++
++import torch
++
++
++LANES = {(1024, 1024): 32, (512, 1024): 32, (1536, 1536): 16,
++         (512, 1536): 32, (2048, 2048): 16,
++         (50304, 2048): 16, (49155, 1024): 8, (49155, 1536): 8}
++
++
++class DecodeProjections:
++    def __init__(self, library):
++        self.library = ctypes.CDLL(str(library.resolve()))
++        self.launch = self.library.launch_exact_decode_gemv
++        pointer, integer = ctypes.c_void_p, ctypes.c_int
++        self.launch.argtypes = [pointer] * 4 + [integer] * 6 + [pointer]
++        self.launch.restype = integer
++
++    def apply(self, weight, inputs, pointers, output, rows, per_block):
++        width, hidden = weight.shape
++        if not (weight.is_cuda and weight.is_contiguous() and weight.dtype == torch.float16 and
++                output.device == weight.device and output.is_contiguous() and output.dtype == torch.float16 and
++                output.shape == (output.shape[0], 1, width)):
++            raise ValueError("Use contiguous FP16 weights and output on one CUDA device")
++        if (inputs is None) == (pointers is None):
++            raise ValueError("Provide one input representation")
++        if inputs is not None and (
++            inputs.device != weight.device or inputs.dtype != torch.float16 or not inputs.is_contiguous() or
++            inputs.shape != (output.shape[0], 1, hidden)
++        ):
++            raise ValueError("Use contiguous [requests, 1, hidden] FP16 inputs")
++        if pointers is not None and (
++            pointers.device != weight.device or pointers.dtype != torch.int64 or not pointers.is_contiguous() or
++            pointers.shape != (output.shape[0],)
++        ):
++            raise ValueError("Use the benchmark's one-pointer-per-request device table")
++        status = self.launch(weight.data_ptr(), 0 if inputs is None else inputs.data_ptr(),
++                             0 if pointers is None else pointers.data_ptr(), output.data_ptr(),
++                             hidden, width, output.shape[0], rows, LANES[width, hidden], per_block,
++                             torch.cuda.current_stream(weight.device).cuda_stream)
++        if status:
++            raise RuntimeError(f"decode_gemv launch returned CUDA status {status}")
++        return output
+diff --git a/experiments/compact_moe_route/green_streams.py b/experiments/compact_moe_route/green_streams.py
+new file mode 100644
+index 0000000..f82176a
+--- /dev/null
++++ b/experiments/compact_moe_route/green_streams.py
+@@ -0,0 +1,64 @@
++"""Disjoint CUDA Green Context streams for the single-GPU serving experiments."""
++
++from contextlib import ExitStack, contextmanager
++
++import torch
++
++
++def _check(call, result):
++    error, *values = result
++    if int(error):
++        raise RuntimeError(f"{call} failed with {error.name}")
++    return values[0] if len(values) == 1 else tuple(values)
++
++
++@contextmanager
++def green_streams(decode_sms):
++    from cuda.bindings import driver
++
++    def checked(call, *args):
++        return _check(call.__name__, call(*args))
++
++    device_id = torch.cuda.current_device()
++    device = checked(driver.cuDeviceGet, device_id)
++    resource_type = driver.CUdevResourceType.CU_DEV_RESOURCE_TYPE_SM
++    all_sms = checked(driver.cuDeviceGetDevResource, device, resource_type)
++    if not 0 < decode_sms < all_sms.sm.smCount:
++        raise ValueError("The decode partition must leave SMs for prefill")
++    decode, count, prefill = checked(driver.cuDevSmResourceSplitByCount, 1, all_sms, 0, decode_sms)
++    if count != 1 or prefill.sm.smCount + decode[0].sm.smCount != all_sms.sm.smCount:
++        raise ValueError("The driver could not divide every SM between the two partitions")
++
++    with ExitStack() as lifetime:
++        def create_stream(resources, priority):
++            descriptor = checked(driver.cuDevResourceGenerateDesc, [resources], 1)
++            context = checked(driver.cuGreenCtxCreate, descriptor, device,
++                              driver.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM)
++            lifetime.callback(checked, driver.cuGreenCtxDestroy, context)
++            current = checked(driver.cuCtxFromGreenCtx, context)
++            stream = checked(driver.cuGreenCtxStreamCreate, context,
++                             driver.CUstream_flags.CU_STREAM_NON_BLOCKING, priority)
++            lifetime.callback(checked, driver.cuStreamDestroy, stream)
++            return torch.cuda.ExternalStream(int(stream), device_id), current
++
++        prefill_stream, prefill_context = create_stream(prefill, 0)
++        decode_stream, decode_context = create_stream(decode[0], -1)
++        streams = prefill_stream, decode_stream
++        try:
++            yield streams, (prefill.sm.smCount, decode[0].sm.smCount), (prefill_context, decode_context)
++        finally:
++            for stream in streams:
++                stream.synchronize()
++
++
++@contextmanager
++def current_context(context):
++    from cuda.bindings import driver
++
++    _check("cuCtxPushCurrent", driver.cuCtxPushCurrent(context))
++    try:
++        yield
++    finally:
++        popped = _check("cuCtxPopCurrent", driver.cuCtxPopCurrent())
++        if int(popped) != int(context):
++            raise RuntimeError("CUDA popped a different context than the scope had pushed")

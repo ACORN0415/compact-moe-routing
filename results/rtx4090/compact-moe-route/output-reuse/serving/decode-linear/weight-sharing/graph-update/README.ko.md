@@ -11,3 +11,5 @@ RTX 4090에서 PyTorch가 캡처한 원본 Graph를 유지하고, 한 실행 Gra
 합성 FP16 입력·가중치에서 두 입력과 6·8요청으로 총 1,536회 재생했다. 매 재생을 요청별 cuBLAS와 비교해 FP16 원소 비교 360,131,072개가 모두 일치했다. 표는 함수와 그리드를 바꾸는 호스트 시간을 GPU 재생 시간과 따로 기록한 중앙값이다. 이 실행은 Graph 노드 하나를 교체한다. 전체 모델에서 여러 노드를 바꾸는 비용과 native 예약 피크는 별도 측정 대상이다. [두 배치 크기의 원본](micro.csv)
 
 `8185b047`에서 `git apply --unidiff-zero experiment.patch`를 적용한다. [기존 빌드](../README.ko.md)에 `-L/usr/local/cuda-12.6/lib64/stubs -lcuda`를 추가하고 `python -m experiments.compact_moe_route.bench_update_exact_decode_graph LIBRARY OUTPUT.csv`를 실행한다.
+
+[전체 모델 대조](serving/README.ko.md)는 RTX 4090에서 세 모델의 같은 Graph를 사용해 커널만 교체했다. 전체 Graph를 매번 검색하는 CPU 비용도 측정했다.

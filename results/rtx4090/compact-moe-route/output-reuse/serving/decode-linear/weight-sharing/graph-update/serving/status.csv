@@ -1,0 +1,9 @@
+scenario,decode_sms,retarget,cap_mib,exit
+toolagent,32,head,15186,0
+conversation,all,head,15336,0
+granite_conversation,all,head,3508,0
+granite31_toolagent,all,head,7706,0
+toolagent,32,attention,15186,0
+conversation,all,attention,15336,0
+granite_conversation,all,attention,3508,0
+granite31_toolagent,all,attention,7706,0
