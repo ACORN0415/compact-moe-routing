@@ -15,3 +15,5 @@ RTX 4090에서 실제 FP16 Granite 3.0·3.1과 OLMoE의 WikiText 2,048토큰 첫
 cuDNN의 그룹 GEMM은 배정별 슬롯으로 직접 쓴다. 이전 정규화 재사용은 FC1이 읽은 별개의 입력 행을 FC2에 빌려준다. 여기서는 현재 최종 출력 행에서 미완성 열을 빌리고 병합이 같은 위치를 완성한다. [cuDNN 그룹 GEMM](https://docs.nvidia.com/cudnn/latest/operations/MoeGroupedMatmul/) · [이전 정규화 작업 공간](../README.ko.md#지난-묶음의-정규화-입력까지-fc2에-사용)
 
 `d29f987`에서 [실험 패치](experiment.patch)를 적용한다. `bench_current_row_workspace`에 모델과 WikiText parquet, 출력 CSV를 넘겨 실행한다. `--budget-mib`와 `--donate-mib`에는 표의 값을 둘 다 사용한다. FC2 패널 폭은 Granite에서 128열, OLMoE에서 256열이다. [실행 상태](status.csv)
+
+[가변 FC2 폭과 같은 실측 피크의 대조](variable-panels/README.ko.md)에서 두 기존 영역을 모두 쓰는 방식과 비교했다.
