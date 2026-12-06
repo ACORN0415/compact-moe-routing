@@ -11,6 +11,7 @@ RTX 4090에서 Granite 3.0 1B A400M Instruct와 OLMoE-1B-7B-0924-Instruct를 FP1
 - [CUDA Green Contexts를 적용한 세 모델의 프리필·디코드 동시 실행](green-contexts/holdout/README.ko.md) · [Azure 도착 시각을 재생한 처리량과 프로세스 피크](decode-linear/weight-sharing/serving/trace-queue/README.ko.md)
 - [OLMoE의 어휘 가중치 제자리 재배치](decode-linear/weight-sharing/head/striped/serving/README.ko.md) · [계수 선행 로드의 전체 모델 대조](decode-linear/weight-sharing/head/prefetch/serving/README.ko.md)
 - [한 CUDA Graph의 노드 캐시와 실행 객체 복제 비용](decode-linear/weight-sharing/graph-update/cached-serving/README.ko.md)
+- [요청별 FP16 투영의 비트를 유지하는 라우터 선택](decode-linear/weight-sharing/serving/router-selection/README.ko.md)
 
 GC-MoE는 H20·B300에서 Green Context로 전문가 병렬 디스패치와 FP8·FP4 전문가 연산을 분리하고, 토큰 링의 준비 신호로 두 단계를 겹친다. ExpertPlex는 여러 GPU에서 프리필과 디코드의 전문가 타일을 공유 실행하며, DuetServe는 단일 GPU에서 지연 예측에 따라 자원 분할을 선택한다. 이 저장소의 RTX 4090 실험은 단일 GPU의 프리필·디코드 사이에서 FP16 모델과 예약 상한을 고정해 분할, 인계 또는 커널 교체의 효과를 각각 측정한다. [GC-MoE](https://arxiv.org/html/2611.04222v1) · [ExpertPlex](https://arxiv.org/html/2607.18002v1) · [DuetServe](https://arxiv.org/html/2511.04791v1)
 

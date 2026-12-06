@@ -31,11 +31,20 @@ STAGES = {
     "decode_first_front", "decode_first_tail", "decode_second",
 }
 KERNEL_PHASES = {"projection", "vocabulary", "expert_projection", "expert_combine"}
+ROUTER_KERNELS = {
+    "gatherTopK": "router_topk",
+    "bitonicSortKVInPlace": "router_sort",
+    "softmax_warp_forward": "router_softmax",
+}
 
 
-def phase(kernel, geometry, decode):
+def phase(kernel, geometry, decode, profile_router=False):
     name, demangled, grid_x = kernel["kernel"], kernel["demangled"], kernel["grid_x"]
+    if decode and profile_router and name in ROUTER_KERNELS:
+        return ROUTER_KERNELS[name]
     if decode and name == "decode_gemv":
+        if profile_router and grid_x == geometry.router_grid:
+            return "router_gemv"
         return "vocabulary" if grid_x == ceil(geometry.vocabulary / 4) else "projection"
     if "internal::gemvx::kernel" in demangled:
         if grid_x == geometry.vocabulary_grid:
@@ -84,6 +93,9 @@ def summarize(database):
             key = scenario, policy, offset, order, repeat, method
             selected = verified[key]
             geometry = MODELS[scenario]
+            router_order = selected.get("router_order")
+            raw_phases = (KERNEL_PHASES | {"router_gemv", *ROUTER_KERNELS.values()}
+                          if router_order else KERNEL_PHASES)
             stages = {}
             for begin, end, thread, label in steps:
                 if not (thread == wave["globalTid"] and wave["start"] <= begin <= end <= wave["end"]):
@@ -126,9 +138,9 @@ def summarize(database):
                 identity = dict(profile=database.stem, scenario=scenario, method=method, offset=offset,
                                 order=order, repeat=repeat, stage=stage)
                 for index, kernel in enumerate(kernels):
-                    kind = phase(kernel, geometry, decode)
+                    kind = phase(kernel, geometry, decode, profile_router=bool(router_order))
                     by_phase.setdefault(kind, []).append(kernel["end_ns"] - kernel["begin_ns"])
-                    if kind in KERNEL_PHASES:
+                    if kind in raw_phases:
                         raw.setdefault(kind, []).append(dict(**identity, index=index, phase=kind, **dict(kernel)))
                 if decode:
                     launches_per_layer = 4 if method.startswith("rows") else 4 * geometry.requests
@@ -139,6 +151,14 @@ def summarize(database):
                     )
                     if len(by_phase.get("vocabulary", [])) != vocabulary_calls:
                         raise ValueError(f"Vocabulary launch count differs from {key} {stage}")
+                    if router_order:
+                        layers = expected_layers[stage]
+                        projection_calls = layers * (1 if router_order == "shared" else geometry.requests)
+                        selector_calls = layers * (geometry.requests if router_order in ("singleton", "reordered") else 1)
+                        if len(by_phase.get("router_gemv", [])) != projection_calls:
+                            raise ValueError(f"Router projection launch count differs from {key} {stage}")
+                        if any(len(by_phase.get(name, [])) != selector_calls for name in ROUTER_KERNELS.values()):
+                            raise ValueError(f"Router selection launch count differs from {key} {stage}")
                 wall = max(k["end_ns"] for k in kernels) - min(k["begin_ns"] for k in kernels)
                 for name, durations in by_phase.items():
                     yield dict(**identity, phase=name, calls=len(durations), sum_kernel_ns=sum(durations),
