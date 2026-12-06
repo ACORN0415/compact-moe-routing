@@ -1522,6 +1522,19 @@ Granite 두 경로와 OLMoE 외부 경로는 선택 규칙에서 양방향 대�
 
 재현에는 `bench_kv_turn_wave --schedule paired_overlap`과 원본의 분할·작업 공간을 준다. 양방향 대기는 기존 기본값이다. 대기를 없애려면 `--prefill-barriers --decode-barriers`, 둘째 요청 시작 전까지 디코드를 기다리려면 `--prefill-barriers 3 --decode-barriers`를 지정한다. 개발 오프셋은 36,864·198,656, 검증은 144,384·208,896이다.
 
+#### 출력이 없는 중간 묶음의 마지막 레이어를 KV 기록에서 종료
+
+다음 프롬프트 토큰이 이미 정해진 중간 묶음에서 앞 레이어는 그대로 실행했다. 마지막 레이어는 기존 전체 실행, 전체 attention까지 실행, K/V 기록까지 실행하는 세 경우를 비교했다. K/V 경로는 입력 정규화, 원래 K/V 투영과 K의 RoPE, OLMoE의 K 정규화·클리핑 설정, 기존 캐시 기록을 사용한다. 마지막 출력 묶음, 미기록 KV 임대 계획, 두 스트림의 이벤트와 네이티브 메모리 상한은 각 모델에서 고정했다. Sarathi-Serve의 묶음 교차 실행과 vLLM 계열의 마지막 레이어 출력 행 생략이 관련 선례다. [Sarathi-Serve](https://www.usenix.org/conference/osdi24/presentation/agrawal) · [vLLM FFN 대조](https://github.com/vllm-project/vllm/pull/68283) · [Qwen3.5 사본의 attention·MoE 대조](https://github.com/zincsabian/vllm/commit/248ba1590c20e53b0079b003825cf947cb65c5c1)
+
+| 모델 | 전체 / attention / KV만, CPU 완료 ms | 기존 요청 최장 CPU 토큰 간격 ms | 동일 Graph 예약 피크 |
+| --- | ---: | ---: | ---: |
+| Granite | 109.14 / 108.15 / 109.46 | 30.10 / 30.43 / 30.76 | 3,328 MiB |
+| OLMoE | 255.96 / 256.51 / 254.43 | 69.44 / 70.60 / 69.56 | 15,218 MiB |
+
+두 512+512 turn과 진행 중인 디코드 여덟 개의 별도 프로세스 측정이다. 반대 순서로 실행한 새 입력에서 OLMoE의 전체→attention→KV 완료 시간은 255.69→251.53→251.12 ms였고, 최장 간격은 68.97→69.37→69.68 ms였다. Nsight에서 전체 프리필 병합 호출 수는 Granite 224→220, OLMoE 592→576이었다. OLMoE의 총 병합 커널 시간은 전체 3.440 ms, attention 2.338 ms, KV 4.287 ms로 달랐다. 이번 조건에서 기존 요청의 토큰 간격 개선은 확인되지 않았다. [전체 wave 12개와 CPU 타이밍](kv-suffix-reuse/intermediate-kv-commit-wave.csv) · [Nsight 6개](kv-suffix-reuse/intermediate-kv-commit-nsight.csv) · [중간 묶음 커널 이벤트](kv-suffix-reuse/intermediate-kv-commit-kernels/)
+
+각 실행은 서로 다른 두 WikiText 입력을 A→B→A로 재생했다. 중간 묶음 직후 여섯 번의 유효 KV와 보호 구간, 전체 실행 뒤 로짓·토큰·KV와 CPU 전달 결과가 기존 전체 경로와 비트 일치했다. 단독 Granite turn은 후속 4토큰까지 대조했다. 재현에는 `bench_kv_turn_wave --policy future_tokens --schedule paired_overlap --intermediate-commit full|after_attention|kv_only`와 원본의 상한·입력·타일을 사용한다. [단독 turn 검증](kv-suffix-reuse/intermediate-kv-commit-single-check.csv)
+
 ### 먼저 실행하는 요청이 다음 요청의 KV를 재사용
 
 두 캐시 요청이 동시에 준비된 조건에서 앞 요청은 512+512토큰, 뒤 요청은 128토큰을 덧붙인다. 앞 요청의 마지막 묶음은 뒤 요청에 이미 예약된 미기록 KV 범위를 잠시 사용할 수 있다. 두 요청은 하나의 프리필 스트림을 공유하므로 앞 요청의 마지막 scratch 읽기가 끝난 뒤에만 뒤 요청이 KV를 기록한다. 별도 스트림의 기존 디코드 4개는 다른 KV에 접근한다. 앞 요청의 계획이 스스로 빌릴 때보다 큰 묶음을 허용할 때 임대를 선택한다.

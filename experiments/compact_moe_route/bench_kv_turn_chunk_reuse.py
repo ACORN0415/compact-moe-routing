@@ -18,6 +18,7 @@ from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.bench_output_workspace_model import capture_range
 from experiments.compact_moe_route.bench_serving_hard_cap import digest
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+from experiments.compact_moe_route.kv_commit import COMMIT_MODES, commit_prompt_kv
 
 
 MAPPED = ("choose_band", "split_operands", "two_bands")
@@ -90,6 +91,7 @@ def main():
     parser.add_argument("--panel-cols", type=int, choices=(128, 256, 512, 1024, 2048), default=256)
     parser.add_argument("--scratch-mib", type=float, required=True)
     parser.add_argument("--policy", choices=POLICIES, required=True)
+    parser.add_argument("--intermediate-commit", choices=COMMIT_MODES, default="full")
     parser.add_argument("--repeats", type=int, default=7)
     parser.add_argument("--nsight", action="store_true")
     args = parser.parse_args()
@@ -159,8 +161,7 @@ def main():
         if chunk is chunks[-1]:
             state, logits = prefill(model, prompt, cache=cache)
             return logits, state.token
-        # An intermediate chunk commits KV without computing vocabulary logits.
-        model.model(prompt, past_key_values=cache, use_cache=True)
+        commit_prompt_kv(model, prompt, cache, args.intermediate_commit if use_workspace else "full")
         return None, None
 
     def decode_incumbent():
@@ -208,7 +209,8 @@ def main():
                 return window.fc2_pages
             return min(window.pages, future_capacity)
 
-        loan_pages = max(map(future_pages, first.plan))
+        plan = first.plan if args.intermediate_commit == "full" else first.plan[:-1]
+        loan_pages = max(map(future_pages, plan), default=0)
 
     def verify(address, calls, captured=None, all_positions=False, use_workspace=False):
         restore(address)
@@ -271,6 +273,7 @@ def main():
                     torch.cuda.synchronize()
     row = {
         "model": cfg.model_type, "profiled": args.nsight, "policy": args.policy, "prefix": args.prefix, "chunks": "|".join(map(str, args.chunks)),
+        "intermediate_commit": args.intermediate_commit,
         "incumbent_prefix": args.incumbent_prefix, "incumbent_order": args.incumbent_order,
         "offsets": "|".join(map(str, args.offsets)),
         "block_m": args.block_m, "panel_cols": panel, "external_scratch_bytes": path.external.nbytes,

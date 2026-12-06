@@ -22,6 +22,7 @@ from experiments.compact_moe_route.bench_output_workspace_model import capture_r
 from experiments.compact_moe_route.bench_serving_hard_cap import digest
 from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+from experiments.compact_moe_route.kv_commit import COMMIT_MODES, commit_prompt_kv
 from experiments.compact_moe_route.queue_host_delivery import QueueHostDelivery
 from experiments.compact_moe_route.workspace_output import workspace_sizes
 
@@ -236,6 +237,7 @@ def main():
     parser.add_argument("--native-cap-mib", type=int)
     parser.add_argument("--second-arrival-ms", type=float, default=8)
     parser.add_argument("--policy", choices=POLICIES, required=True)
+    parser.add_argument("--intermediate-commit", choices=COMMIT_MODES, default="full")
     parser.add_argument("--schedule", choices=SCHEDULES, required=True)
     parser.add_argument("--prefill-barriers", type=int, nargs="*",
                         help="One-based prefill stages that wait for the previous decode stage")
@@ -253,7 +255,8 @@ def main():
         parser.error("Selective stage barriers use the paired_overlap launch order")
     if (any(n not in (1, 2) for n in counts) or not 2 <= count <= 8
             or min(args.prefix, args.repeats, *sizes[0], *sizes[1], *args.incumbent_prefixes) < 1
-            or args.second_arrival_ms < 0 or args.policy == "future_tokens" and max(counts) != 2):
+            or args.second_arrival_ms < 0 or (args.policy == "future_tokens"
+                                             or args.intermediate_commit != "full") and max(counts) != 2):
         parser.error("Use one or two positive chunks and two to eight positive incumbent prefixes")
     if (args.policy in PEER or request_order == (1, 0)) and args.second_arrival_ms != 0:
         parser.error("The two continuations must already be admitted")
@@ -351,7 +354,7 @@ def main():
             path.policy = "external_same_chunks"
         cache = bank.start() if workspace else bind_cache(bank.backing, bank.prefix)
         if chunk.end != ends[owners[index]]:
-            model.model(prompt, past_key_values=cache, use_cache=True)
+            commit_prompt_kv(model, prompt, cache, args.intermediate_commit if workspace else "full")
             return ()
         state, logits = prefill(model, prompt, cache=cache)
         return logits, state.token
@@ -373,12 +376,23 @@ def main():
         steps = [digest(output) for sequence in (append_outputs, decode_outputs) for output in sequence]
         return (*steps, *(digest((bank,)) for bank in (*backing, *incumbents)))
 
-    references = []
+    def committed_prefix(index):
+        owner, chunk = owners[index], chunks[index]
+        assert (chunk.bank.backing[..., ends[owner]:, :] == TAIL_SENTINEL).all().item()
+        return digest((chunk.bank.backing[..., :chunk.end, :],))
+
+    intermediate = {index for index, chunk in enumerate(chunks) if chunk.end != ends[owners[index]]}
+    references, prefix_references = [], []
     for address in (0, 1):
         restore(address)
-        a = [append_call(index, False) for index in range(len(chunks))]
+        a, prefixes = [], {}
+        for index in range(len(chunks)):
+            a.append(append_call(index, False))
+            if index in intermediate:
+                prefixes[index] = committed_prefix(index)
         d = [decode_call(step, False) for step in range(STEPS)]
         references.append(signature(a, d))
+        prefix_references.append(prefixes)
         del a, d
     restore(0)
     common = torch.cuda.memory_allocated()
@@ -414,6 +428,15 @@ def main():
     for address in (0, 1, 0):
         if native_cap is not None:
             print("wave_cap_stage verification_outside_cap", flush=True)
+        if intermediate:
+            restore(address)
+            for index in append_indices:
+                prefill_stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(prefill_stream):
+                    a[index].graph.replay()
+                prefill_stream.synchronize()
+                if index in intermediate:
+                    assert committed_prefix(index) == prefix_references[address][index]
         restore(address)
         peer_prefix = digest((backing[1][..., :args.prefix, :],))
 
@@ -476,6 +499,7 @@ def main():
     final_plan = ([final_chunk.fallback] * layers if args.policy == "external" else final_chunk.plan)
     write_csv(args.output, [{
         "model": cfg.model_type, "append_order": args.append_order, "peer_loan_active": peer_window is not None, "schedule": args.schedule, "policy": args.policy,
+        "intermediate_commit": args.intermediate_commit, "exact_intermediate_prefix_checks": 3 * len(intermediate),
         "prefix": args.prefix, "chunks": "|".join(map(str, sizes[0])), "peer_chunks": "|".join(map(str, sizes[1])),
         "stage_dependencies": json.dumps(dependencies),
         "peer_suffix_bytes": layers * 2 * heads * peer_tail * dim * backing[1].element_size(),

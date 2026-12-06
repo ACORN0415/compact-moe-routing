@@ -2,15 +2,15 @@
 
 import argparse
 import csv
+import gzip
 from pathlib import Path
 import sqlite3
 
-from experiments.compact_moe_route.bench_model_peak_budget import write_csv
 from experiments.compact_moe_route.summarize_indexed_scratch_trace import expert_stage_intervals
 from experiments.compact_moe_route.summarize_serving_overlap import intersection, union
 
 
-def summarize(path):
+def summarize(path, raw_dir=None):
     with path.with_suffix(".csv").open(newline="") as file:
         (run,) = csv.DictReader(file)
     if run["exact_waves"] != "3" or run["profiled"] != "True":
@@ -23,13 +23,16 @@ def summarize(path):
             ORDER BY n.start
         """).fetchall()
         count = int(run["decode_steps"])
-        append_count = len(run["chunks"].split("|")) + len(run.get("peer_chunks", run["chunks"]).split("|"))
+        request_chunks = (run["chunks"].split("|"), run.get("peer_chunks", run["chunks"]).split("|"))
+        append_count = sum(map(len, request_chunks))
         if len(labels) != count + append_count:
             raise ValueError(f"Missing Graph launches in {path.name}")
         events = {"append": [], "decode": []}
         streams = {"append": set(), "decode": set()}
         prelude_end = None
         seen = set()
+        intermediate = {}
+        raw = {}
         for begin, end, thread, label in labels:
             _, model, schedule, policy, offset, stage = label.split("/")
             if ((model, schedule, policy, offset) != (run["model"], run["schedule"], run["policy"],
@@ -53,6 +56,19 @@ def summarize(path):
                 prelude_end = descendants[-1][1]
             else:
                 events[lane].extend((start, stop, name) for start, stop, *_, name in descendants)
+            if lane == "append":
+                _, request, chunk = stage.split("_")
+                if int(chunk) + 1 < len(request_chunks[int(request)]):
+                    intermediate[stage] = descendants
+            if raw_dir is not None and stage in intermediate:
+                raw[stage] = descendants
+
+    if raw_dir is not None:
+        with gzip.open(raw_dir / f"{path.stem}.csv.gz", "wt", newline="") as file:
+            writer = csv.writer(file, lineterminator="\n")
+            writer.writerow(("stage", "start_ns", "end_ns", "device", "context", "stream", "kernel"))
+            for stage, descendants in raw.items():
+                writer.writerows((stage, *row) for row in descendants)
 
     prefill_stream, = streams["append"]
     decode_stream, = streams["decode"]
@@ -67,6 +83,7 @@ def summarize(path):
         raise ValueError(f"Serialized control has overlapping kernels in {path.name}")
     row = {
         "capture": path.stem, "model": run["model"], "policy": run["policy"], "schedule": run["schedule"],
+        "intermediate_commit": run.get("intermediate_commit", "full"),
         "append_stream": prefill_stream[2], "decode_stream": decode_stream[2], "append_active_ns": duration["append"],
         "decode_active_ns": duration["decode"], "overlap_ns": common,
         "fraction_decode_overlap": common / duration["decode"],
@@ -78,6 +95,10 @@ def summarize(path):
         row[f"{name}_launches"] = len(intervals)
         row[f"{name}_kernel_ns"] = sum(b - a for a, b in intervals)
         row[f"{name}_decode_overlap_ns"] = intersection(union(intervals), active["decode"])
+    for stage, intervals in intermediate.items():
+        row[f"{stage}_span_ns"] = intervals[-1][1] - intervals[0][0]
+        row[f"{stage}_kernel_ns"] = sum(end - start for start, end, *_ in intervals)
+        row[f"{stage}_kernel_launches"] = len(intervals)
     return row
 
 
@@ -85,8 +106,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("databases", type=Path, nargs="+")
+    parser.add_argument("--raw-dir", type=Path, help="Write kernel events for nonterminal append chunks")
     args = parser.parse_args()
-    write_csv(args.output, [summarize(path) for path in args.databases])
+    if args.raw_dir is not None:
+        args.raw_dir.mkdir(parents=True, exist_ok=True)
+    rows = [summarize(path, args.raw_dir) for path in args.databases]
+    fields = dict.fromkeys(field for row in rows for field in row)
+    with args.output.open("w", newline="") as file:
+        writer = csv.DictWriter(file, fields, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 if __name__ == "__main__":
