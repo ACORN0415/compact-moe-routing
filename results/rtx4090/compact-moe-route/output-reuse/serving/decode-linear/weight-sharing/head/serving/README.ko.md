@@ -23,3 +23,5 @@ RTX 4090에서 실제 FP16 모델 세 개의 새 프리필과 기존 요청 디�
 총 896회에 앞서 각 경로에서 두 제출 순서의 A→B→A 실행으로 새 요청과 두 기존 토큰의 전체 FP16 logits, 토큰, 유효 KV와 보호값을 비교했다. 같은 모델·입력의 경로들에서 기준 해시가 모두 같았다. [Granite 3.0](granite_conversation.csv.gz) · [Granite 3.1](granite31_toolagent.csv.gz) · [OLMoE ToolAgent](toolagent.csv.gz) · [OLMoE Conversation](conversation.csv.gz)
 
 `e14bbce`에 `git apply --unidiff-zero experiment.patch`를 적용하고 [커널을 빌드한다](../../README.ko.md). `bench_private_tail_wave MODEL CORPUS OUTPUT --scenario SCENARIO --policy control --dense-expert --native-cap-mib CAP --attention-order weight --decode-gemv-library LIBRARY --decode-gemv-rows 2 --decode-gemv-tile 8 --blocks 8 --offsets 122880 192512`로 실행한다. 커스텀 출력층에는 `--decode-head-rows 1|4`, 교차 대조에는 `--gemv-paired head`, OLMoE ToolAgent의 SM 분할에는 `--decode-sms 32`를 추가한다. 각 상한은 실행 상태 표에 있다.
+
+[단계별 출력 저장소를 공유한 후속 대조](../../serving/shared-output-graphs/README.ko.md)는 OLMoE 두 조건에서 원래 상한으로 교차 비교했다.

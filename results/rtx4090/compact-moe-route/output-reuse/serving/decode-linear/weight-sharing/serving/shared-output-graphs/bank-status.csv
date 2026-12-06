@@ -1,0 +1,5 @@
+scenario,method,cap_mib,exit
+toolagent,all,15186,0
+conversation,all,15336,0
+toolagent,head,15186,0
+conversation,head,15336,0

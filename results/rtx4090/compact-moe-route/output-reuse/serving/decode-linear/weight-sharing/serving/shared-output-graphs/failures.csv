@@ -1,0 +1,3 @@
+method,scenario,cap_mib,error,allocation,phase
+head-graph,toolagent,15186,native_oom,2.00 MiB,capture
+head-graph,conversation,15336,native_oom,2.00 MiB,capture
