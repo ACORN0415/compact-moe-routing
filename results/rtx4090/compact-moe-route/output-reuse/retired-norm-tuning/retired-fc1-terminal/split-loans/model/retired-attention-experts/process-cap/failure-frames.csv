@@ -1,0 +1,13 @@
+cap_mib,mode,status,failure_stage,allocation,file,line,operation
+13694,hidden2_attention_reuse,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13694,hidden2_attention_fresh,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13694,hidden2_attention_release,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13694,hidden2_attention_inplace,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13694,hidden2_panel_attention_reuse,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13694,external3,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13696,hidden2_attention_reuse,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13696,hidden2_attention_fresh,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13696,hidden2_attention_release,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13696,hidden2_attention_inplace,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13696,hidden2_panel_attention_reuse,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"
+13696,external3,oom,graph_construction,16.00 MiB,transformers/models/olmoe/modeling_olmoe.py,55,"variance = hidden_states.pow(2).mean(-1, keepdim=True)"

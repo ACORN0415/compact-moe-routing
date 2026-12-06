@@ -1,0 +1,7 @@
+checkpoint,tokens,window,mode,exit
+granite,4096,2048,hidden2_attention_reuse,0
+granite,4096,2048,hidden2_attention_fresh,0
+granite,4096,2048,hidden2_attention_release,0
+granite31,4096,2048,hidden2_attention_reuse,0
+granite31,4096,2048,hidden2_attention_fresh,0
+granite31,4096,2048,hidden2_attention_release,0

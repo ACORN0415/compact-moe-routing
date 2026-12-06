@@ -1,0 +1,14 @@
+{
+  "checkpoint": "olmoe-input",
+  "model_type": "olmoe",
+  "hidden": 2048,
+  "layers": 16,
+  "prompts": [
+    "f7da169b562ab220cb39c0f68d029c245db8d2b7ef2bf9bb705d5f98c5ea645e",
+    "b4550e81e5497f87fbad6ae0166f21374ffe5633086992c5ae357d973a7572ab"
+  ],
+  "digests": [
+    "df793d12b75bf42d1d5e759754eb5ba65365f0dae9163a1021817397d45a310c",
+    "b5de6f128e1df3077e67b8c3866ab2efed207d102533535e673543937e2f7d24"
+  ]
+}
