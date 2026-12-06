@@ -292,7 +292,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
             residual_offset = tl.where(second, (row - PRIMARY_ROWS) * second_stride, row * stride) + column
         else:
             residual_base = residual
-            residual_offset = index
+            residual_offset = token.to(tl.int64) * RESIDUAL_STRIDE + column if RESIDUAL_STRIDE else index
         current = tl.load(residual_base + residual_offset, live, 0).to(tl.float32)
         acc = current + acc
         if DONATE_RESIDUAL:
