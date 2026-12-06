@@ -1,0 +1,7 @@
+scenario,method,cap_mib,exit
+toolagent,baseline,15186,0
+granite31_toolagent,baseline,7706,0
+toolagent,head1,15186,0
+granite31_toolagent,head1,7706,0
+toolagent,head4,15186,0
+granite31_toolagent,head4,7706,0
