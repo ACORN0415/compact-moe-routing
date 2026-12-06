@@ -18,6 +18,7 @@ class CheckpointRoute(NamedTuple):
     patches: torch.Tensor | None = None
     patch_offsets: torch.Tensor | None = None
     anchor_directory: torch.Tensor | None = None
+    anchor_sample_groups: int = 0
 
 
 @triton.jit
@@ -445,7 +446,7 @@ def _index_anchors(directory, experts: tl.constexpr, capacity: tl.constexpr, blo
 
 @triton.jit
 def _write_anchors(anchors, totals, directory, arena, tokens: tl.constexpr, experts: tl.constexpr,
-                   windows: tl.constexpr, block: tl.constexpr, capacity: tl.constexpr):
+                   windows: tl.constexpr, block: tl.constexpr, capacity: tl.constexpr, sample_groups: tl.constexpr):
     expert = tl.program_id(0)
     required = tl.load(directory + experts).to(tl.int32)
     if required <= capacity:
@@ -465,17 +466,27 @@ def _write_anchors(anchors, totals, directory, arena, tokens: tl.constexpr, expe
             tl.store(arena + (entry >> 3) + word, packed, word * (32 // width) + 1 < windows)
     else:
         word = tl.arange(0, block)
-        first = word * 8 + 4
-        low = tl.load(anchors + first * experts + expert, first < windows, 0).to(tl.uint32)
-        high = tl.load(anchors + (first + 4) * experts + expert, first + 4 < windows, 0).to(tl.uint32)
-        tl.store(arena + word * experts + expert, low | (high << 16), first < windows)
+        if sample_groups:
+            # Pack adjacent samples from the flattened table, including odd expert counts.
+            address = word * experts + expert
+            slot = address[:, None] * 2 + tl.arange(0, 2)[None, :]
+            group = slot // experts + 1
+            window = group * windows // sample_groups
+            values = tl.load(anchors + window * experts + slot % experts, group < sample_groups, 0).to(tl.uint32)
+            packed = tl.reduce_or(values << (16 * tl.arange(0, 2)[None, :]), 1)
+            tl.store(arena + address, packed, address * 2 < (sample_groups - 1) * experts)
+        else:
+            first = word * 8 + 4
+            low = tl.load(anchors + first * experts + expert, first < windows, 0).to(tl.uint32)
+            high = tl.load(anchors + (first + 4) * experts + expert, first + 4 < windows, 0).to(tl.uint32)
+            tl.store(arena + word * experts + expert, low | (high << 16), first < windows)
 
 
 @triton.jit
 def _read_anchors(ids, checkpoints, arena, directory, ends, prior_end, window,
                   size: tl.constexpr, experts: tl.constexpr, window_routes: tl.constexpr,
                   window_block: tl.constexpr, expert_block: tl.constexpr, capacity: tl.constexpr,
-                  patch_layout: tl.constexpr):
+                  patch_layout: tl.constexpr, sample_groups: tl.constexpr):
     expert = tl.arange(0, expert_block)
     anchor = tl.full((expert_block,), 0, tl.int32)
     if window != 0:
@@ -495,13 +506,23 @@ def _read_anchors(ids, checkpoints, arena, directory, ends, prior_end, window,
                 value = tl.where(predicted, estimate + ((value >> 1) ^ -(value & 1)), value)
             anchor = value
         else:
-            sample = window // 4 - 1
-            word = tl.load(arena + (sample // 2) * experts + expert, (sample >= 0) & (expert < experts), 0)
-            anchor = ((word >> (16 * (sample & 1))) & 65535).to(tl.int32)
+            if sample_groups:
+                windows: tl.constexpr = (size + window_routes - 1) // window_routes
+                # Invert floor(group * windows / sample_groups) to find the last sample.
+                group = ((window + 1) * sample_groups - 1) // windows
+                sample_window = group * windows // sample_groups
+                slot = (group - 1) * experts + expert
+                word = tl.load(arena + slot // 2, (group > 0) & (expert < experts), 0)
+                anchor = ((word >> (16 * (slot & 1))) & 65535).to(tl.int32)
+            else:
+                sample = window // 4 - 1
+                sample_window = (sample + 1) * 4
+                word = tl.load(arena + (sample // 2) * experts + expert, (sample >= 0) & (expert < experts), 0)
+                anchor = ((word >> (16 * (sample & 1))) & 65535).to(tl.int32)
             # Every preceding window is complete. Its checkpoints count the first
             # 384 tokens, leaving only the final 128 to count from borrowed IDs.
             local = tl.arange(0, 2 * window_block)
-            for prior in range((window // 4) * 4, window):
+            for prior in range(sample_window, window):
                 descriptor = tl.load(checkpoints + prior * experts + expert, expert < experts, 0)
                 prefix, _ = _adaptive_checkpoint_prefix(descriptor, tl.full((), 6, tl.int32), patch_layout)
                 valid = local < window_routes // 4
@@ -515,7 +536,8 @@ def _checkpoint_rows(ids, checkpoints, anchors, anchor_directory, patches, patch
                      size: tl.constexpr, experts: tl.constexpr,
                      window_routes: tl.constexpr, window_block: tl.constexpr,
                      tile_routes: tl.constexpr, tile_block: tl.constexpr, expert_block: tl.constexpr,
-                     packed: tl.constexpr, promotion_limit: tl.constexpr, anchor_capacity: tl.constexpr):
+                     packed: tl.constexpr, promotion_limit: tl.constexpr, anchor_capacity: tl.constexpr,
+                     anchor_sample_groups: tl.constexpr):
     window = start // window_routes
     expert = tl.arange(0, expert_block)
     base = tl.load(ends + expert - 1, (0 < expert) & (expert < experts), 0)
@@ -541,7 +563,7 @@ def _checkpoint_rows(ids, checkpoints, anchors, anchor_directory, patches, patch
         else:
             anchor = _read_anchors(ids, checkpoints, anchors, anchor_directory, ends, base, window,
                                    size, experts, window_routes, window_block, expert_block, anchor_capacity,
-                                   promotion_limit != 0)
+                                   promotion_limit != 0, anchor_sample_groups)
         base += anchor + prefix
     elif packed:
         scan_routes: tl.constexpr = window_routes // 8
@@ -578,12 +600,12 @@ def _expand_checkpoints(ids, checkpoints, anchors, anchor_directory, patches, pa
                         experts: tl.constexpr, window_routes: tl.constexpr, window_block: tl.constexpr,
                         tile_routes: tl.constexpr, tile_block: tl.constexpr, expert_block: tl.constexpr,
                         expert_order: tl.constexpr, packed: tl.constexpr, promotion_limit: tl.constexpr,
-                        anchor_capacity: tl.constexpr):
+                        anchor_capacity: tl.constexpr, anchor_sample_groups: tl.constexpr):
     start = tl.program_id(0) * tile_routes
     slot, row, valid = _checkpoint_rows(ids, checkpoints, anchors, anchor_directory, patches, patch_offsets,
                                         ends, start, size, experts,
                                         window_routes, window_block, tile_routes, tile_block, expert_block,
-                                        packed, promotion_limit, anchor_capacity)
+                                        packed, promotion_limit, anchor_capacity, anchor_sample_groups)
     if expert_order:
         tl.store(destination + row, (start + slot) // top_k, valid)
     else:
@@ -597,13 +619,14 @@ def _combine_checkpoints(source, ids, checkpoints, anchors, anchor_directory, pa
                          expert_block: tl.constexpr, window_routes: tl.constexpr, window_block: tl.constexpr,
                          tile_tokens: tl.constexpr, tile_block: tl.constexpr, row_bits: tl.constexpr,
                          hidden: tl.constexpr, block: tl.constexpr, column_tiles: tl.constexpr,
-                         packed: tl.constexpr, promotion_limit: tl.constexpr, anchor_capacity: tl.constexpr):
+                         packed: tl.constexpr, promotion_limit: tl.constexpr, anchor_capacity: tl.constexpr,
+                         anchor_sample_groups: tl.constexpr):
     tile_routes: tl.constexpr = tile_tokens * top_k
     start = tl.program_id(0) * tile_routes
     slot, row, valid = _checkpoint_rows(ids, checkpoints, anchors, anchor_directory, patches, patch_offsets, ends, start,
                                         tokens * top_k, experts, window_routes, window_block,
                                         tile_routes, tile_block, expert_block,
-                                        packed, promotion_limit, anchor_capacity)
+                                        packed, promotion_limit, anchor_capacity, anchor_sample_groups)
     # Reorder the local ranks into router slot order without writing an inverse map.
     ordered = tl.sort(tl.where(valid, (slot << row_bits) | row, 0x7fffffff), descending=False)
     token_in_tile = tl.arange(0, tile_tokens)
@@ -624,7 +647,7 @@ def _combine_checkpoints(source, ids, checkpoints, anchors, anchor_directory, pa
 
 def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=False, promotion_limit=0,
                         shared_patch_capacity=0, tile_aware=False, coverage_aware=False, exchange_aware=False,
-                        anchor_budget_words=None):
+                        anchor_budget_words=None, balanced_anchors=False):
     """Store local ranks at internal token boundaries and the global expert ends."""
     if (ids.ndim != 2 or not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not 1 <= ids.shape[0] <= 65536 or not 1 <= ids.shape[1] <= min(32, experts)
@@ -642,10 +665,16 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
         raise ValueError("tile-aware selection and coverage allocation require a shared patch table")
     if exchange_aware and not (tile_aware and coverage_aware):
         raise ValueError("patch exchange requires tile-aware selection and coverage allocation")
+    if balanced_anchors and anchor_budget_words is None:
+        raise ValueError("balanced fallback requires a predictive anchor budget")
+    anchor_sample_groups = 0
     if anchor_budget_words is not None:
-        sampled_words = experts * triton.cdiv((windows - 1) // 4, 2)
+        samples = (windows - 1) // 4
+        sampled_words = triton.cdiv(samples * experts, 2) if balanced_anchors else experts * triton.cdiv(samples, 2)
         if not adaptive or type(anchor_budget_words) is not int or not sampled_words <= anchor_budget_words <= 8192:
             raise ValueError("a predictive anchor budget must hold the sampled fallback and fit the directory")
+        if balanced_anchors:
+            anchor_sample_groups = min(windows, 1 + 2 * anchor_budget_words // experts)
     shape = (windows if packed or adaptive else windows - 1, experts)
     dtype = torch.uint32 if adaptive else torch.uint64 if packed else torch.uint16
     checkpoints = torch.empty(shape, dtype=dtype, device=ids.device)
@@ -689,7 +718,8 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
                                           triton.next_power_of_2(windows))
                 _index_anchors[(1,)](anchor_directory, experts, anchor_budget_words, expert_block)
                 _write_anchors[(experts,)](anchors, ends, anchor_directory, arena, tokens, experts, windows,
-                                           triton.next_power_of_2(max(1, windows // 2)), anchor_budget_words)
+                                           triton.next_power_of_2(max(1, windows // 2)), anchor_budget_words,
+                                           anchor_sample_groups)
                 anchors = arena
         elif packed:
             _packed_window_counts[(windows,)](ids, checkpoints, ids.numel(), experts, top_k,
@@ -701,7 +731,8 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
             if windows > 1:
                 _scan_checkpoints[(experts,)](checkpoints, ends, experts, windows, triton.next_power_of_2(windows - 1))
         _scan_ends[(1,)](ends, experts, expert_block)
-    return CheckpointRoute(ends, checkpoints, window_tokens, packed, anchors, patches, patch_offsets, anchor_directory)
+    return CheckpointRoute(ends, checkpoints, window_tokens, packed, anchors, patches, patch_offsets, anchor_directory,
+                           anchor_sample_groups)
 
 
 def expand_checkpoints(ids, route, destination, *, expert_order):
@@ -720,6 +751,7 @@ def expand_checkpoints(ids, route, destination, *, expert_order):
             destination, ids.numel(), top_k, experts,
             window_routes, triton.next_power_of_2(scan_routes), tile_routes, triton.next_power_of_2(tile_routes),
             triton.next_power_of_2(experts), expert_order, route.packed, promotion_limit, capacity,
+            route.anchor_sample_groups,
         )
     return destination
 
@@ -746,6 +778,6 @@ def combine_checkpoints(source, ids, probabilities, route, *, tile_tokens=8, blo
             tokens, top_k, experts, triton.next_power_of_2(experts), window_routes,
             triton.next_power_of_2(scan_routes), tile_tokens, triton.next_power_of_2(tile_tokens * top_k),
             (ids.numel() - 1).bit_length(), hidden, block, min(column_tiles, triton.cdiv(hidden, block)), route.packed,
-            promotion_limit, capacity,
+            promotion_limit, capacity, route.anchor_sample_groups,
         )
     return output

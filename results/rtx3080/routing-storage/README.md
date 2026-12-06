@@ -4934,3 +4934,88 @@ flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_c
   --adaptive-checkpoints --shared-patch-divisors 16 --tile-patch-divisors 16 \
   --coverage-patch-divisors 16 --exchange-patch-divisors 16 --anchor-budget-eighths 5 6
 ```
+
+#### Spread fallback anchors across the arena
+
+The balanced fallback packs the sample table in window order, with
+two adjacent 16-bit entries per word. The pair can cross a window
+boundary when the expert count is odd. For `W` windows, `E` experts
+and `C` arena words, this leaves room for `G = min(W, 1 + floor(2C/E))`
+groups, including the implicit zero anchor. Group `i` starts at
+`floor(iW/G)`. A lookup at window `w` finds the previous sample with
+`floor(((w + 1)G - 1)/W)`. The group starts are derived from the
+route shape and arena size. The directory length and GPU buffers
+are the same as in the four-window fallback.
+
+The gaps between group starts differ by at most one window, which
+minimizes the summed distance from the queried windows to their
+previous samples when each window has the same number of queried
+tiles. The final gap is among the longest, so a partial final
+window reduces the cost of its last lookup. This applies the
+sampled cumulative-count idea from rank indexes to an arena whose
+capacity determines the sample interval for each shape. The
+measured work below counts logical tail-token visits at 128 per
+skipped window.
+[Broadword Implementation of Rank/Select Queries](https://vigna.di.unimi.it/papers/P4.7.pdf)
+
+| Input | Anchor budget | Routes using fallback | Logical token visits, four-window → balanced |
+| --- | ---: | ---: | ---: |
+| Qwen, six 12,288-token routes | 5/8 | 4 | 1,179,648 → 294,912 |
+| Granite, six 2,048-token routes | 5/8 | 6 | 294,912 → 98,304 |
+| Synthetic, 12 density cases | 5/8 | 4 | 1,179,648 → 294,912 |
+| Synthetic, 12 density cases | 6/8 | 3 | 884,736 → 147,456 |
+
+The Qwen 5/8 arena holds 14 samples with the balanced placement
+and five with the four-window placement. The Granite 5/8 arena
+holds one packed sample with the balanced placement. The 6/8
+budget fits the predictive stream for all real routes in the map
+sweep. The benchmark uses identical arena sizes for each pair.
+
+All 408 RTX 3080 map comparisons matched both stable maps and
+expert ends. The 96 balanced rows also matched the paired
+four-window rows in resident metadata, prepare peak, packed
+payload demand, fallback selection, and patch allocation. The CPU
+reference reconstructed the used payload in both modes. Logical
+visits exclude replication across combine output columns.
+[Balanced anchor map and payload checks](token-window-checkpoint-balanced-maps.csv)
+
+All 1,320 CUDA Graph replays matched the stable maps and fused
+combine output. The balanced layouts accounted for 480 replays,
+176 of which used sampled anchors. Both capacity-switch fixtures
+alternated between packed and sampled anchors within one capture.
+The second fixture used 17 experts, 3,583 tokens and a partial last
+window, exercising sample pairs that cross the expert row boundary.
+[Balanced anchor CUDA Graph replays](token-window-checkpoint-balanced-graph.csv)
+
+A 65,536-token input with 63,488 assignments to the first of two
+experts forced both layouts into fallback at a 32-word budget.
+Both maps and fused combine matched bitwise. The 17-expert fixture
+also recovered both maps with a nine-word API budget, the minimum
+for packing its one stored sample.
+
+All 66 Qwen expert-projection rows matched FC1, FC2, combine and
+end-to-end output bitwise. The eight balanced rows all selected
+the 5/8 fallback, including both layer-19 routing captures and both
+the staged and fused paths. Paired layouts had identical prepare,
+FC1, combine and total allocator peaks.
+[Balanced anchors with Qwen expert projections](token-window-checkpoint-balanced-qwen.csv)
+
+All 396 Granite expert-projection rows matched the same four
+outputs. The 5/8 variants used the balanced fallback in all six
+2,048-token inputs and two of the six 4,096-token inputs. In the
+paired variants, the prepare, FC1, combine and total allocator
+peaks were identical.
+[Balanced anchors with Granite expert projections](token-window-checkpoint-balanced-granite.csv)
+
+The speed run stopped at its baseline check. All 45 samples showed
+2% video decoder utilization, with 3–12% overall GPU utilization
+and no WSL-visible compute process.
+
+```sh
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 128 512 --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --anchor-budget-eighths 5 6 --balanced-anchor-budget-eighths 5 6
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --anchor-budget-eighths 5 6 --balanced-anchor-budget-eighths 5 6
+```

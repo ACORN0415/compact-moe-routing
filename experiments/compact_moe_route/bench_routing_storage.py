@@ -84,7 +84,7 @@ def _rank_map(ids, words, bases, destination, size: tl.constexpr, top_k: tl.cons
 
 def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promotion_divisors=(),
                        shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(),
-                       exchange_patch_divisors=(), anchor_budget_eighths=(), tokens=None):
+                       exchange_patch_divisors=(), anchor_budget_eighths=(), balanced_anchor_budget_eighths=(), tokens=None):
     for window in windows:
         yield str(window), dict(window_tokens=window)
     if packed:
@@ -92,14 +92,17 @@ def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promot
     if adaptive:
         yield "adaptive_512", dict(window_tokens=512, adaptive=True)
     anchor_layouts = {}
-    if anchor_budget_eighths:
+    if anchor_budget_eighths or balanced_anchor_budget_eighths:
         blocks = triton.cdiv(tokens, 512)
         sampled = experts * triton.cdiv((blocks - 1) // 4, 2)
-        for eighths in anchor_budget_eighths:
-            budget = (2 * blocks * experts * eighths // 8 - 2 * experts) // 4
-            name = f"predictive_{eighths}of8"
-            anchor_layouts[name] = max(sampled, min(8192, budget))
-            yield name, dict(window_tokens=512, adaptive=True, anchor_budget_words=anchor_layouts[name])
+        policies = (("predictive", anchor_budget_eighths), ("balanced", balanced_anchor_budget_eighths))
+        for policy, budgets in policies:
+            for eighths in budgets:
+                budget = (2 * blocks * experts * eighths // 8 - 2 * experts) // 4
+                name = f"{policy}_{eighths}of8"
+                options = dict(anchor_budget_words=max(sampled, min(8192, budget)), balanced_anchors=policy == "balanced")
+                anchor_layouts[name] = options
+                yield name, dict(window_tokens=512, adaptive=True, **options)
     for divisor in promotion_divisors:
         limit = min(31, triton.cdiv(experts, divisor))
         yield f"promoted_d{divisor}", dict(window_tokens=512, adaptive=True, promotion_limit=limit)
@@ -114,8 +117,8 @@ def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promot
                            exchange_aware=policy == "exchange")
             yield name, options
             if policy == "exchange":
-                for layout, budget in anchor_layouts.items():
-                    yield f"{name}_{layout}", dict(options, anchor_budget_words=budget)
+                for layout, anchor_options in anchor_layouts.items():
+                    yield f"{name}_{layout}", dict(options, **anchor_options)
 
 
 def maps(ids, route, *, output_dtype=torch.int32):
