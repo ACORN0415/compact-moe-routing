@@ -11,6 +11,10 @@ __global__ void decode_gemv(const __half* weights, const __half* inputs,
                             int input_width, int output_width, int batch) {
     const int lane = threadIdx.x % Lanes;
     const int output_col = blockIdx.x * Outputs + threadIdx.x / Lanes;
+    if (output_col >= output_width) {
+        return;
+    }
+    const unsigned mask = __activemask();
     const int first_row = blockIdx.y * Rows;
     const __half* row_inputs[Rows];
     float accumulators[Rows] = {};
@@ -38,7 +42,7 @@ __global__ void decode_gemv(const __half* weights, const __half* inputs,
     for (int distance = Lanes / 2; distance > 0; distance /= 2) {
         #pragma unroll
         for (int row = 0; row < Rows; ++row) {
-            const float other = __shfl_down_sync(0xffffffff, accumulators[row], distance, Lanes);
+            const float other = __shfl_down_sync(mask, accumulators[row], distance, Lanes);
             accumulators[row] = __fadd_rn(accumulators[row], other);
         }
     }
@@ -55,12 +59,15 @@ __global__ void decode_gemv(const __half* weights, const __half* inputs,
 template<int Rows, int Lanes>
 void launch(const __half* weights, const __half* inputs, const uintptr_t* input_pointers,
             __half* output, int input_width, int output_width, int batch, int outputs, cudaStream_t stream) {
-    const dim3 grid(output_width / outputs, (batch + Rows - 1) / Rows);
+    const dim3 grid((output_width + outputs - 1) / outputs, (batch + Rows - 1) / Rows);
     if (outputs == 4) {
         decode_gemv<Rows, Lanes, 4><<<grid, Lanes * 4, 0, stream>>>(
             weights, inputs, input_pointers, output, input_width, output_width, batch);
-    } else {
+    } else if (outputs == 8) {
         decode_gemv<Rows, Lanes, 8><<<grid, Lanes * 8, 0, stream>>>(
+            weights, inputs, input_pointers, output, input_width, output_width, batch);
+    } else {
+        decode_gemv<Rows, Lanes, 16><<<grid, Lanes * 16, 0, stream>>>(
             weights, inputs, input_pointers, output, input_width, output_width, batch);
     }
 }
@@ -69,7 +76,9 @@ template<int Rows>
 void launch_lanes(const __half* weights, const __half* inputs, const uintptr_t* input_pointers,
                   __half* output, int input_width, int output_width, int batch, int lanes,
                   int outputs, cudaStream_t stream) {
-    if (lanes == 16) {
+    if (lanes == 8) {
+        launch<Rows, 8>(weights, inputs, input_pointers, output, input_width, output_width, batch, outputs, stream);
+    } else if (lanes == 16) {
         launch<Rows, 16>(weights, inputs, input_pointers, output, input_width, output_width, batch, outputs, stream);
     } else {
         launch<Rows, 32>(weights, inputs, input_pointers, output, input_width, output_width, batch, outputs, stream);
@@ -81,8 +90,8 @@ void launch_lanes(const __half* weights, const __half* inputs, const uintptr_t* 
 extern "C" int launch_exact_decode_gemv(
     const __half* weights, const __half* inputs, const uintptr_t* input_pointers, __half* output,
     int input_width, int output_width, int batch, int rows, int lanes, int outputs, cudaStream_t stream) {
-    if ((lanes != 16 && lanes != 32) || (outputs != 4 && outputs != 8) ||
-        input_width <= 0 || output_width <= 0 || output_width % outputs != 0 || batch <= 0) {
+    if ((lanes != 8 && lanes != 16 && lanes != 32) || (outputs != 4 && outputs != 8 && outputs != 16) ||
+        input_width <= 0 || output_width <= 0 || batch <= 0) {
         return cudaErrorInvalidValue;
     }
     switch (rows) {

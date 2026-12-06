@@ -17,3 +17,8 @@ RTX 4090의 [복원한 단일 요청 GEMV](../reduction-tree/README.ko.md)와 �
 회전에서 QKV 가중치의 합은 Granite 3.0 12 MiB, Granite 3.1 22.5 MiB, OLMoE 72 MiB다. 이는 격리된 투영 지연이며 전체 디코드의 메모리 대역폭, 병합, 토큰 간격 또는 처리량과는 별도로 기록했다. [Granite 3.0](granite.csv.gz) · [Granite 3.1](granite31.csv.gz) · [OLMoE](olmoe.csv.gz)
 
 `nvcc -O3 -arch=sm_89 -std=c++17 --shared -Xcompiler=-fPIC experiments/compact_moe_route/exact_decode_gemv.cu -o exact_decode_gemv.so`로 빌드한다. `bench_exact_decode_gemv MODEL CORPUS exact_decode_gemv.so OUTPUT --repeats 16`으로 같은 설정을 다시 실행한다.
+
+별도 수치 검사에서 실제 Q/K/V/O의 다섯 행렬 형태에 부호 있는 0, FP16 비정규수, 큰 값과 상쇄를 포함한 여덟 입력을 넣었다. 총 640개 경로·입력 조합에서 720,896개 출력이 기준과 비트 일치했다. `--edges-only`로 재실행할 수 있다. [Granite 3.0](edges/granite.csv) · [Granite 3.1](edges/granite31.csv) · [OLMoE](edges/olmoe.csv)
+
+- [실제 모델 전체의 동시 프리필·디코드](serving/README.ko.md)
+- [세 모델의 어휘 출력층](head/README.ko.md)

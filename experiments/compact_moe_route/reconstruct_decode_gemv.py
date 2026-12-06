@@ -141,7 +141,7 @@ def stripe_width(features, tree):
         return merge(*(measured(child) for child in tree[node]))
 
     expected = measured(features)
-    for lanes in (16, 32):
+    for lanes in (8, 16, 32):
         partials = []
         for lane in range(lanes):
             value = measured(lane)
