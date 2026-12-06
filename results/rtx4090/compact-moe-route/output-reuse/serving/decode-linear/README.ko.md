@@ -15,3 +15,5 @@ RTX 4090의 Granite 3.0, Granite 3.1, OLMoE 실제 디코드에서 처음·중�
 Yang 등은 Hopper와 Blackwell의 cuBLAS GEMM에서 부분합·병합 순서를 복원했고, CoRun은 배치 형상을 고정해 재현성을 확보했다. 이 대조의 목적은 RTX 4090에서 **이미 사용 중인** 단일 요청 FP16 투영을 보존하는 비용을 측정하는 것이다. [Yang 등](https://arxiv.org/abs/2609.11356) · [CoRun](https://arxiv.org/abs/2608.14376)
 
 `bench_decode_linear MODEL CORPUS OUTPUT --repeats 12`로 모델마다 5,472개 GPU·호스트 측정을 재현한다. 고정 포인터 배열의 GPU 바이트를 각 행에 기록했다. 모으는 비용을 포함하는 경로는 세 레이어 QKV에서 레이어당 한 번만 Q/K/V 공통 입력을 모은다.
+
+후속 실험에서는 SM89의 단일 요청 GEMV가 선택한 FP32 합산 순서를 복원했다. 5개 행렬 형태의 계산 트리에서 세 모델의 실제 출력 276,480개를 비트 단위로 재현했다. [합산 순서 복원과 원본](reduction-tree/README.ko.md)

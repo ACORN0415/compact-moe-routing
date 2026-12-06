@@ -1,0 +1,6 @@
+model,columns,features,lanes,tree_depth,held_triplets,cuda_calls,total_queries
+granite,1024,1024,32,36,8192,78,48068
+granite,512,1024,32,36,8192,124,48068
+granite31,1536,1536,16,99,8192,202,163300
+granite31,512,1536,32,52,8192,226,92612
+olmoe,2048,2048,16,131,8192,264,280548
