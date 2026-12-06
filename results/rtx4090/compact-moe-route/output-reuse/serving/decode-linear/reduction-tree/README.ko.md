@@ -11,6 +11,6 @@ RTX 4090의 기존 단일 요청 cuBLAS 경로에 세 개의 유효 항을 넣�
 
 복원한 트리는 모두 규칙적이었다. 입력 열을 레인 수로 나눈 나머지가 같은 항을 입력 열 순서로 누적한 뒤, 레인 거리의 절반부터 한 칸까지 순서대로 부분합을 합쳤다. 각 형태에서 트리에 쓰지 않은 8,192개 세 좌표 비교도 모두 일치했다. FP16 곱은 여기서 사용한 유한 FP16 범위에서 FP32에 정확히 들어가므로, 실제 입력·가중치의 곱을 이 트리 순서로 FP32에서 합하고 한 번 FP16으로 변환했다. 세 실제 체크포인트의 디코드 Q/K/V/O 출력 **276,480개**가 원래 단일 요청 cuBLAS와 비트 단위로 일치했다. [합산 구조](lane-summary.csv) · [실제 출력 OLMoE](olmoe.csv) · [Granite 3.0](granite.csv) · [Granite 3.1](granite31.csv)
 
-Yang 등은 Hopper와 Blackwell에서 cuBLAS GEMM의 K 분할과 부분합 병합을 복원했다. 여기서는 Ada의 단일 토큰 GEMV 다섯 형태를 대상으로 했다. 복원된 레인 내부·레인 사이 순서는 같은 FP16 결과를 보존하면서 여러 요청이 계수 로드를 공유하는 구현의 정확성 기준으로 사용할 수 있다. [Yang 등](https://arxiv.org/abs/2609.11356)
+FPRev의 누산 순서 측정과 Yang 등의 세 항 상쇄 및 레인 GEMV에 선례가 있다. Yang 등의 사례는 Hopper와 Blackwell을 대상으로 한다. 여기서는 Ada의 단일 토큰 GEMV 다섯 형태에서 기존 출력과 일치하는 레인 내부·레인 사이 순서를 찾고, 그 순서를 사용하는 계수 공유 커널을 검증했다. [FPRev](https://www.usenix.org/conference/atc25/presentation/xie) · [Yang 등](https://arxiv.org/pdf/2609.11356) · [계수 공유 구현과 검증](../weight-sharing/README.ko.md)
 
 `reconstruct_decode_gemv MODEL CORPUS OUTPUT --offsets 204800 247808 --lengths 512 831 1536 --triplets 8192`가 출력 비교와 각 내부 노드의 자식 목록을 저장한다.
