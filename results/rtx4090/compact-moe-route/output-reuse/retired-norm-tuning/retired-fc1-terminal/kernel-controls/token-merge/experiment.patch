@@ -1,0 +1,154 @@
+diff --git a/experiments/compact_moe_route/bench_retired_fc1_terminal.py b/experiments/compact_moe_route/bench_retired_fc1_terminal.py
+index 0d6d84207764771bf4bf6ff92161a7a399a74607..231a91b2f875e972108be639c9cff77771fb87cc 100644
+--- a/experiments/compact_moe_route/bench_retired_fc1_terminal.py
++++ b/experiments/compact_moe_route/bench_retired_fc1_terminal.py
+@@ -57,7 +57,9 @@ def sample_layer(fixtures, args, layer_id, family):
+     normalized, residual = torch.empty_like(seed), torch.empty_like(residual_seed)
+     source, source_residual = torch.empty_like(seed), torch.empty_like(residual_seed)
+     ids, probs = torch.empty_like(seed_ids), torch.empty_like(seed_probs)
+-    arms = ("columns", "columns_repeat", "disjoint", "retired")
++    arms = (("columns", "columns_repeat", "retired", "retired_flat128", "retired_token128")
++            if args.token_owned_combine else ("columns", "columns_repeat", "disjoint", "retired"))
++    terminal_arms = ("retired", "disjoint", "retired_flat128", "retired_token128")
+ 
+     def restore(address):
+         row_input, route, coefficients, residual_input, _, _ = fixtures[address]
+@@ -76,8 +78,9 @@ def sample_layer(fixtures, args, layer_id, family):
+                 ids.new_empty(experts, dtype=torch.int32),
+                 ids.new_empty(plan.route_capacity, dtype=torch.uint16))
+         run_retired_norm(normalized, ids, probs, weights, residual, plan, 16, scale, scratch[:-8], maps,
+-                         tiled_route=True, terminal_bands=terminal if arm in ("retired", "disjoint") else None,
+-                         disjoint_terminal=spare, audit_terminal=audit)
++                         tiled_route=True, terminal_bands=terminal if arm in terminal_arms else None,
++                         disjoint_terminal=spare, audit_terminal=audit, terminal_token_cta=arm == "retired_token128",
++                         terminal_combine_block=128 if arm.endswith("128") else 256)
+         return residual, scratch[-8:]
+ 
+     peaks = {}
+@@ -95,7 +98,7 @@ def sample_layer(fixtures, args, layer_id, family):
+             graph.replay()
+             assert_bitwise_equal(result, expected)
+             assert bool((guard == 91).all())
+-            if arm in ("retired", "disjoint"):
++            if arm in terminal_arms:
+                 assert_bitwise_equal(forward(arm, audit=True)[0], expected)
+     within_expert_tile = []
+     for _, fixture_ids, *_ in fixtures:
+@@ -136,7 +139,7 @@ def sample_layer(fixtures, args, layer_id, family):
+                             graph.replay()
+                         end.record()
+                         end.synchronize()
+-                    candidate = arm in ("retired", "disjoint")
++                    candidate = arm in terminal_arms
+                     yield dict(model=family, tokens=tokens, offset=args.offsets[address], layer=layer_id, arm=arm,
+                                position=position, block=repeat, burst=args.burst,
+                                gpu_us=begin.elapsed_time(end) * 1000 / args.burst, eager_additional_peak_bytes=peaks[arm],
+@@ -163,6 +166,8 @@ def main():
+     parser.add_argument("--seed", type=int, default=509)
+     parser.add_argument("--layers", type=int, nargs="+")
+     parser.add_argument("--nsight", action="store_true")
++    parser.add_argument("--token-owned-combine", action="store_true",
++                        help="Compare 128-lane flat and token-owned terminal combine tiles")
+     args = parser.parse_args()
+     if (not 0 < args.chunk <= args.tokens or min(args.burst, args.blocks) <= 0
+             or min(args.offsets) < 0 or abs(args.offsets[0] - args.offsets[1]) < args.tokens):
+diff --git a/experiments/compact_moe_route/retired_norm_workspace.py b/experiments/compact_moe_route/retired_norm_workspace.py
+index 453bc3864be5db59ffee40eee80e86b4cdb9a9a7..3f62480f887391aca629573042b2b2e5eae240ee 100644
+--- a/experiments/compact_moe_route/retired_norm_workspace.py
++++ b/experiments/compact_moe_route/retired_norm_workspace.py
+@@ -64,7 +64,8 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+ 
+ 
+ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *,
+-                     tiled_route=False, terminal_bands=None, disjoint_terminal=None, audit_terminal=False):
++                     tiled_route=False, terminal_bands=None, disjoint_terminal=None, audit_terminal=False,
++                     terminal_combine_block=256, terminal_token_cta=False):
+     """Write a residual in place and use only rows whose FC1 has completed.
+ 
+     The caller owns the contiguous RMSNorm activation and its routed inputs.
+@@ -115,5 +116,6 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+             if terminal is not None:
+                 finish_band(activation, down, ends, inverse[:assignments], probabilities[first:end],
+                             residual[first:end], panel_storage, terminal, width, block_m, 128, scale,
+-                            disjoint_storage=disjoint_terminal, audit=audit_terminal)
++                            disjoint_storage=disjoint_terminal, audit=audit_terminal,
++                            combine_block=terminal_combine_block, token_cta=terminal_token_cta)
+     return residual
+diff --git a/experiments/compact_moe_route/workspace_retired_fc1.py b/experiments/compact_moe_route/workspace_retired_fc1.py
+index 781d5fa1362fd4aaeedab607bb3af916d1cad582..71ccbf666a695074c807900946a1ff6597aed438 100644
+--- a/experiments/compact_moe_route/workspace_retired_fc1.py
++++ b/experiments/compact_moe_route/workspace_retired_fc1.py
+@@ -70,7 +70,8 @@ def _project_rows(activation, weights, offsets, output, first, end, block_m, blo
+ 
+ 
+ def finish_band(activation, weights, offsets, inverse, probabilities, residual, panel_storage, band,
+-                panel_cols, block_m, block_n, scale, *, disjoint_storage=None, audit=False):
++                panel_cols, block_m, block_n, scale, *, disjoint_storage=None, audit=False,
++                combine_block=256, token_cta=False):
+     """Use only FC1 bytes outside the current input span, with one combine after all writes."""
+     rows, intermediate = activation.shape
+     width = band.width
+@@ -105,9 +106,12 @@ def finish_band(activation, weights, offsets, inverse, probabilities, residual,
+         assert_bitwise_equal(suffix_output, expected[first_rows:])
+     destination = residual[:, band.column:]
+     count = destination.numel()
+-    _combine_kernel[(triton.cdiv(count, 256),)](
++    grid = (destination.shape[0] * triton.cdiv(width, combine_block) if token_cta
++            else triton.cdiv(count, combine_block))
++    _combine_kernel[(grid,)](
+         first_output, inverse, probabilities, destination, count,
+-        width, destination.stride(0), width, probabilities.shape[-1], 256,
++        width, destination.stride(0), width, probabilities.shape[-1], combine_block,
+         residual=destination, RESIDUAL_SCALE=scale, RESIDUAL_STRIDE=destination.stride(0),
+         DONATE_RESIDUAL=True, secondary_rows_source=suffix_output, SOURCE_SPLIT_ROWS=first_rows,
++        TOKEN_CTA=token_cta,
+     )
+diff --git a/moe_forward.py b/moe_forward.py
+index b51d57779073a68fba2247865f3d7ebb2322cf85..34307794e719047edade17b77a07662b24328c9c 100644
+--- a/moe_forward.py
++++ b/moe_forward.py
+@@ -220,9 +220,16 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+                     COLUMN_MAJOR_ROWS: tl.constexpr = 0, source_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
+                     SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0,
+                     secondary_output=None, secondary_rows_source=None,
+-                    SOURCE_SPLIT_ROWS: tl.constexpr = 0):
++                    SOURCE_SPLIT_ROWS: tl.constexpr = 0, TOKEN_CTA: tl.constexpr = False):
+     pid, lanes = tl.program_id(0), tl.arange(0, block)
+-    if COLUMN_MAJOR_ROWS:
++    if TOKEN_CTA:
++        tl.static_assert(workspace_slot is None)
++        columns: tl.constexpr = tl.cdiv(hidden, block)
++        token = pid // columns
++        column = (pid % columns) * block + lanes
++        index = token * hidden + column
++        live = column < hidden
++    elif COLUMN_MAJOR_ROWS:
+         token = tl.full((block,), 0, tl.int32) + pid % COLUMN_MAJOR_ROWS
+         column = (pid // COLUMN_MAJOR_ROWS) * block + lanes
+         index = token * hidden + column
+@@ -247,6 +254,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+         page_stride: tl.constexpr = PAGE_STRIDE if PAGE_STRIDE else PAGE_ELEMENTS
+         first_page = tl.load(source_pages).to(tl.int64) * page_stride
+         second_page = tl.load(source_pages + 1).to(tl.int64) * page_stride
++    metadata_live = True if TOKEN_CTA else live
+     acc = tl.full((block,), 0, tl.float32)
+     for i in tl.static_range(top_k):
+         assignment = token * top_k + i
+@@ -257,7 +265,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+             sorted_row = tl.load(inverse + assignment, (live) & ~second, 0)
+             row = tl.where(second, assignment, sorted_row.to(tl.int32))
+         else:
+-            row = tl.load(inverse + assignment, live, 0)
++            row = tl.load(inverse + assignment, metadata_live, 0)
+         row64 = row.to(tl.int64)
+         if SOURCE_PAGE_PAIR:
+             logical = row64 * source_stride
+@@ -282,7 +290,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+         else:
+             source_cell = source + row64 * source_stride + column
+         value = tl.load(source_cell, live, 0)
+-        weight = tl.load(probability_base + probability_start + i, live, 0)
++        weight = tl.load(probability_base + probability_start + i, metadata_live, 0)
+         acc += value.to(tl.float32) * weight.to(tl.float32)
+     if residual is not None:
+         # Match the FP16 tensor boundaries of combine, scale, and residual add.

@@ -1,0 +1,187 @@
+diff --git a/experiments/compact_moe_route/bench_retired_fc1_terminal.py b/experiments/compact_moe_route/bench_retired_fc1_terminal.py
+index 0d6d84207764771bf4bf6ff92161a7a399a74607..7c4ae9aa3e7042f3a7304336adca811970bdbf01 100644
+--- a/experiments/compact_moe_route/bench_retired_fc1_terminal.py
++++ b/experiments/compact_moe_route/bench_retired_fc1_terminal.py
+@@ -57,7 +57,9 @@ def sample_layer(fixtures, args, layer_id, family):
+     normalized, residual = torch.empty_like(seed), torch.empty_like(residual_seed)
+     source, source_residual = torch.empty_like(seed), torch.empty_like(residual_seed)
+     ids, probs = torch.empty_like(seed_ids), torch.empty_like(seed_probs)
+-    arms = ("columns", "columns_repeat", "disjoint", "retired")
++    arms = (("columns", "columns_repeat", "retired", "compact_columns", "compact_retired")
++            if args.compact_ctas else ("columns", "columns_repeat", "disjoint", "retired"))
++    terminal_arms = ("retired", "disjoint", "compact_retired")
+ 
+     def restore(address):
+         row_input, route, coefficients, residual_input, _, _ = fixtures[address]
+@@ -76,8 +78,8 @@ def sample_layer(fixtures, args, layer_id, family):
+                 ids.new_empty(experts, dtype=torch.int32),
+                 ids.new_empty(plan.route_capacity, dtype=torch.uint16))
+         run_retired_norm(normalized, ids, probs, weights, residual, plan, 16, scale, scratch[:-8], maps,
+-                         tiled_route=True, terminal_bands=terminal if arm in ("retired", "disjoint") else None,
+-                         disjoint_terminal=spare, audit_terminal=audit)
++                         tiled_route=True, terminal_bands=terminal if arm in terminal_arms else None,
++                         disjoint_terminal=spare, audit_terminal=audit, compact_fc2=arm.startswith("compact_"))
+         return residual, scratch[-8:]
+ 
+     peaks = {}
+@@ -95,7 +97,7 @@ def sample_layer(fixtures, args, layer_id, family):
+             graph.replay()
+             assert_bitwise_equal(result, expected)
+             assert bool((guard == 91).all())
+-            if arm in ("retired", "disjoint"):
++            if arm in terminal_arms or arm == "compact_columns":
+                 assert_bitwise_equal(forward(arm, audit=True)[0], expected)
+     within_expert_tile = []
+     for _, fixture_ids, *_ in fixtures:
+@@ -136,7 +138,7 @@ def sample_layer(fixtures, args, layer_id, family):
+                             graph.replay()
+                         end.record()
+                         end.synchronize()
+-                    candidate = arm in ("retired", "disjoint")
++                    candidate = arm in terminal_arms
+                     yield dict(model=family, tokens=tokens, offset=args.offsets[address], layer=layer_id, arm=arm,
+                                position=position, block=repeat, burst=args.burst,
+                                gpu_us=begin.elapsed_time(end) * 1000 / args.burst, eager_additional_peak_bytes=peaks[arm],
+@@ -163,6 +165,7 @@ def main():
+     parser.add_argument("--seed", type=int, default=509)
+     parser.add_argument("--layers", type=int, nargs="+")
+     parser.add_argument("--nsight", action="store_true")
++    parser.add_argument("--compact-ctas", action="store_true", help="Test compact FC2 workers with both layouts")
+     args = parser.parse_args()
+     if (not 0 < args.chunk <= args.tokens or min(args.burst, args.blocks) <= 0
+             or min(args.offsets) < 0 or abs(args.offsets[0] - args.offsets[1]) < args.tokens):
+diff --git a/experiments/compact_moe_route/retired_norm_workspace.py b/experiments/compact_moe_route/retired_norm_workspace.py
+index 453bc3864be5db59ffee40eee80e86b4cdb9a9a7..89d69aba03f9b98bf5f4a03b4159af03cb57a492 100644
+--- a/experiments/compact_moe_route/retired_norm_workspace.py
++++ b/experiments/compact_moe_route/retired_norm_workspace.py
+@@ -8,7 +8,7 @@ import triton
+ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
+ from experiments.compact_moe_route.joint_route import _prepare_workspace_route
+ from experiments.compact_moe_route.workspace_output import align, round_allocation
+-from experiments.compact_moe_route.workspace_retired_fc1 import finish_band
++from experiments.compact_moe_route.workspace_retired_fc1 import finish_band, project_fc2
+ from moe_forward import _combine_kernel, _route_small, Route
+ 
+ 
+@@ -64,7 +64,8 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+ 
+ 
+ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *,
+-                     tiled_route=False, terminal_bands=None, disjoint_terminal=None, audit_terminal=False):
++                     tiled_route=False, terminal_bands=None, disjoint_terminal=None, audit_terminal=False,
++                     compact_fc2=False):
+     """Write a residual in place and use only rows whose FC1 has completed.
+ 
+     The caller owns the contiguous RMSNorm activation and its routed inputs.
+@@ -103,7 +104,17 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+             for col in range(0, terminal.column if terminal is not None else hidden, width):
+                 stop = min(hidden, col + width)
+                 source = panel[:, :stop - col]
+-                grouped_gemm_direct(activation, down[..., col:stop], ends, out=source, config=config)
++                if compact_fc2:
++                    project_fc2(activation, down[..., col:stop], ends, source, 0, assignments, block_m, 128,
++                                compact=True)
++                    if audit_terminal:
++                        from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
++
++                        reference = activation.new_empty((assignments, width))[:, :stop - col]
++                        grouped_gemm_direct(activation, down[..., col:stop], ends, out=reference, config=config)
++                        assert_bitwise_equal(source, reference)
++                else:
++                    grouped_gemm_direct(activation, down[..., col:stop], ends, out=source, config=config)
+                 destination = residual[first:end, col:stop]
+                 count = destination.numel()
+                 _combine_kernel[(triton.cdiv(count, 256),)](
+@@ -115,5 +126,5 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+             if terminal is not None:
+                 finish_band(activation, down, ends, inverse[:assignments], probabilities[first:end],
+                             residual[first:end], panel_storage, terminal, width, block_m, 128, scale,
+-                            disjoint_storage=disjoint_terminal, audit=audit_terminal)
++                            disjoint_storage=disjoint_terminal, audit=audit_terminal, compact=compact_fc2)
+     return residual
+diff --git a/experiments/compact_moe_route/workspace_retired_fc1.py b/experiments/compact_moe_route/workspace_retired_fc1.py
+index 781d5fa1362fd4aaeedab607bb3af916d1cad582..105e242d769f5649c4f1251b118e11384bf7da70 100644
+--- a/experiments/compact_moe_route/workspace_retired_fc1.py
++++ b/experiments/compact_moe_route/workspace_retired_fc1.py
+@@ -3,9 +3,10 @@
+ from dataclasses import dataclass
+ 
+ import triton
++import triton.language as tl
+ 
+ from experiments.claude_grouped_gemm.grouped_gemm import (
+-    DEFAULT_CONFIG, grouped_gemm_direct, grouped_gemm_direct_kernel, num_row_slots,
++    DEFAULT_CONFIG, _gemm_tile, _swizzle, grouped_gemm_direct, grouped_gemm_direct_kernel, num_row_slots,
+ )
+ from moe_forward import _combine_kernel
+ 
+@@ -54,12 +55,49 @@ def terminal_band(rows, intermediate, hidden, panel_cols, block_m, block_n):
+     return best[1]
+ 
+ 
+-def _project_rows(activation, weights, offsets, output, first, end, block_m, block_n):
++@triton.jit
++def _compact_fc2(a, weights, output, offsets, ROWS: tl.constexpr, N, K, E,
++                 stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn,
++                 FIRST: tl.constexpr, WORKERS: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr,
++                 BK: tl.constexpr, BE: tl.constexpr, GROUP: tl.constexpr):
++    worker, column = _swizzle(tl.program_id(0), WORKERS, N, BN, GROUP)
++    expert_ids = tl.arange(0, BE)
++    live = expert_ids < E
++    lower = tl.load(offsets + expert_ids - 1, live & (expert_ids > 0), 0)
++    upper = tl.load(offsets + expert_ids, live, 0)
++    first = tl.minimum(ROWS, tl.maximum(0, lower - FIRST))
++    last = tl.minimum(ROWS, tl.maximum(first, upper - FIRST))
++    counts = tl.cdiv(last - first, BM)
++    ends = tl.cumsum(counts, axis=0)
++    total = tl.sum(counts, axis=0)
++    tile = worker
++    while tile < total:
++        expert = tl.sum((live & (ends <= tile)).to(tl.int32), axis=0)
++        selected = expert_ids == expert
++        tile_base = tl.sum(tl.where(selected, ends - counts, 0), axis=0)
++        row = tl.sum(tl.where(selected, first, 0), axis=0) + (tile - tile_base) * BM
++        end = tl.sum(tl.where(selected, last, 0), axis=0)
++        _gemm_tile(a, weights, output, expert, row, end, column, N, K,
++                   stride_am, stride_ak, stride_be, stride_bk, stride_bn, stride_cm, stride_cn, BM, BN, BK)
++        tile += WORKERS
++
++
++def project_fc2(activation, weights, offsets, output, first, end, block_m, block_n, *, compact=False):
+     rows = end - first
+     experts, intermediate, width = weights.shape
+-    slots = num_row_slots(rows, experts, block_m)
+     source = activation[first:end]
+     cfg = DEFAULT_CONFIG
++    if compact:
++        workers = triton.cdiv(rows, block_m)
++        _compact_fc2[(workers * triton.cdiv(width, block_n),)](
++            source, weights, output, offsets, rows, width, intermediate, experts,
++            *source.stride(), *weights.stride(), *output.stride(),
++            FIRST=first, WORKERS=workers, BM=block_m, BN=block_n, BK=cfg["BLOCK_K"],
++            BE=max(16, triton.next_power_of_2(experts)), GROUP=cfg["GROUP_M"],
++            num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
++        )
++        return
++    slots = num_row_slots(rows, experts, block_m)
+     grouped_gemm_direct_kernel[(slots * triton.cdiv(width, block_n),)](
+         source, weights, output, offsets, rows, width, intermediate, experts, slots,
+         *source.stride(), *weights.stride(), *output.stride(),
+@@ -70,7 +108,7 @@ def _project_rows(activation, weights, offsets, output, first, end, block_m, blo
+ 
+ 
+ def finish_band(activation, weights, offsets, inverse, probabilities, residual, panel_storage, band,
+-                panel_cols, block_m, block_n, scale, *, disjoint_storage=None, audit=False):
++                panel_cols, block_m, block_n, scale, *, disjoint_storage=None, audit=False, compact=False):
+     """Use only FC1 bytes outside the current input span, with one combine after all writes."""
+     rows, intermediate = activation.shape
+     width = band.width
+@@ -96,7 +134,7 @@ def finish_band(activation, weights, offsets, inverse, probabilities, residual,
+             if disjoint_storage is None and (stop - first_rows) * width > first * intermediate:
+                 raise AssertionError("FC2 writes must end before the current FC1 input span")
+             destination = suffix_output[first - first_rows:stop - first_rows]
+-        _project_rows(activation, weights, offsets, destination, first, stop, block_m, block_n)
++        project_fc2(activation, weights, offsets, destination, first, stop, block_m, block_n, compact=compact)
+         first = stop
+     if audit:
+         from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
