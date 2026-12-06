@@ -1,0 +1,17 @@
+model,offset,case,timed,exact,nvml_full_process_peak,nvml_timed_peak,nvml_timed_samples,repeat,process_order
+olmoe,114688,singleton_norms,timed,ok,16357785600,16357785600,286,1,1
+olmoe,114688,grouped_entry,timed,ok,16357785600,16357785600,285,1,2
+olmoe,204800,grouped_entry,timed,ok,16290676736,16290676736,181,1,3
+olmoe,204800,singleton_norms,timed,ok,16290676736,16290676736,180,1,4
+granite,114688,singleton_norms,timed,ok,4062183424,4062183424,244,1,5
+granite,114688,grouped_entry,timed,ok,4062183424,4062183424,245,1,6
+granite,204800,grouped_entry,timed,ok,3984588800,3984588800,159,1,7
+granite,204800,singleton_norms,timed,ok,3984588800,3984588800,156,1,8
+olmoe,114688,grouped_entry,timed,ok,16357785600,16357785600,281,2,1
+olmoe,114688,singleton_norms,timed,ok,16357785600,16357785600,286,2,2
+olmoe,204800,singleton_norms,timed,ok,16290676736,16290676736,183,2,3
+olmoe,204800,grouped_entry,timed,ok,16290676736,16290676736,182,2,4
+granite,114688,grouped_entry,timed,ok,4062183424,4062183424,244,2,5
+granite,114688,singleton_norms,timed,ok,4062183424,4062183424,239,2,6
+granite,204800,singleton_norms,timed,ok,3984588800,3984588800,160,2,7
+granite,204800,grouped_entry,timed,ok,3984588800,3984588800,159,2,8
