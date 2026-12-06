@@ -1,0 +1,11 @@
+trial,offset,arm,timed,exact,host_exact
+0,204800,joint,timed,ok,True
+0,204800,retired_dual,timed,ok,True
+0,204800,retired_fresh,timed,ok,True
+0,204800,retired_contiguous,timed,ok,True
+0,204800,retired_dual_panel,timed,ok,True
+0,114688,joint,timed,ok,True
+0,114688,retired_dual_panel,timed,ok,True
+0,114688,retired_contiguous,timed,ok,True
+0,114688,retired_fresh,timed,ok,True
+0,114688,retired_dual,timed,ok,True

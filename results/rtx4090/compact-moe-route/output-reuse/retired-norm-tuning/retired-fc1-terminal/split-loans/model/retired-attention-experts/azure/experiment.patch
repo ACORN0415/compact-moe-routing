@@ -1,0 +1,482 @@
+diff --git a/experiments/compact_moe_route/bench_kv_graph_indexed.py b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+index ff8ad0e8276b6b966dd593d8c54913c06c1f3c65..2e6f1c149bf7dee3c23f91b3603fbfe0f0fade54 100644
+--- a/experiments/compact_moe_route/bench_kv_graph_indexed.py
++++ b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+@@ -794,6 +794,7 @@ def run(runtime):
+     parser.add_argument("--queue-lookahead", choices=("observe", "one_extra", "one_extra_after"))
+     parser.add_argument("--queue-expert-prefill", choices=PLANS,
+                         help="Use a fixed specialist schedule at exactly 2048 tokens")
++    parser.add_argument("--queue-expert-route-window", type=int, help="Match the routing-map capacity across expert policies")
+     parser.add_argument("--queue-whole-spill", action="store_true",
+                         help="Let short requests use empty long slabs and move them on long admission")
+     parser.add_argument("--cut", type=int, default=4)
+@@ -883,6 +884,10 @@ def run(runtime):
+     if args.queue_expert_prefill and (not args.complete_queue or not page_layers or args.block_m != 16
+                                       or ELIGIBLE_TOKENS not in lengths):
+         parser.error("Use the 2048-token specialist with the layer-page queue and Block M=16")
++    if args.queue_expert_route_window is not None and (
++        not args.queue_expert_prefill or not 1 <= args.queue_expert_route_window <= ELIGIBLE_TOKENS
++    ):
++        parser.error("Set a positive routing-map window for the 2048-token expert schedule")
+     args.recorded_lookahead = None
+     args.recorded_lookahead_members = None
+     if args.queue_lookahead and (not args.queue_expert_prefill or args.survivor_decode != "overlap"
+@@ -929,6 +934,7 @@ def run(runtime):
+                 or timed.get("prefill_exact_norm", "False") != str(args.prefill_norm_library is not None)
+                 or timed.get("prefill_exact_rope", "False") != str(args.prefill_exact_rope)
+                 or timed.get("queue_expert_prefill", "") != (args.queue_expert_prefill or "")
++                or timed.get("queue_expert_route_window", "") != str(args.queue_expert_route_window or "")
+                 or timed["queue_whole_spill"] != str(args.queue_whole_spill)
+                 or (page_layers and (timed.get("kv_layer_page_runs") != str(args.layer_page_runs)
+                                     or timed.get("kv_extent_page_bytes") != str(args.extent_page_bytes or 256)))
+@@ -1002,6 +1008,7 @@ def run(runtime):
+            "prefill_exact_norm": args.prefill_norm_library is not None,
+            "prefill_exact_rope": args.prefill_exact_rope,
+            "queue_expert_prefill": args.queue_expert_prefill,
++           "queue_expert_route_window": args.queue_expert_route_window,
+            "queue_lookahead": args.queue_lookahead,
+            "queue_matched_timing": args.queue_matched_replay is not None,
+            "service_rate": args.service_rate,
+@@ -1079,7 +1086,11 @@ def run(runtime):
+         else:
+             path = KVArenaExperts(*path_args, prefill_fc1_block_n=args.prefill_fc1_block_n,
+                                   prefill_route_store=args.prefill_route_store)
+-        specialist = QueueExpertPrefill(model, args.queue_expert_prefill) if args.queue_expert_prefill else None
++        specialist = None
++        if args.queue_expert_prefill:
++            specialist = QueueExpertPrefill(model, args.queue_expert_prefill, route_window=args.queue_expert_route_window)
++            row["queue_expert_dedicated_bytes"] = specialist.dedicated_bytes
++            row["queue_expert_map_bytes"] = specialist.map_bytes
+         prompts = [prompt_batch(ids, offset, size, 1) for offset, size in zip(offsets, lengths, strict=True)]
+         ref = json.loads(args.oracle.read_text())
+         fingerprint = {"model": row["model"], "offset": args.offset, "tokens": max_length,
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 5c587061e217588695b0f41805fc550ba15a214f..db0344e19f7a38e88952c9c6f1e928961d1071a7 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -161,7 +161,7 @@ class LayerwiseDecoder:
+             embedded = embedded * self.body.embedding_multiplier
+         return StepInputs(embedded, position, mask, self.body.rotary_emb(embedded, position), cohort.cache)
+ 
+-    def activate(self, layer, state, *, attention=None):
++    def activate(self, layer, state, *, attention=None, retired_attention=None):
+         hidden = state.hidden
+         if attention is None:
+             attention, _ = layer.self_attn(
+@@ -171,10 +171,12 @@ class LayerwiseDecoder:
+             )
+         residual = hidden + (attention * layer.residual_multiplier if self.granite else attention)
+         activated = layer.post_attention_layernorm(residual).reshape(-1, residual.shape[-1])
++        if retired_attention is not None:
++            retired_attention.append(attention)
+         return residual, activated
+ 
+-    def route(self, layer, block, state, *, attention=None):
+-        residual, activated = self.activate(layer, state, attention=attention)
++    def route(self, layer, block, state, *, attention=None, retired_attention=None):
++        residual, activated = self.activate(layer, state, attention=attention, retired_attention=retired_attention)
+         if self.granite:
+             ids, probs, _ = block.router(activated)
+         else:
+diff --git a/experiments/compact_moe_route/queue_expert_prefill.py b/experiments/compact_moe_route/queue_expert_prefill.py
+index 54afe6c4fb0d5c5225319a3c75f73ef5f3c47ea9..ce257b8b2aa09792b2ade032a3cf4c5f0ca7adce 100644
+--- a/experiments/compact_moe_route/queue_expert_prefill.py
++++ b/experiments/compact_moe_route/queue_expert_prefill.py
+@@ -1,4 +1,4 @@
+-"""Use fixed OLMoE expert schedules in the indexed queue's prefill capture."""
++"""Select a fixed OLMoE expert schedule inside the indexed prefill capture."""
+ 
+ import torch
+ 
+@@ -9,12 +9,15 @@ from experiments.compact_moe_route.workspace_retired_fc1 import terminal_band
+ from experiments.compact_moe_route.workspace_split_fc1 import equal_storage, execute_fc1_loans, plan_fc1_loans
+ 
+ 
+-PLANS = ("terminal", "joint", "external", "matched_external_spill")
++DUAL_REUSE = ("retired_dual", "retired_dual_panel")
++DUAL_FRESH = ("retired_fresh", "retired_fresh_panel")
++PLANS = ("terminal", "joint", "external", "external_release", "matched_external_spill",
++         "retired_contiguous", *DUAL_REUSE, *DUAL_FRESH)
+ ELIGIBLE_TOKENS = 2048
+ 
+ 
+ class QueueExpertPrefill:
+-    def __init__(self, model, mode):
++    def __init__(self, model, mode, *, route_window=None):
+         self.decoder = LayerwiseDecoder(model, 16)
+         self.mode = mode
+         self.experts, self.intermediate, self.hidden = self.decoder.layers[0][2][1].shape
+@@ -23,27 +26,46 @@ class QueueExpertPrefill:
+             "olmoe", 64, 1024, 2048, 8
+         ):
+             raise ValueError("Trace expert schedules require the validated OLMoE model shape")
+-        workspace = 11.25 if mode == "external" else 8.5
+-        budget = int(workspace * 2**20)
+-        sizes = (536, 672, 840)
++        self.reuse_dual = mode in DUAL_REUSE
++        self.fresh_dual = mode in DUAL_FRESH
++        contiguous = mode == "retired_contiguous"
++        retired_schedule = self.reuse_dual or self.fresh_dual or contiguous
++        self.release_hidden = self.fresh_dual or contiguous or mode == "external_release"
++        external = mode in ("external", "external_release")
++        budget = int((11.25 if external else 8.5) * 2**20)
++        sizes = (1024, 1024) if retired_schedule else (536, 672, 840)
+         max_window = max(sizes)
+-        self.capacity = max_window * self.fanout
+-        self.scratch, _ = equal_storage(self.intermediate, self.experts, self.fanout, budget, max_window)
+-        self.private = 0
++        map_window = route_window or max_window
++        if map_window < max_window:
++            raise ValueError("The route map must cover the largest expert window")
++        self.capacity = map_window * self.fanout
++        self.scratch, self.map_bytes = equal_storage(self.intermediate, self.experts, self.fanout, budget, map_window)
++        self.private = self.panel = 0
++        geometry = ELIGIBLE_TOKENS, self.hidden, self.intermediate, self.fanout
+         if mode == "terminal":
+             self.plan = plan_retired_norm(ELIGIBLE_TOKENS, self.hidden, self.intermediate, self.experts,
+                                          self.fanout, 512, budget, "prefix", tiled_route=True)
+             self.scratch = max(self.scratch, self.plan.external_elements)
+-            self.bands = tuple(terminal_band((s.end - s.first) * self.fanout, self.intermediate,
++            self.bands = tuple(terminal_band((s.end-s.first) * self.fanout, self.intermediate,
+                                              self.hidden, s.width, 16, 128) for s in self.plan.stripes)
++        elif retired_schedule:
++            owned = ELIGIBLE_TOKENS * self.hidden
++            self.panel = self.scratch if mode.endswith("_panel") else 0
++            self.scratch = 2 * owned if contiguous else owned
++            self.plan = plan_fc1_loans(*geometry, self.scratch, max_window, 2, terminal=True, fixed=sizes,
++                                       enabled=not contiguous, retired_elements=0 if contiguous else owned,
++                                       separate_panel_elements=self.panel)
+         else:
+-            external = mode == "external"
+-            self.plan = plan_fc1_loans(ELIGIBLE_TOKENS, self.hidden, self.intermediate, self.fanout,
+-                                       self.scratch, max_window, 3, enabled=not external,
++            self.plan = plan_fc1_loans(*geometry, self.scratch, max_window, 3, enabled=not external,
+                                        fixed=None if external else sizes, terminal=not external)
+             if mode == "matched_external_spill":
+-                self.private = max(((step.end - step.first) * self.fanout - step.primary) * self.intermediate
+-                                   for step in self.plan)
++                self.private = max(((s.end-s.first) * self.fanout - s.primary) * self.intermediate for s in self.plan)
++
++    @property
++    def dedicated_bytes(self):
++        primary = 0 if self.reuse_dual else self.scratch
++        extra = self.scratch if self.fresh_dual else self.private
++        return 2 * (primary + extra + self.panel) + self.map_bytes
+ 
+     def __call__(self, prompt, cache):
+         cohort = Cohort(prompt, cache)
+@@ -53,17 +75,31 @@ class QueueExpertPrefill:
+                 torch.empty(self.experts, device=device, dtype=torch.int32),
+                 torch.empty(self.capacity, device=device, dtype=torch.uint16))
+         for layer, block, weights in self.decoder.layers:
+-            residual, (activation, ids, probs) = self.decoder.route(layer, block, inputs)
+-            scratch = torch.empty(self.scratch, device=device, dtype=activation.dtype)
++            donor = [] if self.reuse_dual else None
++            residual, (activation, ids, probs) = self.decoder.route(layer, block, inputs, retired_attention=donor)
++            if self.release_hidden:
++                inputs.hidden = residual
++            retired = None
++            if self.reuse_dual:
++                scratch = donor.pop().view(-1)
++                retired = inputs.hidden
++                if scratch.numel() != self.scratch or retired.shape != residual.shape or not retired.is_contiguous():
++                    raise ValueError("The retired attention and hidden states must cover their planned expert banks")
++            else:
++                scratch = torch.empty(self.scratch, device=device, dtype=activation.dtype)
++                if self.fresh_dual:
++                    retired = torch.empty_like(residual)
+             if self.mode == "terminal":
+                 output = run_retired_norm(activation, ids, probs, weights, residual.view(-1, self.hidden),
+                                           self.plan, 16, 1.0, scratch, maps, tiled_route=True,
+                                           terminal_bands=self.bands)
+             else:
+                 private = scratch.new_empty(self.private) if self.private else None
++                panel = scratch.new_empty(self.panel) if self.panel else None
+                 output = execute_fc1_loans(activation, ids, probs, weights, residual.view(-1, self.hidden),
+-                                           self.plan, 1.0, scratch, maps, private_spill=private)
+-                del private
++                                           self.plan, 1.0, scratch, maps, private_spill=private,
++                                           retired_hidden=retired, separate_panel=panel)
++                del private, panel
+             inputs.hidden = output.view_as(residual)
+-            del output, residual, activation, ids, probs, scratch
++            del output, residual, activation, ids, probs, scratch, retired
+         return cohort, self.decoder.output(inputs, cohort, last_only=True)
+diff --git a/experiments/compact_moe_route/workspace_split_fc1.py b/experiments/compact_moe_route/workspace_split_fc1.py
+index c61a814d848b0f1a043cdb38d23267d69aa75d8c..2376fcbcc4c61db81fc788e13f8998c0a1bfc758 100644
+--- a/experiments/compact_moe_route/workspace_split_fc1.py
++++ b/experiments/compact_moe_route/workspace_split_fc1.py
+@@ -24,6 +24,9 @@ class Window:
+     primary: int
+     panel_in_norm: bool
+     terminal: object | None
++    spill_in_retired: bool = False
++    panel_in_retired: bool = False
++    panel_in_separate: bool = False
+ 
+ @dataclass(frozen=True)
+ class LoanPlan:
+@@ -54,7 +57,8 @@ def equal_storage(intermediate, experts, fanout, budget, max_chunk):
+ 
+ 
+ def plan_fc1_loans(tokens, hidden, intermediate, fanout, arena, max_chunk, windows,
+-                   *, terminal=False, enabled=True, token_tile=8, fixed=None):
++                   *, terminal=False, enabled=True, token_tile=8, fixed=None, retired_elements=0,
++                   separate_panel_elements=0):
+     """Choose fixed boundaries by counting prefill and merge launches on an aligned grid."""
+     panel_tile = 128
+     block_m = 16
+@@ -66,18 +70,34 @@ def plan_fc1_loans(tokens, hidden, intermediate, fanout, arena, max_chunk, windo
+         rows = (end - first) * fanout
+         primary = min(rows, arena // intermediate)
+         borrowed = (rows - primary) * intermediate
+-        if (borrowed and not enabled) or borrowed > first * hidden:
++        if borrowed and not enabled:
+             return None
+-        new_norm = end * hidden - borrowed
+         external = arena - primary * intermediate
+-        norm_width = new_norm // (rows * panel_tile) * panel_tile
+-        external_width = external // (rows * panel_tile) * panel_tile
+-        width = min(hidden, max(norm_width, external_width))
+-        if not width:
++        tile_cells = rows * panel_tile
++        external_width = external // tile_cells * panel_tile
++        separate_width = separate_panel_elements // tile_cells * panel_tile
++        placements = []
++        for spill_in_retired, capacity in ((False, first * hidden), (True, retired_elements)):
++            if borrowed > capacity or spill_in_retired and not borrowed:
++                continue
++            norm_start = 0 if spill_in_retired else borrowed
++            retired_start = borrowed if spill_in_retired else 0
++            norm_width = (end * hidden - norm_start) // tile_cells * panel_tile
++            retired_width = (retired_elements - retired_start) // tile_cells * panel_tile
++            ordinary_width = max(norm_width, external_width, retired_width)
++            panel_in_separate = separate_width > ordinary_width
++            panel_in_retired = retired_width > max(norm_width, external_width) and not panel_in_separate
++            panel_in_norm = norm_width >= external_width and not (panel_in_retired or panel_in_separate)
++            width = min(hidden, max(ordinary_width, separate_width))
++            if width:
++                placements.append((width, spill_in_retired, panel_in_norm, panel_in_retired, panel_in_separate))
++        if not placements:
+             return None
++        width, spill_in_retired, panel_in_norm, panel_in_retired, panel_in_separate = max(placements)
+         band = (terminal_band(rows, intermediate, hidden, width, block_m, panel_tile, retired_rows=primary)
+                 if terminal else None)
+-        return Window(first, end, width, primary, norm_width >= external_width, band)
++        return Window(first, end, width, primary, panel_in_norm, band, spill_in_retired,
++                      panel_in_retired, panel_in_separate)
+ 
+     if fixed is not None:
+         if len(fixed) != windows or sum(fixed) != tokens or any(not 0 < n <= max_chunk for n in fixed):
+@@ -133,7 +153,7 @@ def _project_fc1(a, weights, offsets, primary, donor, rows, token_ids):
+ 
+ 
+ def execute_fc1_loans(a, ids, probs, weights, residual, plan, scale, external, maps, *,
+-                      audit=False, private_spill=None):
++                      audit=False, private_spill=None, retired_hidden=None, separate_panel=None):
+     from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
+ 
+     up, down = weights
+@@ -142,21 +162,42 @@ def execute_fc1_loans(a, ids, probs, weights, residual, plan, scale, external, m
+     tokens, offsets, inverse = maps
+     route = Route(tokens, offsets, inverse)
+     norm = a.view(-1)
++    retired = None if retired_hidden is None else retired_hidden.view(-1)
++    if retired is not None and audit:
++        banks = (a, residual, external, retired) if separate_panel is None else (a, residual, external, retired, separate_panel)
++        storages = {bank.untyped_storage().data_ptr() for bank in banks}
++        if len(storages) != len(banks):
++            raise AssertionError("The retired hidden cells must be disjoint from all live operands")
+     for step in plan:
+         first, end = step.first, step.end
+         rows = (end - first) * fanout
+         primary_cells = step.primary * intermediate
+         borrowed = (rows - step.primary) * intermediate
+-        if borrowed > first * hidden:
+-            raise AssertionError("FC1 spill overlaps unread normalization input")
++        if step.spill_in_retired:
++            if retired is None or borrowed > retired.numel():
++                raise AssertionError("FC1 spill exceeds the retired hidden storage")
++            spill_source = retired
++        else:
++            if borrowed > first * hidden:
++                raise AssertionError("FC1 spill overlaps unread normalization input")
++            spill_source = norm if private_spill is None else private_spill
+         activation = external[:primary_cells].view(step.primary, intermediate)
+-        spill_source = norm if private_spill is None else private_spill
+         spill = spill_source[:borrowed].view(rows - step.primary, intermediate) if borrowed else None
+         panel_cells = rows * step.width
+         if step.panel_in_norm:
+-            if borrowed + panel_cells > end * hidden:
++            norm_start = 0 if step.spill_in_retired else borrowed
++            if norm_start + panel_cells > end * hidden:
+                 raise AssertionError("FC2 panel reaches live normalization input")
+-            panel_storage = norm[borrowed:borrowed + panel_cells]
++            panel_storage = norm[norm_start:norm_start + panel_cells]
++        elif step.panel_in_retired:
++            retired_start = borrowed if step.spill_in_retired else 0
++            if retired is None or retired_start + panel_cells > retired.numel():
++                raise AssertionError("FC2 panel exceeds the retired hidden storage")
++            panel_storage = retired[retired_start:retired_start + panel_cells]
++        elif step.panel_in_separate:
++            if separate_panel is None or panel_cells > separate_panel.numel():
++                raise AssertionError("FC2 panel exceeds its separate storage")
++            panel_storage = separate_panel[:panel_cells]
+         else:
+             panel_storage = external[primary_cells:primary_cells + panel_cells]
+         panel = panel_storage.view(rows, step.width)
+diff --git a/run_split_expert_queue.py b/run_split_expert_queue.py
+index ea9e0fbe9d730dfdf36a7372e68e343450d9c71b..6ccf9caafd4ab84e67725a0ab540f36b075c6842 100644
+--- a/run_split_expert_queue.py
++++ b/run_split_expert_queue.py
+@@ -46,12 +46,14 @@ def main():
+     parser.add_argument("--trace-archive", type=Path)
+     parser.add_argument("--ledger-dir", type=Path)
+     parser.add_argument("--offsets", type=int, nargs="+", default=[204800, 114688])
++    parser.add_argument("--cap-mib", type=int, default=15360)
++    parser.add_argument("--route-window", type=int)
+     parser.add_argument("--trials", type=int, default=5)
+     parser.add_argument("--arms", nargs="+", default=["terminal", "joint", "external", "matched_external_spill",
+                                                      "terminal_repeat"])
+     args = parser.parse_args()
+-    if args.trials < 1 or len(set(args.arms)) != len(args.arms):
+-        parser.error("Use a positive trial count and distinct labeled arms")
++    if min(args.trials, args.cap_mib) < 1 or len(set(args.arms)) != len(args.arms):
++        parser.error("Use positive trials and a memory limit and distinct labeled arms")
+     args.output.mkdir(parents=True, exist_ok=False)
+     (args.output / "runner.pid").write_text(f"{os.getpid()}\n")
+     corpus = args.data / "granite-input/wikitext-2-raw-v1/test-00000-of-00001.parquet"
+@@ -75,7 +77,7 @@ def main():
+                 if args.offsets.index(offset) % 2:
+                     order.reverse()
+                 old, oracle = workloads[offset]
+-                common = [str(oracle), "--mode", "direct", "--cap-mib", "15360", "--block-m", "16",
++                common = [str(oracle), "--mode", "direct", "--cap-mib", str(args.cap_mib), "--block-m", "16",
+                           "--low-mib", "8.5", "--high-mib", "18", "--offset", str(offset),
+                           "--prefill-policy", "arena_big_borrow", "--lanes", "2", "--survivor-decode",
+                           "overlap", "--decode-on-prefill-stream", "--share-shape-pools",
+@@ -84,6 +86,8 @@ def main():
+                           "--complete-queue", "--queue-decode-plan", "direct_slots", "--steps", old["steps"],
+                           "--prompt-lengths", *old["prompt_lengths"].split("|"),
+                           "--queue-output-lengths", *old["queue_output_lengths"].split("|"), *fixed]
++                if args.route_window:
++                    common.extend(["--queue-expert-route-window", str(args.route_window)])
+                 for arm in order:
+                     stem = args.output / f"{trial}-{offset}-{arm}"
+                     prefix = [str(args.data / "olmoe-input"), str(corpus)]
+diff --git a/summarize_retired_attention_queue.py b/summarize_retired_attention_queue.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..263166b302d41f6bc96a68470190aec808cc7f65
+--- /dev/null
++++ b/summarize_retired_attention_queue.py
+@@ -0,0 +1,110 @@
++"""Summarize exact Azure queue runs using the retired attention banks."""
++
++import argparse
++import csv
++from collections import defaultdict
++import gzip
++import json
++from pathlib import Path
++from statistics import median
++
++
++def load(path):
++    with path.open(newline="") as file:
++        return list(csv.DictReader(file))
++
++
++def save(path, rows):
++    if not rows:
++        return
++    opener = gzip.open if path.suffix == ".gz" else open
++    with opener(path, "wt", newline="") as file:
++        writer = csv.DictWriter(file, dict.fromkeys(k for row in rows for k in row), lineterminator="\n")
++        writer.writeheader()
++        writer.writerows(rows)
++
++
++def p95(values):
++    ordered = sorted(values)
++    index = 0.95 * (len(ordered) - 1)
++    i = int(index)
++    return ordered[i] + (ordered[min(i + 1, len(ordered) - 1)] - ordered[i]) * (index - i)
++
++
++def inc_gap(waves, times):
++    return median(times[request][step] - times[request][step - 1]
++                  for wave in waves for request, step in wave["decoded"])
++
++
++def summarize(source, output):
++    output.mkdir(parents=True, exist_ok=True)
++    statuses = load(source/"status.csv")
++    results, raw, waves = [], [], []
++    grouped = defaultdict(dict)
++    for status in statuses:
++        ident = {k: status[k] for k in ("trial","offset","arm")}
++        if any(status[k] != expected for k,expected in (("timed","timed"),("exact","ok"),("host_exact","True"))):
++            raise ValueError(f"Run did not pass independent verification: {ident}")
++        base = source/"-".join(ident.values())
++        timed, = load(base.with_suffix(".csv"))
++        exact, = load(base.with_suffix(".exact.csv"))
++        trace = json.loads(timed["queue_cpu_delivery_each_ms"])
++        if (int(exact["queue_prefills_exact"]), int(exact["queue_completions_exact"])) != (len(trace),len(trace)):
++            raise ValueError(f"Missing exact request verification: {ident}")
++        if len(trace) != len(timed["queue_arrival_ms"].split("|")):
++            raise ValueError(f"This report requires a clocked arrival trace: {ident}")
++        spans = json.loads(timed["queue_specialist_waves"])
++        lengths = list(map(int,timed["prompt_lengths"].split("|")))
++        target = [r for r,n in enumerate(lengths) if n==2048]
++        cap = int(timed["cap_mib"])*2**20
++        for phase,r in (("timed",timed),("exact",exact)):
++            if max(int(r[key]) for key in ("setup_peak_reserved_bytes","peak_reserved_bytes")) > cap:
++                raise ValueError(f"Unexpected native memory reservation: {ident}")
++            raw.append(dict(**ident,phase=phase,**{k:v for k,v in r.items() if k!="offset"}))
++        stats = dict(
++            output_tps=float(timed["queue_output_tokens_per_s"]),
++            queue_wall_ms=float(timed["queue_wall_ms"]),
++            first_cpu_p95_ms=p95([row[0] for row in trace]),
++            completed_cpu_p95_ms=p95([row[-1] for row in trace]),
++            max_token_gap_p95_ms=p95([max(b-a for a,b in zip(row,row[1:])) for row in trace]),
++            specialist_first_cpu_ms=median(trace[r][0] for r in target),
++            specialist_incumbent_gap_ms=inc_gap(spans, trace),
++            specialist_wave_prefill_gpu_ms=median(w["prefill_gpu_ms"] for w in spans),
++            specialist_admissions=len(target),
++            expert_map_bytes=int(timed["queue_expert_map_bytes"]),
++            expert_dedicated_bytes=int(timed["queue_expert_dedicated_bytes"]),
++            allocated_peak_bytes=int(timed["peak_allocated_bytes"]),
++            reserved_peak_bytes=int(timed["peak_reserved_bytes"]),
++        )
++        results.append(dict(**ident,**stats))
++        grouped[ident["offset"],ident["trial"]][ident["arm"]]=stats
++        for w in spans:
++            waves.append(dict(**ident,request=w["request"],decode_width=len(w["decoded"]),prefill_gpu_ms=w["prefill_gpu_ms"],
++                              wave_ms=w["wave_ms"],requests_and_steps=json.dumps(w["decoded"],separators=(",",":"))))
++    pairs=[]
++    for (offset,trial),group in sorted(grouped.items()):
++        for baseline in ("joint","retired_fresh","retired_contiguous"):
++            if baseline not in group:
++                continue
++            for candidate in ("retired_dual","retired_dual_panel","joint_repeat"):
++                if candidate not in group or (candidate=="joint_repeat" and baseline!="joint"):
++                    continue
++                for metric,value in group[candidate].items():
++                    if metric!="specialist_admissions":
++                        control=group[baseline][metric]
++                        pairs.append(dict(offset=offset,trial=trial,control=baseline,candidate=candidate,metric=metric,
++                                          control_value=control,candidate_value=value,change=value-control))
++    for name,rows in (("raw.csv.gz",raw),("runs.csv",results),("waves.csv",waves),("pairs.csv",pairs),("status.csv",statuses)):
++        save(output/name,rows)
++
++
++def main():
++    parser=argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("source",type=Path)
++    parser.add_argument("output",type=Path)
++    args=parser.parse_args()
++    summarize(args.source,args.output)
++
++
++if __name__=="__main__":
++    main()
