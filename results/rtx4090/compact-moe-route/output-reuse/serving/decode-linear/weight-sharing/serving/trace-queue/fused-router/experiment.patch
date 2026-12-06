@@ -1,0 +1,373 @@
+diff --git a/experiments/compact_moe_route/bench_kv_graph_indexed.py b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+index 816d348..15c268d 100644
+--- a/experiments/compact_moe_route/bench_kv_graph_indexed.py
++++ b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+@@ -336 +336,21 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+-        layerwise = LayerwiseDecoder(model, args.block_m)
++        attention = vocabulary = projections = None
++        if args.decode_gemv_library is not None:
++            from experiments.compact_moe_route.decode_projection_order import AdaptiveVocabulary, PackedProjections
++            from experiments.compact_moe_route.exact_decode_gemv import DecodeProjections
++
++            projections = DecodeProjections(args.decode_gemv_library)
++            if args.decode_attention_rows is not None:
++                attention = PackedProjections(projections, args.decode_attention_rows, 8)
++            if args.decode_vocabulary_prefetch:
++                vocabulary = AdaptiveVocabulary(projections, model.config.model_type)
++            elif args.decode_vocabulary_rows is not None:
++                vocabulary = PackedProjections(projections, args.decode_vocabulary_rows, 4)
++        if args.fused_selector_library is not None:
++            from experiments.compact_moe_route.fused_router_selection import Selector
++
++            fused_selector = Selector(args.fused_selector_library)
++        else:
++            fused_selector = None
++        layerwise = LayerwiseDecoder(model, args.block_m, attention_projections=attention,
++                                     vocabulary_projection=vocabulary, router_selection=args.decode_router_selection,
++                                     router_projection=projections, fused_selector=fused_selector)
+@@ -654,0 +675,4 @@ def main():
++    parser.add_argument("--decode-gemv-library", type=Path, help="FP16 Ada singleton-order projection library")
++    parser.add_argument("--decode-attention-rows", type=int, choices=(1, 2, 4, 8))
++    parser.add_argument("--decode-vocabulary-rows", type=int, choices=(1, 2, 4, 8))
++    parser.add_argument("--decode-vocabulary-prefetch", action="store_true")
+@@ -665,0 +690,3 @@ def main():
++    parser.add_argument("--decode-router-selection", choices=("batched", "shared", "fused"),
++                        help="Batch router selection with singleton or calibrated shared FP16 projections")
++    parser.add_argument("--fused-selector-library", type=Path, help="CUDA selector with the original FP16 routing order")
+@@ -710,0 +738,14 @@ def main():
++    if args.decode_vocabulary_prefetch and args.decode_vocabulary_rows is not None:
++        parser.error("Select adaptive or fixed vocabulary projection rows")
++    if args.decode_router_selection is not None and args.queue_decode_plan != "direct_slots":
++        parser.error("Packed router selection requires the direct-slots queue")
++    if (args.decode_router_selection == "fused") != (args.fused_selector_library is not None):
++        parser.error("Supply the standalone library for the fused router")
++    if args.decode_router_selection == "fused" and torch.cuda.get_device_capability() != (8, 9):
++        parser.error("Use the validated Ada selector on compute capability 8.9")
++    selected_exact = (args.decode_attention_rows is not None or args.decode_vocabulary_rows is not None
++                      or args.decode_vocabulary_prefetch or args.decode_router_selection == "shared")
++    if selected_exact != (args.decode_gemv_library is not None):
++        parser.error("Supply the GEMV library and choose at least one exact projection")
++    if selected_exact and (args.queue_decode_plan == "serial" or torch.cuda.get_device_capability() != (8, 9)):
++        parser.error("The exact projections require a grouped queue on the measured Ada device")
+@@ -744,0 +786,4 @@ def main():
++                or timed.get("decode_attention_rows", "") != str(args.decode_attention_rows or "")
++                or timed.get("decode_vocabulary_rows", "") != str(args.decode_vocabulary_rows or "")
++                or timed.get("decode_vocabulary_prefetch", "False") != str(args.decode_vocabulary_prefetch)
++                or timed.get("decode_router_selection", "") != (args.decode_router_selection or "")
+@@ -808,0 +854,4 @@ def main():
++           "decode_attention_rows": args.decode_attention_rows,
++           "decode_vocabulary_rows": args.decode_vocabulary_rows,
++           "decode_vocabulary_prefetch": args.decode_vocabulary_prefetch,
++           "decode_router_selection": args.decode_router_selection,
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 3232465..bbafe4f 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -137 +137,2 @@ class LayerwiseDecoder:
+-    def __init__(self, model, block_m):
++    def __init__(self, model, block_m, *, attention_projections=None, vocabulary_projection=None,
++                 router_selection=None, router_projection=None, fused_selector=None):
+@@ -141,0 +143,5 @@ class LayerwiseDecoder:
++        self.attention_projections = attention_projections
++        self.vocabulary_projection = vocabulary_projection
++        self.router_selection = router_selection
++        self.router_projection = router_projection
++        self.fused_selector = fused_selector
+@@ -157 +163 @@ class LayerwiseDecoder:
+-    def route(self, layer, block, state):
++    def activate(self, layer, state, *, attention=None):
+@@ -159,5 +165,6 @@ class LayerwiseDecoder:
+-        attention, _ = layer.self_attn(
+-            hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
+-            position_ids=state.position, past_key_values=state.cache, use_cache=True,
+-            position_embeddings=state.rotary,
+-        )
++        if attention is None:
++            attention, _ = layer.self_attn(
++                hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
++                position_ids=state.position, past_key_values=state.cache, use_cache=True,
++                position_embeddings=state.rotary,
++            )
+@@ -165,0 +173,4 @@ class LayerwiseDecoder:
++        return residual, activated
++
++    def route(self, layer, block, state, *, attention=None):
++        residual, activated = self.activate(layer, state, attention=attention)
+@@ -178,0 +190,3 @@ class LayerwiseDecoder:
++        return self.finish_output(cohort, logits)
++
++    def finish_output(self, cohort, logits):
+@@ -183,0 +198,21 @@ class LayerwiseDecoder:
++    def route_packed(self, layer, block, states, attended):
++        from experiments.compact_moe_route.decode_router_selection import (
++            select_router_experts, shared_router_logits, singleton_router_logits,
++        )
++
++        residuals, activations = zip(*(self.activate(layer, state, attention=attention)
++                                        for state, attention in zip(states, attended, strict=True)), strict=True)
++        router = block.router if self.granite else block.gate
++        if self.router_selection == "shared":
++            packed, logits = shared_router_logits(activations, router, self.router_projection, 1, 32)
++        else:
++            packed = torch.cat(activations)
++            logits = singleton_router_logits(activations, router)
++        if self.router_selection == "fused":
++            if router.top_k != 8 or (not self.granite and router.norm_topk_prob):
++                raise ValueError("The fused router requires top-8 without OLMoE renormalization")
++            ids, probabilities = self.fused_selector(logits, self.granite, False)
++        else:
++            ids, probabilities = select_router_experts(logits, router, granite=self.granite)
++        return residuals, (packed, ids, probabilities)
++
+@@ -193,3 +228,2 @@ class LayerwiseDecoder:
+-            residuals, routed = zip(*(self.route(layer, block, state) for state in states), strict=True)
+-            if method == "layerwise":
+-                results = [decode_slots(*item, weights, self.block_m, method="direct_slots") for item in routed]
++            if self.attention_projections is None:
++                attended = (None,) * len(states)
+@@ -197,6 +231,8 @@ class LayerwiseDecoder:
+-                packed = (pack_queue_rows(routed) if use_fused_pack
+-                          else tuple(torch.cat(parts, dim=0) for parts in zip(*routed, strict=True)))
+-                projected = (decode_expert(*packed, weights, self.block_m, "mixed", False)
+-                             if method == "grouped" else decode_slots(*packed, weights, self.block_m, method=method))
+-                results = projected.split(1)
+-                del projected
++                from experiments.compact_moe_route.decode_projection_order import attention_by_weight
++
++                attended = attention_by_weight(layer, states, projections=self.attention_projections)
++            if self.router_selection is not None:
++                if method != "direct_slots":
++                    raise ValueError("Packed router selection is tested with direct slots")
++                residuals, packed = self.route_packed(layer, block, states, attended)
++                results = decode_slots(*packed, weights, self.block_m, method=method).split(1)
+@@ -203,0 +240,12 @@ class LayerwiseDecoder:
++            else:
++                residuals, routed = zip(*(self.route(layer, block, state, attention=attention)
++                                          for state, attention in zip(states, attended, strict=True)), strict=True)
++                if method == "layerwise":
++                    results = [decode_slots(*item, weights, self.block_m, method="direct_slots") for item in routed]
++                else:
++                    packed = (pack_queue_rows(routed) if use_fused_pack
++                              else tuple(torch.cat(parts, dim=0) for parts in zip(*routed, strict=True)))
++                    projected = (decode_expert(*packed, weights, self.block_m, "mixed", False)
++                                 if method == "grouped" else decode_slots(*packed, weights, self.block_m, method=method))
++                    results = projected.split(1)
++                    del projected, packed
+@@ -206,2 +254,8 @@ class LayerwiseDecoder:
+-            del residuals, routed, results, residual, result
+-        return [self.output(state, cohort, last_only=True) for state, cohort in zip(states, cohorts, strict=True)]
++            del residuals, results, residual, result
++            if self.router_selection is None:
++                del routed
++        if self.vocabulary_projection is None:
++            return [self.output(state, cohort, last_only=True) for state, cohort in zip(states, cohorts, strict=True)]
++        normalized = [self.body.norm(state.hidden)[:, -1:, :] for state in states]
++        heads, = self.vocabulary_projection((self.model.lm_head,), normalized)
++        return [self.finish_output(cohort, logits) for cohort, logits in zip(cohorts, heads, strict=True)]
+diff --git a/experiments/compact_moe_route/decode_projection_order.py b/experiments/compact_moe_route/decode_projection_order.py
+new file mode 100644
+index 0000000..a297449
+--- /dev/null
++++ b/experiments/compact_moe_route/decode_projection_order.py
+@@ -0,0 +1,82 @@
++"""Reorder unchanged one-row Q, K, V, and O projections across decode requests."""
++
++import torch
++
++from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
++from transformers.models.granitemoe import modeling_granitemoe
++from transformers.models.olmoe import modeling_olmoe
++
++from experiments.compact_moe_route.exact_decode_gemv import ExplicitWeightLoads
++
++
++def attention_by_weight(layer, states, *, projections=None):
++    attention = layer.self_attn
++    model_type = attention.config.model_type
++    model = {"olmoe": modeling_olmoe, "granitemoe": modeling_granitemoe}[model_type]
++    attend = ALL_ATTENTION_FUNCTIONS.get_interface(attention.config._attn_implementation,
++                                                  model.eager_attention_forward)
++    hidden = [layer.input_layernorm(state.hidden) for state in states]
++    if projections is None:
++        query = [attention.q_proj(item) for item in hidden]
++        key = [attention.k_proj(item) for item in hidden]
++        value = [attention.v_proj(item) for item in hidden]
++    else:
++        query, key, value = projections(
++            (attention.q_proj, attention.k_proj, attention.v_proj), hidden)
++    contexts = []
++    for state, q, k, v in zip(states, query, key, value, strict=True):
++        if model_type == "olmoe":
++            q, k = attention.q_norm(q), attention.k_norm(k)
++            clip = attention.config.clip_qkv
++            if clip is not None:
++                for item in (q, k, v):
++                    item.clamp_(-clip, clip)
++        shape = (*state.hidden.shape[:-1], -1, attention.head_dim)
++        q, k, v = (item.view(shape).transpose(1, 2) for item in (q, k, v))
++        q, k = model.apply_rotary_pos_emb(q, k, *state.rotary)
++        k, v = state.cache.update(k, v, attention.layer_idx)
++        kwargs = {}
++        if model_type == "olmoe":
++            kwargs["sliding_window"] = getattr(attention.config, "sliding_window", None)
++        weighted, _ = attend(attention, q, k, v, state.mask, dropout=0.0,
++                             scaling=attention.scaling, use_cache=True, **kwargs)
++        contexts.append(weighted.reshape(*state.hidden.shape[:-1], -1).contiguous())
++    if projections is None:
++        return [attention.o_proj(context) for context in contexts]
++    result, = projections((attention.o_proj,), contexts)
++    return result
++
++
++class PackedProjections:
++    def __init__(self, driver, rows, tile):
++        self.driver, self.rows, self.tile = driver, rows, tile
++
++    def __call__(self, modules, inputs):
++        packed = torch.cat(inputs, dim=0)
++        outputs = []
++        for module in modules:
++            if module.bias is not None:
++                raise ValueError("Use a measured bias-free projection")
++            buffer = torch.empty((*packed.shape[:-1], module.out_features),
++                                 dtype=packed.dtype, device=packed.device)
++            result = self.driver.apply(module.weight, packed, None, buffer, self.rows, self.tile)
++            outputs.append(result.split(1, dim=0))
++        return outputs
++
++
++class AdaptiveVocabulary:
++    """Choose the exact vocabulary projection from the current number of live requests."""
++
++    def __init__(self, driver, model_type):
++        olmoe = model_type == "olmoe"
++        four = ExplicitWeightLoads(driver, "prefetch4_sync") if olmoe else driver
++        eight = ExplicitWeightLoads(driver, "prefetch4_sync" if olmoe else "once")
++        self.four = PackedProjections(four, 4, 4)
++        self.eight = PackedProjections(eight, 8, 4)
++
++    def __call__(self, modules, inputs):
++        if len(inputs) > 4:
++            return self.eight(modules, inputs)
++        if len(inputs) == 4:
++            return self.four(modules, inputs)
++        return tuple(tuple(module(item) for item in inputs) for module in modules)
+diff --git a/experiments/compact_moe_route/decode_router_selection.py b/experiments/compact_moe_route/decode_router_selection.py
+new file mode 100644
+index 0000000..129e19b
+--- /dev/null
++++ b/experiments/compact_moe_route/decode_router_selection.py
+@@ -0,0 +1,33 @@
++"""Batch the post-projection operations while preserving singleton FP16 GEMVs."""
++
++import torch
++from torch.nn import functional as F
++
++
++def select_router_experts(logits, router, *, granite):
++    if granite:
++        top_values, ids = logits.float().topk(router.top_k, dim=-1)
++        probabilities = top_values.softmax(dim=-1)
++    else:
++        top_values, ids = logits.softmax(dim=-1, dtype=torch.float32).topk(router.top_k, dim=-1)
++        probabilities = top_values / top_values.sum(dim=-1, keepdim=True) if router.norm_topk_prob else top_values
++    return ids, probabilities.to(logits.dtype)
++
++
++def singleton_router_logits(activations, router):
++    return torch.cat([F.linear(row, router.weight) for row in activations], dim=0)
++
++
++def singleton_router_logits_into(activations, router):
++    output = activations[0].new_empty((len(activations), router.num_experts))
++    transposed = router.weight.T
++    for row, destination in zip(activations, output.split(1), strict=True):
++        torch.mm(row, transposed, out=destination)
++    return output
++
++
++def shared_router_logits(activations, router, driver, sharing, lanes):
++    packed = torch.cat(activations)
++    output = packed.new_empty((len(activations), 1, router.num_experts))
++    driver.apply(router.weight, packed.unsqueeze(1), None, output, sharing, 4, lane_count=lanes)
++    return packed, output.squeeze(1)
+diff --git a/experiments/compact_moe_route/exact_decode_gemv.py b/experiments/compact_moe_route/exact_decode_gemv.py
+index f72f689..8238669 100644
+--- a/experiments/compact_moe_route/exact_decode_gemv.py
++++ b/experiments/compact_moe_route/exact_decode_gemv.py
+@@ -21 +21 @@ class DecodeProjections:
+-    def apply(self, weight, inputs, pointers, output, rows, per_block):
++    def apply(self, weight, inputs, pointers, output, rows, per_block, *, lane_count=None):
+@@ -38,0 +39 @@ class DecodeProjections:
++        lanes = LANES[width, hidden] if lane_count is None else lane_count
+@@ -41 +42 @@ class DecodeProjections:
+-                             hidden, width, output.shape[0], rows, LANES[width, hidden], per_block,
++                             hidden, width, output.shape[0], rows, lanes, per_block,
+@@ -45,0 +47,21 @@ class DecodeProjections:
++
++
++class ExplicitWeightLoads:
++    def __init__(self, driver, mode):
++        self.launch = driver.library.launch_measured_weight_load
++        self.launch.argtypes = [ctypes.c_void_p] * 3 + [ctypes.c_int] * 6 + [ctypes.c_void_p]
++        self.launch.restype = ctypes.c_int
++        self.mode = mode
++
++    def apply(self, weight, inputs, pointers, output, rows, per_block):
++        width, hidden = weight.shape
++        if (pointers is not None or per_block != 4 or inputs is None or
++                inputs.shape != (output.shape[0], 1, hidden) or output.shape != (inputs.shape[0], 1, width)):
++            raise ValueError("Use the matched packed weight-load test geometry")
++        loads = {"once": 1, "prefetch4_sync": -1, "prefetch1_sync": -2}[self.mode]
++        status = self.launch(weight.data_ptr(), inputs.data_ptr(), output.data_ptr(), hidden, width,
++                             inputs.shape[0], rows, LANES[width, hidden], loads,
++                             torch.cuda.current_stream(weight.device).cuda_stream)
++        if status:
++            raise RuntimeError(f"Coefficient load test failed with CUDA status {status}")
++        return output
+diff --git a/experiments/compact_moe_route/fused_router_selection.py b/experiments/compact_moe_route/fused_router_selection.py
+new file mode 100644
+index 0000000..b011e49
+--- /dev/null
++++ b/experiments/compact_moe_route/fused_router_selection.py
+@@ -0,0 +1,40 @@
++"""Launch the standalone exact CUDA router selector."""
++
++import ctypes
++
++import torch
++
++
++class Selector:
++    def __init__(self, path):
++        self.library = ctypes.CDLL(str(path.resolve()))
++        self.launch = self.library.launch_exact_router_selection
++        self.normalize = self.library.launch_exact_router_normalization
++        pointer, integer = ctypes.c_void_p, ctypes.c_int
++        self.launch.argtypes = [pointer] * 3 + [integer] * 4 + [pointer]
++        self.normalize.argtypes = [pointer, pointer, integer, pointer]
++        self.launch.restype = self.normalize.restype = integer
++
++    def __call__(self, scores, granite, compact):
++        if scores.ndim != 2 or not scores.is_cuda or scores.dtype != torch.float16 or not scores.is_contiguous():
++            raise ValueError("Use a contiguous matrix of CUDA FP16 routing scores")
++        count, experts = scores.shape
++        ids = scores.new_empty((count, 8), dtype=torch.long)
++        probabilities = scores.new_empty(ids.shape)
++        stream = torch.cuda.current_stream(scores.device).cuda_stream
++        status = self.launch(scores.data_ptr(), ids.data_ptr(), probabilities.data_ptr(),
++                             count, experts, int(granite), int(compact), stream)
++        if status:
++            raise RuntimeError(f"Fused selector launch failed with CUDA status {status}")
++        return ids, probabilities
++
++    def normalized(self, scores):
++        if (scores.ndim != 2 or scores.shape[1] != 64 or not scores.is_cuda
++                or scores.dtype != torch.float16 or not scores.is_contiguous()):
++            raise ValueError("Use a contiguous matrix of OLMoE's 64-expert CUDA FP16 scores")
++        output = scores.new_empty(scores.shape, dtype=torch.float32)
++        stream = torch.cuda.current_stream(scores.device).cuda_stream
++        status = self.normalize(scores.data_ptr(), output.data_ptr(), len(scores), stream)
++        if status:
++            raise RuntimeError(f"Normalization probe failed with CUDA status {status}")
++        return output

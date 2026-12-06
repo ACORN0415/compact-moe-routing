@@ -27,3 +27,5 @@ RTX 4090의 실제 FP16 Granite 3.0과 OLMoE에서 24개 요청을 처리했다.
 - Granite는 `--cap-mib 3200 --block-m 32 --low-mib 4.5 --high-mib 9`, OLMoE는 `--cap-mib 15360 --block-m 16 --low-mib 8.5 --high-mib 18`을 사용한다. 오프셋, 프롬프트·출력 길이는 [입력 표](workload.csv)의 `--offset`, `--prompt-lengths`, `--queue-output-lengths`로 지정한다.
 - 시간 측정에 `--timed-queue --cpu-delivery --queue-host-delivery pinned_stream --queue-warmup --queue-warmup-all-ready --queue-arrival-ms ... --phase-log PHASES`를 지정한다. 투영 공유에는 `--decode-gemv-library LIBRARY --decode-attention-rows 2`, 어휘층 공유에는 `--decode-vocabulary-rows 4`도 넣는다. 하위 프로세스 NVML은 `monitor_gpu_process_tree`로 기록한다.
 - 정확성 재생은 시간·도착·CPU 전달 관련 인자 대신 `--queue-replay TIMED.csv`를 사용하고, 같은 투영 인자를 유지한다.
+
+[정확한 CUDA 선택기의 Azure 대조](fused-router/README.ko.md)는 기존 PyTorch 배치 선택을 고정 기준으로 두 번 반복했다.
