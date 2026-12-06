@@ -49,3 +49,5 @@ vLLM에는 softmax와 top-k를 융합하는 CUDA 구현이 있다. 이 실험의
 [디코드 출력 두 버퍼의 재사용](expert-entry-banks/README.ko.md)은 같은 연산에서 주소만 바꾸고 독립 캡처로 피크를 비교했다.
 
 [Attention과 어휘 투영의 정확한 정규화](decode-norm-banks/README.ko.md)는 정규화 결과를 투영 배열에 직접 쓰고 적용 범위를 한 단계씩 넓혔다.
+
+[전문가 입력·출력 잔차의 독립 대조](expert-boundary/README.ko.md)는 병합 및 잔차 커널 시간을 함께 재고 두 융합의 효과를 분리했다.

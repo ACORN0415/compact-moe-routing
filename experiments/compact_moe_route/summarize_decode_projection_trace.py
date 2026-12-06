@@ -107,7 +107,30 @@ def norm_projection_positions(kernels, phases, geometry, router_order):
                     yield index, tag
 
 
-def summarize(database, *, profile_expert_entry=False, profile_norm_banks=False):
+def expert_epilogue_positions(kernels, phases, scenario, router_order):
+    if not router_order or not router_order.startswith(("fused-entry-separate-", "fused-entry-epilogue-")):
+        raise ValueError("Use the paired expert boundary profile")
+    separate = router_order.startswith("fused-entry-separate-")
+    operations = ("MulFunctor<float>", "CUDAFunctor_add<c10::Half>") if scenario.startswith("granite") else (
+        "CUDAFunctor_add<c10::Half>",
+    )
+    for index, kind in enumerate(phases):
+        if kind != "expert_combine":
+            continue
+        if separate:
+            next_kernels = kernels[index + 1:index + 1 + len(operations)]
+            if len(next_kernels) != len(operations) or any(
+                operation not in item["demangled"] for operation, item in zip(operations, next_kernels, strict=True)
+            ):
+                raise ValueError("Missing packed FP16 residual operations after expert combine")
+            yield from range(index + 1, index + 1 + len(operations))
+        elif index + 1 < len(kernels) and any(
+            operation in kernels[index + 1]["demangled"] for operation in operations
+        ):
+            raise ValueError("Unexpected separate residual operation after fused expert combine")
+
+
+def summarize(database, *, profile_expert_entry=False, profile_norm_banks=False, profile_expert_epilogue=False):
     with database.with_suffix(".csv").open(newline="") as handle:
         measured = list(csv.DictReader(handle))
     verified = {(r["scenario"], r["policy"], r["offset"], r["order"], r["repeat"], r["projection_policy"]): r
@@ -192,9 +215,12 @@ def summarize(database, *, profile_expert_entry=False, profile_norm_banks=False)
                         raise ValueError("Use the paired exact norm-bank profile")
                     for index, tag in norm_projection_positions(kernels, phases, geometry, router_order):
                         phases[index] = tag
+                if profile_expert_epilogue and decode:
+                    for index in expert_epilogue_positions(kernels, phases, scenario, router_order):
+                        phases[index] = "expert_residual"
                 for index, (kernel, kind) in enumerate(zip(kernels, phases, strict=True)):
                     by_phase.setdefault(kind, []).append(kernel["end_ns"] - kernel["begin_ns"])
-                    if kind in raw_phases or kind in {"expert_entry", "pre_attention_norm", "pre_vocabulary_norm"}:
+                    if kind in raw_phases or kind in {"expert_entry", "expert_residual", "pre_attention_norm", "pre_vocabulary_norm"}:
                         raw.setdefault(kind, []).append(dict(**identity, index=index, phase=kind, **dict(kernel)))
                 if decode:
                     launches_per_layer = 4 if method.startswith("rows") else 4 * geometry.requests
@@ -238,11 +264,13 @@ def main():
                         help="Record kernels between each packed O projection and the first singleton gate")
     parser.add_argument("--normalization-banks", action="store_true",
                         help="Record the singleton norm and packing before QKV and the vocabulary projection")
+    parser.add_argument("--expert-epilogue", action="store_true",
+                        help="Record FP16 scaling and residual writes after the separate expert combine")
     args = parser.parse_args()
     phases, selected = [], []
     for database in args.databases:
         for timing, raw in summarize(database, profile_expert_entry=args.expert_entry,
-                                     profile_norm_banks=args.normalization_banks):
+                                     profile_norm_banks=args.normalization_banks, profile_expert_epilogue=args.expert_epilogue):
             phases.append(timing)
             selected.extend(raw)
     write_csv(args.summary, phases)
