@@ -1,0 +1,13 @@
+scenario,stage,cap_mib,exit
+granite_conversation,micro,3508,0
+granite_conversation,exact-gate,3508,0
+granite_conversation,waves,3508,0
+granite_conversation,profile,3508,0
+toolagent,micro,15186,0
+toolagent,exact-gate,15186,0
+toolagent,waves,15186,0
+toolagent,profile,15186,0
+granite31_toolagent,micro,7706,0
+granite31_toolagent,exact-gate,7706,0
+granite31_toolagent,waves,7706,0
+granite31_toolagent,profile,7706,0

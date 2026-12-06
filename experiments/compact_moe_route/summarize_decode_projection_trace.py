@@ -66,7 +66,25 @@ def phase(kernel, geometry, decode, profile_router=False):
     return "other"
 
 
-def summarize(database):
+def expert_entry_positions(kernels, phases, geometry, layers, router_order):
+    projections = [i for i, name in enumerate(phases) if name == "projection"]
+    gates = [i for i, name in enumerate(phases) if name == "router_gemv"]
+    if len(projections) != layers * 4 or len(gates) != layers * geometry.requests:
+        raise ValueError("Expert-entry ranges require four packed attention projections and singleton gates")
+    boundaries = zip(projections[3::4], gates[::geometry.requests], strict=True)
+    positions = []
+    for output, gate in boundaries:
+        indices = range(output + 1, gate)
+        if not indices or any(phases[i] not in {"concatenate", "other"} for i in indices):
+            raise ValueError("Unexpected kernels between the attention output and the gate")
+        custom = sum(kernels[i]["kernel"] == "exact_expert_entry" for i in indices)
+        if custom != int(router_order.startswith("fused-entry-")):
+            raise ValueError("Unexpected exact expert-entry launch count")
+        positions.extend(indices)
+    return positions
+
+
+def summarize(database, *, profile_expert_entry=False):
     with database.with_suffix(".csv").open(newline="") as handle:
         measured = list(csv.DictReader(handle))
     verified = {(r["scenario"], r["policy"], r["offset"], r["order"], r["repeat"], r["projection_policy"]): r
@@ -139,10 +157,16 @@ def summarize(database):
                 raw = {}
                 identity = dict(profile=database.stem, scenario=scenario, method=method, offset=offset,
                                 order=order, repeat=repeat, stage=stage)
-                for index, kernel in enumerate(kernels):
-                    kind = phase(kernel, geometry, decode, profile_router=bool(router_order))
+                phases = [phase(kernel, geometry, decode, profile_router=bool(router_order)) for kernel in kernels]
+                if profile_expert_entry and decode:
+                    if not (method.startswith("rows") and router_order
+                            and (router_order == "batched" or router_order.startswith("fused-"))):
+                        raise ValueError("Expert-entry profiling requires packed attention and singleton router projections")
+                    for index in expert_entry_positions(kernels, phases, geometry, expected_layers[stage], router_order):
+                        phases[index] = "expert_entry"
+                for index, (kernel, kind) in enumerate(zip(kernels, phases, strict=True)):
                     by_phase.setdefault(kind, []).append(kernel["end_ns"] - kernel["begin_ns"])
-                    if kind in raw_phases:
+                    if kind in raw_phases or kind == "expert_entry":
                         raw.setdefault(kind, []).append(dict(**identity, index=index, phase=kind, **dict(kernel)))
                 if decode:
                     launches_per_layer = 4 if method.startswith("rows") else 4 * geometry.requests
@@ -182,10 +206,12 @@ def main():
     parser.add_argument("summary", type=Path)
     parser.add_argument("kernels", type=Path)
     parser.add_argument("databases", type=Path, nargs="+")
+    parser.add_argument("--expert-entry", action="store_true",
+                        help="Record kernels between each packed O projection and the first singleton gate")
     args = parser.parse_args()
     phases, selected = [], []
     for database in args.databases:
-        for timing, raw in summarize(database):
+        for timing, raw in summarize(database, profile_expert_entry=args.expert_entry):
             phases.append(timing)
             selected.extend(raw)
     write_csv(args.summary, phases)
