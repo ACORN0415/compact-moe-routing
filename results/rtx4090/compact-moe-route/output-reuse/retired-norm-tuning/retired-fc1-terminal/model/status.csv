@@ -1,0 +1,4 @@
+scenario,budget_mib,chunk,blocks,burst,exit
+granite,4.5,568,16,4,0
+granite31,4.5,568,16,4,0
+olmoe,8.5,512,16,4,0

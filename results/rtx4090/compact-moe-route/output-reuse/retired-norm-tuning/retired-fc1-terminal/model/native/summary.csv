@@ -1,0 +1,25 @@
+allocator,scenario,budget_mib,chunk,limit_mib,mode,exit,peak_allocated_bytes,graph_peak_allocated_bytes,graph_peak_reserved_bytes,replay_peak_reserved_bytes,terminal_disjoint_bytes,outcome,last_stage,requested_allocation
+native,granite,4.5,568,none,columns,0,2813079040,2821698048,2864709632,2864709632,0,exact,,
+native,granite,4.5,568,none,retired,0,2813079040,2821698048,2864709632,2864709632,0,exact,,
+native,granite,4.5,568,none,disjoint,0,2817273344,2825433600,2864709632,2864709632,3489792,exact,,
+native,granite31,4.5,568,none,columns,0,6800120320,6808739328,6849298432,6847201280,0,exact,,
+native,granite31,4.5,568,none,retired,0,6800120320,6808739328,6849298432,6847201280,0,exact,,
+native,granite31,4.5,568,none,disjoint,0,6803855872,6812474880,6849298432,6847201280,3489792,exact,,
+native,olmoe,8.5,512,none,columns,0,14200296960,14208918016,14375976960,14373879808,0,exact,,
+native,olmoe,8.5,512,none,retired,0,14200296960,14208918016,14375976960,14373879808,0,exact,,
+native,olmoe,8.5,512,none,disjoint,0,14206588416,14215209472,14384365568,14382268416,6291456,exact,,
+native,olmoe,8.5,512,13710,disjoint,1,,,,,,oom,graph_construction,16.00 MiB
+native,olmoe,8.5,512,13710,retired,0,14200296960,14208918016,14375976960,14373879808,0,exact,,
+native,olmoe,8.5,512,13710,columns,0,14200296960,14208918016,14375976960,14373879808,0,exact,,
+expandable12,granite,4.5,568,none,columns,0,2813079040,2821698048,2862612480,2862612480,0,exact,,
+expandable12,granite,4.5,568,none,retired,0,2813079040,2821698048,2862612480,2862612480,0,exact,,
+expandable12,granite,4.5,568,none,disjoint,0,2816568832,2825187840,2862612480,2862612480,3489792,exact,,
+expandable12,granite31,4.5,568,none,columns,0,6789643776,6798262784,6843006976,6840909824,0,exact,,
+expandable12,granite31,4.5,568,none,retired,0,6789643776,6798262784,6843006976,6840909824,0,exact,,
+expandable12,granite31,4.5,568,none,disjoint,0,6793133568,6801752576,6843006976,6840909824,3489792,exact,,
+expandable12,olmoe,8.5,512,none,columns,0,14200296960,14208918016,14243856384,14243856384,0,exact,,
+expandable12,olmoe,8.5,512,none,retired,0,14200296960,14208918016,14243856384,14243856384,0,exact,,
+expandable12,olmoe,8.5,512,none,disjoint,0,14206588416,14215209472,14256439296,14256439296,6291456,exact,,
+expandable12,olmoe,8.5,512,13584,disjoint,1,,,,,,oom,graph_construction,16.00 MiB
+expandable12,olmoe,8.5,512,13584,retired,1,,,,,,oom,graph_construction,16.00 MiB
+expandable12,olmoe,8.5,512,13584,columns,1,,,,,,oom,graph_construction,16.00 MiB

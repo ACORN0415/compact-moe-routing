@@ -17,11 +17,12 @@ from experiments.compact_moe_route.bench_output_workspace_model import capture_r
 from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
 from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
 from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
+from experiments.compact_moe_route.workspace_retired_fc1 import terminal_band
 from experiments.compact_moe_route.workspace_output import Schedule as OutputSchedule
 from experiments.compact_moe_route.workspace_output import plan_workspace, round_allocation, run_output_workspace
 
 
-def paired_samples(graphs, blocks, restore):
+def paired_samples(graphs, blocks, restore, burst):
     rng = Random(697)
     start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
     for block in range(blocks):
@@ -31,14 +32,15 @@ def paired_samples(graphs, blocks, restore):
             for position, mode in enumerate(order):
                 restore(address)
                 start.record()
-                graphs[mode][0].replay()
+                for _ in range(burst):
+                    graphs[mode][0].replay()
                 end.record()
                 end.synchronize()
-                yield address, mode, start.elapsed_time(end) * 1000, block, position
+                yield address, mode, start.elapsed_time(end) * 1000 / burst, block, position
 
 
 def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, native_cap, tiled_route,
-            paired_blocks):
+            paired_blocks, paired_burst):
     config = model.config
     layers = config.num_hidden_layers
     hidden, heads = config.hidden_size, config.num_key_value_heads
@@ -49,11 +51,28 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
     prompt = prompt_bank[0].clone()
     backing = torch.empty((layers, 2, 1, heads, tokens, head_dim), device=model.device, dtype=model.dtype)
 
-    def forward(plan):
+    terminal_by_mode = {
+        name: tuple(terminal_band((stripe.end - stripe.first) * config.num_experts_per_tok,
+                                  decoder.layers[0][2][1].shape[1], hidden, stripe.width, block_m, 128)
+                    for stripe in plan.stripes)
+        for name, plan in schedules.items()
+        if name.removesuffix("_repeat").removesuffix("_disjoint").endswith("_terminal")
+    }
+    spare_sizes = {
+        name: max(((stripe.end - stripe.first) * config.num_experts_per_tok - band.first_rows) * band.width
+                  for stripe, band in zip(schedules[name].stripes, bands, strict=True) if band)
+        for name, bands in terminal_by_mode.items() if name.removesuffix("_repeat").endswith("_disjoint")
+    }
+    if any(not any(bands) for bands in terminal_by_mode.values()):
+        raise ValueError("A terminal schedule requires at least one feasible reused FC1 tail")
+
+    def forward(plan, mode=None):
         state = Cohort(prompt, bind_cache(backing, 0))
         if plan is None:
             return prefill(model, prompt, cache=state.cache)
         scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
+        spare = (torch.empty(spare_sizes[mode], device=model.device, dtype=model.dtype)
+                 if mode in spare_sizes else None)
         direct_donation = isinstance(plan, OutputSchedule)
         if not direct_donation:
             maps = (torch.empty(plan.route_capacity, device=model.device, dtype=torch.uint16),
@@ -68,11 +87,15 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
                     route_prepare="tiled_lent" if tiled_route else "existing",
                 )
                 decoder.finish_layer(layer, inputs, residual, expert_output)
+                del expert_output
             else:
                 scale = layer.residual_multiplier if decoder.granite else 1.0
                 inputs.hidden = run_retired_norm(activation, ids, probs, weights, residual.view(-1, hidden),
                                                   plan, block_m, scale, scratch, maps,
-                                                  tiled_route=tiled_route).view_as(residual)
+                                                  tiled_route=tiled_route,
+                                                  terminal_bands=terminal_by_mode.get(mode),
+                                                  disjoint_terminal=spare).view_as(residual)
+            del activation, ids, probs, residual
         logits = decoder.output(inputs, state, last_only=True)
         return state, logits
 
@@ -99,16 +122,16 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
     memory, graphs = {}, {}
     for mode, plan in schedules.items():
         restore(0)
-        warm = forward(plan)
+        warm = forward(plan, mode)
         del warm
-        result, stats = measure(lambda: forward(plan), mode, False, True)
+        result, stats = measure(lambda: forward(plan, mode), mode, False, True)
         memory[mode] = {key: value for key, value in stats.items() if key.endswith("_bytes")}
         del result
     apply_cap("graph_construction")
     try:
         for mode, plan in schedules.items():
             restore(0)
-            graphs[mode] = capture(lambda: forward(plan))
+            graphs[mode] = capture(lambda: forward(plan, mode))
         construction_peak = measured_peaks()
     finally:
         if native_cap is not None:
@@ -116,12 +139,16 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
     def observation(mode, address, elapsed, replay_peak):
         plan = schedules[mode]
         sizes, widths, meta, loans = plan_geometry(plan)
+        bands = terminal_by_mode.get(mode, (None for _ in widths))
+        gathers = sum(ceil(hidden / w) if band is None else band.column // w + 1
+                      for w, band in zip(widths, bands, strict=True))
         return dict(address=address, mode=mode, whole_prefill_us=elapsed, tokens_per_s=tokens * 1e6 / elapsed,
-                    layer_peak_estimate_bytes=plan.allocated_bytes, metadata_allocation_bytes=meta,
+                    layer_peak_estimate_bytes=plan.allocated_bytes + round_allocation(2 * spare_sizes.get(mode, 0)),
+                    metadata_allocation_bytes=meta, terminal_disjoint_bytes=2 * spare_sizes.get(mode, 0),
                     external_scratch_bytes=plan.external_elements * 2,
                     tokens_per_chunk="|".join(map(str, sizes)),
                     panel_cols="|".join(map(str, widths)),
-                    combine_launches_per_layer=sum(ceil(hidden / w) for w in widths),
+                    combine_launches_per_layer=gathers, paired_burst=paired_burst,
                     norm_chunks=loans,
                     native_cap_bytes=native_cap, graph_peak_allocated_bytes=construction_peak[0],
                     graph_peak_reserved_bytes=construction_peak[1], replay_peak_allocated_bytes=replay_peak[0],
@@ -149,7 +176,7 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
 
     if paired_blocks:
         apply_cap("paired_replay")
-        measurements = list(paired_samples(graphs, paired_blocks, restore))
+        measurements = list(paired_samples(graphs, paired_blocks, restore, paired_burst))
         replay_peak = measured_peaks()
         for address, mode, elapsed, block, position in measurements:
             yield dict(**observation(mode, address, elapsed, replay_peak), replay_block=block, order_in_block=position)
@@ -158,7 +185,9 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
         with capture_range(True):
             for mode, plan in schedules.items():
                 sizes, widths, _, _ = plan_geometry(plan)
-                panels = sum(ceil(hidden / width) for width in widths)
+                bands = terminal_by_mode.get(mode, (None for _ in widths))
+                panels = sum(ceil(hidden / w) if band is None else band.column // w + 1
+                             for w, band in zip(widths, bands, strict=True))
                 label = f"output-workspace/{config.model_type}/validation/{tokens}/769/0/{mode}/{len(sizes)}/{panels}p/{layers}"
                 graph, _ = graphs[mode]
                 with torch.cuda.nvtx.range(label):
@@ -195,9 +224,11 @@ def main():
     parser.add_argument("--only", metavar="MODE")
     parser.add_argument("--pair", nargs=2, metavar=("LOCAL", "CANDIDATE"))
     parser.add_argument("--paired-blocks", type=int, default=12)
+    parser.add_argument("--paired-burst", type=int, default=1)
+    parser.add_argument("--terminal-fc1", action="store_true", help="Add terminal FC2 bands to the prefix schedules")
     parser.add_argument("--native-cap-mib", type=int)
     args = parser.parse_args()
-    if (min(args.tokens, args.samples, args.replays) < 1 or min(args.offsets) < 0
+    if (min(args.tokens, args.samples, args.replays, args.paired_burst) < 1 or min(args.offsets) < 0
             or abs(args.offsets[1] - args.offsets[0]) < args.tokens):
         parser.error("Use disjoint input fixtures and positive run sizes")
     if args.pair and (args.only or args.native_cap_mib or args.nsight
@@ -228,6 +259,10 @@ def main():
         schedules[f"external_{chunk}"] = plan(chunk, "external")
     for width in args.donation_panels or ():
         schedules[f"donate_{width}"] = plan_workspace(*shape, width, budget, reuse=False, donate_input=True)
+    if args.terminal_fc1:
+        prefix_schedules = {name: plan for name, plan in schedules.items() if name.startswith("prefix")}
+        schedules.update({name + "_terminal": plan for name, plan in prefix_schedules.items()})
+        schedules.update({name + "_terminal_disjoint": plan for name, plan in prefix_schedules.items()})
     if args.only is not None:
         if args.only not in schedules:
             parser.error("Select one of the supplied schedule names")
@@ -241,7 +276,7 @@ def main():
     rows = [dict(model=config.model_type, offset=args.offsets[row["address"]], expert_cap_bytes=budget,
                  block_m=args.block_m, **row)
             for row in compare(model, prompts, schedules, args.block_m, args.samples, args.replays, args.nsight, native_cap,
-                               args.tiled_route, args.paired_blocks if args.pair else 0)]
+                               args.tiled_route, args.paired_blocks if args.pair else 0, args.paired_burst)]
     write_csv(args.output, rows)
 
 
