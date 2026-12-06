@@ -47,16 +47,19 @@ def check_plan(ids, experts, bits, window, cuda):
         labels = np.argsort(-counts, kind="stable")
         active = np.count_nonzero(counts)
         dictionaries.append(labels)
-        plan = tree_plan(counts[labels[:active]], bits, 2, 256, compact=True)
+        frequencies = counts[labels[:active]]
+        plan = tree_plan(frequencies, bits, 2, 256, compact=True)
         words = words_for(block.size, width + bits)
         tree = words_for(active, 8) + plan[0] // 4
         if tree < words:
-            expected.append((tree, active, plan[1], split_at(plan[2]), split_at(plan[3])))
+            root, left, right = plan[1], split_at(plan[2]), split_at(plan[3])
+            expected.append((tree, active, root | (int(frequencies[:root].sum()) << 16),
+                             left | (int(frequencies[:left].sum()) << 16),
+                             right | (int(frequencies[root:right].sum()) << 16)))
         else:
             expected.append((words, 0, 0, 0, 0))
     expected = np.array(expected, dtype=np.int64)
     dictionaries = np.array(dictionaries, dtype=np.int64)
-    np.testing.assert_array_equal(cuda.labels.cpu().numpy(), dictionaries)
     np.testing.assert_array_equal(cuda.inverse.cpu().numpy(), np.argsort(dictionaries, axis=1))
     np.testing.assert_array_equal(cuda.windows.cpu().numpy(), expected)
 

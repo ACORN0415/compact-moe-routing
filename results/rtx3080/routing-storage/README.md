@@ -3847,3 +3847,47 @@ the expected payload, both maps and FP16 combine. All 48 Granite
 replays used smaller reserved and used byte counts than the
 EF16-backed tree.
 [Cutoff selection during CUDA Graph replay](cutoff-local-alphabet-tree-cutoff-graph.csv)
+
+#### Shorten the lifetime of tree planning data
+
+The planner uses a cumulative expert histogram to compare every
+candidate split. After choosing the tree, it keeps the counts
+below the chosen splits in the upper 16 bits of their plan words.
+Even the 16,384-slot window fits that field. The builder releases
+the full histogram before constructing the shared cutoff index
+or allocating the final arena.
+
+The plan also keeps just the expert-to-label permutation. The
+emitter writes each expert ID at its label's dictionary address,
+so it can construct the serialized dictionary directly from the
+inverse mapping. The on-device plan format changes. The serialized
+tree and the selector for EF16 versus dense cutoffs continue to use
+the existing route format.
+
+If `A` denotes the power-of-two alphabet capacity and `G` the number
+of windows, live planning tensors drop by `(3A + 2)G` bytes before
+allocation rounding. With 48 Qwen windows of 2,048 slots this is
+36,960 bytes. With six windows of 16,384 slots it is 4,620 bytes.
+
+| Qwen layer 19, 12,288 tokens, residue 2 | Slots per window | Previous (B) | Shortened plan lifetime (B) |
+|---|---:|---:|---:|
+| Live planning tensors | 2,048 | 50,408 | 13,448 |
+| Exact-size preparation peak | 2,048 | 213,760 | 176,384 |
+| Fixed-capacity preparation peak | 2,048 | 225,280 | 187,904 |
+| Live planning tensors | 16,384 | 6,308 | 1,688 |
+| Exact-size preparation peak | 16,384 | 168,192 | 163,072 |
+| Fixed-capacity preparation peak | 16,384 | 181,760 | 176,640 |
+
+Values are medians over offsets 64 and 256. Plain EF16 peaked
+at 174,080 bytes. The shorter plan brings the 2,048-slot
+exact-size tree to within 2,304 bytes of that peak. The
+16,384-slot exact-size tree peaks 11,008 bytes below EF16.
+
+All 70 plans matched the CPU oracle, including the recorded
+split populations. All 68 complete cases reproduced the
+serialized routes, both maps and FP16 combine. Relative to the
+previous plan, allocator peaks fell in 36 exact-size cases and
+all 68 fixed-capacity cases. The largest peak reduction was
+37,376 bytes.
+
+[Compact-plan byte, allocation and exactness checks](cutoff-local-alphabet-tree-compact-plan.csv)
