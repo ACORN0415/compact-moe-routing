@@ -147,12 +147,15 @@ def main():
     parser.add_argument("--paired-joint-replays", type=int)
     parser.add_argument("--paired-seed", type=int, default=412)
     parser.add_argument("--paired-route", action="store_true")
+    parser.add_argument("--paired-combine", action="store_true")
     parser.add_argument("--joint-route-block", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--joint-combine-block", type=int, choices=(128, 256, 512), default=256)
     parser.add_argument("--joint-combine-order", choices=("token", "column"), default="token")
     args = parser.parse_args()
-    if args.paired_route and args.paired_joint_replays is None:
-        parser.error("Specify the number of interleaved replays for a route comparison")
+    if (args.paired_route or args.paired_combine) and args.paired_joint_replays is None:
+        parser.error("Specify the number of interleaved replays for the comparison")
+    if args.paired_route and args.paired_combine:
+        parser.error("Choose either routing or combine as the comparison variable")
     if args.paired_joint_replays is not None and (
         args.paired_joint_replays < 1 or args.policy != "joint" or args.native_cap_mib is not None or args.nsight
     ):
@@ -267,8 +270,9 @@ def main():
         state = StepInputs(bridge, *position_context, cohort.cache)
         return run_dense(cohort, state, decoder.layers[cut:], args.panel_cols)
 
-    def run_joint(policy=None):
+    def run_joint(policy=None, combine_override=None):
         policy = args.policy if policy is None else policy
+        options = combine_options if combine_override is None else combine_override
         first, second = (cohort_for(idx) for idx in (0, 1))
         a, b = decoder.inputs(first), decoder.inputs(second)
         for index, (layer, block, weights) in enumerate(decoder.layers):
@@ -279,13 +283,13 @@ def main():
                 route_block = args.joint_route_block if policy in ROUTE_POLICIES else None
                 run_virtual_experts(first_routed, second_routed, weights, args.panel_cols, args.block_m,
                                     residuals=(first_residual, second_residual), scale=scale, route_block=route_block,
-                                    route_cat=policy == "joint_routed_cat_residual", **combine_options)
+                                    route_cat=policy == "joint_routed_cat_residual", **options)
                 a.hidden, b.hidden = first_residual, second_residual
                 del first_residual, second_residual, first_routed, second_routed
                 continue
             if policy == "joint_virtual":
                 first_output, second_output = run_virtual_experts(first_routed, second_routed, weights,
-                                                                  args.panel_cols, args.block_m, **combine_options)
+                                                                  args.panel_cols, args.block_m, **options)
             else:
                 first_output, second_output = run_packed_joint(index, first_routed, second_routed, weights)
             decoder.finish_layer(layer, a, first_residual, first_output)
@@ -333,8 +337,23 @@ def main():
     restore(0)
     if args.paired_joint_replays is not None:
         policies = (*VIRTUAL_COMPARISON, "joint_routed_residual") if args.paired_route else VIRTUAL_COMPARISON
+        execute = run_joint
+        if args.paired_combine:
+            policies = ("joint", "virtual_default", "virtual_tuned")
+
+            def execute(policy):
+                if policy == "joint":
+                    return run_joint("joint")
+                options = {"combine_block": 256, "column_major": False} if policy == "virtual_default" else combine_options
+                return run_joint("joint_virtual_residual", options)
+
         rows = paired_joint_timings(args.paired_joint_replays, args.paired_seed, cfg.model_type, args.panel_cols,
-                                    args.offsets, restore, run_joint, verify_outputs, references, policies)
+                                    args.offsets, restore, execute, verify_outputs, references, policies)
+        if args.paired_combine:
+            for row in rows:
+                policy = row["policy"]
+                row["combine_block"] = args.joint_combine_block if policy == "virtual_tuned" else 256
+                row["combine_order"] = args.joint_combine_order if policy == "virtual_tuned" else "token"
         write_csv(args.output, rows)
         return
     second_elements = sum(workspace_sizes(args.suffixes[1], top_k, intermediate, hidden))

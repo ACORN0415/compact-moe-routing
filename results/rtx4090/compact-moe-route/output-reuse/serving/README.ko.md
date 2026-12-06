@@ -1729,6 +1729,8 @@ OLMoE는 별도 프로세스의 두 입력군에서 각각 6.8%, 9.7% 빨랐다.
 
 재현에는 `bench_kv_scratch_handoff --policy joint_virtual_residual --joint-combine-block 256|512 --joint-combine-order token|column`과 원본의 모델별 패널 및 상한을 쓴다. 별도 브랜치에서 측정한 두 경로를 통합한 main에서도 기존 출력 작업 공간 검사와 부분 패널 검사를 통과했고, 두 모델에서 공동 배치 KV 임대와 직접 잔차 기록을 다시 확인했다. [통합 실행 네 건](kv-suffix-reuse/joint-main-regression.csv)
 
+같은 프로세스에서 기본 가상 병합·선택한 병합·기존 패킹을 무작위 순서로 교차 재생한 반복에서는, 선택한 병합의 기본 대비 쌍별 시간 변화가 Granite +0.02%·+0.08%, OLMoE +0.52%·−2.50%였다. 앞서 별도 프로세스에서 관측한 OLMoE의 6.8–9.7% 전체 지연 감소는 이 교차 재생에서 재현되지 않았다. 두 입력의 출력과 KV는 각 Graph에서 정확히 일치했다. 재현에는 `--policy joint --paired-combine --paired-joint-replays 12`와 원본의 CTA 설정 및 시드를 사용한다. [교차 재생 288개](kv-suffix-reuse/joint-virtual-combine-paired.csv)
+
 ##### 두 ID 버퍼를 직접 읽는 안정 정렬 라우팅
 
 기존 가상 배치는 두 요청의 top-k ID를 연결하고, PyTorch의 안정 정렬 뒤에 순방향 토큰 ID와 역위치를 만든다. 새 경로는 두 주소를 그대로 읽고 타일별 전문가 분포를 구한다. 전문가별 전체 시작점과 각 타일 시작점을 누적합으로 구한 뒤, 타일 내부의 안정 정렬 위치를 전체 순번으로 옮긴다. 한 타일 안에서 같은 전문가를 가진 토큰의 순위를 유지하며, 앞 타일의 동률도 앞선다. FC1·FC2의 입력과 잔차 병합은 기존 가상 배치 그대로다.
