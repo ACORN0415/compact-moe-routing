@@ -1,0 +1,9 @@
+scenario,decode_sms,compare,cap_mib,exit
+toolagent,all,all,15186,1
+toolagent,all,all,15194,0
+toolagent,32,all,15186,124
+toolagent,32,all,15194,0
+conversation,all,all,15336,1
+conversation,all,all,15344,0
+granite_conversation,all,all,3508,0
+granite31_toolagent,all,all,7706,0

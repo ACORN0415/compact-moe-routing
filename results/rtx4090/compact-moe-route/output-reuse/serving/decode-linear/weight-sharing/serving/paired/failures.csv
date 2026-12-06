@@ -1,0 +1,4 @@
+scenario,decode_sms,compare,cap_mib,exit,phase,kind,requested,cleanup_stalled
+toolagent,all,all,15186,1,capture,native_oom,2.00 MiB,False
+toolagent,32,all,15186,124,capture,native_oom,2.00 MiB,True
+conversation,all,all,15336,1,capture,native_oom,2.00 MiB,False
