@@ -43,3 +43,5 @@ vLLM에는 softmax와 top-k를 융합하는 CUDA 구현이 있다. 이 실험의
 [PyTorch RMSNorm 묶음화 수치 대조](expert-entry-batching/README.ko.md)에서는 동일한 수식의 정규화 호출을 묶으면 일부 FP16 활성값이 달라졌다.
 
 [요청별 FP32 합산을 보존하는 잔차·RMSNorm](expert-entry-exact/README.ko.md)은 라우터와 전문가 앞의 활성값을 정확하게 유지하며 두 번째 토큰 공개를 단축했다.
+
+[UInt8 전문가 ID의 폭 대조](expert-id-width/README.ko.md)는 같은 선택기와 슬롯 전문가에서 논리 크기 70% 절감과 동일한 모델 피크를 기록했다.
