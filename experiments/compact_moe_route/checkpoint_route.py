@@ -13,6 +13,7 @@ class CheckpointRoute(NamedTuple):
     offsets: torch.Tensor
     checkpoints: torch.Tensor
     window_tokens: int
+    packed: bool = False
 
 
 @triton.jit
@@ -43,6 +44,49 @@ def _scan_checkpoints(checkpoints, ends, experts: tl.constexpr, windows: tl.cons
 
 
 @triton.jit
+def _packed_window_counts(ids, checkpoints, size: tl.constexpr, experts: tl.constexpr, top_k: tl.constexpr,
+                          expert_block: tl.constexpr, window_block: tl.constexpr):
+    window = tl.program_id(0)
+    local = tl.arange(0, window_block)
+    index = window * 512 * top_k + local
+    valid = (local < 512 * top_k) & (index < size)
+    expert = tl.load(ids + index, valid, 0).to(tl.int32)
+    sub = local // (64 * top_k)
+    counts = tl.histogram(expert + sub * expert_block, 8 * expert_block, mask=valid).reshape((8, expert_block))
+    segment = tl.arange(0, 8)[:, None]
+    packed = tl.where(segment < 5, counts.to(tl.uint64) << (16 + 7 * tl.minimum(segment, 4)), 0)
+    # Two base-65 digits fit in 13 bits. The eighth section only contributes to the total.
+    pair = tl.sum(tl.where(segment == 5, counts, tl.where(segment == 6, 65 * counts, 0)), 0)
+    word = tl.reduce_or(packed, 0) | (pair.to(tl.uint64) << 51) | tl.sum(counts, 0).to(tl.uint64)
+    e = tl.arange(0, expert_block)
+    tl.store(checkpoints + window * experts + e, word, e < experts)
+
+
+@triton.jit
+def _scan_packed_checkpoints(checkpoints, ends, experts: tl.constexpr, windows: tl.constexpr, block: tl.constexpr):
+    expert = tl.program_id(0)
+    window = tl.arange(0, block)
+    address = checkpoints + window * experts + expert
+    word = tl.load(address, window < windows, 0)
+    count = (word & 65535).to(tl.int32)
+    before = tl.cumsum(count) - count
+    tl.store(address, ((word >> 16) << 16) | before.to(tl.uint64), window < windows)
+    tl.store(ends + expert, tl.sum(count))
+
+
+@triton.jit
+def _packed_checkpoint_count(word, sections):
+    pair = (word >> 51).to(tl.uint32)
+    deltas = ((word >> 16) & ((1 << 35) - 1)) | ((pair % 65).to(tl.uint64) << 35)
+    deltas |= (pair // 65).to(tl.uint64) << 42
+    deltas &= (tl.full((), 1, tl.uint64) << (7 * sections)) - 1
+    # Sum adjacent 7-bit fields into 14-bit lanes before horizontally summing.
+    pair_sums = (deltas & 0x1fc07f01fc07f) + ((deltas >> 7) & 0x1fc07f01fc07f)
+    prefix = ((pair_sums * 0x40010004001) >> 42) & 16383
+    return ((word & 65535) + prefix).to(tl.int32)
+
+
+@triton.jit
 def _scan_ends(ends, experts: tl.constexpr, block: tl.constexpr):
     expert = tl.arange(0, block)
     counts = tl.load(ends + expert, expert < experts, 0)
@@ -52,17 +96,25 @@ def _scan_ends(ends, experts: tl.constexpr, block: tl.constexpr):
 @triton.jit
 def _checkpoint_rows(ids, checkpoints, ends, start, size: tl.constexpr, experts: tl.constexpr,
                      window_routes: tl.constexpr, window_block: tl.constexpr,
-                     tile_routes: tl.constexpr, tile_block: tl.constexpr, expert_block: tl.constexpr):
+                     tile_routes: tl.constexpr, tile_block: tl.constexpr, expert_block: tl.constexpr,
+                     packed: tl.constexpr):
     window = start // window_routes
     expert = tl.arange(0, expert_block)
     base = tl.load(ends + expert - 1, (0 < expert) & (expert < experts), 0)
-    base += tl.load(checkpoints + (window - 1) * experts + expert,
-                    (window > 0) & (expert < experts), 0).to(tl.int32)
-    if tile_routes < window_routes:
-        if start % window_routes != 0:
+    if packed:
+        scan_routes: tl.constexpr = window_routes // 8
+        word = tl.load(checkpoints + window * experts + expert, expert < experts, 0)
+        base += _packed_checkpoint_count(word, (start % window_routes) // scan_routes)
+    else:
+        scan_routes: tl.constexpr = window_routes
+        base += tl.load(checkpoints + (window - 1) * experts + expert,
+                        (window > 0) & (expert < experts), 0).to(tl.int32)
+    if tile_routes < scan_routes:
+        prior_routes = start % scan_routes
+        if prior_routes != 0:
             local = tl.arange(0, window_block)
-            earlier = local < start % window_routes
-            prior = tl.load(ids + window * window_routes + local, earlier, 0).to(tl.int32)
+            earlier = local < prior_routes
+            prior = tl.load(ids + start - prior_routes + local, earlier, 0).to(tl.int32)
             base += tl.histogram(prior, expert_block, mask=earlier)
     selected, slot, occurrence = _stable_tile_order(ids, start, size, experts, tile_routes, tile_block)
     row = tl.gather(base, tl.minimum(selected, experts - 1), 0) + occurrence
@@ -73,10 +125,10 @@ def _checkpoint_rows(ids, checkpoints, ends, start, size: tl.constexpr, experts:
 def _expand_checkpoints(ids, checkpoints, ends, destination, size: tl.constexpr, top_k: tl.constexpr,
                         experts: tl.constexpr, window_routes: tl.constexpr, window_block: tl.constexpr,
                         tile_routes: tl.constexpr, tile_block: tl.constexpr, expert_block: tl.constexpr,
-                        expert_order: tl.constexpr):
+                        expert_order: tl.constexpr, packed: tl.constexpr):
     start = tl.program_id(0) * tile_routes
     slot, row, valid = _checkpoint_rows(ids, checkpoints, ends, start, size, experts,
-                                        window_routes, window_block, tile_routes, tile_block, expert_block)
+                                        window_routes, window_block, tile_routes, tile_block, expert_block, packed)
     if expert_order:
         tl.store(destination + row, (start + slot) // top_k, valid)
     else:
@@ -88,11 +140,11 @@ def _combine_checkpoints(source, ids, checkpoints, ends, probs, output, source_s
                          tokens: tl.constexpr, top_k: tl.constexpr, experts: tl.constexpr,
                          expert_block: tl.constexpr, window_routes: tl.constexpr, window_block: tl.constexpr,
                          tile_tokens: tl.constexpr, tile_block: tl.constexpr, row_bits: tl.constexpr,
-                         hidden: tl.constexpr, block: tl.constexpr, column_tiles: tl.constexpr):
+                         hidden: tl.constexpr, block: tl.constexpr, column_tiles: tl.constexpr, packed: tl.constexpr):
     tile_routes: tl.constexpr = tile_tokens * top_k
     start = tl.program_id(0) * tile_routes
     slot, row, valid = _checkpoint_rows(ids, checkpoints, ends, start, tokens * top_k, experts,
-                                        window_routes, window_block, tile_routes, tile_block, expert_block)
+                                        window_routes, window_block, tile_routes, tile_block, expert_block, packed)
     # Reorder the local ranks into router slot order without writing an inverse map.
     ordered = tl.sort(tl.where(valid, (slot << row_bits) | row, 0x7fffffff), descending=False)
     token_in_tile = tl.arange(0, tile_tokens)
@@ -111,25 +163,32 @@ def _combine_checkpoints(source, ids, checkpoints, ends, probs, output, source_s
         tl.store(output + token[:, None].to(tl.int64) * hidden + col[None, :], accum, valid_out)
 
 
-def prepare_checkpoints(ids, experts, *, window_tokens):
+def prepare_checkpoints(ids, experts, *, window_tokens, packed=False):
     """Store local ranks at internal token boundaries and the global expert ends."""
     if (ids.ndim != 2 or not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
             or not 1 <= ids.shape[0] <= 65536 or not 1 <= ids.shape[1] <= min(32, experts)
-            or not 1 <= experts <= 256 or window_tokens not in (32, 64, 128, 256, 512)):
+            or not 1 <= experts <= 256 or window_tokens not in (32, 64, 128, 256, 512)
+            or packed and window_tokens != 512):
         raise ValueError("unsupported token-window checkpoint shape")
     tokens, top_k = ids.shape
     windows = triton.cdiv(tokens, window_tokens)
-    checkpoints = torch.empty((windows - 1, experts), dtype=torch.uint16, device=ids.device)
+    shape = (windows if packed else windows - 1, experts)
+    checkpoints = torch.empty(shape, dtype=torch.uint64 if packed else torch.uint16, device=ids.device)
     ends = torch.empty(experts, dtype=torch.int32, device=ids.device)
     expert_block = triton.next_power_of_2(experts)
     window_routes = window_tokens * top_k
     with torch.cuda.device(ids.device):
-        _window_counts[(windows,)](ids, checkpoints, ends, ids.numel(), experts, window_routes, windows,
-                                   expert_block, triton.next_power_of_2(window_routes))
-        if windows > 1:
-            _scan_checkpoints[(experts,)](checkpoints, ends, experts, windows, triton.next_power_of_2(windows - 1))
+        if packed:
+            _packed_window_counts[(windows,)](ids, checkpoints, ids.numel(), experts, top_k,
+                                              expert_block, triton.next_power_of_2(window_routes), num_warps=8)
+            _scan_packed_checkpoints[(experts,)](checkpoints, ends, experts, windows, triton.next_power_of_2(windows))
+        else:
+            _window_counts[(windows,)](ids, checkpoints, ends, ids.numel(), experts, window_routes, windows,
+                                       expert_block, triton.next_power_of_2(window_routes))
+            if windows > 1:
+                _scan_checkpoints[(experts,)](checkpoints, ends, experts, windows, triton.next_power_of_2(windows - 1))
         _scan_ends[(1,)](ends, experts, expert_block)
-    return CheckpointRoute(ends, checkpoints, window_tokens)
+    return CheckpointRoute(ends, checkpoints, window_tokens, packed)
 
 
 def expand_checkpoints(ids, route, destination, *, expert_order):
@@ -137,13 +196,14 @@ def expand_checkpoints(ids, route, destination, *, expert_order):
     _, top_k = ids.shape
     experts = route.offsets.numel()
     window_routes = route.window_tokens * top_k
+    scan_routes = window_routes // 8 if route.packed else window_routes
     tile_tokens = min(route.window_tokens, 1 << ((1024 // top_k).bit_length() - 1))
     tile_routes = tile_tokens * top_k
     with torch.cuda.device(ids.device):
         _expand_checkpoints[(triton.cdiv(ids.numel(), tile_routes),)](
             ids, route.checkpoints, route.offsets, destination, ids.numel(), top_k, experts,
-            window_routes, triton.next_power_of_2(window_routes), tile_routes, triton.next_power_of_2(tile_routes),
-            triton.next_power_of_2(experts), expert_order,
+            window_routes, triton.next_power_of_2(scan_routes), tile_routes, triton.next_power_of_2(tile_routes),
+            triton.next_power_of_2(experts), expert_order, route.packed,
         )
     return destination
 
@@ -159,11 +219,12 @@ def combine_checkpoints(source, ids, probabilities, route, *, tile_tokens=8, blo
     if not hidden:
         return output
     window_routes = route.window_tokens * top_k
+    scan_routes = window_routes // 8 if route.packed else window_routes
     with torch.cuda.device(ids.device):
         _combine_checkpoints[(triton.cdiv(tokens, tile_tokens), triton.cdiv(hidden, block * column_tiles))](
             source, ids, route.checkpoints, route.offsets, probabilities, output, source.stride(0),
             tokens, top_k, experts, triton.next_power_of_2(experts), window_routes,
-            triton.next_power_of_2(window_routes), tile_tokens, triton.next_power_of_2(tile_tokens * top_k),
-            (ids.numel() - 1).bit_length(), hidden, block, min(column_tiles, triton.cdiv(hidden, block)),
+            triton.next_power_of_2(scan_routes), tile_tokens, triton.next_power_of_2(tile_tokens * top_k),
+            (ids.numel() - 1).bit_length(), hidden, block, min(column_tiles, triton.cdiv(hidden, block)), route.packed,
         )
     return output

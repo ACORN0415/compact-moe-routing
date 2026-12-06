@@ -4222,3 +4222,85 @@ that interval. The interleaved combine benchmark is available
 as `bench_checkpoint_route --combine-timing`.
 [Recorded GPU engine activity](token-window-checkpoint-timing-preflight.csv) ·
 [NVIDIA CUDA on WSL limitations](https://docs.nvidia.com/cuda/wsl-user-guide/#known-limitations-for-linux-cuda-applications)
+
+#### Pack 64-token counts inside 512-token checkpoints
+
+Each 512-token block stores one 64-bit word per expert. The low
+16 bits give the expert's cumulative count before the block.
+The next five 7-bit fields hold the first five 64-token
+segment counts. The sixth and seventh counts form a base-65
+pair in the remaining 13 bits. Each count is between 0 and 64
+because the router selects each expert at most once per token.
+The eighth count contributes to the cumulative count of the
+next block and needs no separate field. At the 65,536-token
+limit, the largest block-start count is 65,024.
+
+The builder histograms by segment and expert. It writes the
+block total in the low 16 bits on its first pass. An expert-wise
+scan replaces that total with the cumulative count in place.
+Lookup reconstructs the prefix of the packed segment counts
+with a masked sum in 14-bit lanes, then recounts IDs only
+within the current 64-token segment. The same stored words
+serve FC1 map expansion, staged combine and fused combine.
+
+Hierarchical counts and arithmetic on packed lanes have
+precedent in Vigna's Rank9. This layout stores counts of
+assignments in a top-k router tensor. It derives the segment
+prefix from bounded counts, including the two base-65 digits,
+and uses that prefix to shorten the local ID recount.
+[Broadword Implementation of Rank/Select Queries](https://air.unimi.it/handle/2434/39458)
+
+For eight-token combine tiles, the maximum prefix recount falls
+from 504 tokens with flat 512-token checkpoints to 56 tokens
+with packed checkpoints. Over a complete window the prefix
+recounts sum to 3.5 window lengths of IDs per column group,
+down from 31.5. Flat 128-token checkpoints require 7.5 window
+lengths. These are ID counts from the access pattern. Kernel
+latency also depends on histogram, unpacking and cache costs.
+
+Use `--packed-checkpoints` on the map, graph or expert-block
+commands above. Include `--checkpoint-fused` in the expert
+benchmark to compare both combine paths. The route occupies
+`8E ceil(T/512) + 4E` bytes and also reads the retained original
+IDs. Its allocation matches four flat 128-token checkpoints per
+expert per complete 512-token block. The flat directory omits
+the first zero checkpoint.
+
+| Checkpoint format | Qwen 12,288 metadata (B) | Qwen prepare peak (B) | Granite 2,048 metadata (B) | Granite prepare peak (B) |
+|---|---:|---:|---:|---:|
+| Flat 512-token | 12,800 | 12,800 | 320 | 1,024 |
+| Flat 128-token | 49,664 | 49,664 | 1,088 | 1,536 |
+| Packed counts every 64 tokens | 50,176 | 50,176 | 1,152 | 1,536 |
+| Flat 64-token | 98,816 | 98,816 | 2,112 | 2,560 |
+
+The map benchmark uses six routing captures per checkpoint model.
+Packed preparation uses the final allocation for its temporary
+counts. Reported allocator peaks exclude Triton registers and
+shared memory.
+
+All 240 map comparisons reproduced expert ends and both stable
+maps. The 24 packed cases also matched the serialized words
+from an independent NumPy histogram, across real routes and
+uniform and clustered inputs with 16 to 256 experts.
+[Packed checkpoint map and allocation checks](token-window-checkpoint-packed-maps.csv)
+
+All 432 graph replays matched the reference while inputs
+changed, including 108 packed replays. Coverage includes
+empty experts, an unaligned top-9 tail and a 65,536-token
+route assigned entirely to one expert.
+[Packed checkpoints under CUDA Graph replay](token-window-checkpoint-packed-graph.csv)
+
+All 50 Qwen layer-19 comparisons matched FC1, FC2, combine and
+the complete routed block bitwise. The replay uses actual router
+IDs and checkpoint weights with seeded activations and routing
+probabilities. The packed layout uses 50,176 metadata bytes in both
+combine paths. Fusing the packed lookup removes the 393,216-byte
+staged inverse allocation from the isolated combine peak.
+[Packed checkpoints with Qwen expert projections](token-window-checkpoint-packed-qwen.csv)
+
+All 300 Granite expert-block comparisons matched the four
+reference outputs bitwise. Packed metadata is 1,152 bytes at
+2,048 tokens and 2,176 bytes at 4,096 tokens. Fused combine
+removes the 32,768-byte or 65,536-byte staged inverse
+allocation from the isolated combine peak.
+[Packed checkpoints with Granite expert projections](token-window-checkpoint-packed-granite.csv)

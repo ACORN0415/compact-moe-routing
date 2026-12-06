@@ -31,18 +31,36 @@ def stable_maps(ids, experts):
     )
 
 
+def packed_checkpoint_words(ids, experts):
+    """Build reference 64-bit words from independent segment counts."""
+    windows = triton.cdiv(len(ids), 512)
+    section = np.arange(len(ids))[:, None] // 64
+    counts = np.bincount((section * experts + ids).ravel(), minlength=windows * 8 * experts)
+    counts = counts.astype(np.uint64).reshape(windows, 8, experts)
+    total = counts.sum(axis=1, dtype=np.uint64)
+    words = np.cumsum(total, axis=0) - total
+    for i in range(5):
+        words |= counts[:, i] << (16 + 7 * i)
+    words |= (counts[:, 5] + 65 * counts[:, 6]) << 51
+    return words
+
+
 def check_route(ids, route, expected):
     select, rank = maps(ids, route)
     torch.testing.assert_close(route.offsets, expected[0], rtol=0, atol=0)
     torch.testing.assert_close(select(), expected[1], rtol=0, atol=0)
     torch.testing.assert_close(rank(), expected[2], rtol=0, atol=0)
     if isinstance(route, CheckpointRoute):
-        boundaries = triton.cdiv(ids.shape[0], route.window_tokens) - 1
-        assert bytes_used(route) == (2 * boundaries + 4) * route.offsets.numel()
+        windows = triton.cdiv(ids.shape[0], route.window_tokens)
+        body = 8 * windows if route.packed else 2 * (windows - 1)
+        assert bytes_used(route) == (body + 4) * route.offsets.numel()
+        if route.packed:
+            np.testing.assert_array_equal(route.checkpoints.cpu().numpy(),
+                                          packed_checkpoint_words(ids.cpu().numpy(), route.offsets.numel()))
     return select, rank
 
 
-def preparations(ids, experts, windows):
+def preparations(ids, experts, windows, packed_checkpoints=False):
     residue_words = triton.cdiv(ids.numel() * 2, 32)
     calls = {
         "mixed_arrays": partial(prepare_route, ids, experts, index_layout="mixed", kernel_sort=True),
@@ -56,12 +74,14 @@ def preparations(ids, experts, windows):
     }
     calls.update({f"checkpoint_{window}": partial(prepare_checkpoints, ids, experts, window_tokens=window)
                   for window in windows})
+    if packed_checkpoints:
+        calls["checkpoint_packed_512"] = partial(prepare_checkpoints, ids, experts, window_tokens=512, packed=True)
     return calls
 
 
-def compare(ids, experts, windows, timing):
+def compare(ids, experts, windows, timing, packed_checkpoints=False):
     expected = stable_maps(ids, experts)
-    calls = preparations(ids, experts, windows)
+    calls = preparations(ids, experts, windows, packed_checkpoints)
     selects, ranks, rows = {}, {}, {}
     for name, prepare in calls.items():
         route = prepare()
@@ -76,7 +96,7 @@ def compare(ids, experts, windows, timing):
         yield dict(method=name, **row, select_us=select_us, rank_us=rank_us, prepare_us=prepare_us)
 
 
-def compare_combine(ids, experts, windows, hidden):
+def compare_combine(ids, experts, windows, hidden, packed_checkpoints=False):
     """Measure ordered combine in two independently interleaved passes."""
     device = ids.device
     rng = torch.Generator(device=device).manual_seed(17)
@@ -84,7 +104,7 @@ def compare_combine(ids, experts, windows, hidden):
     probs = torch.rand(ids.shape, device=device, dtype=torch.float16, generator=rng)
     expected = combine(values, stable_maps(ids, experts)[2], probs, token_tiles=True)
     calls, routes = {}, {}
-    for name, prepare in preparations(ids, experts, windows).items():
+    for name, prepare in preparations(ids, experts, windows, packed_checkpoints).items():
         route = prepare()
         routes[name] = route
         if isinstance(route, CheckpointRoute):
@@ -114,7 +134,7 @@ def compare_combine(ids, experts, windows, hidden):
                    combine_peak_bytes=peaks[name], combine_us_1=first[name], combine_us_2=second[name])
 
 
-def graph_check(ids, experts, windows, fused_combine=False):
+def graph_check(ids, experts, windows, fused_combine=False, packed_checkpoints=False):
     """Build and consume each checkpoint layout as the capture input changes."""
     variant = ((ids.flip((0,)) + 1) % experts).contiguous()
     live = ids.clone()
@@ -125,9 +145,12 @@ def graph_check(ids, experts, windows, fused_combine=False):
     for source in (ids, variant):
         ends, selected, ranked = stable_maps(source, experts)
         reference.append((ends, selected, ranked, combine(values, ranked, probs, token_tiles=True)))
-    for window in windows:
+    layouts = [(window, False) for window in windows]
+    if packed_checkpoints:
+        layouts.append((512, True))
+    for window, packed in layouts:
         def replay():
-            route = prepare_checkpoints(live, experts, window_tokens=window)
+            route = prepare_checkpoints(live, experts, window_tokens=window, packed=packed)
             select, rank = maps(live, route)
             selected = select().clone()
             ranked = rank()
@@ -141,7 +164,7 @@ def graph_check(ids, experts, windows, fused_combine=False):
             graph.replay()
             for a, b in zip(observed, reference[i], strict=True):
                 torch.testing.assert_close(a, b, rtol=0, atol=0)
-            yield window, replay_index, i, True
+            yield window, packed, replay_index, i, True
 
 
 @torch.inference_mode()
@@ -155,6 +178,7 @@ def main():
     mode.add_argument("--graph", action="store_true")
     mode.add_argument("--combine-timing", action="store_true")
     parser.add_argument("--fused-combine", action="store_true", help="Use fused combine in graph validation")
+    parser.add_argument("--packed-checkpoints", action="store_true", help="Include packed 64-token checkpoints")
     args = parser.parse_args()
     if args.fused_combine and not args.graph:
         parser.error("--fused-combine requires --graph")
@@ -173,12 +197,15 @@ def main():
     for model, sample, offset, layer, array, experts in cases:
         ids = torch.as_tensor(array.copy(), device="cuda", dtype=torch.int32)
         if args.graph:
-            results = (dict(window=window, replay=replay, variant=variant, exact=exact)
-                       for window, replay, variant, exact in graph_check(ids, experts, args.windows, args.fused_combine))
+            results = (dict(window=window, replay=replay, variant=variant, exact=exact,
+                            **({"packed": packed} if args.packed_checkpoints else {}))
+                       for window, packed, replay, variant, exact in
+                       graph_check(ids, experts, args.windows, args.fused_combine, args.packed_checkpoints))
         elif args.combine_timing:
-            results = compare_combine(ids, experts, args.windows, 2048 if model == "qwen" else 1024)
+            results = compare_combine(ids, experts, args.windows, 2048 if model == "qwen" else 1024,
+                                      args.packed_checkpoints)
         else:
-            results = compare(ids, experts, args.windows, args.timing)
+            results = compare(ids, experts, args.windows, args.timing, args.packed_checkpoints)
         for result in results:
             row = dict(model=model, sample=sample, offset=offset, layer=layer, tokens=len(ids), experts=experts, **result)
             if writer is None:

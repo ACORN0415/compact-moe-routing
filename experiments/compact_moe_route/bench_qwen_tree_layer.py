@@ -96,11 +96,12 @@ def main():
     parser.add_argument("--tree-budget-bits", type=float, help="Reserve this many assignment bits per slot")
     parser.add_argument("--checkpoint-windows", type=int, nargs="+", choices=(32, 64, 128, 256, 512), default=())
     parser.add_argument("--checkpoint-fused", action="store_true")
+    parser.add_argument("--packed-checkpoints", action="store_true")
     args = parser.parse_args()
     if args.tree_budget_bits is not None and not math.isfinite(args.tree_budget_bits):
         parser.error("--tree-budget-bits requires a finite budget")
-    if args.checkpoint_fused and not args.checkpoint_windows:
-        parser.error("--checkpoint-fused requires --checkpoint-windows")
+    if args.checkpoint_fused and not (args.checkpoint_windows or args.packed_checkpoints):
+        parser.error("--checkpoint-fused requires --checkpoint-windows or --packed-checkpoints")
     if args.fetch_only:
         args.tensor_cache.mkdir(parents=True, exist_ok=True)
         with ThreadPoolExecutor(max_workers=2) as workers:
@@ -121,7 +122,8 @@ def main():
         for measured in compare(inputs, weights, 47, False, (), quotient_bits=(2,), bitmap_cutoffs=(4,),
                                 tree_windows=(2048, 16384), allocation_only=not args.timing, batched_timing=True,
                                 tree_implicit_offsets=args.implicit_offsets, tree_budget_bits=args.tree_budget_bits,
-                                checkpoint_windows=args.checkpoint_windows, checkpoint_fused=args.checkpoint_fused):
+                                checkpoint_windows=args.checkpoint_windows, checkpoint_fused=args.checkpoint_fused,
+                                packed_checkpoints=args.packed_checkpoints):
             row = {"model": "qwen3.6", "sample": topic, "offset": offset, "tokens": len(ids),
                    "layer": layer, "experts": experts, "activation_input": "synthetic", **measured}
             if writer is None:
