@@ -1,0 +1,13 @@
+label,mode,cap_mib,exit
+tuned-compare,paired,none,0
+prefix_512-native,prefix_512,none,0
+prefix_512_terminal-native,prefix_512_terminal,none,0
+spill3-native,spill3,none,0
+spill3_joint-native,spill3_joint,none,0
+spill4_joint-native,spill4_joint,none,0
+external3-native,external3,none,0
+external3-13710,external3,13710,0
+spill4_joint-13710,spill4_joint,13710,0
+spill3_joint-13710,spill3_joint,13710,0
+prefix_512_terminal-13710,prefix_512_terminal,13710,0
+prefix_512-13710,prefix_512,13710,0

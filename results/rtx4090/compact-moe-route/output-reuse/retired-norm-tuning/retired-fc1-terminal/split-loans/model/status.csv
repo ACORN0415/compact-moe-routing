@@ -1,0 +1,7 @@
+scenario,branch,exit
+smoke,paired,1
+tuned-compare,paired,1
+terminal-compare,paired,0
+split-compare,paired,0
+same-three,paired,0
+larger-no-spill,paired,0

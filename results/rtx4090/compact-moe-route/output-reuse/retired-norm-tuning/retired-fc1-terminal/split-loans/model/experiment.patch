@@ -1,0 +1,158 @@
+diff --git a/experiments/compact_moe_route/bench_retired_norm_model.py b/experiments/compact_moe_route/bench_retired_norm_model.py
+index 676c704fca08a0609dd7b3f3d887f203ffb9a792..aea42e6f772589fbcc9369b676a07e9c49133ff4 100644
+--- a/experiments/compact_moe_route/bench_retired_norm_model.py
++++ b/experiments/compact_moe_route/bench_retired_norm_model.py
+@@ -18,6 +18,9 @@ from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseD
+ from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+ from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
+ from experiments.compact_moe_route.workspace_retired_fc1 import terminal_band
++from experiments.compact_moe_route.workspace_split_fc1 import (
++    LoanPlan, count_calls, equal_storage, execute_fc1_loans, plan_fc1_loans,
++)
+ from experiments.compact_moe_route.workspace_output import Schedule as OutputSchedule
+ from experiments.compact_moe_route.workspace_output import plan_workspace, round_allocation, run_output_workspace
+ 
+@@ -40,7 +43,7 @@ def paired_samples(graphs, blocks, restore, burst):
+ 
+ 
+ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, native_cap, tiled_route,
+-            paired_blocks, paired_burst):
++            paired_blocks, paired_burst, equal_arena, equal_maps):
+     config = model.config
+     layers = config.num_hidden_layers
+     hidden, heads = config.hidden_size, config.num_key_value_heads
+@@ -70,14 +73,15 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+         state = Cohort(prompt, bind_cache(backing, 0))
+         if plan is None:
+             return prefill(model, prompt, cache=state.cache)
+-        scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
++        scratch = torch.empty(max(plan.external_elements, equal_arena), device=model.device, dtype=model.dtype)
+         spare = (torch.empty(spare_sizes[mode], device=model.device, dtype=model.dtype)
+                  if mode in spare_sizes else None)
+         direct_donation = isinstance(plan, OutputSchedule)
+         if not direct_donation:
+-            maps = (torch.empty(plan.route_capacity, device=model.device, dtype=torch.uint16),
++            capacity = max(plan.route_capacity, equal_maps)
++            maps = (torch.empty(capacity, device=model.device, dtype=torch.uint16),
+                     torch.empty(experts, device=model.device, dtype=torch.int32),
+-                    torch.empty(plan.route_capacity, device=model.device, dtype=torch.uint16))
++                    torch.empty(capacity, device=model.device, dtype=torch.uint16))
+         inputs = decoder.inputs(state)
+         for layer, block, weights in decoder.layers:
+             residual, (activation, ids, probs) = decoder.route(layer, block, inputs)
+@@ -88,6 +92,10 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                 )
+                 decoder.finish_layer(layer, inputs, residual, expert_output)
+                 del expert_output
++            elif isinstance(plan, LoanPlan):
++                scale = layer.residual_multiplier if decoder.granite else 1.0
++                inputs.hidden = execute_fc1_loans(activation, ids, probs, weights, residual.view(-1, hidden),
++                                                  plan.windows, scale, scratch, maps).view_as(residual)
+             else:
+                 scale = layer.residual_multiplier if decoder.granite else 1.0
+                 inputs.hidden = run_retired_norm(activation, ids, probs, weights, residual.view(-1, hidden),
+@@ -139,13 +147,21 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+     def observation(mode, address, elapsed, replay_peak):
+         plan = schedules[mode]
+         sizes, widths, meta, loans = plan_geometry(plan)
+-        bands = terminal_by_mode.get(mode, (None for _ in widths))
+-        gathers = sum(ceil(hidden / w) if band is None else band.column // w + 1
+-                      for w, band in zip(widths, bands, strict=True))
++        bands = terminal_by_mode.get(mode, (None,) * len(widths))
++        if isinstance(plan, LoanPlan):
++            calls = [count_calls(w, hidden) for w in plan.windows]
++            projections, gathers = (sum(v) for v in zip(*calls, strict=True))
++        else:
++            projections = sum(ceil(hidden / w) if band is None else band.column // w + len(band.stops)
++                              for w, band in zip(widths, bands, strict=True))
++            gathers = sum(ceil(hidden / w) if band is None else band.column // w + 1
++                          for w, band in zip(widths, bands, strict=True))
+         return dict(address=address, mode=mode, whole_prefill_us=elapsed, tokens_per_s=tokens * 1e6 / elapsed,
+                     layer_peak_estimate_bytes=plan.allocated_bytes + round_allocation(2 * spare_sizes.get(mode, 0)),
+                     metadata_allocation_bytes=meta, terminal_disjoint_bytes=2 * spare_sizes.get(mode, 0),
+-                    external_scratch_bytes=plan.external_elements * 2,
++                    external_scratch_bytes=max(plan.external_elements, equal_arena) * 2,
++                    matched_route_capacity=equal_maps, fc1_launches_per_layer=len(sizes),
++                    fc2_launches_per_layer=projections,
+                     tokens_per_chunk="|".join(map(str, sizes)),
+                     panel_cols="|".join(map(str, widths)),
+                     combine_launches_per_layer=gathers, paired_burst=paired_burst,
+@@ -185,9 +201,12 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+         with capture_range(True):
+             for mode, plan in schedules.items():
+                 sizes, widths, _, _ = plan_geometry(plan)
+-                bands = terminal_by_mode.get(mode, (None for _ in widths))
+-                panels = sum(ceil(hidden / w) if band is None else band.column // w + 1
+-                             for w, band in zip(widths, bands, strict=True))
++                if isinstance(plan, LoanPlan):
++                    panels = sum(count_calls(w, hidden)[1] for w in plan.windows)
++                else:
++                    bands = terminal_by_mode.get(mode, (None,) * len(widths))
++                    panels = sum(ceil(hidden / w) if band is None else band.column // w + 1
++                                 for w, band in zip(widths, bands, strict=True))
+                 label = f"output-workspace/{config.model_type}/validation/{tokens}/769/0/{mode}/{len(sizes)}/{panels}p/{layers}"
+                 graph, _ = graphs[mode]
+                 with torch.cuda.nvtx.range(label):
+@@ -196,6 +215,9 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+ 
+ 
+ def plan_geometry(plan):
++    if isinstance(plan, LoanPlan):
++        return ([step.end-step.first for step in plan.windows], [step.width for step in plan.windows],
++                plan.metadata_bytes, sum(step.panel_in_norm for step in plan.windows))
+     if isinstance(plan, OutputSchedule):
+         return ([chunk.stop - chunk.start for chunk in plan.chunks], [chunk.panel_cols for chunk in plan.chunks],
+                 plan.allocated_bytes - round_allocation(2 * plan.external_elements), 0)
+@@ -227,6 +249,8 @@ def main():
+     parser.add_argument("--paired-burst", type=int, default=1)
+     parser.add_argument("--terminal-fc1", action="store_true", help="Add terminal FC2 bands to the prefix schedules")
+     parser.add_argument("--native-cap-mib", type=int)
++    parser.add_argument("--spill-three", nargs=3, type=int)
++    parser.add_argument("--no-spill-three-budget", type=float, help="Independent external budget for the no-spill three-window control")
+     args = parser.parse_args()
+     if (min(args.tokens, args.samples, args.replays, args.paired_burst) < 1 or min(args.offsets) < 0
+             or abs(args.offsets[1] - args.offsets[0]) < args.tokens):
+@@ -263,6 +287,33 @@ def main():
+         prefix_schedules = {name: plan for name, plan in schedules.items() if name.startswith("prefix")}
+         schedules.update({name + "_terminal": plan for name, plan in prefix_schedules.items()})
+         schedules.update({name + "_terminal_disjoint": plan for name, plan in prefix_schedules.items()})
++    equal_arena, equal_maps = 0, 0
++    if args.spill_three:
++        max_chunk = max(args.spill_three)
++        equal_maps = max_chunk * config.num_experts_per_tok
++        if not args.tiled_route or args.block_m != 16 or equal_maps > 8192:
++            parser.error("Split FC1 loans require tiled routing and Block M=16 within 8192 assignments")
++        equal_arena, metadata = equal_storage(intermediate, experts, config.num_experts_per_tok, budget, max_chunk)
++        geometry = (args.tokens, hidden, intermediate, config.num_experts_per_tok)
++        sizes = tuple(args.spill_three)
++        spill4 = plan_fc1_loans(*geometry, equal_arena, max_chunk, 4)
++        four_sizes = tuple(w.end-w.first for w in spill4)
++        schedules["spill3"] = LoanPlan(plan_fc1_loans(*geometry, equal_arena, max_chunk, 3, fixed=sizes),
++                                       equal_arena, metadata, equal_maps)
++        schedules["spill3_joint"] = LoanPlan(
++            plan_fc1_loans(*geometry, equal_arena, max_chunk, 3, fixed=sizes, terminal=True),
++            equal_arena, metadata, equal_maps)
++        schedules["spill4"] = LoanPlan(spill4, equal_arena, metadata, equal_maps)
++        schedules["spill4_joint"] = LoanPlan(
++            plan_fc1_loans(*geometry, equal_arena, max_chunk, 4, fixed=four_sizes, terminal=True),
++            equal_arena, metadata, equal_maps)
++        if args.no_spill_three_budget is not None:
++            private_arena, private_metadata = equal_storage(
++                intermediate, experts, config.num_experts_per_tok,
++                int(args.no_spill_three_budget * 2**20), max_chunk)
++            schedules["external3"] = LoanPlan(
++                plan_fc1_loans(*geometry, private_arena, max_chunk, 3, enabled=False),
++                private_arena, private_metadata, equal_maps)
+     if args.only is not None:
+         if args.only not in schedules:
+             parser.error("Select one of the supplied schedule names")
+@@ -276,7 +327,8 @@ def main():
+     rows = [dict(model=config.model_type, offset=args.offsets[row["address"]], expert_cap_bytes=budget,
+                  block_m=args.block_m, **row)
+             for row in compare(model, prompts, schedules, args.block_m, args.samples, args.replays, args.nsight, native_cap,
+-                               args.tiled_route, args.paired_blocks if args.pair else 0, args.paired_burst)]
++                               args.tiled_route, args.paired_blocks if args.pair else 0, args.paired_burst,
++                               equal_arena, equal_maps)]
+     write_csv(args.output, rows)
+ 
+ 
