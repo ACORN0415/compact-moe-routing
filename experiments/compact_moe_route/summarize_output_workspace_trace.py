@@ -36,6 +36,7 @@ def trace_rows(database, expert_stages=False):
     accounted = 0
     if expert_stages:
         from experiments.compact_moe_route.summarize_indexed_scratch_trace import expert_stage_intervals
+        from experiments.compact_moe_route.summarize_serving_overlap import union
         all_starts = [start for start, _, _ in all_kernels]
     for start, end, label in requests:
         parts = label.split("/")
@@ -65,7 +66,13 @@ def trace_rows(database, expert_stages=False):
         }
         if expert_stages:
             first, last = bisect_left(all_starts, start), bisect_left(all_starts, end)
-            stages = expert_stage_intervals(all_kernels[first:last], label)
+            events = all_kernels[first:last]
+            stages = expert_stage_intervals(events, label)
+            active = union([(begin, stop) for begin, stop, _ in events])
+            active_ns = sum(stop - begin for begin, stop in active)
+            span_ns = active[-1][1] - active[0][0]
+            row.update(gpu_kernel_launches=len(events), gpu_kernel_active_ns=active_ns, gpu_kernel_span_ns=span_ns,
+                       gpu_interkernel_gap_ns=span_ns - active_ns)
             for stage in ("route_metadata", "fc1", "fc2"):
                 intervals = stages[stage]
                 row[f"{stage}_launches"] = len(intervals)
