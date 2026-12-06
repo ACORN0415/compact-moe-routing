@@ -86,7 +86,7 @@ def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promot
                        shared_patch_divisors=(), tile_patch_divisors=(), coverage_patch_divisors=(),
                        exchange_patch_divisors=(), anchor_budget_eighths=(), balanced_anchor_budget_eighths=(),
                        shifted_anchor_budget_eighths=(), byte_anchor_budget_eighths=(), tail_anchor_budget_eighths=(),
-                       grouped_anchor_budget_eighths=(), tokens=None):
+                       grouped_anchor_budget_eighths=(), inline_anchor_groups=False, tokens=None):
     for window in windows:
         yield str(window), dict(window_tokens=window)
     if packed:
@@ -110,6 +110,11 @@ def checkpoint_layouts(experts, windows, *, packed=False, adaptive=False, promot
                                tail_scratch=policy in ("tail", "grouped"), grouped_anchors=policy == "grouped")
                 anchor_layouts[name] = options
                 yield name, dict(window_tokens=512, adaptive=True, **options)
+                if policy == "grouped" and inline_anchor_groups and 10 <= experts <= 63:
+                    inline_name = f"grouped_inline_{eighths}of8"
+                    inline_options = dict(options, inline_anchor_groups=True)
+                    anchor_layouts[inline_name] = inline_options
+                    yield inline_name, dict(window_tokens=512, adaptive=True, **inline_options)
     for divisor in promotion_divisors:
         limit = min(31, triton.cdiv(experts, divisor))
         yield f"promoted_d{divisor}", dict(window_tokens=512, adaptive=True, promotion_limit=limit)

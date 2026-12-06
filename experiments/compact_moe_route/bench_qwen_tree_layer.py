@@ -109,7 +109,11 @@ def main():
     parser.add_argument("--byte-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     parser.add_argument("--tail-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
     parser.add_argument("--grouped-anchor-budget-eighths", type=int, nargs="+", choices=(5, 6, 7), default=())
+    parser.add_argument("--inline-anchor-groups", action="store_true",
+                        help="Also compare inline group counts for 10 to 63 experts")
     args = parser.parse_args()
+    if args.inline_anchor_groups and not args.grouped_anchor_budget_eighths:
+        parser.error("--inline-anchor-groups requires --grouped-anchor-budget-eighths")
     if args.tree_budget_bits is not None and not math.isfinite(args.tree_budget_bits):
         parser.error("--tree-budget-bits requires a finite budget")
     if args.checkpoint_fused and not (args.checkpoint_windows or args.packed_checkpoints or
@@ -150,7 +154,8 @@ def main():
                                 shifted_anchor_budget_eighths=args.shifted_anchor_budget_eighths,
                                 byte_anchor_budget_eighths=args.byte_anchor_budget_eighths,
                                 tail_anchor_budget_eighths=args.tail_anchor_budget_eighths,
-                                grouped_anchor_budget_eighths=args.grouped_anchor_budget_eighths):
+                                grouped_anchor_budget_eighths=args.grouped_anchor_budget_eighths,
+                                inline_anchor_groups=args.inline_anchor_groups):
             row = {"model": "qwen3.6", "sample": topic, "offset": offset, "tokens": len(ids),
                    "layer": layer, "experts": experts, "activation_input": "synthetic", **measured}
             if writer is None:

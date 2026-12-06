@@ -5400,3 +5400,31 @@ for stage in prepare select rank combine; do
     --granite GRANITE_MODEL CORPUS_PARQUET --synthetic --grouped --stage "$stage"
 done
 ```
+
+#### Store group counts inline for short expert directories
+
+For 10 to 63 experts, four bits encode the group and six bits
+encode an expert's rank in its group. The six high bits of
+each of the first ten directory entries encode one group count.
+The reader uses the same group order and the window stride to
+reconstruct each start with a prefix sum. This removes the
+40-byte table from the anchor arena and keeps the same resident
+directory size. The layout still requires the temporary array
+for experts that share a byte.
+
+All six captured 2,048-token Granite routes fit in their 96-byte
+arena. The fixed-table layout required 121–136 bytes and fell
+back in all six. The inline layout required 81–96 bytes and
+matched both stable maps, expert ends and fused combine bitwise.
+The address model counted 54 sectors in the tail layout and 44
+in the inline layout for these six routes. It treats reads of the
+expert directory as common to both layouts.
+[Inline-group address model](token-window-checkpoint-grouped-inline-sectors.csv)
+
+```sh
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_anchors QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --grouped-sectors 5 --inline-anchor-groups
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --adaptive-checkpoints --exchange-patch-divisors 16 \
+  --tail-anchor-budget-eighths 5 --grouped-anchor-budget-eighths 5 --inline-anchor-groups
+```
