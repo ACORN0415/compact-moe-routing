@@ -231,3 +231,5 @@ done
 python -m experiments.compact_moe_route.summarize_output_workspace_trace \
   "$trace/combine-nsight.csv" "$trace"/{granite,olmoe}-{101,157}.sqlite
 ```
+
+[현재 출력 행의 미기록 열에 FC2 슬롯 배치](current-row-bands/README.ko.md)와 [공유 메모리에서 FC2 슬롯 병합](serving/warp-fc2-combine/README.ko.md)을 별도로 측정했다.

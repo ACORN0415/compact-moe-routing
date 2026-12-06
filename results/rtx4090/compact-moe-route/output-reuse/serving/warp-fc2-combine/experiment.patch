@@ -1,0 +1,356 @@
+diff --git a/experiments/compact_moe_route/bench_warp_fc2_combine.py b/experiments/compact_moe_route/bench_warp_fc2_combine.py
+new file mode 100644
+index 0000000..63182ec
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_warp_fc2_combine.py
+@@ -0,0 +1,212 @@
++"""Compare a shared FC2 tile with equal-launch global and stock separate combines."""
++
++import argparse
++from collections import defaultdict
++import ctypes
++from itertools import accumulate
++from pathlib import Path
++from random import Random
++
++import torch
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_checkpoint import peak_bytes
++from experiments.compact_moe_route.bench_decode_fused_combine import batched_down
++from experiments.compact_moe_route.bench_decode_workspace import load_inputs, prompt_batch
++from experiments.compact_moe_route.bench_model import ExpertPath
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
++from experiments.compact_moe_route.bench_serving_workspace import advance, prefill
++from experiments.compact_moe_route.decode_slots import project
++from moe_forward import combine
++
++
++class WarpProjection:
++    def __init__(self, path):
++        self.library = ctypes.CDLL(str(path.resolve()))
++        self.launch = self.library.launch_warp_fc2
++        pointer = ctypes.c_void_p
++        self.launch.argtypes = [pointer] * 6 + [ctypes.c_int] * 5 + [pointer]
++        self.launch.restype = ctypes.c_int
++
++    def __call__(self, activations, weights, ids, probabilities, columns, mode):
++        batch, top_k = ids.shape
++        _, intermediate, hidden = weights.shape
++        if (not activations.is_cuda or activations.dtype != torch.float16
++                or activations.shape != (batch * top_k, intermediate) or not activations.is_contiguous()
++                or not weights.transpose(1, 2).is_contiguous() or weights.dtype != activations.dtype
++                or ids.dtype != torch.long or not ids.is_contiguous() or top_k != 8
++                or probabilities.shape != ids.shape or probabilities.dtype != activations.dtype
++                or not probabilities.is_contiguous()
++                or not all(t.device == activations.device for t in (weights, ids, probabilities))
++                or activations.data_ptr() % 4 or weights.data_ptr() % 4):
++            raise ValueError("Use matching CUDA FP16 slot activations, input-major weights and int64 top-8 IDs")
++        out = activations.new_empty((batch if mode else batch * top_k, hidden))
++        workspace = activations.new_empty((batch * top_k, hidden)) if mode == 2 else None
++        code = self.launch(activations.data_ptr(), weights.data_ptr(), ids.data_ptr(), probabilities.data_ptr(),
++                           out.data_ptr(), workspace.data_ptr() if workspace is not None else None,
++                           batch, hidden, intermediate, columns, mode,
++                           torch.cuda.current_stream(activations.device).cuda_stream)
++        if code:
++            raise RuntimeError(f"Warp FC2 launch failed with CUDA status {code}")
++        return out
++
++
++def collect(model, decoder, tokens, layers, offset, lengths):
++    selected = defaultdict(list)
++    handles = []
++    for index in layers:
++        _, block, _ = decoder.layers[index]
++        router = block.router if decoder.granite else block.gate
++
++        def record(_module, values, index=index):
++            item, = values
++            if item.shape == (1, model.config.hidden_size):
++                selected[index].append(item.detach().clone())
++
++        handles.append(router.register_forward_pre_hook(record))
++    try:
++        for p, length in zip(accumulate((offset, *lengths)), lengths):
++            state, _ = prefill(model, prompt_batch(tokens, p, length, 1))
++            advance(model, state)
++            del state
++    finally:
++        for handle in handles:
++            handle.remove()
++    assert all(len(selected[index]) == len(lengths) for index in layers)
++    return selected
++
++
++def expert_inputs(decoder, rows, index, block_m):
++    _, block, (up, down) = decoder.layers[index]
++    router = block.router if decoder.granite else block.gate
++    route = [router(row) for row in rows]
++    if decoder.granite:
++        indices, probabilities, _ = zip(*route, strict=True)
++    else:
++        _, probabilities, indices = zip(*route, strict=True)
++    ids = torch.cat(indices).to(torch.int64)
++    probs = torch.cat(probabilities).to(torch.float16)
++    activations = project(torch.cat(rows), up, ids, block_m, swiglu=True, method="direct_slots")
++    return (activations, ids, probs), down
++
++
++def mismatches(actual, expected):
++    return int((actual.view(torch.int16) != expected.view(torch.int16)).sum())
++
++
++def setup(driver, first, second, weights, block_m):
++    a, ids, probs = tuple(x.clone() for x in first)
++
++    def stock(method, rows=block_m):
++        return project(a, weights, ids, rows, swiglu=False, method=method)
++
++    probes = {}
++    calls = {}
++    for method in ("direct_slots", "expert_scan", "first_slot"):
++        calls[method, 128] = lambda method=method: combine(stock(method), None, probs)
++        calls[f"{method}_m32", 128] = lambda method=method: combine(stock(method, 32), None, probs)
++    for columns in (16, 32):
++        calls["batched_dot_fused", columns] = lambda c=columns: batched_down(
++            a, weights, ids, probs, (c, 4, 2), store_rows=False,
++        )
++    for columns in (16, 32, 64, 128):
++        probes[columns] = capture(lambda c=columns: driver(a, weights, ids, probs, c, 0))
++        calls["materialized", columns] = lambda c=columns: combine(driver(a, weights, ids, probs, c, 0), None, probs)
++        calls["shared_tile", columns] = lambda c=columns: driver(a, weights, ids, probs, c, 1)
++        calls["global_tile", columns] = lambda c=columns: driver(a, weights, ids, probs, c, 2)
++    graphs = {method: capture(call) for method, call in calls.items()}
++    graphs["direct_slots_repeat", 128] = graphs["direct_slots", 128]
++
++    checks = defaultdict(int)
++    for inputs in (first, second, first):
++        for target, source in zip((a, ids, probs), inputs, strict=True):
++            target.copy_(source)
++        original_panel = stock("direct_slots")
++        original_merged = combine(original_panel, None, probs)
++        for columns, (graph, result) in probes.items():
++            result.fill_(float("nan"))
++            graph.replay()
++            checks["panel", columns] += mismatches(result, original_panel)
++        for key, (graph, output) in graphs.items():
++            output.fill_(float("nan"))
++            graph.replay()
++            checks[key] += mismatches(output, original_merged)
++    peaks = {method: peak_bytes(call) for method, call in calls.items()}
++    peaks["direct_slots_repeat", 128] = peaks["direct_slots", 128]
++    # These tensors were allocated before capture. Their addresses must stay
++    # live while the independent Graphs are later replayed in rotation.
++    return graphs, checks, peaks, (a, ids, probs, weights)
++
++
++def time_cases(graph_sets, repetitions, loops, seed):
++    rng = Random(seed)
++    keys = list(graph_sets[0])
++    start, end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
++    for block in range(repetitions):
++        rng.shuffle(keys)
++        for method, columns in keys:
++            sources = [graphs[method, columns][0] for graphs in graph_sets]
++            start.record()
++            for _ in range(loops):
++                for graph in sources:
++                    graph.replay()
++            end.record()
++            end.synchronize()
++            yield dict(block=block, method=method, columns=columns,
++                       gpu_us=start.elapsed_time(end) * 1000.0 / (loops * len(sources)))
++
++
++@torch.inference_mode()
++def main():
++    cli = argparse.ArgumentParser(description=__doc__)
++    cli.add_argument("model", type=Path)
++    cli.add_argument("corpus", type=Path)
++    cli.add_argument("library", type=Path)
++    cli.add_argument("output", type=Path)
++    cli.add_argument("--offsets", nargs=2, type=int, default=(159744, 250880))
++    cli.add_argument("--repeats", type=int, default=5)
++    cli.add_argument("--replays", type=int, default=32)
++    cli.add_argument("--widths", nargs="+", type=int, default=(1, 2, 4, 6, 8))
++    args = cli.parse_args()
++    lengths = (256, 384, 448, 576, 704, 832, 960, 1152)
++    model, tokens = load_inputs(args.model, args.corpus, max(args.offsets) + sum(lengths))
++    ExpertPath(model, False)
++    decoder = LayerwiseDecoder(model, 16)
++    layers = (0, len(decoder.layers)//2, len(decoder.layers)-1)
++    cached = [collect(model, decoder, tokens, layers, offset, lengths) for offset in args.offsets]
++    driver = WarpProjection(args.library)
++    rows = []
++    for ordinal, offset in enumerate(args.offsets):
++        for width in args.widths:
++            graphs_by_layer = {}
++            inputs_by_layer = {}
++            unique = {}
++            for index in layers:
++                example, weights = expert_inputs(decoder, cached[ordinal][index][:width], index, 16)
++                other, _ = expert_inputs(decoder, cached[1-ordinal][index][:width], index, 16)
++                unique[index] = len(example[1].unique())
++                graphs, audit, peaks, buffers = setup(driver, example, other, weights, 16)
++                graphs_by_layer[index] = graphs
++                inputs_by_layer[index] = buffers
++                for timing in time_cases([graphs], args.repeats, args.replays, 619):
++                    method, columns = timing["method"], timing["columns"]
++                    is_warp = method in ("materialized", "shared_tile", "global_tile")
++                    panel = audit["panel", columns] if is_warp else ""
++                    rows.append(dict(offset=offset, width=width, cache_case="fixed_layer", layer=index,
++                                     unique_experts=unique[index], panel_bit_mismatches=panel,
++                                     output_bit_mismatches=audit[method, columns],
++                                     eager_added_peak_bytes=peaks[method, columns], **timing))
++            for timing in time_cases(list(graphs_by_layer.values()), args.repeats, args.replays, 629):
++                rows.append(dict(offset=offset, width=width, cache_case="rotating_layers",
++                                 layer="|".join(map(str, layers)), unique_experts="|".join(map(str, unique.values())),
++                                 panel_bit_mismatches="", output_bit_mismatches="", eager_added_peak_bytes="", **timing))
++            del inputs_by_layer
++            write_csv(args.output, rows)
++    failed = [r for r in rows if any(r[field] not in (0, "") for field in ("panel_bit_mismatches", "output_bit_mismatches"))]
++    if failed:
++        raise AssertionError(f"Exactness fails in {len(failed)} timing records. First: {failed[0]}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/warp_fc2_combine.cu b/experiments/compact_moe_route/warp_fc2_combine.cu
+new file mode 100644
+index 0000000..6dad208
+--- /dev/null
++++ b/experiments/compact_moe_route/warp_fc2_combine.cu
+@@ -0,0 +1,132 @@
++#include <cstdint>
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++namespace {
++
++constexpr int TopK = 8;
++constexpr int WarpSize = 32;
++
++__device__ void multiply_tile(float (&acc)[4], unsigned a_low, unsigned a_high,
++                              unsigned b_low, unsigned b_high) {
++    const unsigned zero = 0;
++    asm volatile(
++        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
++        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
++        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
++        : "r"(a_low), "r"(zero), "r"(a_high), "r"(zero), "r"(b_low), "r"(b_high));
++}
++
++template<int Columns, int Mode>
++__global__ void warp_expert_projection(const __half* __restrict__ activated,
++                                       const __half* __restrict__ weights,
++                                       const std::int64_t* __restrict__ ids,
++                                       const __half* __restrict__ probabilities,
++                                       __half* __restrict__ output, __half* __restrict__ workspace,
++                                       int hidden, int intermediate) {
++    const int lane = threadIdx.x % WarpSize;
++    const int slot = threadIdx.x / WarpSize;
++    const int group = lane / 4;
++    const int fragment_lane = lane % 4;
++    const int token = blockIdx.y;
++    const int first_col = blockIdx.x * Columns;
++    const int assignment = token * TopK + slot;
++    const std::int64_t expert = ids[assignment];
++    const auto* a = reinterpret_cast<const unsigned*>(activated + assignment * intermediate);
++    const auto* b = reinterpret_cast<const unsigned*>(weights + expert * hidden * intermediate);
++    const int pairs = intermediate / 2;
++    constexpr int Tiles = Columns / 8;
++    float acc[Tiles][4] = {};
++    __shared__ __half panel[TopK][Columns + 2];
++    auto* global_panel = reinterpret_cast<volatile unsigned short*>(workspace);
++
++    for (int k = 0; k < pairs; k += 8) {
++        const unsigned a_low = group == 0 ? a[k + fragment_lane] : 0;
++        const unsigned a_high = group == 0 ? a[k + fragment_lane + 4] : 0;
++        #pragma unroll
++        for (int tile = 0; tile < Tiles; ++tile) {
++            const int column = first_col + tile * 8 + group;
++            const auto* b_col = b + column * pairs + k + fragment_lane;
++            multiply_tile(acc[tile], a_low, a_high, b_col[0], b_col[4]);
++        }
++    }
++    if (group == 0) {
++        #pragma unroll
++        for (int tile = 0; tile < Tiles; ++tile) {
++            const int column = tile * 8 + fragment_lane * 2;
++            const __half first = __float2half_rn(acc[tile][0]);
++            const __half second = __float2half_rn(acc[tile][1]);
++            if constexpr (Mode == 1) {
++                panel[slot][column] = first;
++                panel[slot][column + 1] = second;
++            } else if constexpr (Mode == 2) {
++                auto* destination = global_panel + assignment * hidden + first_col + column;
++                destination[0] = __half_as_ushort(first);
++                destination[1] = __half_as_ushort(second);
++            } else {
++                auto* destination = output + assignment * hidden + first_col + column;
++                destination[0] = first;
++                destination[1] = second;
++            }
++        }
++    }
++    if constexpr (Mode != 0) {
++        __syncthreads();
++        const int column = threadIdx.x;
++        if (column < Columns) {
++            float sum = 0.0f;
++            #pragma unroll
++            for (int index = 0; index < TopK; ++index) {
++                __half value;
++                if constexpr (Mode == 1) {
++                    value = panel[index][column];
++                } else {
++                    value = __ushort_as_half(global_panel[(token * TopK + index) * hidden + first_col + column]);
++                }
++                sum = __fmaf_rn(__half2float(value), __half2float(probabilities[token * TopK + index]), sum);
++            }
++            output[token * hidden + first_col + column] = __float2half_rn(sum);
++        }
++    }
++}
++
++template<int Columns>
++void launch_warp_projection(const __half* activated, const __half* weights, const std::int64_t* ids,
++                            const __half* probabilities, __half* output, __half* workspace,
++                            int tokens, int hidden, int intermediate, int mode, cudaStream_t stream) {
++    const dim3 grid(hidden / Columns, tokens);
++    if (mode == 1) {
++        warp_expert_projection<Columns, 1><<<grid, TopK * WarpSize, 0, stream>>>(
++            activated, weights, ids, probabilities, output, workspace, hidden, intermediate);
++    } else if (mode == 2) {
++        warp_expert_projection<Columns, 2><<<grid, TopK * WarpSize, 0, stream>>>(
++            activated, weights, ids, probabilities, output, workspace, hidden, intermediate);
++    } else {
++        warp_expert_projection<Columns, 0><<<grid, TopK * WarpSize, 0, stream>>>(
++            activated, weights, ids, probabilities, output, workspace, hidden, intermediate);
++    }
++}
++
++}  // namespace
++
++extern "C" int launch_warp_fc2(const __half* activated, const __half* weights, const std::int64_t* ids,
++                              const __half* probabilities, __half* output, __half* workspace,
++                              int tokens, int hidden, int intermediate, int columns, int mode,
++                              cudaStream_t stream) {
++    if (tokens < 1 || tokens > 8 || hidden < 1 || hidden > 8192 ||
++        intermediate < 16 || intermediate > 8192 || intermediate % 16 ||
++        mode < 0 || mode > 2 || (mode == 2 && !workspace) ||
++        (columns != 16 && columns != 32 && columns != 64 && columns != 128) || hidden % columns) {
++        return cudaErrorInvalidValue;
++    }
++    if (columns == 16) {
++        launch_warp_projection<16>(activated, weights, ids, probabilities, output, workspace, tokens, hidden, intermediate, mode, stream);
++    } else if (columns == 32) {
++        launch_warp_projection<32>(activated, weights, ids, probabilities, output, workspace, tokens, hidden, intermediate, mode, stream);
++    } else if (columns == 64) {
++        launch_warp_projection<64>(activated, weights, ids, probabilities, output, workspace, tokens, hidden, intermediate, mode, stream);
++    } else {
++        launch_warp_projection<128>(activated, weights, ids, probabilities, output, workspace, tokens, hidden, intermediate, mode, stream);
++    }
++    return cudaPeekAtLastError();
++}

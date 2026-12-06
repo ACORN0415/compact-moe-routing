@@ -1,0 +1,440 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e4b8a14..23eb1a8 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -94,7 +94,9 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+                prefix_c=None, decode_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0, PREFIX_COLUMNS: tl.constexpr = 0,
+                output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
+                input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, row_band_output=None,
++               ROW_BAND_SLOTS: tl.constexpr = 0, ROW_BAND_WIDTH: tl.constexpr = 0,
++               ROW_BAND_STRIDE: tl.constexpr = 0):
+     rows = row_start + tl.arange(0, BLOCK_M)
+     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+     rk = tl.arange(0, BLOCK_K)
+@@ -173,7 +175,17 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+         out_rows = tl.load(output_assignment_rows + rows, mask_m, other=0).to(tl.int64)
+         mask_m &= (out_rows >= 0) & (out_rows < input_rows)
+         out_rows = tl.where(mask_m, out_rows, 0)
+-    if output_pages is not None:
++    if row_band_output is not None:
++        token = out_rows // TOP_K
++        slot = out_rows % TOP_K
++        in_row = row_band_output + token * ROW_BAND_STRIDE + slot * ROW_BAND_WIDTH
++        if ROW_BAND_SLOTS == TOP_K:
++            row_base = in_row
++        else:
++            external_row = token * (TOP_K - ROW_BAND_SLOTS) + (slot - ROW_BAND_SLOTS)
++            row_base = tl.where(slot < ROW_BAND_SLOTS, in_row, c_ptr + external_row * stride_cm)
++        c_ptrs = row_base[:, None] + cols[None, :]
++    elif output_pages is not None:
+         row_base = _page_row_address(c_ptr, output_pages, out_rows, stride_cm, mask_m, PAGE_ELEMENTS, PAGE_STRIDE)
+         c_ptrs = row_base[:, None] + cols[None, :] * stride_cn
+     elif prefix_c is not None and pid_n * BLOCK_N < PREFIX_COLUMNS:
+@@ -279,7 +291,9 @@ def grouped_gemm_direct_kernel(
+         output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
+         input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None,
+         PAGE_STRIDE: tl.constexpr = 0, prefix_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0,
+-        PREFIX_COLUMNS: tl.constexpr = 0):
++        PREFIX_COLUMNS: tl.constexpr = 0, row_band_output=None,
++        ROW_BAND_SLOTS: tl.constexpr = 0, ROW_BAND_WIDTH: tl.constexpr = 0,
++        ROW_BAND_STRIDE: tl.constexpr = 0):
+     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
+     if tile_owners is None:
+         e_idx = tl.arange(0, BLOCK_E)
+@@ -320,7 +334,9 @@ def grouped_gemm_direct_kernel(
+                    output_assignment_rows=output_assignment_rows, TOKEN_ASSIGNMENT_TOP_K=TOKEN_ASSIGNMENT_TOP_K,
+                    input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=PAGE_ELEMENTS,
+                    PAGE_STRIDE=PAGE_STRIDE, prefix_c=prefix_c, decode_c=prefix_c,
+-                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
++                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS,
++                   row_band_output=row_band_output, ROW_BAND_SLOTS=ROW_BAND_SLOTS,
++                   ROW_BAND_WIDTH=ROW_BAND_WIDTH, ROW_BAND_STRIDE=ROW_BAND_STRIDE)
+ 
+ 
+ @triton.jit
+diff --git a/experiments/compact_moe_route/bench_current_row_workspace.py b/experiments/compact_moe_route/bench_current_row_workspace.py
+new file mode 100644
+index 0000000..00652e4
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_current_row_workspace.py
+@@ -0,0 +1,161 @@
++"""Compare current-row FC2 storage with identical and independently replanned geometry."""
++
++import argparse
++from pathlib import Path
++from random import Random
++from statistics import median
++
++import torch
++
++from experiments.compact_moe_route.bench import capture
++from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, peak_bytes
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.workspace_current_row import plan_current_rows, run_current_rows
++from experiments.compact_moe_route.workspace_output import (
++    panel_layout, plan_workspace, run_output_workspace,
++)
++
++
++def exact_gate(run, exercise, seed, other, preserved):
++    guard = seed[0].new_full((seed[0].shape[0] + 2, seed[0].shape[1]), -128)
++    stage = capture(lambda: exercise(guard[1:-1]))
++    for data in (seed, other, seed):
++        expected = run(data).clone()
++        guard.fill_(-128)
++        if not preserved:
++            stage[1].copy_(data[0])
++        stage[0].replay()
++        assert_bitwise_equal(stage[1], expected)
++        assert torch.all(guard[[0, -1]] == -128)
++    return 3
++
++
++def timing(graphs, restore, samples, replays):
++    order = list(graphs)
++    chooser = Random(2539)
++    for block in range(samples):
++        chooser.shuffle(order)
++        for method in order:
++            events = []
++            call = graphs[method][0]
++            for _ in range(replays):
++                if restore is not None:
++                    restore()
++                first = torch.cuda.Event(enable_timing=True)
++                last = torch.cuda.Event(enable_timing=True)
++                first.record()
++                call.replay()
++                last.record()
++                events.append((first, last))
++            events[-1][1].synchronize()
++            yield method, block, median(first.elapsed_time(last)*1000 for first, last in events)
++
++
++def bench(current, other, weights, args, donate):
++    seed = tuple(current[:3])
++    a, ids, probs = [v.clone() for v in seed]
++    tokens, hidden = a.shape
++    experts, intermediate, _ = weights[1].shape
++    shape = (tokens, hidden, intermediate, experts, ids.shape[1])
++    cap = int((args.donate_mib if donate else args.budget_mib) * 2**20)
++    native = plan_current_rows(*shape, args.panel_cols, cap, lend_current_rows=False, donate_input=donate)
++    native_chunks = tuple(c.stop-c.start for c in native.chunks)
++    band_fixed = plan_current_rows(*shape, args.panel_cols, cap, lend_current_rows=True,
++                                   donate_input=donate, fixed_chunks=native_chunks)
++    band_new = plan_current_rows(*shape, args.panel_cols, cap, lend_current_rows=True, donate_input=donate)
++    legacy = plan_workspace(*shape, args.panel_cols, cap, reuse=not donate, donate_input=donate)
++    plans = {"assignment": native, "assignment_repeat": native,
++             "bands_matched": band_fixed, "bands_replanned": band_new}
++
++    def control(data):
++        return run_current_rows(data[0].clone() if donate else data[0], data[1], data[2],
++                                weights, native, args.block_m, donate_input=donate)
++
++    def verify(plan):
++        def exercise(out):
++            return run_current_rows(out if donate else a, ids, probs, weights, plan, args.block_m,
++                                    donate_input=donate, out=None if donate else out)
++
++        def expected_and_update(data):
++            for fixed, value in zip((a, ids, probs), data, strict=True):
++                fixed.copy_(value)
++            return control(data)
++
++        return exact_gate(expected_and_update, exercise, seed, tuple(other[:3]), not donate)
++
++    counts = {"assignment": verify(native), "bands_matched": verify(band_fixed), "bands_replanned": verify(band_new)}
++    calls = {name: lambda plan=plan: run_current_rows(a, ids, probs, weights, plan, args.block_m, donate_input=donate)
++             for name, plan in plans.items()}
++    legacy_methods = ("legacy_planned", "legacy_continuous", "legacy_split")
++    for name, mode in zip(legacy_methods, ("planned","continuous","split_width"), strict=True):
++        calls[name] = lambda mode=mode: run_output_workspace(
++            a, ids, probs, weights, legacy, args.block_m, donate_input=donate, panel_mode=mode,
++        )
++
++    def restore():
++        if donate:
++            a.copy_(seed[0])
++
++    result, peaks, graphs = {}, {}, {}
++    expected = control(seed)
++    for name, call in calls.items():
++        restore()
++        peaks[name] = peak_bytes(call)
++        restore()
++
++        def call_and_reset():
++            # Untimed warmup must restore input before running a donated Graph.
++            restore()
++            return call()
++
++        graph, answer = capture(call_and_reset)
++        if donate:
++            # Capture once more without the restoration copy.
++            restore()
++            graph = torch.cuda.CUDAGraph()
++            with torch.cuda.graph(graph):
++                answer = call()
++        restore()
++        graph.replay()
++        assert_bitwise_equal(answer, expected)
++        graphs[name] = graph, answer
++        plan = plans.get(name, legacy)
++        cols = [c.panel_cols for c in plan.chunks] if name not in legacy_methods else [
++            sum(width for _, _, width in panel_layout(c, legacy, 128, name.removeprefix("legacy_")))
++            if name != "legacy_split" else sum(width for _, _, width in panel_layout(c, legacy, 128, "split_width"))
++            for c in plan.chunks
++        ]
++        result[name] = dict(kept_input=int(not donate), budget_bytes=cap, cap_met=int(peaks[name]<=cap),
++                            added_peak_bytes=peaks[name], modeled_added_bytes=plan.allocated_bytes,
++                            chunks=len(plan.chunks), fc2_merge_panels=sum((hidden+w-1)//w for w in cols),
++                            gate_replays=counts.get(name, ""), exact=1)
++    for name, block, gpu_us in timing(graphs, restore if donate else None, args.samples, args.replays):
++        yield dict(method=name, block=block, gpu_us=gpu_us, **result[name])
++
++
++@torch.inference_mode()
++def main():
++    p = argparse.ArgumentParser(description=__doc__)
++    p.add_argument("model", type=Path)
++    p.add_argument("corpus", type=Path)
++    p.add_argument("output", type=Path)
++    p.add_argument("--budget-mib", type=float, required=True)
++    p.add_argument("--donate-mib", type=float, required=True)
++    p.add_argument("--panel-cols", type=int, required=True)
++    p.add_argument("--block-m", type=int, default=16)
++    p.add_argument("--samples", type=int, default=6)
++    p.add_argument("--replays", type=int, default=6)
++    p.add_argument("--tokens", type=int, default=2048)
++    args = p.parse_args()
++    torch.backends.cuda.matmul.allow_tf32 = False
++    model, weights, cases = capture_checkpoint(args.model, args.corpus)
++    rows = []
++    for layer, fixture in cases["validation", args.tokens].items():
++        for donate in (False, True):
++            for row in bench(fixture, cases["development", args.tokens][layer], weights[layer], args, donate):
++                rows.append(dict(model=model, layer=layer, tokens=args.tokens, **row))
++        write_csv(args.output, rows)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/workspace_current_row.py b/experiments/compact_moe_route/workspace_current_row.py
+new file mode 100644
+index 0000000..a7c0874
+--- /dev/null
++++ b/experiments/compact_moe_route/workspace_current_row.py
+@@ -0,0 +1,184 @@
++"""Lend uncommitted current output columns to ordered FP16 expert slots."""
++
++from dataclasses import dataclass
++from itertools import accumulate
++
++import torch
++import triton
++
++from experiments.claude_grouped_gemm.grouped_gemm import (
++    DEFAULT_CONFIG, grouped_gemm_direct, grouped_gemm_direct_kernel, num_row_slots,
++)
++from experiments.compact_moe_route.workspace_output import Chunk, align, round_allocation
++from moe_forward import _combine_kernel, _route_small
++
++
++@dataclass(frozen=True)
++class CurrentRowSchedule:
++    shape: tuple[int, int, int, int, int]
++    chunks: tuple[Chunk, ...]
++    external_elements: int
++    allocated_bytes: int
++    lend_current_rows: bool
++    donate_input: bool
++
++
++def column_panels(hidden, panel_cols, top_k, lend):
++    for start in range(0, hidden, panel_cols):
++        width = min(panel_cols, hidden - start)
++        slots = min(top_k, (hidden - start) // width) if lend else 0
++        yield start, width, slots
++
++
++def plan_current_rows(tokens, hidden, intermediate, experts, top_k, panel_cols, budget, *,
++                      lend_current_rows, donate_input=False, fixed_chunks=None):
++    if not (tokens > 0 and hidden > 0 and intermediate > 0
++            and 1 <= experts <= 1024 and 1 <= top_k <= 16
++            and hidden % 8 == 0 and panel_cols > 0 and panel_cols % 8 == 0):
++        raise ValueError("Expected nonempty FP16 shapes and panel alignment of eight elements")
++    panel_cols = min(hidden, panel_cols)
++    capacity = min(tokens, 4096 // top_k)
++    fixed_bytes = round_allocation(capacity * top_k * 2) + round_allocation(experts * 4)
++    if not donate_input:
++        fixed_bytes += round_allocation(tokens * hidden * 2)
++    external_limit = (budget - fixed_bytes) // 512 * 256
++    remaining_per_row = max((top_k - slots) * width
++                            for _, width, slots in column_panels(hidden, panel_cols, top_k, lend_current_rows))
++
++    def placement(start, count):
++        activation = align(count * top_k * intermediate)
++        panel = count * remaining_per_row
++        tail = 0 if donate_input else (tokens - start - count) * hidden
++        options = [(activation + panel, False, False)]
++        if tail:
++            if activation <= tail:
++                options.append((panel, True, False))
++            if panel <= tail:
++                options.append((activation, False, True))
++            if activation + panel <= tail:
++                options.append((0, True, True))
++        return min(options)
++
++    if fixed_chunks is not None:
++        fixed_chunks = tuple(fixed_chunks)
++        if sum(fixed_chunks) != tokens or any(not 1 <= count <= capacity for count in fixed_chunks):
++            raise ValueError("Fixed chunks must cover the output without exceeding route capacity")
++        sizes = fixed_chunks
++    else:
++        sizes = []
++        start = 0
++        while start < tokens:
++            if placement(start, 1)[0] > external_limit:
++                raise ValueError("Budget cannot accommodate a one-token chunk")
++            lo, hi = 1, min(capacity, tokens - start)
++            while lo < hi:
++                mid = (lo + hi + 1) // 2
++                if placement(start, mid)[0] <= external_limit:
++                    lo = mid
++                else:
++                    hi = mid - 1
++            sizes.append(lo)
++            start += lo
++    boundaries = tuple(accumulate((0, *sizes)))
++    workspace = 0
++    chunks = []
++    for start, stop in zip(boundaries[:-1], boundaries[1:], strict=True):
++        elements, activation_in_tail, panel_in_tail = placement(start, stop - start)
++        workspace = max(workspace, elements)
++        chunks.append(Chunk(start, stop, activation_in_tail, panel_in_tail, panel_cols))
++    total = fixed_bytes + round_allocation(2 * workspace)
++    if total > budget:
++        raise ValueError("Fixed geometry exceeds the allocation budget")
++    return CurrentRowSchedule((tokens, hidden, intermediate, experts, top_k), tuple(chunks),
++                              workspace, total, lend_current_rows, donate_input)
++
++
++def _project_current_row(activation, weights, offsets, assignment, panel, destination, slots, top_k, config):
++    if slots == 0:
++        grouped_gemm_direct(activation, weights, offsets, out=panel, config=config,
++                            output_assignment_rows=assignment)
++        return
++    rows, intermediate = activation.shape
++    experts, _, columns = weights.shape
++    block_m, block_n = config["BLOCK_M"], config["BLOCK_N"]
++    row_tiles = num_row_slots(rows, experts, block_m)
++    common = DEFAULT_CONFIG
++    grouped_gemm_direct_kernel[(row_tiles * triton.cdiv(columns, block_n),)](
++        activation, weights, panel, offsets, rows, columns, intermediate, experts, row_tiles,
++        *activation.stride(), *weights.stride(), *panel.stride(),
++        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=common["BLOCK_K"],
++        BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=common["GROUP_M"],
++        input_rows=rows, output_assignment_rows=assignment, TOP_K=top_k,
++        row_band_output=destination, ROW_BAND_SLOTS=slots, ROW_BAND_WIDTH=columns,
++        ROW_BAND_STRIDE=destination.stride(0), num_warps=common["num_warps"], num_stages=common["num_stages"],
++    )
++
++
++@torch.no_grad()
++def run_current_rows(a, ids, probs, weights, schedule, block_m, *, donate_input=False,
++                     out=None, external_scratch=None, fc2_block_n=128):
++    """Use one stream. For donation, the caller must relinquish current input rows after FC1."""
++    tokens, hidden = a.shape
++    up, down = weights
++    experts, intermediate, _ = down.shape
++    top_k = ids.shape[1]
++    if (schedule.shape != (tokens, hidden, intermediate, experts, top_k)
++            or donate_input != schedule.donate_input or fc2_block_n not in (64, 128)
++            or not a.is_cuda or a.dtype != torch.float16 or not a.is_contiguous()
++            or ids.dtype not in (torch.int32, torch.int64) or not ids.is_contiguous()
++            or probs.dtype != torch.float16 or not probs.is_contiguous()
++            or ids.shape != probs.shape or ids.shape[0] != tokens
++            or any(t.device != a.device for t in (ids, probs, up, down))):
++        raise ValueError("Expected matching CUDA FP16 checkpoint inputs and schedule")
++    if donate_input:
++        if out is not None or a.requires_grad or not torch.is_inference_mode_enabled():
++            raise ValueError("Input donation requires implicit output, inference mode and dead activation")
++        out = a
++    elif out is None:
++        out = a.new_empty((tokens, hidden))
++    elif (out.shape != a.shape or out.dtype != a.dtype or out.device != a.device
++          or not out.is_contiguous() or any(out.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
++                                            for t in (a, ids, probs, up, down))):
++        raise ValueError("The provided output must be contiguous, separate and match the activation")
++    if external_scratch is None:
++        scratch = a.new_empty(schedule.external_elements)
++    else:
++        scratch = external_scratch
++        if (scratch.ndim != 1 or scratch.numel() < schedule.external_elements
++                or scratch.device != a.device or scratch.dtype != a.dtype or not scratch.is_contiguous()
++                or any(scratch.untyped_storage().data_ptr() == t.untyped_storage().data_ptr()
++                       for t in (a, out, ids, probs, up, down))):
++            raise ValueError("External scratch must be separate, contiguous and sufficiently large")
++    row_capacity = min(tokens, 4096 // top_k) * top_k
++    assignment = ids.new_empty((row_capacity,), dtype=torch.uint16)
++    offsets = ids.new_empty((experts,), dtype=torch.int32)
++    up_config = {"BLOCK_M": block_m}
++    down_config = {"BLOCK_M": block_m, "BLOCK_N": fc2_block_n}
++    with torch.cuda.device(a.device):
++        for chunk in schedule.chunks:
++            start, stop = chunk.start, chunk.stop
++            count = stop - start
++            rows = count * top_k
++            tail = out.view(-1)[stop * hidden:]
++            act_store = tail if chunk.activation_in_output else scratch
++            activation = act_store[:rows * intermediate].view(rows, intermediate)
++            panel_store = tail if chunk.panel_in_output else scratch
++            offset = align(rows * intermediate) if chunk.panel_in_output == chunk.activation_in_output else 0
++            _route_small[(1,)](
++                ids[start:stop], None, offsets, None, assignment, rows,
++                experts, top_k, max(16, triton.next_power_of_2(rows)),
++                max(2, triton.next_power_of_2(experts)),
++            )
++            grouped_gemm_direct(a[start:stop], up, offsets, out=activation,
++                                token_ids=assignment[:rows], swiglu=True,
++                                token_assignment_top_k=top_k, config=up_config)
++            for col, width, slots in column_panels(hidden, chunk.panel_cols, top_k, schedule.lend_current_rows):
++                panel = panel_store[offset:offset+count*(top_k-slots)*width].view(count*(top_k-slots), width)
++                destination = out[start:stop, col:col+width]
++                _project_current_row(activation, down[..., col:col+width], offsets, assignment[:rows],
++                                     panel, destination, slots, top_k, down_config)
++                _combine_kernel[(triton.cdiv(count*width, 256),)](
++                    panel, None, probs[start:stop], destination, count*width,
++                    panel.stride(0), destination.stride(0), width, top_k, 256, ROW_BAND_SLOTS=slots,
++                )
++    return out
+diff --git a/moe_forward.py b/moe_forward.py
+index 8be8e1b..2d2c3bc 100644
+--- a/moe_forward.py
++++ b/moe_forward.py
+@@ -219,7 +219,7 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+                     prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0,
+                     COLUMN_MAJOR_ROWS: tl.constexpr = 0, source_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
+                     SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0,
+-                    secondary_output=None):
++                    secondary_output=None, ROW_BAND_SLOTS: tl.constexpr = 0):
+     pid, lanes = tl.program_id(0), tl.arange(0, block)
+     if COLUMN_MAJOR_ROWS:
+         token = tl.full((block,), 0, tl.int32) + pid % COLUMN_MAJOR_ROWS
+@@ -265,6 +265,13 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+         elif source_pages is not None:
+             source_cell = _page_row_address(source, source_pages, row64, source_stride, live,
+                                             PAGE_ELEMENTS, PAGE_STRIDE) + column
++        elif ROW_BAND_SLOTS:
++            row64 = token.to(tl.int64)
++            if i < ROW_BAND_SLOTS:
++                source_cell = output + row64 * output_stride + i * hidden + column
++            else:
++                remaining = row64 * (top_k - ROW_BAND_SLOTS) + i - ROW_BAND_SLOTS
++                source_cell = source + remaining * source_stride + column
+         elif prefix_source is not None:
+             prefix = column < PREFIX_COLUMNS
+             decode_row = row64 >= first_rows
