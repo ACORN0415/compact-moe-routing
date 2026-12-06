@@ -1447,6 +1447,21 @@ Granite는 예약·할당 피크가 두 경로에서 같았고, 쌍별 지연은
 
 26회에서 동일 분할의 독립 기준에 대해 모든 새 위치의 eager 로짓, A→B→A의 로짓·토큰·전체 KV 및 후속 디코드가 비트 일치했다. 임대 시점의 미기록 영역에서도 대여 범위 밖이 보존됐다.
 
+### 운영 트레이스에서 캐시 접두부와 새 구간 길이
+
+Mooncake FAST’25가 익명화해 공개한 conversation 및 tool/agent 트레이스는 512토큰 블록 해시와 입력·출력 길이, 도착 시각을 제공한다. 두 모델에 맞춰 입력과 출력 할당량을 합해 4,096토큰 안에 드는 요청을 사용했고, 출력에는 최소 8토큰을 예약했다. 같은 블록 해시 열을 가진 완전한 접두부만 적중으로 계산했다. 이전 요청의 입력 블록이 고정 지연 뒤 캐시에 들어오는 모형이며, 같은 도착 시각의 요청끼리는 새 블록을 공유하지 않았다. [Mooncake FAST’25 논문](https://www.usenix.org/conference/fast25/presentation/qin) · [고정 리비전의 트레이스](https://github.com/kvcache-ai/Mooncake/blob/2e4f2c8fbf63d78d2f9594e59e4504b3d5f488af/FAST25-release/README.md)
+
+표는 선행 요청의 입력 블록이 도착 200 ms 뒤에 가용하다고 가정한 LRU 결과다. Granite 캐시는 512블록, OLMoE 캐시는 128블록으로 설정했다. 제한된 모델 형상에서 256열 패널과 외부 scratch를 고정하고, 재사용이 계획상의 FC1 묶음 수를 줄일 수 있는 요청을 셌다. [캐시 시나리오 원본](kv-suffix-reuse/mooncake-cache-opportunities.csv) · [길이별 대표 행](kv-suffix-reuse/mooncake-replay-shapes.csv)
+
+| 트레이스 · 모델 | 원본 → 4K에 맞는 요청 | 재사용 가능 접두부가 있는 추가 요청 | 접두부 1,024토큰 이상 | FC1 묶음 수 감소가 가능한 추가 요청 |
+| --- | ---: | ---: | ---: | ---: |
+| Conversation · Granite | 12,031 → 3,873 | 3,872 | 784 | 2,179 |
+| Conversation · OLMoE | 12,031 → 3,873 | 3,872 | 339 | 2,755 |
+| Tool/agent · Granite | 23,608 → 6,703 | 6,697 | 3,843 | 4,749 |
+| Tool/agent · OLMoE | 23,608 → 6,703 | 6,686 | 3,352 | 5,585 |
+
+4K에 맞는 conversation 요청의 첫 블록 해시는 모두 같았다. Tool/agent의 첫 블록 해시는 세 개였다. 짧은 접두부 적중 빈도는 이 트레이스의 공통 접두부에 영향을 받으며, 특정 사용자의 대화 턴이나 실제 GPU에 남아 있던 KV를 식별할 수 없다. 표의 마지막 열은 Granite 6 MiB와 OLMoE 8 MiB에서 정적 계획을 비교한 값이다. 새 구간의 토큰 내용, GPU 실행 시간과 서비스 처리량은 트레이스에 포함되지 않는다.
+
 ## 재현
 
 [체크포인트와 입력 준비](../../README.ko.md#재현) 후 저장소 루트에서 실행한다. 모델 경로와 출력을 바꾸어 두 체크포인트에 적용할 수 있다.
@@ -1656,3 +1671,5 @@ CPU 전달 대조는 도착 큐에서 `--queue-decode-plan direct_slots --queue-
 묶음 사이 디코드 실험은 `bench_kv_turn_chunk_reuse`에 CSV의 `--prefix`, `--chunks`, `--incumbent-prefix`, `--incumbent-order`, 오프셋과 M 타일을 넘겼다. 외부 scratch는 Granite 2 MiB, OLMoE 4 MiB이며 패널은 256열이다. 비교 정책은 `--policy external|chunk_local|future_tokens`로 선택했다.
 
 두 KV 영역 대조는 같은 묶음 진입점의 `--policy choose_band|split_operands|two_bands`를 사용했다. `--nsight`를 추가해 CUDA profiler API 범위로 캡처하고, `summarize_kv_turn_chunks`에 실행 CSV와 같은 이름의 SQLite를 넘겼다.
+
+운영 트레이스 분석은 위 Mooncake 리비전의 `conversation_trace.jsonl`과 `toolagent_trace.jsonl`을 같은 디렉터리에 두고 `python -m experiments.compact_moe_route.analyze_cached_append_trace <trace-dir> <output-dir>`로 생성했다. 파일의 SHA-256은 각각 `b8cbb061a85206d729d91cdc2981f43c9e0d99209dce588d3af5f7934408b9df`, `48a2db1a13d3bc05e6330140c64f604ba366df20d3c9e128b5c35a01c1fa5f71`이다.

@@ -1,0 +1,17 @@
+trace,model,suffix_bucket,source_row_zero_based,arrival_ms,prefix_tokens,suffix_tokens,source_output_tokens,bucket_requests
+conversation,granite,1-128,9181,2766000,1024,73,189,34
+conversation,granite,129-512,11821,3477000,512,390,334,1659
+conversation,granite,513-1024,5574,1758000,512,721,262,1124
+conversation,granite,1025+,9578,2877000,512,1778,11,1055
+conversation,olmoe,1-128,11867,3492000,2048,66,25,21
+conversation,olmoe,129-512,10955,3240000,512,390,107,1530
+conversation,olmoe,513-1024,9816,2940000,512,728,145,938
+conversation,olmoe,1025+,11186,3306000,512,1866,615,1383
+toolagent,granite,1-128,19719,2994000,1024,69,17,35
+toolagent,granite,129-512,20085,3042000,512,394,124,1913
+toolagent,granite,513-1024,11339,1793999,2560,600,18,3628
+toolagent,granite,1025+,16927,2595000,512,1608,113,1121
+toolagent,olmoe,1-128,20029,3033000,1024,82,32,15
+toolagent,olmoe,129-512,2995,516000,512,395,624,1751
+toolagent,olmoe,513-1024,3905,653999,2560,598,20,3438
+toolagent,olmoe,1025+,21496,3236999,512,1735,365,1482
