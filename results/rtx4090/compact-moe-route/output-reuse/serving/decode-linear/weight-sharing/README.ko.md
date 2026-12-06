@@ -22,5 +22,6 @@ RTX 4090의 [복원한 단일 요청 GEMV](../reduction-tree/README.ko.md)와 �
 
 - [실제 모델 전체의 동시 프리필·디코드](serving/README.ko.md)
 - [세 모델의 어휘 출력층](head/README.ko.md)
+- [같은 CUDA Graph의 커널 교체 대조](graph-update/README.ko.md)
 
 Cooper 등은 자체 FP32 합산 순서를 고정해 GPU 세대 간 GEMM을 재현했다. CoRun은 프리필을 분리하고 고정 모양 배치 디코드를 사용했고, LLM-42는 고정 모양 경로에서 후보 토큰을 검증한다. 여기서 비교한 경로는 RTX 4090의 기존 단일 요청 FP16 투영 결과에 비트를 맞춘 채 독립한 요청을 함께 실행한다. 사전에 복원한 행렬 형태별 순서와 같은 GPU·소프트웨어 스택을 썼다. [Cooper 등](https://arxiv.org/abs/2609.25624) · [CoRun](https://arxiv.org/abs/2608.14376) · [LLM-42](https://arxiv.org/abs/2601.17768)

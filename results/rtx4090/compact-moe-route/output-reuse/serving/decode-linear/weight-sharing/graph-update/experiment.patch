@@ -1,0 +1,229 @@
+diff --git a/experiments/compact_moe_route/bench_update_exact_decode_graph.py b/experiments/compact_moe_route/bench_update_exact_decode_graph.py
+new file mode 100644
+index 0000000..55003bb
+--- /dev/null
++++ b/experiments/compact_moe_route/bench_update_exact_decode_graph.py
+@@ -0,0 +1,95 @@
++"""Probe exact kernel geometry updates on one captured CUDA Graph and its buffers."""
++
++import argparse
++import ctypes
++from pathlib import Path
++from random import Random
++from time import perf_counter
++
++import torch
++from torch.nn import functional as F
++
++from experiments.compact_moe_route.bench_model_peak_budget import write_csv
++from experiments.compact_moe_route.exact_decode_gemv import DecodeProjections
++
++
++class GraphKernelEdit:
++    def __init__(self, driver):
++        self.update = driver.library.retarget_exact_decode_graph
++        self.update.argtypes = [ctypes.c_void_p] * 2 + [ctypes.c_int] * 6
++        self.update.restype = ctypes.c_int
++
++    def apply(self, graph, before, after, batch, width_range, count):
++        status = self.update(graph.raw_cuda_graph(), graph.raw_cuda_graph_exec(),
++                             before, after, batch, *width_range, count)
++        if status:
++            raise RuntimeError(f"CUDA Graph projection update returned status {status}")
++
++
++def measure(driver, updater, width, hidden, batch):
++    source = torch.empty((batch, 1, hidden), device="cuda", dtype=torch.float16)
++    weights = torch.randn((width, hidden), device="cuda", dtype=torch.float16)
++    destination = torch.empty((batch, 1, width), device="cuda", dtype=torch.float16)
++    source.normal_()
++    stream = torch.cuda.Stream()
++    stream.wait_stream(torch.cuda.current_stream())
++    graphs = {}
++    for label, rows in (("row1_static", 1), ("row4_static", 4), ("mutable", 1)):
++        with torch.cuda.stream(stream):
++            driver.apply(weights, source, None, destination, rows, 4)
++        stream.synchronize()
++        graph = torch.cuda.CUDAGraph(keep_graph=True)
++        with torch.cuda.graph(graph, stream=stream):
++            driver.apply(weights, source, None, destination, rows, 4)
++        graph.instantiate()
++        graphs[label] = graph
++    cases = [("row1_static", None), ("row4_static", None),
++             ("row1_update", 1), ("row4_update", 4)]
++    random = Random(1207)
++    start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
++    for offset in range(2):
++        source.normal_()
++        reference = torch.cat([F.linear(item.unsqueeze(0), weights) for item in source], dim=0)
++        torch.cuda.synchronize()
++        for block in range(32):
++            random.shuffle(cases)
++            for label, selected in cases:
++                graph = graphs[label if selected is None else "mutable"]
++                t0 = perf_counter()
++                if selected is not None:
++                    updater.apply(graph, 1, selected, batch, (width, width), 1)
++                update_us = (perf_counter() - t0) * 1e6
++                destination.fill_(float("nan"))
++                start.record()
++                with torch.cuda.nvtx.range(f"retarget/{width}/{hidden}/{batch}/{offset}/{block}/{label}"):
++                    graph.replay()
++                end.record()
++                end.synchronize()
++                changed = (destination.view(torch.int16) != reference.view(torch.int16)).count_nonzero().item()
++                if changed:
++                    raise AssertionError((width, hidden, batch, offset, label, changed))
++                yield dict(width=width, hidden=hidden, batch=batch, offset=offset, block=block,
++                           policy=label, gpu_us=start.elapsed_time(end) * 1000, update_us=update_us,
++                           elements=destination.numel(), mismatch=changed)
++
++
++@torch.inference_mode()
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("library", type=Path)
++    parser.add_argument("output", type=Path)
++    args = parser.parse_args()
++    if torch.cuda.get_device_capability() != (8, 9):
++        parser.error("Use the calibrated RTX 4090 reduction")
++    torch.manual_seed(721)
++    driver = DecodeProjections(args.library)
++    updater = GraphKernelEdit(driver)
++    records = []
++    for width, hidden in ((1024, 1024), (49155, 1024), (50304, 2048)):
++        for batch in (6, 8):
++            records.extend(measure(driver, updater, width, hidden, batch))
++    write_csv(args.output, records)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/experiments/compact_moe_route/exact_decode_gemv.cu b/experiments/compact_moe_route/exact_decode_gemv.cu
+index 4e0b90d..3cc59d5 100644
+--- a/experiments/compact_moe_route/exact_decode_gemv.cu
++++ b/experiments/compact_moe_route/exact_decode_gemv.cu
+@@ -1,0 +2 @@
++#include <vector>
+@@ -2,0 +4 @@
++#include <cuda.h>
+@@ -115,0 +118,119 @@ extern "C" int launch_exact_decode_gemv(
++
++namespace {
++
++struct KernelPair {
++    CUfunction original = nullptr;
++    CUfunction replacement = nullptr;
++};
++
++template<int Rows, int Lanes, int Outputs>
++const void* symbol() {
++    return reinterpret_cast<const void*>(decode_gemv<Rows, Lanes, Outputs>);
++}
++
++template<int Lanes, int Outputs>
++const void* row_symbol(int rows) {
++    switch (rows) {
++        case 1: return symbol<1, Lanes, Outputs>();
++        case 2: return symbol<2, Lanes, Outputs>();
++        case 4: return symbol<4, Lanes, Outputs>();
++        case 8: return symbol<8, Lanes, Outputs>();
++        default: return nullptr;
++    }
++}
++
++template<int Lanes, int Outputs>
++cudaError_t get_pair(int original_rows, int replacement_rows, KernelPair& pair) {
++    auto before = row_symbol<Lanes, Outputs>(original_rows);
++    auto after = row_symbol<Lanes, Outputs>(replacement_rows);
++    if (before == nullptr || after == nullptr) {
++        return cudaErrorInvalidValue;
++    }
++    auto result = cudaGetFuncBySymbol(&pair.original, before);
++    if (result != cudaSuccess) {
++        return result;
++    }
++    return cudaGetFuncBySymbol(&pair.replacement, after);
++}
++
++struct Edit {
++    CUgraphNode node;
++    CUDA_KERNEL_NODE_PARAMS params;
++};
++
++}  // namespace
++
++// The original graph and its kernel arguments are borrowed, and only the executable is changed.
++extern "C" int retarget_exact_decode_graph(
++    CUgraph graph, CUgraphExec executable, int original_rows, int rows, int batch,
++    int minimum_width, int maximum_width, int expected) {
++    if (batch <= 0 || expected <= 0 || minimum_width <= 0 || maximum_width < minimum_width) {
++        return CUDA_ERROR_INVALID_VALUE;
++    }
++    KernelPair options[9];
++    const cudaError_t resolved[] = {
++        get_pair<8, 4>(original_rows, rows, options[0]), get_pair<8, 8>(original_rows, rows, options[1]),
++        get_pair<8, 16>(original_rows, rows, options[2]), get_pair<16, 4>(original_rows, rows, options[3]),
++        get_pair<16, 8>(original_rows, rows, options[4]), get_pair<16, 16>(original_rows, rows, options[5]),
++        get_pair<32, 4>(original_rows, rows, options[6]), get_pair<32, 8>(original_rows, rows, options[7]),
++        get_pair<32, 16>(original_rows, rows, options[8]),
++    };
++    for (auto result : resolved) {
++        if (result != cudaSuccess) {
++            return result;
++        }
++    }
++    size_t count = 0;
++    auto result = cuGraphGetNodes(graph, nullptr, &count);
++    if (result != CUDA_SUCCESS) {
++        return result;
++    }
++    std::vector<CUgraphNode> nodes(count);
++    result = cuGraphGetNodes(graph, nodes.data(), &count);
++    if (result != CUDA_SUCCESS) {
++        return result;
++    }
++    std::vector<Edit> edits;
++    for (auto node : nodes) {
++        CUgraphNodeType type;
++        result = cuGraphNodeGetType(node, &type);
++        if (result != CUDA_SUCCESS) {
++            return result;
++        }
++        if (type != CU_GRAPH_NODE_TYPE_KERNEL) {
++            continue;
++        }
++        CUDA_KERNEL_NODE_PARAMS params{};
++        result = cuGraphKernelNodeGetParams(node, &params);
++        if (result != CUDA_SUCCESS) {
++            return result;
++        }
++        for (auto pair : options) {
++            if (params.func != pair.original) {
++                continue;
++            }
++            if (params.kernelParams == nullptr || params.kernelParams[5] == nullptr ||
++                params.kernelParams[6] == nullptr || *static_cast<const int*>(params.kernelParams[6]) != batch ||
++                params.gridDimY != (batch + original_rows - 1) / original_rows) {
++                return CUDA_ERROR_INVALID_VALUE;
++            }
++            const int width = *static_cast<const int*>(params.kernelParams[5]);
++            if (minimum_width <= width && width <= maximum_width) {
++                params.func = pair.replacement;
++                params.gridDimY = (batch + rows - 1) / rows;
++                edits.push_back({node, params});
++            }
++            break;
++        }
++    }
++    if (edits.size() != size_t(expected)) {
++        return CUDA_ERROR_INVALID_VALUE;
++    }
++    for (const auto& edit : edits) {
++        result = cuGraphExecKernelNodeSetParams(executable, edit.node, &edit.params);
++        if (result != CUDA_SUCCESS) {
++            return result;
++        }
++    }
++    return CUDA_SUCCESS;
++}
