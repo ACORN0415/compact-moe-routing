@@ -1774,6 +1774,17 @@ OLMoE는 별도 프로세스의 두 입력군에서 각각 6.8%, 9.7% 빨랐다.
 
 개별 실행은 `bench_kv_scratch_handoff --policy joint_routed_packed --joint-route-block 256`, 교차 재생은 `--policy joint --paired-packed-route --paired-joint-replays 12`를 사용한다. 입력 주소·패널·M 타일·상한은 원본에 있다.
 
+같은 타임스탬프의 Mooncake 요청 길이를 두 공동 프리필에 적용했다. Conversation은 900·617토큰, Tool/agent는 Granite 1,600·385토큰과 OLMoE 1,599·383토큰이다. 두 요청 모두 512토큰 접두부 뒤에 WikiText 입력을 붙였다. 패킹과 가상 입력의 각 경로 안에서 정렬만 바꿨고 디코드 incumbent 없이 두 프리필의 공동 완료 시간을 비교했다. 표는 두 입력에서 각각 12쌍을 교차 재생한 지연 감소 중앙값이다. [Mooncake 행](kv-suffix-reuse/mooncake-simultaneous-pairs.csv) · [교차 재생 384개](kv-suffix-reuse/joint-route-mooncake-paired.csv)
+
+| 모델과 트레이스 | 패킹 유지 시 | 가상 입력 유지 시 |
+| --- | ---: | ---: |
+| Granite Conversation | 6.58% · 6.53% | 6.49% · 6.59% |
+| Granite Tool/agent | 4.51% · 4.46% | 4.56% · 4.58% |
+| OLMoE Conversation | 3.32% · −2.86% | 8.28% · 5.94% |
+| OLMoE Tool/agent | −0.94% · −2.67% | 5.16% · 5.42% |
+
+두 별도 Nsight 대조에서 패킹을 고정한 준비 시간은 Granite Conversation 1.154→0.121 ms, OLMoE Tool/agent 0.734→0.093 ms였다. OLMoE의 가상 경로는 0.737→0.093 ms였다. 각 쌍의 할당·예약 피크는 같았고 병합 호출 수는 각각 48·256회였다. OLMoE의 가상 경로 병합 시간은 0.666→0.667 ms였다. 별도 캡처 사이에 FC1 실행 시간도 변했다. 모든 정책은 마지막 로짓·KV·후속 디코드가 비트 일치했다. [상한·피크·검증](kv-suffix-reuse/joint-route-mooncake-profile.csv) · [Nsight 집계](kv-suffix-reuse/joint-route-mooncake-nsight.csv) · [커널 이벤트](kv-suffix-reuse/joint-route-mooncake-kernels/)
+
 ##### 실제 모델의 고정 접두부 배치 디코드
 
 두 모델에서 스트림당 64토큰의 WikiText KV를 만든 후 한 디코드 스텝을 비교했다. 동일한 attention·FP16 전문가 커널을 사용하고 라우팅 준비만 전환했다. 두 입력마다 두 Graph의 순서를 섞어 12쌍을 기록했다. 참조와 각 후보를 실행하기 전에 새 KV 위치를 NaN으로 채웠고, 입력을 A→B→A로 바꾸면서 전체 logits·greedy 토큰·KV가 비트 일치하는지 확인했다. 모든 배치의 eager 추가 할당·예약 피크는 같았다. [배치 디코드 교차 재생 480개](kv-suffix-reuse/joint-route-decode-paired.csv)
