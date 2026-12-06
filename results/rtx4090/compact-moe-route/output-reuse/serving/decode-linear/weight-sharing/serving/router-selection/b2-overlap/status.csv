@@ -1,0 +1,8 @@
+case,scenario,stage,cap_mib,seed,exit
+granite31-all,granite31_toolagent,waves,7706,919,0
+granite31-all,granite31_toolagent,profile,7706,919,0
+olmoe-32-a,toolagent,waves,15186,919,0
+olmoe-32-a,toolagent,profile,15186,919,0
+olmoe-64,toolagent,waves,15186,947,0
+olmoe-32-b,toolagent,waves,15186,947,0
+granite-all,granite_conversation,waves,3508,919,0

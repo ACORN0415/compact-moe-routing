@@ -153,8 +153,11 @@ def summarize(database):
                         raise ValueError(f"Vocabulary launch count differs from {key} {stage}")
                     if router_order:
                         layers = expected_layers[stage]
-                        projection_calls = layers * (1 if router_order == "shared" else geometry.requests)
-                        selector_calls = layers * (geometry.requests if router_order in ("singleton", "reordered") else 1)
+                        stage_router = router_order
+                        if router_order == "b2-batched":
+                            stage_router = "batched" if stage == "decode_second" else "singleton"
+                        projection_calls = layers * (1 if stage_router == "shared" else geometry.requests)
+                        selector_calls = layers * (geometry.requests if stage_router in ("singleton", "reordered") else 1)
                         if len(by_phase.get("router_gemv", [])) != projection_calls:
                             raise ValueError(f"Router projection launch count differs from {key} {stage}")
                         if any(len(by_phase.get(name, [])) != selector_calls for name in ROUTER_KERNELS.values()):

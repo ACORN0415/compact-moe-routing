@@ -28,4 +28,6 @@ vLLM에는 softmax와 top-k를 융합하는 CUDA 구현이 있다. 이 실험의
 
 [같은 선택에서 투영만 바꾼 대조](projection-controls/README.ko.md)는 직접 행 쓰기, 32레인 CUDA 경로와 cuBLAS 포인터 배열을 비교했다.
 
+[두 번째 디코드 스텝과 프리필 겹침 대조](b2-overlap/README.ko.md)는 첫 Graph들을 고정하고 B2의 선택과 대기 조건을 바꿨다.
+
 `e14bbce`에서 `git apply --unidiff-zero experiment.patch`를 적용한다. [CUDA 라이브러리 빌드](../../head/prefetch/README.ko.md) 후 `bench_packed_router MODEL CORPUS OUTPUT --gemv-library LIBRARY`를 실행한다. 전체 모델은 [서빙 명령](../README.ko.md)에 `--gemv-paired router --decode-gemv-rows 2 --decode-gemv-tile 8 --share-decode-logits split --blocks 10 --offsets 122880 192512`를 지정한다. OLMoE는 `--decode-sms 32`를 사용한다. 프로파일은 `--blocks 1 --nsight`로 재실행한다. [상태](status.csv)
