@@ -1,0 +1,275 @@
+"""Plan compact 256-sample assignment trees on CUDA."""
+
+from typing import NamedTuple
+
+import torch
+import triton
+import triton.language as tl
+
+from experiments.compact_moe_route.alphabet_builder import _width
+from experiments.compact_moe_route.packed_inverse import _unpack_row
+from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
+
+
+class AlphabetTreePlan(NamedTuple):
+    prefix: torch.Tensor
+    labels: torch.Tensor
+    inverse: torch.Tensor
+    windows: torch.Tensor
+    offsets: torch.Tensor
+    totals: torch.Tensor
+
+
+@triton.jit
+def _histograms(ids, prefix, labels, inverse, size: tl.constexpr, window: tl.constexpr,
+                alphabet: tl.constexpr):
+    group = tl.program_id(0)
+    slot = group * window + tl.arange(0, window)
+    valid = slot < size
+    expert = tl.load(ids + slot, valid, 0).to(tl.int32)
+    histogram = tl.histogram(expert, alphabet, mask=valid)
+    symbol = tl.arange(0, alphabet)
+    # Prefer lower expert IDs on equal frequencies.
+    records = tl.sort((window - histogram) * alphabet + symbol, descending=False)
+    sorted_expert = records % alphabet
+    count = window - records // alphabet
+    active = tl.sum(count != 0, 0)
+    tl.store(prefix + group * alphabet + symbol, tl.cumsum(count))
+    tl.store(prefix + tl.num_programs(0) * alphabet + group, active)
+    tl.store(labels + group * alphabet + symbol, sorted_expert)
+    tl.store(inverse + group * alphabet + sorted_expert, symbol)
+
+
+@triton.jit
+def _leaf_words(count, symbols, rank_bits: tl.constexpr):
+    return 1 + tl.cdiv(count * (_width(tl.maximum(symbols - 1, 0)) + rank_bits), 32)
+
+
+@triton.jit
+def _branch_words(count):
+    return 3 + 2 * tl.cdiv(count, 64) + tl.cdiv(count, 512)
+
+
+@triton.jit
+def _shallow_plan(prefix, first, last, before, after, valid, rank_bits: tl.constexpr):
+    option = tl.arange(0, 16)
+    power = 1 << (option % 8)
+    cut = tl.where(option[None, :] < 8, first[:, None] + power[None, :], last[:, None] - power[None, :])
+    usable = valid[:, None] & (cut > first[:, None]) & (cut < last[:, None])
+    center = tl.load(prefix + cut - 1, usable, 0).to(tl.int32)
+    branch = (_branch_words(after - before)[:, None]
+              + _leaf_words(center - before[:, None], cut - first[:, None], rank_bits)
+              + _leaf_words(after[:, None] - center, last[:, None] - cut, rank_bits))
+    options = tl.where(usable, branch, 0x7fffffff)
+    cheapest = tl.min(options, 1)
+    # An equal-cost leaf wins. Equal-cost splits use the first label.
+    leaf = _leaf_words(after - before, last - first, rank_bits)
+    chosen = tl.min(tl.where(options == cheapest[:, None], cut, 0x7fffffff), 1)
+    return tl.minimum(leaf, cheapest), tl.where(cheapest < leaf, chosen, 0)
+
+
+@triton.jit
+def _plan(prefix, windows, size: tl.constexpr, window: tl.constexpr, alphabet: tl.constexpr,
+          expert_bits: tl.constexpr, rank_bits: tl.constexpr):
+    group = tl.program_id(0)
+    active = tl.load(prefix + tl.num_programs(0) * alphabet + group).to(tl.int32)
+    prefix += group * alphabet
+    count = tl.minimum(size - group * window, window)
+    option = tl.arange(0, 16)
+    power = 1 << (option % 8)
+    cut = tl.where(option < 8, power, active - power)
+    valid = (cut > 0) & (cut < active)
+    center = tl.load(prefix + cut - 1, valid, 0).to(tl.int32)
+    zero = tl.full((16,), 0, tl.int32)
+    left_words, left_cut = _shallow_plan(prefix, zero, cut, zero, center, valid, rank_bits)
+    right_words, right_cut = _shallow_plan(prefix, cut, zero + active, center, zero + count, valid, rank_bits)
+    branch = tl.where(valid, _branch_words(count) + left_words + right_words, 0x7fffffff)
+    cheapest = tl.min(branch, 0)
+    leaf = _leaf_words(count, active, rank_bits)
+    root = tl.min(tl.where(branch == cheapest, cut, 0x7fffffff), 0)
+    # Mirrored splits can produce duplicate cuts. Their child plans agree.
+    left = tl.max(tl.where(cut == root, left_cut, 0), 0)
+    right = tl.max(tl.where(cut == root, right_cut, 0), 0)
+    tree = tl.cdiv(active, 4) + tl.minimum(leaf, cheapest)
+    raw = tl.cdiv(count * (expert_bits + rank_bits), 32)
+    encoded = tree < raw
+    split = encoded & (cheapest < leaf)
+    out = windows + 5 * group
+    tl.store(out, tl.where(encoded, tree, raw))
+    tl.store(out + 1, tl.where(encoded, active, 0))
+    tl.store(out + 2, tl.where(split, root, 0))
+    tl.store(out + 3, tl.where(split, left, 0))
+    tl.store(out + 4, tl.where(split, right, 0))
+
+
+@triton.jit
+def _offsets(windows, offsets, totals, groups: tl.constexpr, raw: tl.constexpr, block: tl.constexpr):
+    group = tl.arange(0, block)
+    length = tl.load(windows + 5 * group, group < groups, 0)
+    tl.store(offsets + group, 2 * groups + tl.cumsum(length) - length, group < groups)
+    total = 2 * groups + tl.sum(length, 0)
+    tl.store(totals, tl.minimum(total, raw))
+    tl.store(totals + 1, total < raw)
+
+
+def plan_alphabet_tree(ids, experts, rank_bits, window):
+    """Return per-window plans and exact packed offsets without a host size read."""
+    if (not ids.is_cuda or not ids.is_contiguous() or not ids.numel()
+            or ids.dtype not in (torch.int32, torch.int64)):
+        raise ValueError("planning requires nonempty contiguous CUDA IDs")
+    if not 1 <= experts <= 256 or window not in (2048, 16384) or rank_bits not in (2, 3):
+        raise ValueError("unsupported expert count, window size or residue width")
+    size = ids.numel()
+    groups = triton.cdiv(size, window)
+    bits = (experts - 1).bit_length()
+    alphabet = 1 << bits
+    prefix = torch.empty(groups * (alphabet + 1), device=ids.device, dtype=torch.uint16)
+    labels = torch.empty((groups, alphabet), device=ids.device, dtype=torch.uint8)
+    inverse = torch.empty_like(labels)
+    windows = torch.empty((groups, 5), device=ids.device, dtype=torch.int32)
+    offsets = torch.empty(groups, device=ids.device, dtype=torch.int32)
+    totals = torch.empty(2, device=ids.device, dtype=torch.int32)
+    _histograms[(groups,)](ids, prefix, labels, inverse, size, window, alphabet, num_warps=8)
+    _plan[(groups,)](prefix, windows, size, window, alphabet, bits, rank_bits, num_warps=4)
+    _offsets[(1,)](windows, offsets, totals, groups, triton.cdiv(size * (bits + rank_bits), 32),
+                   triton.next_power_of_2(groups))
+    return AlphabetTreePlan(prefix, labels, inverse, windows, offsets, totals)
+
+
+@triton.jit
+def _before(prefix, label):
+    return tl.load(prefix + label - 1, label > 0, 0).to(tl.int32)
+
+
+@triton.jit
+def _child_words(prefix, first, last, cut, rank_bits: tl.constexpr):
+    begin, end = _before(prefix, first), _before(prefix, last)
+    middle = _before(prefix, cut)
+    return tl.where(cut > 0, _branch_words(end - begin) + _leaf_words(middle - begin, cut - first, rank_bits)
+                    + _leaf_words(end - middle, last - cut, rank_bits), _leaf_words(end - begin, last - first, rank_bits))
+
+
+@triton.jit
+def _pack(words, start, ordinal, width, value, valid):
+    bit = ordinal * width
+    shift = bit % 32
+    address = words + start + bit // 32
+    tl.atomic_or(address, value << shift, valid, sem="relaxed")
+    tl.atomic_or(address + 1, value >> ((32 - shift) & 31), valid & (shift + width > 32), sem="relaxed")
+
+
+@triton.jit
+def _code(source, ids, index, valid, expert_bits: tl.constexpr, rank_bits: tl.constexpr,
+          separate: tl.constexpr):
+    if separate:
+        expert = tl.load(ids + index, valid, 0).to(tl.uint32)
+        return (expert << rank_bits) | _unpack_row(source, index, valid, rank_bits)
+    else:
+        return _unpack_row(source, index, valid, expert_bits + rank_bits)
+
+
+@triton.jit
+def _emit(source, ids, words, prefix, labels, inverse, windows, offsets, size: tl.constexpr,
+          window: tl.constexpr, alphabet: tl.constexpr, expert_bits: tl.constexpr, rank_bits: tl.constexpr,
+          separate: tl.constexpr):
+    group, node = tl.program_id(0), tl.program_id(1)
+    plan = windows + 5 * group
+    active = tl.load(plan + 1)
+    start = tl.load(offsets + group)
+    local = tl.arange(0, window)
+    index = group * window + local
+    valid = index < size
+    if active == 0:
+        if node == 0:
+            tl.store(words + 2 * group, start)
+            tl.store(words + 2 * group + 1, 0)
+            code = _code(source, ids, index, valid, expert_bits, rank_bits, separate)
+            _pack(words, start, local, expert_bits + rank_bits, code, valid)
+    else:
+        root, left, right = tl.load(plan + 2), tl.load(plan + 3), tl.load(plan + 4)
+        prefix += group * alphabet
+        dictionary = start * 4
+        start += tl.cdiv(active, 4)
+        if node == 0:
+            tl.store(words + 2 * group, start)
+            tl.store(words + 2 * group + 1, dictionary)
+            symbol = tl.arange(0, alphabet)
+            mapped = tl.load(labels + group * alphabet + symbol, symbol < active, 0)
+            tl.store(words.to(tl.pointer_type(tl.uint8)) + dictionary + symbol, mapped, symbol < active)
+        # Resolve the at-most-two edges from the root in heap order.
+        first, last, cut = tl.full((), 0, tl.int32), active, root
+        present = (node == 0) | (root > 0)
+        if node > 0:
+            root_left = (node == 1) | (node == 3) | (node == 4)
+            start += _branch_words(_before(prefix, active))
+            start += tl.where(root_left, 0, _child_words(prefix, 0, root, left, rank_bits))
+            first = tl.where(root_left, 0, root)
+            last = tl.where(root_left, root, active)
+            cut = tl.where(root_left, left, right)
+            if node >= 3:
+                present &= cut > 0
+                start += _branch_words(_before(prefix, last) - _before(prefix, first))
+                child_left = (node == 3) | (node == 5)
+                start += tl.where(child_left, 0, _leaf_words(_before(prefix, cut) - _before(prefix, first),
+                                                            cut - first, rank_bits))
+                first = tl.where(child_left, first, cut)
+                last = tl.where(child_left, cut, last)
+                cut = tl.full((), 0, tl.int32)
+        if present:
+            code = _code(source, ids, index, valid, expert_bits, rank_bits, separate)
+            expert = code >> rank_bits
+            label = tl.load(inverse + alphabet * group + expert, valid, 0).to(tl.int32)
+            inside = valid & (label >= first) & (label < last)
+            ordinal = tl.cumsum(inside.to(tl.int32)) - 1
+            if cut == 0:
+                width = _width(last - first - 1)
+                tl.store(words + start, width | (first << 8))
+                value = (((label - first) << rank_bits) | (code & ((1 << rank_bits) - 1))).to(tl.uint32)
+                _pack(words, start + 1, ordinal, width + rank_bits, value, inside)
+            else:
+                count = _before(prefix, last) - _before(prefix, first)
+                low = start + _branch_words(count)
+                high = low + _child_words(prefix, first, cut, tl.where(node == 0, left, 0), rank_bits)
+                tl.store(words + start, count.to(tl.uint32) | 0x80000000)
+                tl.store(words + start + 1, low)
+                tl.store(words + start + 2, high)
+                take_high = inside & (label >= cut)
+                tl.atomic_or(words + start + 3 + ordinal // 32, tl.full((window,), 1, tl.uint32) << (ordinal % 32),
+                             take_high, sem="relaxed")
+                population = tl.cumsum(take_high.to(tl.int32))
+                middle = (ordinal % 256) == 128
+                tail = (ordinal == count - 1) & ((ordinal % 256) < 128)
+                sample = ordinal // 256
+                prefix_value = population - tl.where(middle, take_high.to(tl.int32), 0)
+                tl.atomic_or(words + start + 3 + 2 * tl.cdiv(count, 64) + sample // 2,
+                             prefix_value.to(tl.uint32) << (16 * (sample % 2)),
+                             inside & (middle | tail), sem="relaxed")
+
+
+def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=True):
+    """Build the exact eager centered tree on CUDA using the shared EF16 cutoffs."""
+    if ids.ndim != 2 or experts < 2 or not ids.numel() or not 1 <= ids.shape[1] <= min(experts, 32):
+        raise ValueError("the shared cutoff route requires token-by-top-k IDs and at least two experts")
+    tile_routes = ids.shape[1] << ((256 // ids.shape[1]).bit_length() - 1)
+    separate_residues = separate_residues and tile_routes * rank_bits % 32 == 0
+    options = dict(rank_bits=rank_bits, tiles_per_window=8, ef_cutoffs=16, ef_bidirectional=True,
+                   ef_count_samples=True, ef_low_probes=8)
+    with torch.cuda.device(ids.device):
+        plan = plan_alphabet_tree(ids, experts, rank_bits, window)
+        words, compressed = plan.totals.tolist()
+        if not compressed:
+            del plan
+            return prepare_windowed_inverse(ids, experts, **options)
+        if separate_residues:
+            base, source = prepare_windowed_inverse(ids, experts, **options, _residue_only=True)
+        else:
+            base = prepare_windowed_inverse(ids, experts, **options)
+            source = base.words
+        arena = torch.zeros(words, device=ids.device, dtype=torch.uint32)
+        bits = (experts - 1).bit_length()
+        _emit[(plan.offsets.numel(), 7)](source, ids, arena, plan.prefix,
+                                        plan.labels, plan.inverse, plan.windows, plan.offsets, ids.numel(),
+                                        window, 1 << bits, bits, rank_bits, separate_residues, num_warps=8)
+    flags = abs(base.cutoff_interval) | ((window.bit_length() - 1) << 11)
+    flags |= (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)
+    return base._replace(words=arena, cutoff_interval=-flags)

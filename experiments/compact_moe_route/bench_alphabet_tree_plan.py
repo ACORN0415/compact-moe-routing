@@ -1,0 +1,144 @@
+"""Check CUDA compact-tree planning against the CPU serializer."""
+
+import argparse
+import csv
+import sys
+from functools import partial
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from experiments.compact_moe_route.alphabet_builder import prepare_alphabet_cutoffs
+from experiments.compact_moe_route.alphabet_tree_builder import plan_alphabet_tree, prepare_alphabet_tree
+from experiments.compact_moe_route.bench import bytes_used
+from experiments.compact_moe_route.bench_alphabet_tree import check_tree, tree_plan, words_for
+from experiments.compact_moe_route.bench_checkpoint import peak_bytes
+from experiments.compact_moe_route.bench_routing_storage import maps
+from experiments.compact_moe_route.bench_sparse_cutoffs import count_sample_density_cases, eager_times
+from experiments.compact_moe_route.bitmap_route import combine_bitmap
+from experiments.compact_moe_route.check_cutoffs import granite_cases, qwen_cases
+from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
+from moe_forward import combine
+
+
+def split_at(plan):
+    return plan[1] if plan is not None else 0
+
+
+def check_plan(ids, experts, bits, window, cuda):
+    size = ids.size
+    width = (experts - 1).bit_length()
+    alphabet = 1 << width
+    expected, dictionaries = [], []
+    flat = ids.ravel()
+    for begin in range(0, size, window):
+        block = flat[begin:begin + window]
+        counts = np.bincount(block, minlength=alphabet)
+        labels = np.argsort(-counts, kind="stable")
+        active = np.count_nonzero(counts)
+        dictionaries.append(labels)
+        plan = tree_plan(counts[labels[:active]], bits, 2, 256, compact=True)
+        words = words_for(block.size, width + bits)
+        tree = words_for(active, 8) + plan[0] // 4
+        if tree < words:
+            expected.append((tree, active, plan[1], split_at(plan[2]), split_at(plan[3])))
+        else:
+            expected.append((words, 0, 0, 0, 0))
+    expected = np.array(expected, dtype=np.int64)
+    dictionaries = np.array(dictionaries, dtype=np.int64)
+    np.testing.assert_array_equal(cuda.labels.cpu().numpy(), dictionaries)
+    np.testing.assert_array_equal(cuda.inverse.cpu().numpy(), np.argsort(dictionaries, axis=1))
+    np.testing.assert_array_equal(cuda.windows.cpu().numpy(), expected)
+
+    starts = 2 * len(expected) + np.r_[0, expected[:-1, 0].cumsum()]
+    np.testing.assert_array_equal(cuda.offsets.cpu().numpy(), starts)
+    with_headers = 2 * len(expected) + expected[:, 0].sum()
+    plain = words_for(size, width + bits)
+    used, compressed = cuda.totals.tolist()
+    assert (used, compressed) == (min(plain, with_headers), with_headers < plain)
+    payload, _ = check_tree(ids, experts, bits, window, 2, 256, compact=True, centered=True)
+    assert payload.nbytes == 4 * used
+    recoded = np.count_nonzero(expected[:, 1]) if compressed else 0
+    return payload, (len(expected), recoded, plain * 4, used * 4, sum(t.nbytes for t in cuda))
+
+
+def check_routes(x, experts, bits, window, payload, reference, allocations, timing):
+    options = dict(rank_bits=bits, tiles_per_window=8, ef_cutoffs=16, ef_bidirectional=True,
+                   ef_count_samples=True, ef_low_probes=8)
+    builders = (
+        partial(prepare_windowed_inverse, x, experts, **options),
+        partial(prepare_alphabet_cutoffs, x, experts, rank_bits=bits, window=window, separate_residues=True),
+        partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window, separate_residues=False),
+        partial(prepare_alphabet_tree, x, experts, rank_bits=bits, window=window),
+    )
+    sizes = []
+    source, probabilities, tokens, ranks, expected = reference
+    for index, build in enumerate(builders):
+        route = build()
+        if index >= 2:
+            torch.testing.assert_close(route.words.cpu(), torch.from_numpy(payload), atol=0, rtol=0)
+        select, lookup = maps(x, route)
+        torch.testing.assert_close(select(), tokens, atol=0, rtol=0)
+        torch.testing.assert_close(lookup(), ranks, atol=0, rtol=0)
+        fused = combine_bitmap(source, None, probabilities, route, block=128, schedule="parallel_ranks")
+        torch.testing.assert_close(fused, expected, atol=0, rtol=0)
+        sizes.append(bytes_used(route))
+    del route, select, lookup, fused
+    peaks = tuple(peak_bytes(build) for build in builders) if allocations else ()
+    times = eager_times(dict(enumerate(builders))) if timing else {}
+    return (*sizes, True, *peaks, *times.values())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("qwen_trace", type=Path)
+    parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
+    parser.add_argument("--density-sweep", action="store_true")
+    parser.add_argument("--prepare-peak", action="store_true", help="Record CUDA preparation allocator peaks")
+    parser.add_argument("--timing", action="store_true", help="Record preparation times on an idle GPU")
+    args = parser.parse_args()
+    cases = [row for row in qwen_cases(args.qwen_trace) if len(row[-2]) == 12288]
+    layers = {layer: ids for _, _, offset, layer, ids, _ in cases if offset == 64}
+    mixed = np.concatenate((layers[0][:2048], layers[19][:4096], layers[0][2048:2061]))
+    cases.extend([("qwen", "mixed_tail", 64, -1, mixed, 256),
+                  ("synthetic", "one_expert_tail", 0, 0, np.zeros((2051, 1), dtype=np.int32), 1)])
+    if args.granite:
+        cases.extend(granite_cases(*args.granite, device="cuda"))
+    if args.density_sweep:
+        cases.extend(count_sample_density_cases())
+    writer = csv.writer(sys.stdout, lineterminator="\n")
+    fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits", "window", "windows",
+              "recoded_windows", "plain_assignment_bytes", "assignment_bytes", "live_plan_bytes", "plan_exact",
+              "ef16_bytes", "flat_bytes", "tree_full_bytes", "tree_bytes", "route_exact")
+    names = ("ef16", "flat", "tree_full", "tree")
+    if args.prepare_peak:
+        fields += tuple(f"{name}_prepare_peak_bytes" for name in names)
+    if args.timing:
+        fields += tuple(f"{name}_prepare_us" for name in names)
+    writer.writerow(fields)
+    for model, sample, offset, layer, ids, experts in cases:
+        x = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)
+        if experts > 1:
+            order = torch.argsort(x.flatten(), stable=True)
+            ranks = torch.argsort(order).int()
+            tokens = (order // x.shape[1]).int()
+            source = torch.empty((x.numel(), 128), device=x.device, dtype=torch.float16)
+            source.normal_(generator=torch.Generator(device=x.device).manual_seed(47))
+            probs = torch.full_like(x, 1 / x.shape[1], dtype=torch.float16)
+            reference = (source, probs, tokens, ranks, combine(source, ranks, probs, token_tiles=True))
+        for bits in (2, 3) if model == "qwen" else (2,):
+            for window in (2048, 16384):
+                plan = plan_alphabet_tree(x, experts, bits, window)
+                payload, result = check_plan(ids, experts, bits, window, plan)
+                del plan
+                if experts > 1:
+                    routes = check_routes(x, experts, bits, window, payload, reference, args.prepare_peak, args.timing)
+                else:
+                    routes = ("",) * (len(fields) - 15)
+                writer.writerow((model, sample, offset, layer, *ids.shape, experts, bits, window, *result, True, *routes))
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

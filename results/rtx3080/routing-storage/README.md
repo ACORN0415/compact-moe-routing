@@ -3543,3 +3543,57 @@ The two LUTs store different counts, while their serialized sizes,
 tree decisions, maps and FP16 fused combine results agree.
 Additional CPU checks covered 18 branch lengths around bitmap
 word and sample boundaries, including a 65,536-assignment branch.
+
+#### Eager GPU construction of centered trees
+
+CUDA builds window histograms, sorts the dictionary by frequency
+with expert ID as the tie-breaker, and costs the power-of-two
+splits at each of the two levels. The planner chooses the same
+splits and offsets as the host serializer. An exclusive scan
+assigns window offsets, and one eager size read chooses the
+ordinary EF16 route or an exact tree allocation. The tree
+emitter writes the dictionaries, descriptors, bitmaps, centered
+samples and leaf codes directly on the device.
+
+The planner stores expert IDs and inverse labels in bytes and
+cumulative window populations in 16-bit values. Preparation can
+emit only the packed row residues from the shared cutoff builder.
+In that mode the tree emitter reads expert IDs from the router,
+which removes the intermediate full-width assignment buffer.
+The eager path uses up to seven emitter blocks per window and
+retains a host size read before exact allocation.
+
+Use `prepare_alphabet_tree(ids, experts, rank_bits=2, window=16384)`
+to build the route. Run `python -m
+experiments.compact_moe_route.bench_alphabet_tree_plan QWEN_TRACE
+--granite MODEL CORPUS --density-sweep --prepare-peak` under the
+shared RTX 3080 lock to verify construction and record allocation
+peaks. Add `--timing` for paired eager preparation timing when
+the GPU is idle.
+
+All 66 plans matched the CPU split decisions, dictionary order,
+offsets and assignment sizes. This includes two planner-only
+single-expert cases. The remaining 64 cases checked actual online
+construction from Qwen, Granite, clustered and uniform synthetic
+routes, and the mixed partial window. Both tree builders produced
+the CPU-packed words. Both stable maps and the FP16 fused combine
+matched across the tree, EF16, and flat routes.
+
+| Qwen layer 19, residue 2 | Slots per window | Resident route (B) | Preparation peak (B) |
+|---|---:|---:|---:|
+| EF16 | | 148,480 | 174,080 |
+| Flat alphabet, separate residues | 2,048 | 140,290 | 191,744 |
+| Tree, full-width temporary | 2,048 | 137,268 | 312,064 |
+| Tree, separate residues | 2,048 | 137,268 | 213,760 |
+| Flat alphabet, separate residues | 16,384 | 140,650 | 170,240 |
+| Tree, full-width temporary | 16,384 | 134,988 | 266,496 |
+| Tree, separate residues | 16,384 | 134,988 | 168,192 |
+
+Values are medians over Qwen offsets 64 and 256. Separating the
+residues drops the tree preparation peak by 98,304 bytes at each
+window size. The 2,048-slot mode retains more per-window planning
+scratch, which still raises the peak by 39,680 bytes relative to
+EF16. The 16,384-slot mode saves 13,492 resident bytes and has a
+5,888-byte lower peak relative to EF16 on these medians.
+
+[RTX 3080 eager tree construction and allocation peaks](cutoff-local-alphabet-tree-cuda-builder.csv)
