@@ -10,3 +10,5 @@
 지연은 두 WikiText 입력의 CUDA Graph 중앙값이다. 같은 실측 피크에서 두 전문가 일정의 감소는 각각 4.85%·5.72%였다. 256행 타일 PyTorch는 7,042 MiB와 7,026 MiB에서 누적 입력 공간을 사용해 완료했으며 실제 예약 피크는 7,018 MiB였다. 7,026 MiB에서 전체 FP32 작업 공간 대조와 warp 경로 모두 변경하지 않은 RoPE가 24 MiB를 요청할 때 실패했다. 7,010 MiB에서는 모든 시도가 실패했다. 상한이 낮아질 때의 실행 가능성과 같은 피크에서의 시간 개선이 서로 다른 조건에서 관측됐다. [7,026 MiB 타일 원본](7026.prefix_2048.striped.csv)
 
 `bcfc29f`에 [실험 패치](experiment.patch)를 적용한다. CUDA 정규화 라이브러리를 [같은 빌드 옵션](../../README.ko.md)으로 다시 만든다. `bench_retired_norm_model --tokens 8192 --budget 4.5 --control-budget 16.5 --tiled-route --sweep-chunks 2048 --donation-inplace --layer-scratch --slab-chunks 2048 --panel-rebuild-chunks 2048 --offsets 205824 268288`을 사용한다. `--compact-norm`, `--warp-norm-library LIBRARY`, `--stripe-rows 256`을 각각 지정한다. 실험별 `--only`와 예약 상한은 상태 CSV에 기록했다.
+
+[정확한 FP16 RoPE와 Q·K 배치](exact-rope/README.ko.md)로 다음 예약 상한을 검증했다.

@@ -1,0 +1,13 @@
+stage,prefill_policy,normalization,rope,native_cap_mib,exit
+micro,,,,,0
+model,prefix_2048,warp,distinct,7042,0
+model,prefix_2048,warp,inplace,7042,0
+model,prefix_2048,compact,inplace,7042,0
+model,prefix_2048,warp,distinct,7026,0
+model,prefix_2048,warp,inplace,7026,0
+model,prefix_2048,compact,inplace,7026,1
+model,prefix_2048,warp,distinct,7010,0
+model,prefix_2048,warp,inplace,7010,0
+model,prefix_2048,compact,inplace,7010,1
+model,panel_rebuild_2048,warp,inplace,7026,0
+model,panel_rebuild_2048,warp,inplace,7010,0
