@@ -5348,6 +5348,12 @@ table and needs 184 fewer bytes of payload at the median. Four
 of six Granite routes still fall back at this budget.
 [Grouped anchor map and allocation checks](token-window-checkpoint-grouped-anchors-maps.csv)
 
+All 1,496 CUDA Graph replays were bitwise exact, including 544
+with grouped anchors. The live inputs exercised changes between
+packed storage and sampled fallback, all shifted widths, an odd
+number of four-bit codes in one group, and the 65,536-token edge.
+[Grouped anchor graph replays](token-window-checkpoint-grouped-anchors-graph.csv)
+
 ```sh
 flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_anchors QWEN_JSONL \
   --granite GRANITE_MODEL CORPUS_PARQUET --grouped-sectors 5
