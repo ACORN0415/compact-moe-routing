@@ -33,3 +33,5 @@ RTX 4090의 실제 FP16 Granite 3.0과 OLMoE에서 24개 요청을 처리했다.
 [정확한 잔차·RMSNorm의 Azure 대조](exact-expert-entry/README.ko.md)는 라우터와 전문가를 고정하고 여러 요청의 디코드 잔차·정규화만 바꿨다.
 
 [단일 요청 디코드 RMSNorm의 Azure 대조](exact-singleton-norm/README.ko.md)는 다중 요청 최적화를 유지하면서 단일 요청의 세 정규화 위치를 바꿨다.
+
+[정확한 프리필 RMSNorm의 Azure 도착 재생](exact-prefill-norm/README.ko.md)에서 디코드를 고정한 채 프리필 변화만 비교했다.
