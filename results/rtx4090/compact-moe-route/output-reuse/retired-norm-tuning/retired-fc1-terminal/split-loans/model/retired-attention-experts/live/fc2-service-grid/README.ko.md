@@ -16,7 +16,21 @@ RTX 4090에서 이미 768토큰 KV가 있는 요청의 디코드 네 스텝과 O
 
 차이는 후보에서 기준을 뺀 쌍별 중앙값이며, 음수는 빨라진 시간이다. 시간은 두 스트림의 공통 시작 이벤트부터 잰다. 프리필 완료 시간에는 선행 스텝을 기다린 시간도 포함한다. 우선순위 0의 FC2 분할에서 디코드 4스텝 완료는 24쌍 모두 빨라졌고, 기준 재실행 사이 절대 차이의 중앙값은 3.89 ms였다. 우선순위 −1에서 FC2 분할의 디코드 개선은 23/24쌍이었으며 절대 재실행 차이 중앙값은 3.29 ms였다. [쌍별 요약](summary.csv)
 
-두 묶음 방식끼리는 eager, Graph 생성, Graph 재생의 할당량과 예약량 피크가 모두 같다. 기존 다섯 묶음도 Graph 생성·재생의 할당·예약 피크와 eager 예약 피크가 같았다. 두 묶음 방식의 eager 할당 피크는 라우팅 맵 때문에 32 KiB 더 컸다. 이 실험에서 기존 다섯 묶음 기준에는 FC2 분할이나 디코드 선행을 적용하지 않았다. 같은 분할과 선행을 양쪽에 적용한 대조는 별도로 실행한다.
+두 묶음 방식끼리는 eager, Graph 생성, Graph 재생의 할당량과 예약량 피크가 모두 같다. 기존 다섯 묶음도 Graph 생성·재생의 할당·예약 피크와 eager 예약 피크가 같았다. 두 묶음 방식의 eager 할당 피크는 라우팅 맵 때문에 32 KiB 더 컸다. 위 일곱 대조의 기존 다섯 묶음 기준은 기본 FC2 그리드를 사용했고 선행 스텝 수는 0이었다.
+
+## 두 일정에 같은 디코드 선행 적용
+
+OLMoE FP16 4,096토큰에서 기존 다섯 묶음과 어텐션 버퍼를 재사용하는 두 묶음 모두에 같은 선행 스텝 수와 같은 디코드 스트림 우선순위를 적용했다. 두 일정 모두 기본 FC2 그리드를 사용했다. 조건마다 두 입력에서 각각 12블록을 측정했다. 아래 값은 두 묶음에서 다섯 묶음을 뺀 쌍별 중앙값이며, 괄호는 빨라진 쌍의 수다. 프리필 완료 시간에는 선행 디코드를 기다린 시간도 포함한다. [요약 CSV](matched-decode-lead/summary.csv) · [실행 상태](matched-decode-lead/status.csv)
+
+| 양쪽 선행 스텝 | 디코드 스트림 우선순위 | 프리필 완료 변화 | 기존 첫 디코드 변화 | 기존 네 디코드 완료 변화 | 둘 다 개선한 쌍 |
+|---|---:|---:|---:|---:|---:|
+| 1 | −1 | −43.60 ms (24/24) | −0.24 ms | +0.15 ms (12/24) | 12/24 |
+| 1 | 0 | −42.75 ms (24/24) | −0.08 ms | +27.22 ms (0/24) | 0/24 |
+| 4 | 0 | −39.18 ms (24/24) | +0.08 ms | +0.09 ms (12/24) | 12/24 |
+
+프리필은 72쌍 모두 빨라졌다. 양쪽이 1스텝을 선행한 우선순위 −1 조건과 양쪽이 4스텝을 선행한 우선순위 0 조건에서, 기존 디코드 완료 시간 차이(+0.15 ms, +0.09 ms)는 각각 기준 재실행 간 절대 차이의 중앙값(1.64 ms, 1.27 ms)보다 작았다. 우선순위 0에서 1스텝을 선행하자 남은 세 스텝과 프리필이 겹쳤고, 기존 디코드 완료는 24쌍 모두 늦어졌다. 두 완료 시간이 모두 줄었던 앞선 24/24 결과는 같은 선행 규칙에서 재현되지 않았다.
+
+기준 재실행을 포함한 216개 기록에서 프리필과 기존 디코드의 정확성 검증을 모두 통과했다. Graph 생성과 재생의 할당·예약 피크는 두 일정에서 같았고, 두 묶음의 eager 할당 피크는 32 KiB 높았다. 측정 중 같은 GPU에 별도 프로세스가 상주했다. [원본 CSV · 우선순위 −1, 1스텝](matched-decode-lead/priority-1-lead1.csv) · [우선순위 0, 1스텝](matched-decode-lead/priority0-lead1.csv) · [우선순위 0, 4스텝](matched-decode-lead/priority0-lead4.csv)
 
 ## 재현
 
@@ -25,3 +39,5 @@ RTX 4090에서 이미 768토큰 KV가 있는 요청의 디코드 네 스텝과 O
 - 기본 모드는 `hidden2_attention_reuse`, 다섯 묶음 대조는 `spill5_joint`다.
 - 그리드 분할 대조에는 `--fc2-grid-base hidden2_attention_reuse --fc2-cta-limit 1024`를 넣고 `--pair hidden2_attention_reuse hidden2_attention_reuse_fc2_grid`를 쓴다.
 - 디코드 선행 대조에는 `--decode-lead-base hidden2_attention_reuse --decode-lead-steps 1` 또는 `4`를 넣고 후보를 `hidden2_attention_reuse_decode_lead`로 고른다. [실행 상태](status.csv)에 각 대조의 `--decode-priority`를 기록했다.
+- 양쪽의 선행 규칙을 맞추려면 `--decode-lead-base spill5_joint --decode-lead-base hidden2_attention_reuse --pair spill5_joint_decode_lead hidden2_attention_reuse_decode_lead`를 사용한다. `(--decode-priority, --decode-lead-steps)` 조합은 `(-1, 1)`, `(0, 1)`, `(0, 4)`다.
+- 같은 선행 대조의 프리필 설정은 `--tokens 4096 --budget 8.5 --terminal-fc1 --tiled-route --layer-scratch --retired-attention-window 2048 --sweep-chunks 512 --no-spill-three-budget 13.25 --spill-windows 536 672 840 1024 1024 --offsets 204800 271360`이다. 기존 디코드 입력에는 기본 `--live-offsets 102400 151552`를 사용했다.
