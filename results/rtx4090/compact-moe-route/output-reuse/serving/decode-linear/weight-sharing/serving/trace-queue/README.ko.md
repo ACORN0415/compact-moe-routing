@@ -29,3 +29,5 @@ RTX 4090의 실제 FP16 Granite 3.0과 OLMoE에서 24개 요청을 처리했다.
 - 정확성 재생은 시간·도착·CPU 전달 관련 인자 대신 `--queue-replay TIMED.csv`를 사용하고, 같은 투영 인자를 유지한다.
 
 [정확한 CUDA 선택기의 Azure 대조](fused-router/README.ko.md)는 기존 PyTorch 배치 선택을 고정 기준으로 두 번 반복했다.
+
+[정확한 잔차·RMSNorm의 Azure 대조](exact-expert-entry/README.ko.md)는 라우터와 전문가를 고정하고 여러 요청의 디코드 잔차·정규화만 바꿨다.
