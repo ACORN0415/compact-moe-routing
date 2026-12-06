@@ -3685,3 +3685,53 @@ inputs constructed to exercise four-leaf trees at both window sizes.
 
 [RTX 3080 fused-emitter construction and allocation checks](cutoff-local-alphabet-tree-fused-builder.csv) ·
 [Fused-emitter graph checks](cutoff-local-alphabet-tree-fused-graph.csv)
+
+#### Checkpoint FC1, FC2 and combine with centered trees
+
+The layer benchmark passes each route through an expert-to-token
+lookup, the checkpoint's fused gate/up projection and SwiGLU,
+down projection, and the ordered weighted reduction. Stable
+mixed-width indices serve as the bitwise reference. The benchmark
+measures allocator peaks for preparation, FC1, both expert
+projections, combine and the routed expert block as a whole.
+
+Granite used captured hidden states, expert IDs and router
+probabilities from WikiText-2, along with its checkpoint matrices.
+All 180 rows across 12 layer captures matched the mixed-width
+reference bit for bit at FC1, FC2, isolated combine and the
+complete expert output. The reference's relative L2 error
+against Hugging Face's eager output ranged from 0.000288 to
+0.000854. Each row measures the routed experts and excludes
+attention and the residual path.
+
+| Granite method | Tokens | Resident (B) | Prepare peak (B) | Whole routed block peak (B) |
+|---|---:|---:|---:|---:|
+| Mixed-width stable sort | 2,048 | 65,664 | 677,376 | 50,397,696 |
+| Bidirectional bitmap | 2,048 | 12,416 | 12,800 | 50,344,448 |
+| Four-word dense cutoff | 2,048 | 16,768 | 18,432 | 50,349,056 |
+| EF16 with count samples | 2,048 | 17,024 | 18,432 | 50,349,056 |
+| Fused tree, 16,384 slots | 2,048 | 16,882 | 24,576 | 50,349,056 |
+| Bidirectional bitmap | 4,096 | 24,704 | 25,088 | 100,688,384 |
+| Four-word dense cutoff | 4,096 | 33,408 | 35,328 | 100,697,088 |
+| EF16 with count samples | 4,096 | 33,920 | 35,840 | 100,697,600 |
+| Fused tree, 16,384 slots | 4,096 | 33,546 | 45,568 | 100,697,600 |
+
+The table gives medians of six captures at each size. The
+16,384-slot tree compressed four cases per size. The 2,048-slot
+tree fell back to EF16 on every Granite capture. The bidirectional
+bitmap had the lowest resident bytes and full-block allocation peak
+among the listed methods at both lengths.
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_bitmap \
+  GRANITE_MODEL WIKITEXT_PARQUET OUTPUT_CSV --sizes 2048 4096 \
+  --tree-windows 2048 16384 --quotient-bits 2 --bitmap-cutoffs 4 --allocation-only
+```
+
+Omit `--allocation-only` on a quiet GPU for timings. When eager
+trees are included, preparation and whole-block timing use the
+same synchronized host-call protocol for all formats. The
+projection and combine stages use the graph timing protocol
+selected by the benchmark flags.
+
+[Granite checkpoint route, projection and allocation checks](cutoff-local-alphabet-tree-granite-layer.csv)

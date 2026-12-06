@@ -2,15 +2,19 @@
 
 import argparse
 import csv
+from functools import partial
 from pathlib import Path
 
 import torch
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
+from experiments.compact_moe_route.alphabet_builder import prepare_alphabet_cutoffs
+from experiments.compact_moe_route.alphabet_tree_builder import prepare_alphabet_tree
 from experiments.compact_moe_route.bench import bytes_used, capture, check_equal
 from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal, capture_checkpoint, error, peak_bytes
 from experiments.compact_moe_route.bench_workspace import time_calls
 from experiments.compact_moe_route.bench_routing_storage import bucket_list_config, coded_route_metrics, maps, time_batched
+from experiments.compact_moe_route.bench_sparse_cutoffs import eager_times
 from experiments.compact_moe_route.bucket_list import BucketListRoute, prepare_bucket_list
 from experiments.compact_moe_route.bitmap_route import (
     BitmapRoute, bitmap_down_slot_order, bitmap_up, combine_bitmap, combine_slot_order, combine_ticket_output,
@@ -31,7 +35,7 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False, ticket_byte_ends=False,
             plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(),
             local_cutoffs=(), staged_local_rank=False, local_combine_blocks=(), local_combine_reuse=(),
-            ef_bidirectional=False, ef_low_split=False):
+            ef_bidirectional=False, ef_low_split=False, tree_windows=(), tree_rank_bits=2, allocation_only=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -57,6 +61,17 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         quotient_slot, quotient_relative, rounded_cutoffs, ef_cutoffs, bitmap_cutoffs, local_cutoffs,
         ef_bidirectional=ef_bidirectional, ef_low_split=ef_low_split,
     ))
+    if tree_windows:
+        preparations["ef16_count"] = partial(prepare_windowed_inverse, ids, experts, tiles_per_window=8,
+                                             rank_bits=tree_rank_bits, ef_cutoffs=16, ef_bidirectional=True,
+                                             ef_count_samples=True, ef_low_probes=8)
+        for window in tree_windows:
+            preparations[f"flat_{window}"] = partial(prepare_alphabet_cutoffs, ids, experts, rank_bits=tree_rank_bits,
+                                                      window=window, separate_residues=True)
+            tree = partial(prepare_alphabet_tree, ids, experts, rank_bits=tree_rank_bits, window=window)
+            preparations[f"tree_eager_{window}"] = tree
+            preparations[f"tree_fused_{window}"] = partial(tree, fused=True)
+            preparations[f"tree_bounded_{window}"] = partial(tree, fused=True, bounded=True)
     local = {name: fn for name, fn in preparations.items()
              if name.startswith("quotient_") and "_local_" in name}
     if staged_local_rank:
@@ -232,14 +247,35 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         "total": {name: lambda name=name, prep=prep: total(name, prep) for name, prep in preparations.items()},
     }
     results = {name: {"method": name, "metadata_bytes": bytes_used(route)} for name, route in routes.items()}
+    if tree_windows:
+        hf_abs, hf_l2 = error(expected, inputs[3]) if len(inputs) == 4 else (None, None)
+        for name, route in routes.items():
+            result = results[name]
+            mode, used = name, result["metadata_bytes"]
+            if name.startswith("tree_bounded_"):
+                body = route.words[0].item()
+                mode = "tree" if body else "ef16"
+                if body:
+                    used -= route.words.nbytes - 4 * (body + 1)
+            elif name.startswith("tree_"):
+                mode = "tree" if abs(route.cutoff_interval) & (1 << 17) else "ef16"
+            elif name.startswith("flat_"):
+                mode = "flat" if route.directory is not None else "ef16"
+            result.update(route_mode=mode, used_metadata_bytes=used, reference_max_abs_vs_hf=hf_abs,
+                          reference_rel_l2_vs_hf=hf_l2)
     if coded_bench:
         for name, route in routes.items():
             results[name].update(coded_route_metrics(lookup_ids, route, forecast_metrics=bool(quotient_forecast or quotient_slot or quotient_relative)))
     for stage, calls in functions.items():
         graphs = {}
+        eager_stage = bool(tree_windows) and stage in ("prepare", "total")
         for name, call in calls.items():
-            graph, output = capture(call)
-            graph.replay()
+            if allocation_only or eager_stage:
+                output = call()
+            else:
+                graph, output = capture(call)
+                graph.replay()
+                graphs[name] = graph
             if stage != "prepare":
                 expected_output = expected
                 if stage == "fc1":
@@ -261,9 +297,14 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
                 results[name][f"{stage}_max_abs"] = max_abs
                 results[name][f"{stage}_rel_l2"] = rel_l2
                 results[name][f"{stage}_max_abs_over_peak"] = normalized_max
-            graphs[name] = graph
+            del output
             results[name][f"{stage}_peak_bytes"] = peak_bytes(call)
-        elapsed_by_method = time_batched(calls, seed, repeats=8) if batched_timing else time_calls(graphs, seed)
+        if allocation_only:
+            continue
+        if eager_stage:
+            elapsed_by_method = eager_times(calls)
+        else:
+            elapsed_by_method = time_batched(calls, seed, repeats=8) if batched_timing else time_calls(graphs, seed)
         for name, elapsed in elapsed_by_method.items():
             results[name][f"{stage}_us"] = elapsed
     return results.values()
@@ -308,13 +349,16 @@ def main():
     parser.add_argument("--staged-local-rank", action="store_true")
     parser.add_argument("--local-combine-blocks", type=int, choices=(128, 512, 1024), nargs="+", default=())
     parser.add_argument("--local-combine-reuse", type=int, choices=(2, 4), nargs="+", default=())
+    parser.add_argument("--tree-windows", type=int, choices=(2048, 16384), nargs="+", default=())
+    parser.add_argument("--tree-rank-bits", type=int, choices=(2, 3), default=2)
+    parser.add_argument("--allocation-only", action="store_true", help="Check outputs and allocator peaks without timing")
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
         parser.error("--ef-bidirectional requires --ef-cutoffs and --quotient-bits")
     if args.ef_low_split and (args.ef_cutoffs not in (8, 16) or not args.quotient_bits):
         parser.error("--ef-low-split requires --ef-cutoffs 8 or 16 and --quotient-bits")
     torch.backends.cuda.matmul.allow_tf32 = False
-    model, weights, cases = capture_checkpoint(args.model, args.corpus)
+    model, weights, cases = capture_checkpoint(args.model, args.corpus, args.sizes)
     torch.cuda.empty_cache()
     with args.output.open("w", newline="") as file:
         writer = None
@@ -335,7 +379,9 @@ def main():
                                         local_cutoffs=args.local_cutoffs, staged_local_rank=args.staged_local_rank,
                                         local_combine_blocks=args.local_combine_blocks,
                                         local_combine_reuse=args.local_combine_reuse,
-                                        ef_bidirectional=args.ef_bidirectional, ef_low_split=args.ef_low_split):
+                                        ef_bidirectional=args.ef_bidirectional, ef_low_split=args.ef_low_split,
+                                        tree_windows=args.tree_windows, tree_rank_bits=args.tree_rank_bits,
+                                        allocation_only=args.allocation_only):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
                         writer = csv.DictWriter(file, fieldnames=row.keys(), lineterminator="\n")
