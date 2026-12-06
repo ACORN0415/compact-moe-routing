@@ -28,10 +28,11 @@ def anchor_modes(anchors, prediction):
     return np.minimum(absolute, residual), residual < absolute, signed
 
 
-def anchor_word_plan(anchors, prediction, *, shifted=False):
+def anchor_storage_plan(anchors, prediction, *, shifted=False, unit_bytes=4):
     codes, predicts, signed = anchor_modes(anchors, prediction)
     widths = np.asarray(WIDTHS)[codes]
-    lengths = ((len(anchors) - 1) * widths + 31) // 32
+    unit_bits = 8 * unit_bytes
+    lengths = ((len(anchors) - 1) * widths + unit_bits - 1) // unit_bits
     tags = 2 * codes + predicts
     biases = np.zeros(anchors.shape[1], dtype=np.int64)
     if shifted and len(anchors) > 1:
@@ -40,7 +41,8 @@ def anchor_word_plan(anchors, prediction, *, shifted=False):
         span = error.max(axis=0) - biases
         shifted_codes = np.searchsorted(1 << np.asarray(WIDTHS), span, side="right")
         shifted_widths = np.asarray((*WIDTHS, 32))[shifted_codes]
-        shifted_lengths = 1 + ((len(anchors) - 1) * shifted_widths + 31) // 32
+        header_bytes = 3 if unit_bytes == 1 else 4
+        shifted_lengths = ((len(anchors) - 1) * shifted_widths + 8 * header_bytes + unit_bits - 1) // unit_bits
         use_shift = shifted_lengths < lengths
         tags = np.where(use_shift, 7, tags)
         widths = np.where(use_shift, shifted_widths, widths)
@@ -48,45 +50,53 @@ def anchor_word_plan(anchors, prediction, *, shifted=False):
     return tags, widths, lengths, signed, biases
 
 
-def encode_anchors(anchors, prediction, *, shifted=False):
-    tags, widths, lengths, signed, biases = anchor_word_plan(anchors, prediction, shifted=shifted)
+def encode_anchors(anchors, prediction, *, shifted=False, unit_bytes=4):
+    tags, widths, lengths, signed, biases = anchor_storage_plan(anchors, prediction, shifted=shifted, unit_bytes=unit_bytes)
     directory = np.empty(anchors.shape[1], dtype=np.uint16)
-    words = []
+    stream = bytearray()
+    header_bytes = 3 if unit_bytes == 1 else 4
     for expert, (tag, width, length) in enumerate(zip(tags, widths, lengths, strict=True)):
-        if len(words) > 8192 or len(words) == 8192 and length:
-            raise ValueError("anchor word offset exceeds the 13-bit directory field")
-        directory[expert] = ((len(words) & 8191) << 3) | tag
+        offset = len(stream) // unit_bytes
+        if offset > 8192 or (offset == 8192 and length):
+            raise ValueError("anchor offset exceeds the 13-bit directory field")
+        directory[expert] = ((offset & 8191) << 3) | tag
+        payload_bytes = int(length) * unit_bytes
+        width = int(width)
         if tag == 7:
             bias = int(biases[expert])
             zigzag = -2 * bias - 1 if bias < 0 else 2 * bias
-            words.append((WIDTHS.index(width) << 17) | zigzag)
+            header = (WIDTHS.index(width) << 17) | zigzag
+            stream.extend(header.to_bytes(header_bytes, "little"))
+            payload_bytes -= header_bytes
             values = anchors[:, expert] - prediction[:, expert] - bias
         else:
             values = signed[:, expert] if tag & 1 else anchors[:, expert]
         if width:
-            per_word = 32 // width
-            for start in range(1, len(values), per_word):
-                tile = values[start:start + per_word]
-                words.append(sum(int(value) << (index * width) for index, value in enumerate(tile)))
-    return directory, np.asarray(words, dtype=np.uint32)
+            payload = sum(int(value) << (index * width) for index, value in enumerate(values[1:]))
+            stream.extend(payload.to_bytes(payload_bytes, "little"))
+    return directory, np.frombuffer(stream, dtype="<u4" if unit_bytes == 4 else np.uint8)
 
 
-def decode_anchors(directory, words, prediction):
+def decode_anchors(directory, payload, prediction, *, unit_bytes=4):
     anchors = np.zeros_like(prediction)
+    stream = payload.tobytes()
+    header_bytes = 3 if unit_bytes == 1 else 4
     for expert, descriptor in enumerate(directory.astype(int)):
-        offset = descriptor >> 3
+        offset = (descriptor >> 3) * unit_bytes
         tag = descriptor & 7
         if tag == 7:
-            header = int(words[offset])
-            offset += 1
+            header = int.from_bytes(stream[offset:offset + header_bytes], "little")
+            offset += header_bytes
             width = WIDTHS[(header >> 17) & 3]
             signed_bias = header & 131071
             bias = -(signed_bias // 2) - 1 if signed_bias & 1 else signed_bias // 2
         else:
             width = WIDTHS[tag >> 1]
+        payload_bytes = ((len(anchors) - 1) * width + 7) // 8
+        bits = int.from_bytes(stream[offset:offset + payload_bytes], "little")
         for row in range(1, len(anchors)):
             bit = (row - 1) * width
-            value = (int(words[offset + bit // 32]) >> (bit % 32)) & ((1 << width) - 1) if width else 0
+            value = (bits >> bit) & ((1 << width) - 1)
             if tag == 7:
                 value += prediction[row, expert] + bias
             elif tag & 1:

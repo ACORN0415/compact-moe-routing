@@ -5104,3 +5104,88 @@ flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_c
   --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
   --exchange-patch-divisors 16 --balanced-anchor-budget-eighths 5 6 --shifted-anchor-budget-eighths 5 6
 ```
+
+#### Tighten the alignment between expert anchor streams
+
+The byte layout uses the smallest address unit that spans the
+fixed arena with the existing 13-bit offsets. It uses bytes through
+8 KiB, halfwords through 16 KiB, and words through 32 KiB. Within
+each expert's stream the anchors retain their 0-, 4-, 8- or 16-bit
+widths. The shifted header takes three bytes with byte offsets
+and four bytes with the wider address units. The planner includes
+this header and rounds each stream to its address unit.
+
+Directory lengths and offsets use the same units. The budget,
+sampled fallback and GPU allocation remain word-based. In the
+tight layouts, direct lookup loads one byte for a nibble or
+an 8-bit value and two bytes for a 16-bit value. Limiting padding
+reduces packed demand but can increase the number of loads per
+lookup. Stream VByte separates byte-oriented integer payloads
+from their control stream. L3 arranges word-aligned residuals for
+sequential GPU decoding across lanes. This layout uses an offset
+directory for random access to fixed-width anchor residuals and
+packs short per-expert streams within a CUDA Graph arena.
+[Stream VByte](https://arxiv.org/abs/1709.08990) ·
+[L3](https://people.iiis.tsinghua.edu.cn/~huanchen/publications/L3-sigmod26.pdf)
+
+| Input | Budget | Packed demand, word layout → tighter layout (bytes) | Fallbacks, word → tighter | Fallback token visits, word → tighter |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen, six 12,288-token routes | 5/8 | 39,864 → 38,087 | 0 → 0 | 0 → 0 |
+| Qwen, six 12,288-token routes | 6/8 | 39,864 → 39,532 | 0 → 0 | 0 → 0 |
+| Granite, six 2,048-token routes | 5/8 | 768 → 546 | 6 → 0 | 98,304 → 0 |
+| Synthetic, 12 density cases | 5/8 | 36,116 → 34,527 | 3 → 3 | 221,184 → 221,184 |
+
+Packed demand includes headers and stream padding even when a
+route stores sampled fallback. Each Granite route now needs
+86–95 bytes and fits the 96-byte arena. With patch exchange,
+the no-fallback metadata size falls from 876 bytes in the 6/8
+word layout to 844 bytes in the 5/8 byte layout. Qwen already fits
+at 5/8 with word offsets. Its 6/8 arena uses two-byte offsets,
+which allow less padding reduction than the one-byte offsets at
+5/8.
+
+All 408 RTX 3080 map comparisons matched both stable maps and
+expert ends. The 96 tighter-layout rows preserved the paired
+layouts' metadata, prepare peak and patch allocation at equal
+budgets. The CPU encoder independently checked each used
+directory and payload, including sampled fallback.
+[Tighter anchor map and payload checks](token-window-checkpoint-byte-maps.csv)
+
+All 1,408 CUDA Graph replays matched both stable maps and fused
+combine output. Of the 512 tighter-layout replays, 64 used sampled
+anchors. In the eight-expert fixture the word stream needs 32 bytes
+and falls back at the 24-byte budget. The byte stream fits exactly.
+The next input in the same capture needs no payload words.
+[Tighter anchors under CUDA Graph replay](token-window-checkpoint-byte-graph.csv)
+
+All 66 Qwen expert-projection rows matched FC1, FC2, combine and
+end-to-end output bitwise. The two layer-19 captures needed 6,807
+and 6,802 bytes at 5/8 with the byte layout. The paired prepare,
+FC1, combine and total allocator peaks were unchanged.
+[Tighter anchors with Qwen expert projections](token-window-checkpoint-byte-qwen.csv)
+
+All 396 Granite expert-projection rows matched FC1, FC2, combine
+and end-to-end output bitwise. At 5/8, byte addressing eliminated
+fallback on all six 2,048-token captures and the two 4,096-token
+captures that had required it. The six 4,096-token streams took
+221–252 bytes and fit the 256-byte arena. The paired prepare,
+FC1, combine and total allocator peaks were unchanged.
+[Tighter anchors with Granite expert projections](token-window-checkpoint-byte-granite.csv)
+
+The byte and halfword paths also matched the reference with
+residual shifting disabled. The separate check covered a full
+24-byte arena, an arena just above 8 KiB, and sampled fallback
+on a 4,097-token input.
+
+The timing run stopped at its baseline check. All 45 samples
+showed 1–2% video decoder use, with 3–13% overall GPU utilization
+and no WSL-visible compute process.
+
+```sh
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 128 512 --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --shifted-anchor-budget-eighths 5 6 --byte-anchor-budget-eighths 5 6
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET --windows 512 --graph --fused-combine --adaptive-checkpoints \
+  --exchange-patch-divisors 16 --shifted-anchor-budget-eighths 5 6 --byte-anchor-budget-eighths 5 6
+```
