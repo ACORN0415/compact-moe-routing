@@ -19,7 +19,7 @@ from experiments.compact_moe_route.check_cutoffs import cutoff_inputs, granite_c
 ENTRY = struct.Struct("<4I")
 
 
-def tree_plan(frequencies, bits, depth):
+def tree_plan(frequencies, bits, depth, rank_spacing=64):
     prefix = [0, *map(int, frequencies.cumsum())]
 
     @lru_cache(None)
@@ -29,7 +29,8 @@ def tree_plan(frequencies, bits, depth):
         if not remaining or symbols == 1:
             return result
         blocks = (count + 63) // 64
-        overhead = 16 + 8 * blocks + 4 * words_for(blocks, 16)
+        samples = (count + rank_spacing - 1) // rank_spacing
+        overhead = 16 + 8 * blocks + 4 * words_for(samples, 16)
         splits = {1 << bit for bit in range((symbols - 1).bit_length())}
         for split in sorted(splits | {symbols - cut for cut in splits}):
             middle = first + split
@@ -41,6 +42,23 @@ def tree_plan(frequencies, bits, depth):
         return result
 
     return best(0, len(frequencies), depth)
+
+
+def estimate_rank_spacing(ids, experts, bits, window, spacings):
+    width = (experts - 1).bit_length() + bits
+    original = ids.ravel()
+    totals = [0] * len(spacings)
+    for start in range(0, original.size, window):
+        local = original[start:start + window]
+        frequencies = np.bincount(local, minlength=experts)
+        active = np.sort(frequencies[frequencies != 0])[::-1]
+        raw = 4 * words_for(local.size, width)
+        dictionary = 4 * words_for(len(active), 8)
+        for i, spacing in enumerate(spacings):
+            node_bytes, *_ = tree_plan(active, bits, 2, spacing)
+            totals[i] += ENTRY.size + min(raw, dictionary + node_bytes)
+    raw = 4 * words_for(original.size, width)
+    return [min(raw, total) for total in totals]
 
 
 def pack_codes(code, remainder, bits, width):
@@ -215,7 +233,9 @@ def main():
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
     parser.add_argument("--density-sweep", action="store_true")
     parser.add_argument("--mixed-tail", action="store_true", help="Include a partial raw window in a mixed Qwen route")
-    parser.add_argument("--cuda", action="store_true", help="Check CUDA decoding and fused combine without timing")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--cuda", action="store_true", help="Check CUDA decoding and fused combine without timing")
+    mode.add_argument("--estimate-rank-spacing", action="store_true", help="Compare modeled bitmap rank-sample storage")
     args = parser.parse_args()
     cases = [row for row in qwen_cases(args.qwen_trace) if len(row[-2]) == 12288]
     if args.mixed_tail:
@@ -228,10 +248,14 @@ def main():
     if args.density_sweep:
         cases.extend(count_sample_density_cases())
     writer = csv.writer(sys.stdout, lineterminator="\n")
-    fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits",
-              "window", "max_depth", "flat_bytes", "tree_bytes", "raw_windows", "leaf_windows",
-              "one_split_windows", "two_split_windows", "maps_equal")
-    writer.writerow((*fields, "fused_equal") if args.cuda else fields)
+    common = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits", "window")
+    spacings = (64, 128, 256, 512, 1024)
+    if args.estimate_rank_spacing:
+        writer.writerow((*common, "flat_bytes", *(f"spacing_{n}_bytes" for n in spacings)))
+    else:
+        fields = (*common, "max_depth", "flat_bytes", "tree_bytes", "raw_windows", "leaf_windows",
+                  "one_split_windows", "two_split_windows", "maps_equal")
+        writer.writerow((*fields, "fused_equal") if args.cuda else fields)
     for model, sample, offset, layer, ids, experts in cases:
         for bits in (2, 3) if model == "qwen" else (2,):
             if args.cuda:
@@ -240,10 +264,17 @@ def main():
                 continue
             for window in (2048, 16384):
                 words, directory, _ = check_flat(ids, experts, bits, window)
+                prefix = (model, sample, offset, layer, *ids.shape, experts, bits, window)
+                flat_bytes = words.nbytes + directory.nbytes
+                if args.estimate_rank_spacing:
+                    tree, _ = check_tree(ids, experts, bits, window, 2)
+                    sizes = estimate_rank_spacing(ids, experts, bits, window, spacings)
+                    assert sizes[0] == tree.nbytes
+                    writer.writerow((*prefix, flat_bytes, *sizes))
+                    continue
                 for depth in (1, 2):
                     tree, modes = check_tree(ids, experts, bits, window, depth)
-                    writer.writerow((model, sample, offset, layer, *ids.shape, experts, bits,
-                                     window, depth, words.nbytes + directory.nbytes, tree.nbytes, *modes, True))
+                    writer.writerow((*prefix, depth, flat_bytes, tree.nbytes, *modes, True))
         sys.stdout.flush()
 
 

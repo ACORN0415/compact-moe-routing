@@ -3397,3 +3397,31 @@ two-level windows, including an ordinary final window of 104 slots.
 
 [CPU comparisons](cutoff-local-alphabet-tree-cpu.csv) ·
 [RTX 3080 correctness and route bytes](cutoff-local-alphabet-tree-cuda.csv)
+
+#### Rank-sample spacing
+
+The CPU cost model reoptimizes the same depth-two tree for a
+16-bit cumulative count every 64, 128, 256, 512 or 1,024 branch
+assignments. It charges the same word-aligned bitmaps, node descriptors
+and dictionaries. The modeled size at 64 equals the serialized size in
+all 60 comparisons. The wider spacings are storage estimates.
+
+| Input | Slots per window | Spacing 64 wins | Spacing 256 wins | Best saving at spacing 256 (B) |
+|---|---:|---:|---:|---:|
+| Qwen | 2,048 | 0 of 12 | 8 of 12 | 848 |
+| Qwen | 16,384 | 8 of 12 | 12 of 12 | 5,608 |
+| Granite CPU | 2,048 | 0 of 6 | 0 of 6 | 0 |
+| Granite CPU | 16,384 | 0 of 6 | 4 of 6 | 200 |
+| Synthetic | 2,048 | 0 of 12 | 3 of 12 | 280 |
+| Synthetic | 16,384 | 0 of 12 | 1 of 12 | 1,112 |
+
+A win uses fewer assignment and directory bytes than the flat alphabet.
+At spacing 256 a branch lookup may need the population counts of up to
+three preceding 64-bit words within the sample group. At 512 and 1,024
+the modeled savings increase in some rows, with up to seven and fifteen
+preceding words per branch, respectively. The timing trade-off remains
+unmeasured.
+
+Add `--estimate-rank-spacing` to the CPU command for this table.
+
+[CPU rank-spacing estimates](cutoff-local-alphabet-tree-rank-spacing.csv)
