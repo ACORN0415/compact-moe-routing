@@ -1,0 +1,7 @@
+scenario,prefix,tokens,mode,exit
+granite31-empty,0,8192,inplace,0
+granite31-empty,0,8192,cache,0
+granite31-cached,1024,2048,inplace,0
+granite31-cached,1024,2048,cache,0
+olmoe-cached,512,2048,inplace,0
+olmoe-cached,512,2048,cache,0

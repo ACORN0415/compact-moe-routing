@@ -1,0 +1,9 @@
+profile,mode,phase,n_kernel_calls,sum_kernel_ns
+granite31-cached.inplace.profile,inplace,sdpa,32,13765023
+granite31-cached.inplace.profile,inplace,rotation,32,307138
+granite31-cached.inplace.profile,inplace,cache_copy,64,488319
+granite31-cached.inplace.profile,inplace,attention_setup,224,1471395
+granite31-cached.cache.profile,cache,sdpa,32,16098663
+granite31-cached.cache.profile,cache,rotation,32,306848
+granite31-cached.cache.profile,cache,cache_copy,32,109824
+granite31-cached.cache.profile,cache,attention_setup,224,1463742

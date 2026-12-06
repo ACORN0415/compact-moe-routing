@@ -1,0 +1,7 @@
+profile,mode,phase,n_kernel_calls,sum_kernel_ns
+granite31-empty.inplace.profile,inplace,sdpa,32,61020233
+granite31-empty.inplace.profile,inplace,rotation,32,4520535
+granite31-empty.inplace.profile,inplace,cache_copy,64,998721
+granite31-empty.cache.profile,cache,sdpa,32,59785125
+granite31-empty.cache.profile,cache,rotation,32,2101591
+granite31-empty.cache.profile,cache,cache_copy,32,660865

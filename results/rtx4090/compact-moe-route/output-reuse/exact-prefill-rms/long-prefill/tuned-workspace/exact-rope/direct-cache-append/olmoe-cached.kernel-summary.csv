@@ -1,0 +1,9 @@
+profile,mode,phase,n_kernel_calls,sum_kernel_ns
+olmoe-cached.inplace.profile,inplace,sdpa,16,9400609
+olmoe-cached.inplace.profile,inplace,rotation,16,364000
+olmoe-cached.inplace.profile,inplace,cache_copy,32,429728
+olmoe-cached.inplace.profile,inplace,attention_setup,80,277696
+olmoe-cached.cache.profile,cache,sdpa,16,9959328
+olmoe-cached.cache.profile,cache,rotation,16,370430
+olmoe-cached.cache.profile,cache,cache_copy,16,330627
+olmoe-cached.cache.profile,cache,attention_setup,80,298306

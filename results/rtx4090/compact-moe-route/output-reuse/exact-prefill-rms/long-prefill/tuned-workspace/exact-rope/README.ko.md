@@ -17,3 +17,5 @@ ExactLoop는 PyTorch와 비트 일치하는 융합 RoPE를 다뤘고, FlashInfer
 [이전 절차](../README.ko.md)와 동일하게 `bcfc29f`에 [실험 패치](experiment.patch)를 적용한다. 마이크로 대조는 `bench_exact_prefill_rope`다. 모델 실험은 `bench_retired_norm_model`에 `--rope distinct|inplace`를 추가한다. 정확성 검사는 실제 eager 레이어에서 수행한 다음 같은 연산의 CUDA Graph를 상한 아래에서 기록한다.
 
 [낮은 상한과 SDPA를 고정한 Nsight 대조](boundary-and-profile/README.ko.md)를 추가했다.
+
+[직접 K 기록 실험](direct-cache-append/README.ko.md)에서 Granite 3.1과 OLMoE의 K 복사 제거와 그 전체 프리필 효과를 대조했다.

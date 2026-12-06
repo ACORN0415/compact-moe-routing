@@ -1,0 +1,1131 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e4b8a148d25df34d023261744c26667207aa7680..4024d50d2ca2bf399e938599312b69536eb6d70e 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -94,7 +94,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+                prefix_c=None, decode_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0, PREFIX_COLUMNS: tl.constexpr = 0,
+                output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
+                input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+     rows = row_start + tl.arange(0, BLOCK_M)
+     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+     rk = tl.arange(0, BLOCK_K)
+@@ -138,12 +138,18 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
+     if SWIGLU:
+         up_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=acc_dtype)
++    if row_inv_rms is not None:
++        row_scale = tl.load(row_inv_rms + safe_rows, mask_m, 0)
+     for k in range(0, tl.cdiv(K, BLOCK_K)):
+         k_left = K - k * BLOCK_K
+         input_mask = rk[None, :] < k_left
+         if token_ids is not None or bitmap_gather or assignment_rows is not None or input_pages is not None:
+             input_mask = input_mask & mask_m[:, None]
+         a = tl.load(a_ptrs, mask=input_mask, other=0.0)
++        if row_inv_rms is not None:
++            gamma = tl.load(norm_gamma + k * BLOCK_K + rk, rk < k_left, 0).to(tl.float32)
++            rounded = (a.to(tl.float32) * row_scale[:, None]).to(tl.float16)
++            a = (rounded.to(tl.float32) * gamma[None, :]).to(tl.float16)
+         if INT4_GROUP:
+             group = k * BLOCK_K // INT4_GROUP
+             scale = weight_scales + expert.to(tl.int64) * scale_expert_stride + group * scale_group_stride + safe_cols
+@@ -279,7 +285,7 @@ def grouped_gemm_direct_kernel(
+         output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
+         input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None,
+         PAGE_STRIDE: tl.constexpr = 0, prefix_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0,
+-        PREFIX_COLUMNS: tl.constexpr = 0):
++        PREFIX_COLUMNS: tl.constexpr = 0, row_inv_rms=None, norm_gamma=None):
+     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
+     if tile_owners is None:
+         e_idx = tl.arange(0, BLOCK_E)
+@@ -320,7 +326,8 @@ def grouped_gemm_direct_kernel(
+                    output_assignment_rows=output_assignment_rows, TOKEN_ASSIGNMENT_TOP_K=TOKEN_ASSIGNMENT_TOP_K,
+                    input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=PAGE_ELEMENTS,
+                    PAGE_STRIDE=PAGE_STRIDE, prefix_c=prefix_c, decode_c=prefix_c,
+-                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
++                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS,
++                   row_inv_rms=row_inv_rms, norm_gamma=norm_gamma)
+ 
+ 
+ @triton.jit
+@@ -448,7 +455,7 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+                         combine_assignments=None, combine_weights=None, weight_scales=None, int4_group=0,
+                         activation_scales=None, activation_dtype=None, int4_scale_after_dot=False,
+                         secondary_a=None, tile_owners=None, _indexed_workspace=None, output_assignment_rows=None,
+-                        token_assignment_top_k=1, _indexed_lease=None):
++                        token_assignment_top_k=1, _indexed_lease=None, source_norm=None):
+     """Return grouped outputs, optionally gathering token rows inside GEMM.
+ 
+     With token_ids, offs splits the assignments rather than the input rows.
+@@ -497,6 +504,16 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+         or output_assignment_rows.dtype not in (torch.uint8, torch.uint16, torch.int32, torch.int64)
+     ):
+         raise ValueError("Expected an assignment permutation for the grouped down projection")
++    row_inv_rms, norm_gamma = (None, None) if source_norm is None else source_norm
++    if source_norm is not None and (
++        not swiglu or token_ids is None or secondary_a is not None or _indexed_workspace is not None
++        or a.ndim != 2 or a.dtype != torch.float16 or (weight_scales is not None or activation_scales is not None)
++        or row_inv_rms.shape != (a.shape[0],) or norm_gamma.shape != (a.shape[1],)
++        or row_inv_rms.dtype != torch.float32 or norm_gamma.dtype != torch.float16
++        or row_inv_rms.device != a.device or norm_gamma.device != a.device
++        or not row_inv_rms.is_contiguous() or not norm_gamma.is_contiguous()
++    ):
++        raise ValueError("Expected FP16 gathered FC1 with a per-row FP32 inverse RMS and FP16 scale")
+     output_rows = None if token_ids is None else token_ids.numel()
+     output_dtype = activation_dtype if activation_scales is not None else None
+     top_k = 1
+@@ -555,7 +572,7 @@ def grouped_gemm_direct(a, b, offs, out=None, config=None, *, token_ids=None, sw
+             secondary_a=secondary_a, PRIMARY_ROWS=primary_rows if secondary_a is not None else 0,
+             tile_owners=tile_owners, workspace_slot=workspace_slot, workspace_slots=workspace_slots,
+             input_slot_stride=input_slot_stride, output_slot_stride=output_slot_stride,
+-            output_assignment_rows=output_assignment_rows,
++            output_assignment_rows=output_assignment_rows, row_inv_rms=row_inv_rms, norm_gamma=norm_gamma,
+             TOKEN_ASSIGNMENT_TOP_K=token_assignment_top_k,
+             num_warps=cfg["num_warps"], num_stages=cfg["num_stages"])
+     return out
+diff --git a/experiments/compact_moe_route/bench_kv_graph_capacity.py b/experiments/compact_moe_route/bench_kv_graph_capacity.py
+index 08f5e93dbed27a7c261a4985dc719d66c773441b..0f8303db51d78e07cf8d468e33944d4601e5782a 100644
+--- a/experiments/compact_moe_route/bench_kv_graph_capacity.py
++++ b/experiments/compact_moe_route/bench_kv_graph_capacity.py
+@@ -49,11 +49,11 @@ def decode_step(model, state):
+     return digest((state.token, logits))
+ 
+ 
+-def bind_cache(storage, length, overflow=()):
++def bind_cache(storage, length, overflow=(), *, layer_factory=CapacityKVLayer):
+     capacity = storage.shape[-2]
+     layers = []
+     for pair in chain(storage, overflow):
+-        layer = CapacityKVLayer(capacity)
++        layer = layer_factory(capacity)
+         layer.bind_storage(pair[0], pair[1])
+         layer.keys = pair[0][..., :length, :]
+         layer.values = pair[1][..., :length, :]
+diff --git a/experiments/compact_moe_route/bench_retired_norm_model.py b/experiments/compact_moe_route/bench_retired_norm_model.py
+index 1aa60d70de0877a4b8fecc5ec1b2cb4e0433f91c..796f9675ea0cacc096eef8354fce369f4ca4b2ca 100644
+--- a/experiments/compact_moe_route/bench_retired_norm_model.py
++++ b/experiments/compact_moe_route/bench_retired_norm_model.py
+@@ -16,7 +16,9 @@ from experiments.compact_moe_route.bench_output_workspace import time_graphs
+ from experiments.compact_moe_route.bench_output_workspace_model import capture_range
+ from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
+ from experiments.compact_moe_route.bench_serving_workspace import Cohort, prefill
+-from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
++from experiments.compact_moe_route.exact_prefill_norm import ExactPrefillNorm, striped_compact_norm
++from experiments.compact_moe_route.exact_rope_cache_append import RopeCapacityKVLayer, patched_cache_rope
++from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, restore_norm, run_retired_norm
+ from experiments.compact_moe_route.workspace_output import Schedule as OutputSchedule
+ from experiments.compact_moe_route.workspace_output import plan_workspace, round_allocation, run_output_workspace
+ 
+@@ -37,48 +39,158 @@ def paired_samples(graphs, blocks, restore):
+                 yield address, mode, start.elapsed_time(end) * 1000, block, position
+ 
+ 
++def norm_with_shared_float_buffer(module, residual):
++    """Keep the pinned FP32 reduction and FP16 conversion around its weight multiply."""
++    workspace = residual.float()
++    workspace.pow_(2)
++    inverse = workspace.mean(-1, keepdim=True)
++    inverse.add_(module.variance_epsilon).rsqrt_()
++    workspace.copy_(residual)
++    workspace.mul_(inverse)
++    return module.weight * workspace.to(residual.dtype), inverse
++
++
+ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, native_cap, tiled_route,
+-            paired_blocks):
++            paired_blocks, donation_inplace, layer_scratch, all_logits, compact_norm, warp_norm, stripe_rows, rope, verify_rope_inputs, prefix, guard):
+     config = model.config
+     layers = config.num_hidden_layers
+     hidden, heads = config.hidden_size, config.num_key_value_heads
+     head_dim = getattr(config, "head_dim", None) or hidden // config.num_attention_heads
+-    tokens = prompt_bank[0].shape[1]
++    tokens = prompt_bank[0].shape[1] - prefix
+     decoder = LayerwiseDecoder(model, block_m)
+     experts = decoder.layers[0][2][1].shape[0]
+-    prompt = prompt_bank[0].clone()
+-    backing = torch.empty((layers, 2, 1, heads, tokens, head_dim), device=model.device, dtype=model.dtype)
++    prompt = prompt_bank[0][:,prefix:].clone()
++    backing = torch.empty((layers, 2, 1, heads, prefix+tokens+guard, head_dim),
++                          device=model.device, dtype=model.dtype)
++    snapshots = []
++    for sample in prompt_bank:
++        if prefix:
++            prefill(model, sample[:,:prefix], cache=bind_cache(backing, 0))
++            snapshots.append(backing[...,:prefix,:].cpu())
+ 
+-    def forward(plan):
+-        state = Cohort(prompt, bind_cache(backing, 0))
++    def forward(plan, mode, *, all_positions=False):
++        state = Cohort(prompt, bind_cache(backing, prefix, layer_factory=RopeCapacityKVLayer))
+         if plan is None:
+-            return prefill(model, prompt, cache=state.cache)
+-        scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
++            if not all_positions:
++                return prefill(model, prompt, cache=state.cache)
++            result = model(prompt, past_key_values=state.cache, use_cache=True, logits_to_keep=0)
++            return Cohort(result.logits.argmax(dim=-1), result.past_key_values), result.logits
++        recompute = mode.startswith("renorm_")
++        rebuild_in_panel = mode.startswith("panel_rebuild_")
++        expanded = rebuild_in_panel or mode.startswith("expanded_")
++        inline = mode.startswith(("expanded_", "inline_slab_"))
++        slab = expanded or inline or mode.startswith("slab_")
++        late_scratch = layer_scratch or recompute or expanded
++        if not late_scratch:
++            scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
+         direct_donation = isinstance(plan, OutputSchedule)
+         if not direct_donation:
+             maps = (torch.empty(plan.route_capacity, device=model.device, dtype=torch.uint16),
+                     torch.empty(experts, device=model.device, dtype=torch.int32),
+                     torch.empty(plan.route_capacity, device=model.device, dtype=torch.uint16))
+         inputs = decoder.inputs(state)
++        inv_rms = None
++        stripe = None
++        if stripe_rows:
++            if slab:
++                raise ValueError("The striped control is defined for the prefix policy")
++            stripe = torch.empty((stripe_rows, hidden), device=model.device, dtype=torch.float32)
++
++        def normalize(residual):
++            nonlocal inv_rms
++            norm = layer.post_attention_layernorm
++            if warp_norm is not None:
++                _, result, inv_rms = warp_norm(residual, norm.weight, norm.variance_epsilon, audit=slab)
++                return result
++            if stripe is not None:
++                return striped_compact_norm(residual, norm.weight, norm.variance_epsilon, stripe)
++            if compact_norm:
++                result, inverse = norm_with_shared_float_buffer(norm, residual)
++                inv_rms = inverse if slab else None
++                return result
++            x = residual.float()
++            inv_rms = torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + norm.variance_epsilon)
++            x = x * inv_rms
++            return norm.weight * x.to(residual.dtype)
++
++        def normalize_attention(residual):
++            norm = layer.input_layernorm
++            if warp_norm is not None:
++                return warp_norm(residual, norm.weight, norm.variance_epsilon)[1]
++            if stripe is not None:
++                return striped_compact_norm(residual, norm.weight, norm.variance_epsilon, stripe)
++            return norm_with_shared_float_buffer(norm, residual)[0]
++
++        def restore_window(first, end):
++            return restore_norm(residual.view(-1, hidden)[first:end], inv_rms.view(-1)[first:end],
++                                layer.post_attention_layernorm.weight, activation[:end - first])
++
+         for layer, block, weights in decoder.layers:
+-            residual, (activation, ids, probs) = decoder.route(layer, block, inputs)
+-            if direct_donation:
++            residual, (activation, ids, probs) = decoder.route(
++                layer, block, inputs, pre_norm=normalize_attention if compact_norm or warp_norm or stripe_rows else None,
++                post_norm=normalize if slab or compact_norm or warp_norm or stripe_rows else None,
++            )
++            if donation_inplace:
++                inputs.hidden = residual
++            if expanded:
++                activation = None
++            if recompute:
++                del activation
++            if late_scratch:
++                scratch = torch.empty(plan.external_elements, device=model.device, dtype=model.dtype)
++            if recompute:
++                scale = layer.residual_multiplier if decoder.granite else 1.0
++                run_retired_norm(None, ids, probs, weights, residual.view(-1, hidden), plan, block_m, scale,
++                                 scratch, maps, tiled_route=tiled_route,
++                                 recompute_norm=lambda first, end: layer.post_attention_layernorm(
++                                     residual.view(-1, hidden)[first:end],
++                                 ))
++                inputs.hidden = residual
++            elif direct_donation:
+                 expert_output = run_output_workspace(
+                     activation, ids, probs, weights, plan, block_m, donate_input=True, external_scratch=scratch,
+                     route_prepare="tiled_lent" if tiled_route else "existing",
+                 )
+-                decoder.finish_layer(layer, inputs, residual, expert_output)
++                if donation_inplace:
++                    if decoder.granite:
++                        expert_output.mul_(layer.residual_multiplier)
++                    residual.add_(expert_output.view_as(residual))
++                else:
++                    decoder.finish_layer(layer, inputs, residual, expert_output)
++                del expert_output
+             else:
+                 scale = layer.residual_multiplier if decoder.granite else 1.0
++                norm_parameters = (inv_rms.view(-1), layer.post_attention_layernorm.weight) if slab else None
+                 inputs.hidden = run_retired_norm(activation, ids, probs, weights, residual.view(-1, hidden),
+-                                                  plan, block_m, scale, scratch, maps,
+-                                                  tiled_route=tiled_route).view_as(residual)
+-        logits = decoder.output(inputs, state, last_only=True)
++                                                  plan, block_m, scale, scratch, maps, tiled_route=tiled_route,
++                                                  recompute_norm=restore_window if slab and not expanded and not inline else None,
++                                                  inline_norm=norm_parameters if inline else None,
++                                                  panel_rebuild=norm_parameters if rebuild_in_panel else None).view_as(residual)
++                del norm_parameters
++            inv_rms = None
++            if late_scratch:
++                del scratch
++            if not recompute:
++                del activation
++            del ids, probs, residual
++        logits = decoder.output(inputs, state, last_only=not all_positions)
+         return state, logits
+ 
++    def candidate(plan, mode, *, all_positions=False):
++        with patched_cache_rope(model, rope):
++            return forward(plan, mode, all_positions=all_positions)
++
+     def restore(address):
+-        prompt.copy_(prompt_bank[address])
+-        backing.fill_(float("nan"))
++        prompt.copy_(prompt_bank[address][:,prefix:])
++        backing.fill_(-123)
++        if prefix:
++            backing[...,:prefix,:].copy_(snapshots[address])
++
++    def verify_cache_bounds(address):
++        if prefix:
++            assert torch.equal(backing[...,:prefix,:].cpu(), snapshots[address])
++        if guard:
++            assert bool((backing[...,prefix+tokens:,:] == -123).all())
+ 
+     def apply_cap(stage):
+         torch.cuda.synchronize()
+@@ -99,16 +211,20 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+     memory, graphs = {}, {}
+     for mode, plan in schedules.items():
+         restore(0)
+-        warm = forward(plan)
++        if verify_rope_inputs:
++            with patched_cache_rope(model, rope, verify=True):
++                warm = forward(plan, mode)
++        else:
++            warm = candidate(plan, mode)
+         del warm
+-        result, stats = measure(lambda: forward(plan), mode, False, True)
++        result, stats = measure(lambda: candidate(plan, mode), mode, False, True)
+         memory[mode] = {key: value for key, value in stats.items() if key.endswith("_bytes")}
+         del result
+     apply_cap("graph_construction")
+     try:
+         for mode, plan in schedules.items():
+             restore(0)
+-            graphs[mode] = capture(lambda: forward(plan))
++            graphs[mode] = capture(lambda: candidate(plan, mode))
+         construction_peak = measured_peaks()
+     finally:
+         if native_cap is not None:
+@@ -116,8 +232,13 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+     def observation(mode, address, elapsed, replay_peak):
+         plan = schedules[mode]
+         sizes, widths, meta, loans = plan_geometry(plan)
++        scale_bytes = round_allocation(tokens * 4) if mode.startswith(("slab_", "inline_slab_", "expanded_", "panel_rebuild_")) else 0
++        window_bytes = round_allocation(max(sizes) * hidden * 2) if mode.startswith("renorm_") else 0
+         return dict(address=address, mode=mode, whole_prefill_us=elapsed, tokens_per_s=tokens * 1e6 / elapsed,
+-                    layer_peak_estimate_bytes=plan.allocated_bytes, metadata_allocation_bytes=meta,
++                    layer_peak_estimate_bytes=plan.allocated_bytes + scale_bytes + window_bytes,
++                    metadata_allocation_bytes=meta, norm_rebuild_scale_bytes=scale_bytes,
++                    normalized_window_bytes=window_bytes,
++                    per_layer_scratch=layer_scratch or bool(window_bytes) or mode.startswith(("expanded_", "panel_rebuild_")),
+                     external_scratch_bytes=plan.external_elements * 2,
+                     tokens_per_chunk="|".join(map(str, sizes)),
+                     panel_cols="|".join(map(str, widths)),
+@@ -125,16 +246,20 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                     norm_chunks=loans,
+                     native_cap_bytes=native_cap, graph_peak_allocated_bytes=construction_peak[0],
+                     graph_peak_reserved_bytes=construction_peak[1], replay_peak_allocated_bytes=replay_peak[0],
+-                    replay_peak_reserved_bytes=replay_peak[1], tiled_route=tiled_route,
+-                    logits_and_kv_exact=True, profiled=profile, **memory[mode])
++                    replay_peak_reserved_bytes=replay_peak[1], tiled_route=tiled_route, compact_norm=compact_norm,
++                    warp_norm=warp_norm is not None, stripe_rows=stripe_rows or "", rope=rope,
++                    cached_prefix_tokens=prefix, guard_tokens=guard,
++                    rope_values_and_strides_checked=verify_rope_inputs,
++                    logits_and_kv_exact=True, all_position_logits_checked=all_logits, profiled=profile, **memory[mode])
+ 
+     for replay, address in enumerate((0, 1, 0)):
+         restore(address)
+-        expected = prefill_digest(*forward(None))
++        expected = prefill_digest(*forward(None, None))
+         for graph, output in graphs.values():
+             restore(address)
+             graph.replay()
+             assert prefill_digest(*output) == expected
++            verify_cache_bounds(address)
+         if replay == 2 or paired_blocks:
+             continue
+         apply_cap("timed_replay")
+@@ -165,6 +290,25 @@ def compare(model, prompt_bank, schedules, block_m, samples, replays, profile, n
+                     graph.replay()
+                     torch.cuda.synchronize()
+ 
++    if all_logits:
++        # The audit needs full output logits and uses its own Graph pool after measurement.
++        del graph, output
++        graphs.clear()
++        torch.cuda.empty_cache()
++        for mode, plan in schedules.items():
++            restore(0)
++            warm = candidate(plan, mode, all_positions=True)
++            del warm
++            audit, result = capture(lambda: candidate(plan, mode, all_positions=True))
++            for address in (0, 1, 0):
++                restore(address)
++                expected = prefill_digest(*forward(None, None, all_positions=True))
++                restore(address)
++                audit.replay()
++                assert prefill_digest(*result) == expected, (mode, address)
++                verify_cache_bounds(address)
++            del audit, result
++
+ 
+ def plan_geometry(plan):
+     if isinstance(plan, OutputSchedule):
+@@ -181,43 +325,69 @@ def main():
+     parser.add_argument("corpus", type=Path)
+     parser.add_argument("output", type=Path)
+     parser.add_argument("--budget", type=float, required=True)
++    parser.add_argument("--control-budget", type=float, help="Independent external budget for retained norm modes")
+     parser.add_argument("--tokens", type=int, default=2048)
+     parser.add_argument("--chunk", type=int, default=512)
+     parser.add_argument("--sweep-chunks", type=int, nargs="+", help="Tune local and cumulative schedules over these chunks")
+     parser.add_argument("--tiled-route", action="store_true")
+     parser.add_argument("--donation-panels", type=int, nargs="+", help="Compare full normalized-input donation at these widths")
++    parser.add_argument("--donation-inplace", action="store_true")
++    parser.add_argument("--layer-scratch", action="store_true")
++    normalization = parser.add_mutually_exclusive_group()
++    normalization.add_argument("--compact-norm", action="store_true",
++                               help="Use the same FP32 buffer for squares and scale in both decoder RMSNorms")
++    normalization.add_argument("--warp-norm-library", type=Path)
++    normalization.add_argument("--stripe-rows", type=int, choices=(128,256,512))
++
++    parser.add_argument("--rope", choices=("torch","distinct","inplace","cache"), default="torch")
++    parser.add_argument("--prefix", type=int, default=0)
++    parser.add_argument("--cache-guard-tokens", type=int, default=0)
++    parser.add_argument("--verify-rope-inputs", action="store_true",
++                        help="Check every checkpoint Q/K value and stride in a separate eager pass")
++    parser.add_argument("--validate-all-logits", action="store_true",
++                        help="Also audit all prompt positions in a separate untimed Graph")
++    parser.add_argument("--renorm-chunks", type=int, nargs="+")
++    parser.add_argument("--slab-chunks", type=int, nargs="+")
++    parser.add_argument("--inline-slab-chunks", type=int, nargs="+")
++    parser.add_argument("--expanded-chunks", type=int, nargs="+")
++    parser.add_argument("--panel-rebuild-chunks", type=int, nargs="+")
+     parser.add_argument("--offsets", type=int, nargs=2, default=(147456, 221184))
+     parser.add_argument("--block-m", type=int, choices=(16, 32, 64), default=16)
+     parser.add_argument("--external-chunks", type=int, nargs="+", default=(256, 384, 448))
+     parser.add_argument("--samples", type=int, default=9)
+     parser.add_argument("--replays", type=int, default=2)
+     parser.add_argument("--nsight", action="store_true")
+-    parser.add_argument("--only", metavar="MODE")
+-    parser.add_argument("--pair", nargs=2, metavar=("LOCAL", "CANDIDATE"))
++    select = parser.add_mutually_exclusive_group()
++    select.add_argument("--only", metavar="MODE")
++    select.add_argument("--modes", nargs="+")
++    select.add_argument("--pair", nargs=2, metavar=("CONTROL", "CANDIDATE"))
+     parser.add_argument("--paired-blocks", type=int, default=12)
+     parser.add_argument("--native-cap-mib", type=int)
+     args = parser.parse_args()
+     if (min(args.tokens, args.samples, args.replays) < 1 or min(args.offsets) < 0
+-            or abs(args.offsets[1] - args.offsets[0]) < args.tokens):
++            or min(args.prefix, args.cache_guard_tokens) < 0
++            or abs(args.offsets[1] - args.offsets[0]) < args.tokens+args.prefix):
+         parser.error("Use disjoint input fixtures and positive run sizes")
+-    if args.pair and (args.only or args.native_cap_mib or args.nsight
++    if args.pair and (args.native_cap_mib or args.nsight
+                       or args.pair[0] == args.pair[1] or args.paired_blocks < 1):
+         parser.error("Pair two distinct modes without an individual cap or profiling")
+-    model, corpus = load_inputs(args.model, args.corpus, max(args.offsets) + args.tokens)
++    model, corpus = load_inputs(args.model, args.corpus, max(args.offsets) + args.tokens + args.prefix)
+     config = model.config
+     native_cap = None if args.native_cap_mib is None else args.native_cap_mib * 2**20
+     if native_cap is not None and (args.only is None or args.nsight or torch.cuda.get_allocator_backend() != "native"
+                                   or not 0 < native_cap <= torch.cuda.mem_get_info()[1]):
+         parser.error("Use one mode on the native allocator for a nonprofiled reservation cap")
+-    if args.tokens > config.max_position_embeddings:
++
++    if args.tokens + args.prefix > config.max_position_embeddings:
+         parser.error("The prompts must fit the checkpoint context")
+     ExpertPath(model, False)
+     decoder = LayerwiseDecoder(model, args.block_m)
+     experts, intermediate, hidden = decoder.layers[0][2][1].shape
+     budget = int(args.budget * 2**20)
++    control_budget = budget if args.control_budget is None else int(args.control_budget * 2**20)
+     shape = (args.tokens, hidden, intermediate, experts, config.num_experts_per_tok)
+     def plan(chunk, mode):
+-        return plan_retired_norm(*shape, chunk, budget, mode, tiled_route=args.tiled_route)
++        return plan_retired_norm(*shape, chunk, control_budget, mode, tiled_route=args.tiled_route)
+ 
+     if args.sweep_chunks:
+         schedules = {f"{mode}_{chunk}": plan(chunk, mode)
+@@ -227,21 +397,48 @@ def main():
+     for chunk in args.external_chunks:
+         schedules[f"external_{chunk}"] = plan(chunk, "external")
+     for width in args.donation_panels or ():
+-        schedules[f"donate_{width}"] = plan_workspace(*shape, width, budget, reuse=False, donate_input=True)
++        schedules[f"donate_{width}"] = plan_workspace(*shape, width, control_budget, reuse=False, donate_input=True)
++    for chunk in args.renorm_chunks or ():
++        full_norm = round_allocation(args.tokens * hidden * 2)
++        window_norm = round_allocation(chunk * hidden * 2)
++        schedules[f"renorm_{chunk}"] = plan_retired_norm(*shape, chunk, budget + full_norm - window_norm,
++                                                        "external", tiled_route=args.tiled_route)
++    for tag, chunks in (("slab", args.slab_chunks), ("inline_slab", args.inline_slab_chunks)):
++        for chunk in chunks or ():
++            scale_bytes = round_allocation(args.tokens * 4)
++            schedules[f"{tag}_{chunk}"] = plan_retired_norm(*shape, chunk, control_budget - scale_bytes, "slab",
++                                                          tiled_route=args.tiled_route)
++    for tag, chunks in (("expanded", args.expanded_chunks), ("panel_rebuild", args.panel_rebuild_chunks)):
++        for chunk in chunks or ():
++            full_norm = round_allocation(args.tokens * hidden * 2)
++            scale_bytes = round_allocation(args.tokens * 4)
++            schedule = plan_retired_norm(*shape, chunk, budget + full_norm - scale_bytes, "external",
++                                         tiled_route=args.tiled_route)
++            if tag == "panel_rebuild" and any(stripe.width * config.num_experts_per_tok < hidden
++                                               for stripe in schedule.stripes):
++                parser.error("Every panel must be large enough for the normalized pre-FC1 stripe")
++            schedules[f"{tag}_{chunk}"] = schedule
+     if args.only is not None:
+         if args.only not in schedules:
+             parser.error("Select one of the supplied schedule names")
+         schedules = {args.only: schedules[args.only]}
++    if args.modes:
++        if any(mode not in schedules for mode in args.modes):
++            parser.error("Select supplied schedule names")
++        schedules = {mode: schedules[mode] for mode in args.modes}
+     if args.pair:
+         local, candidate = args.pair
+         if any(mode not in schedules for mode in args.pair):
+             parser.error("Select two of the supplied schedule names")
+         schedules = {local: schedules[local], f"{local}_repeat": schedules[local], candidate: schedules[candidate]}
+-    prompts = [prompt_batch(corpus, offset, args.tokens, 1) for offset in args.offsets]
+-    rows = [dict(model=config.model_type, offset=args.offsets[row["address"]], expert_cap_bytes=budget,
++    prompts = [prompt_batch(corpus, offset, args.tokens + args.prefix, 1) for offset in args.offsets]
++    warp_norm = ExactPrefillNorm(args.warp_norm_library) if args.warp_norm_library else None
++    rows = [dict(model=config.model_type, offset=args.offsets[row["address"]], expert_cap_bytes=budget, retained_norm_cap_bytes=control_budget,
+                  block_m=args.block_m, **row)
+             for row in compare(model, prompts, schedules, args.block_m, args.samples, args.replays, args.nsight, native_cap,
+-                               args.tiled_route, args.paired_blocks if args.pair else 0)]
++                               args.tiled_route, args.paired_blocks if args.pair else 0, args.donation_inplace, args.layer_scratch,
++                               args.validate_all_logits, args.compact_norm, warp_norm, args.stripe_rows, args.rope,
++                               args.verify_rope_inputs or args.rope != "torch", args.prefix, args.cache_guard_tokens)]
+     write_csv(args.output, rows)
+ 
+ 
+diff --git a/experiments/compact_moe_route/bench_serving_joint_experts.py b/experiments/compact_moe_route/bench_serving_joint_experts.py
+index 323246507af3eb35d946be48b9bd88835ad7345b..e2a5bb877707fe791a67a0f0d182480a9a1677aa 100644
+--- a/experiments/compact_moe_route/bench_serving_joint_experts.py
++++ b/experiments/compact_moe_route/bench_serving_joint_experts.py
+@@ -154,15 +154,19 @@ class LayerwiseDecoder:
+             embedded = embedded * self.body.embedding_multiplier
+         return StepInputs(embedded, position, mask, self.body.rotary_emb(embedded, position), cohort.cache)
+ 
+-    def route(self, layer, block, state):
++    def route(self, layer, block, state, *, pre_norm=None, post_norm=None):
+         hidden = state.hidden
++        if pre_norm is None:
++            pre_norm = layer.input_layernorm
+         attention, _ = layer.self_attn(
+-            hidden_states=layer.input_layernorm(hidden), attention_mask=state.mask,
++            hidden_states=pre_norm(hidden), attention_mask=state.mask,
+             position_ids=state.position, past_key_values=state.cache, use_cache=True,
+             position_embeddings=state.rotary,
+         )
+         residual = hidden + (attention * layer.residual_multiplier if self.granite else attention)
+-        activated = layer.post_attention_layernorm(residual).reshape(-1, residual.shape[-1])
++        if post_norm is None:
++            post_norm = layer.post_attention_layernorm
++        activated = post_norm(residual).reshape(-1, residual.shape[-1])
+         if self.granite:
+             ids, probs, _ = block.router(activated)
+         else:
+diff --git a/experiments/compact_moe_route/exact_prefill_norm.cu b/experiments/compact_moe_route/exact_prefill_norm.cu
+new file mode 100644
+index 0000000000000000000000000000000000000000..244c815b57fc4eee977968bc4c817a1b4d38ee7c
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_prefill_norm.cu
+@@ -0,0 +1,113 @@
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++#include <cstddef>
++
++namespace {
++
++struct alignas(8) Half4 {
++    __half value[4];
++};
++
++template<int Hidden, int Warps, bool AddResidual>
++__global__ void exact_prefill_norm(const Half4* input, const Half4* attention, const Half4* weight,
++                                   Half4* residual, Half4* norm, float* inverse, int rows,
++                                   float residual_scale, float epsilon) {
++    const int row = blockIdx.x * Warps + threadIdx.x / 32;
++    if (row >= rows) {
++        return;
++    }
++    constexpr int Width = Hidden / 4;
++    constexpr int Packs = Width / 32;
++    const int lane = threadIdx.x % 32;
++    const std::size_t row_offset = static_cast<std::size_t>(row) * Width;
++    Half4 saved[Packs];
++    float accumulation[4] = {};
++    // The contiguous FP32 PyTorch reduction for these prompt rows uses
++    // four independent accumulators per thread and one warp per row.
++    #pragma unroll
++    for (int pack = 0; pack < Packs; ++pack) {
++        const std::size_t index = row_offset + pack * 32 + lane;
++        Half4 values = input[index];
++        if constexpr (AddResidual) {
++            const Half4 update = attention[index];
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                const __half scaled = __float2half_rn(__fmul_rn(residual_scale, __half2float(update.value[i])));
++                values.value[i] = __hadd_rn(values.value[i], scaled);
++            }
++            residual[index] = values;
++        }
++        saved[pack] = values;
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const float value = __half2float(values.value[i]);
++            accumulation[i] = __fadd_rn(accumulation[i], __fmul_rn(value, value));
++        }
++    }
++    float total = __fadd_rn(__fadd_rn(__fadd_rn(accumulation[0], accumulation[1]), accumulation[2]), accumulation[3]);
++    #pragma unroll
++    for (int step = 16; step > 0; step /= 2) {
++        total = __fadd_rn(total, __shfl_down_sync(0xffffffffu, total, step));
++    }
++    float scale = 0.0f;
++    if (lane == 0) {
++        const float mean = __fmul_rn(total, 1.0f / Hidden);
++        scale = rsqrtf(__fadd_rn(mean, epsilon));
++        if (inverse) {
++            inverse[row] = scale;
++        }
++    }
++    scale = __shfl_sync(0xffffffffu, scale, 0);
++    #pragma unroll
++    for (int pack = 0; pack < Packs; ++pack) {
++        const int column = pack * 32 + lane;
++        const Half4 gamma = weight[column];
++        Half4 values;
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            const __half scaled = __float2half_rn(__fmul_rn(__half2float(saved[pack].value[i]), scale));
++            values.value[i] = __hmul_rn(gamma.value[i], scaled);
++        }
++        norm[row_offset + column] = values;
++    }
++}
++
++template<int Hidden, int Warps>
++void dispatch(const Half4* input, const Half4* attention, const Half4* weight, Half4* residual, Half4* norm,
++              float* inverse, int rows, float residual_scale, float epsilon, cudaStream_t stream) {
++    const int blocks = 1 + (rows - 1) / Warps;
++    if (attention) {
++        exact_prefill_norm<Hidden, Warps, true><<<blocks, Warps * 32, 0, stream>>>(
++            input, attention, weight, residual, norm, inverse, rows, residual_scale, epsilon);
++    } else {
++        exact_prefill_norm<Hidden, Warps, false><<<blocks, Warps * 32, 0, stream>>>(
++            input, nullptr, weight, nullptr, norm, inverse, rows, 1.0f, epsilon);
++    }
++}
++
++template<int Hidden>
++void launch(const Half4* input, const Half4* attention, const Half4* weight, Half4* residual, Half4* norm,
++            float* inverse, int rows, int warps, float residual_scale, float epsilon, cudaStream_t stream) {
++    if (warps == 4) {
++        dispatch<Hidden, 4>(input, attention, weight, residual, norm, inverse, rows, residual_scale, epsilon, stream);
++    } else {
++        dispatch<Hidden, 8>(input, attention, weight, residual, norm, inverse, rows, residual_scale, epsilon, stream);
++    }
++}
++
++}  // namespace
++
++extern "C" int launch_exact_prefill_norm(const Half4* input, const Half4* attention, const Half4* weight,
++                                          Half4* residual, Half4* norm, float* inverse, int rows, int hidden,
++                                          int warps, float scale, float epsilon, cudaStream_t stream) {
++    if (rows < 16 || (warps != 4 && warps != 8) || (attention && !residual)) {
++        return cudaErrorInvalidValue;
++    }
++    switch (hidden) {
++        case 1024: launch<1024>(input, attention, weight, residual, norm, inverse, rows, warps, scale, epsilon, stream); break;
++        case 1536: launch<1536>(input, attention, weight, residual, norm, inverse, rows, warps, scale, epsilon, stream); break;
++        case 2048: launch<2048>(input, attention, weight, residual, norm, inverse, rows, warps, scale, epsilon, stream); break;
++        default: return cudaErrorInvalidValue;
++    }
++    return cudaPeekAtLastError();
++}
+diff --git a/experiments/compact_moe_route/exact_prefill_norm.py b/experiments/compact_moe_route/exact_prefill_norm.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..5232eb82c05b352ee267c39b96d6fef26cecd4ad
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_prefill_norm.py
+@@ -0,0 +1,84 @@
++"""Pin PyTorch's contiguous FP32 prompt reduction without a dense FP32 buffer."""
++
++import ctypes
++from math import isfinite
++from pathlib import Path
++
++import torch
++
++
++class ExactPrefillNorm:
++    def __init__(self, library):
++        self.library = ctypes.CDLL(str(Path(library).resolve()))
++        self.launch = self.library.launch_exact_prefill_norm
++        ptr = ctypes.c_void_p
++        self.launch.argtypes = [ptr] * 6 + [ctypes.c_int] * 3 + [ctypes.c_float] * 2 + [ptr]
++        self.launch.restype = ctypes.c_int
++
++    def __call__(self, value, weight, epsilon, *, attention=None, scale=1.0, donate=False, audit=False, warps=4):
++        hidden = value.shape[-1]
++        rows = value.numel() // hidden
++        if (not value.is_cuda or not value.is_contiguous() or value.dtype != torch.float16
++                or not 16 <= rows < 2**31 or hidden not in (1024, 1536, 2048)
++                or weight.shape != (hidden,) or warps not in (4, 8)
++                or not (isfinite(scale) and isfinite(epsilon) and epsilon > 0)):
++            raise ValueError("Expected finite parameters and aligned contiguous FP16 prompt rows")
++        if attention is not None and (attention.shape != value.shape
++                                      or value.untyped_storage().data_ptr() == attention.untyped_storage().data_ptr()):
++            raise ValueError("Expected distinct state and attention storage with equal shape")
++        if any(item.device != value.device or item.dtype != value.dtype or item.data_ptr() % 8
++               or not item.is_contiguous() for item in (value, weight, attention) if item is not None):
++            raise ValueError("Expected matching aligned CUDA FP16 operands")
++        if donate and (attention is None or not torch.is_inference_mode_enabled()
++                       or value.requires_grad or attention.requires_grad
++                       or weight.untyped_storage().data_ptr() in
++                       (value.untyped_storage().data_ptr(), attention.untyped_storage().data_ptr())):
++            raise ValueError("Only donate exclusive attention and state storage in inference mode")
++        residual = None
++        if attention is not None:
++            residual = value if donate else torch.empty_like(value)
++        normalized = attention if donate else torch.empty_like(value)
++        inverse = value.new_empty((rows,), dtype=torch.float32) if audit else None
++
++        def pointer(tensor):
++            return tensor.data_ptr() if tensor is not None else None
++
++        with torch.cuda.device(value.device):
++            code = self.launch(*map(pointer, (value, attention, weight, residual, normalized, inverse)),
++                               rows, hidden, warps, scale, epsilon, torch.cuda.current_stream().cuda_stream)
++        if code:
++            raise RuntimeError(f"Exact prefill RMSNorm failed to launch with CUDA status {code}")
++        return residual, normalized, inverse
++
++
++def compact_norm(value, weight, epsilon):
++    work = value.float()
++    work.square_()
++    inverse = (work.mean(-1, keepdim=True) + epsilon).rsqrt()
++    work.copy_(value).mul_(inverse)
++    return weight * work.to(value.dtype), inverse
++
++
++def striped_compact_norm(value, weight, epsilon, scratch):
++    """Run the same ATen row reduction using one reusable FP32 stripe."""
++    hidden = value.shape[-1]
++    flat = value.view(-1, hidden)
++    out = torch.empty_like(flat)
++    stripe = scratch.shape[0]
++    if (scratch.ndim != 2 or scratch.shape[1] != hidden or scratch.device != value.device
++            or scratch.dtype != torch.float32 or not scratch.is_contiguous()
++            or stripe < 16 or flat.shape[0] < 16):
++        raise ValueError("Expected a contiguous FP32 stripe for prompt rows")
++    for start in range(0, flat.shape[0], stripe):
++        remaining = flat.shape[0] - start
++        # A short final stripe would select PyTorch's singleton reduction geometry.
++        if remaining < 16:
++            raise ValueError("Choose a stripe size that leaves at least 16 rows in the last stripe")
++        data = flat[start:start+stripe]
++        work = scratch[:data.shape[0]]
++        dest = out[start:start+stripe]
++        work.copy_(data).square_()
++        inverse = work.mean(-1, keepdim=True).add_(epsilon).rsqrt_()
++        work.copy_(data).mul_(inverse)
++        dest.copy_(work).mul_(weight)
++    return out.view_as(value)
+diff --git a/experiments/compact_moe_route/exact_prefill_rope.py b/experiments/compact_moe_route/exact_prefill_rope.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..44ff0d39d569882b55c0684e5116808b13a40474
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_prefill_rope.py
+@@ -0,0 +1,153 @@
++"""Fuse current FP16 Q/K rotations while retaining both product roundings."""
++
++from contextlib import contextmanager
++from importlib import import_module
++
++import torch
++import triton
++import triton.language as tl
++from triton.language.extra.cuda import libdevice
++
++
++@triton.jit
++def _rotate_in_fp16(low, high, cos_low, cos_high, sin_low, sin_high):
++    first = libdevice.mul_rn(low.to(tl.float32), cos_low.to(tl.float32)).to(tl.float16)
++    second = libdevice.mul_rn(-high.to(tl.float32), sin_low.to(tl.float32)).to(tl.float16)
++    third = libdevice.mul_rn(high.to(tl.float32), cos_high.to(tl.float32)).to(tl.float16)
++    fourth = libdevice.mul_rn(low.to(tl.float32), sin_high.to(tl.float32)).to(tl.float16)
++    return first.to(tl.float32) + second.to(tl.float32), third.to(tl.float32) + fourth.to(tl.float32)
++
++
++@triton.jit
++def _rope_tile(projection, out, cosine, sine, block,
++               HEADS: tl.constexpr, ROWS: tl.constexpr, BATCH: tl.constexpr, HALF: tl.constexpr,
++               P0: tl.constexpr, P1: tl.constexpr, P2: tl.constexpr,
++               O0: tl.constexpr, O1: tl.constexpr, O2: tl.constexpr,
++               C0: tl.constexpr, C1: tl.constexpr, S0: tl.constexpr, S1: tl.constexpr, BLOCK: tl.constexpr):
++    i = block * BLOCK + tl.arange(0, BLOCK)
++    d = i % HALF
++    group = i // HALF
++    h = group % HEADS
++    token_index = group // HEADS
++    t = token_index % ROWS
++    b = token_index // ROWS
++    live = b < BATCH
++    physical = b * P0 + h * P1 + t * P2 + d
++    c_address = b * C0 + t * C1 + d
++    s_address = b * S0 + t * S1 + d
++    low = tl.load(projection + physical, live, 0)
++    high = tl.load(projection + physical + HALF, live, 0)
++    c0 = tl.load(cosine + c_address, live, 0)
++    c1 = tl.load(cosine + c_address + HALF, live, 0)
++    s0 = tl.load(sine + s_address, live, 0)
++    s1 = tl.load(sine + s_address + HALF, live, 0)
++    left, right = _rotate_in_fp16(low, high, c0, c1, s0, s1)
++    destination = b * O0 + h * O1 + t * O2 + d
++    tl.store(out + destination, left, live)
++    tl.store(out + destination + HALF, right, live)
++
++
++@triton.jit
++def _exact_prefill_rope(q, k, cosine, sine, q_out, k_out,
++                        Q_HEADS: tl.constexpr, K_HEADS: tl.constexpr, ROWS: tl.constexpr,
++                        BATCH: tl.constexpr, HALF: tl.constexpr,
++                        Q0: tl.constexpr, Q1: tl.constexpr, Q2: tl.constexpr,
++                        K0: tl.constexpr, K1: tl.constexpr, K2: tl.constexpr,
++                        KO0: tl.constexpr, KO1: tl.constexpr, KO2: tl.constexpr,
++                        C0: tl.constexpr, C1: tl.constexpr, S0: tl.constexpr, S1: tl.constexpr,
++                        QUERY_BLOCKS: tl.constexpr, BLOCK: tl.constexpr):
++    # Q and K own distinct projections. Each lane owns both halves of one pair.
++    block = tl.program_id(0)
++    if block < QUERY_BLOCKS:
++        _rope_tile(q, q_out, cosine, sine, block,
++                   Q_HEADS, ROWS, BATCH, HALF, Q0, Q1, Q2, Q0, Q1, Q2, C0, C1, S0, S1, BLOCK)
++    else:
++        _rope_tile(k, k_out, cosine, sine, block - QUERY_BLOCKS,
++                   K_HEADS, ROWS, BATCH, HALF, K0, K1, K2, KO0, KO1, KO2, C0, C1, S0, S1, BLOCK)
++
++
++def compatible(q, k, cosine, sine, unsqueeze_dim):
++    if unsqueeze_dim != 1 or q.ndim != 4 or k.ndim != 4 or q.shape[1] < k.shape[1]:
++        return False
++    batch, _, tokens, head_width = q.shape
++    if (min(batch, k.shape[1], tokens, head_width) < 1 or head_width % 2
++            or k.shape[0] != batch or k.shape[2:] != (tokens,head_width)):
++        return False
++    return (
++        cosine.shape == sine.shape == (batch,tokens,head_width)
++        and all(t.device == q.device and t.dtype == torch.float16 and t.stride(-1) == 1
++                for t in (q,k,cosine,sine))
++        and q.is_cuda
++        and all(sum((size - 1) * stride for size,stride in zip(t.shape,t.stride(),strict=True))
++                < 2**31 - 128 for t in (q,k,cosine,sine))
++        and all(t.is_contiguous() or t.transpose(1,2).is_contiguous() for t in (q,k))
++    )
++
++
++def rotate(q, k, cosine, sine, *, inplace=False, key_target=None):
++    if not compatible(q,k,cosine,sine,1):
++        raise ValueError("Use dense CUDA FP16 Q/K with a matching non-interleaved position table")
++    if key_target is not None:
++        batch, heads, tokens, width = k.shape
++        st = key_target.stride()
++        if (not inplace or key_target.device != k.device or key_target.dtype != k.dtype
++                or key_target.shape != k.shape or st[-2:] != (width,1)
++                or st[-3] < tokens*width or (batch > 1 and st[0] < heads*st[-3])
++                or sum((size - 1) * stride for size,stride in zip(key_target.shape,st,strict=True)) >= 2**31 - 128
++                or key_target.untyped_storage().data_ptr() in
++                   {t.untyped_storage().data_ptr() for t in (q,k,cosine,sine)}):
++            raise ValueError("Key destination requires disjoint, preallocated cache rows")
++    if inplace:
++        inputs = [t.untyped_storage().data_ptr() for t in (q,k)]
++        immutable = {t.untyped_storage().data_ptr() for t in (cosine,sine)}
++        if (not torch.is_inference_mode_enabled() or q.requires_grad or k.requires_grad
++                or inputs[0] == inputs[1] or immutable.intersection(inputs)):
++            raise ValueError("In-place rotation requires independently owned Q and K projections")
++        output_q, output_k = q, key_target if key_target is not None else k
++    else:
++        output_q, output_k = torch.empty_like(q), torch.empty_like(k)
++    if output_q.stride() != q.stride() or (key_target is None and output_k.stride() != k.stride()):
++        raise ValueError("Output and input Q/K stride must be the same")
++    batch, heads, tokens, hidden = q.shape
++    per_head = batch*tokens*(hidden//2)
++    block = 128
++    q_blocks = triton.cdiv(per_head*heads, block)
++    k_blocks = triton.cdiv(per_head*k.shape[1], block)
++    with torch.cuda.device(q.device):
++        _exact_prefill_rope[(q_blocks+k_blocks,)](
++            q,k,cosine,sine,output_q,output_k,heads,k.shape[1],tokens,batch,hidden//2,
++            *q.stride()[:3], *k.stride()[:3], *output_k.stride()[:3],
++            *cosine.stride()[:2], *sine.stride()[:2], q_blocks, block, enable_fp_fusion=False,
++        )
++    return output_q, output_k
++
++
++@contextmanager
++def patched_model_rope(model_type, mode, *, verify=False):
++    if mode == "torch":
++        yield
++        return
++    if model_type not in ("granitemoe", "olmoe") or mode not in ("distinct", "inplace"):
++        raise ValueError("Unsupported checkpoint or RoPE variant")
++    module = import_module(f"transformers.models.{model_type}.modeling_{model_type}")
++    original = module.apply_rotary_pos_emb
++
++    def replacement(q, k, cos, sin, unsqueeze_dim=1):
++        if not compatible(q,k,cos,sin,unsqueeze_dim) or q.shape[2] < 16:
++            return original(q,k,cos,sin,unsqueeze_dim=unsqueeze_dim)
++        if verify:
++            reference = original(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
++        output = rotate(q, k, cos, sin, inplace=mode=="inplace")
++        if verify:
++            for expected, actual in zip(reference, output, strict=True):
++                if expected.stride() != actual.stride() or not torch.equal(
++                    expected.view(torch.int16), actual.view(torch.int16),
++                ):
++                    raise AssertionError("RoPE changed exact checkpoint values or SDPA strides")
++        return output
++
++    module.apply_rotary_pos_emb = replacement
++    try:
++        yield
++    finally:
++        module.apply_rotary_pos_emb = original
+diff --git a/experiments/compact_moe_route/exact_rope_cache_append.py b/experiments/compact_moe_route/exact_rope_cache_append.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7151d07739d9a4f7af3de66c3a4dad3a54d79736
+--- /dev/null
++++ b/experiments/compact_moe_route/exact_rope_cache_append.py
+@@ -0,0 +1,93 @@
++"""Rotate fresh K directly into a fixed-capacity live cache slice."""
++
++from contextlib import contextmanager
++from contextvars import ContextVar
++from functools import wraps
++from importlib import import_module
++
++import torch
++
++from experiments.compact_moe_route.bench_serving_overlap import CapacityKVLayer
++from experiments.compact_moe_route.exact_prefill_rope import compatible, patched_model_rope, rotate
++
++
++class RopeCapacityKVLayer(CapacityKVLayer):
++    def update(self, keys, values, *args, **kwargs):
++        if self.is_initialized:
++            start = self.get_seq_length()
++            end = start + keys.shape[-2]
++            target = self.key_storage[..., start:end, :]
++            if (start < end <= self.capacity and keys.shape == target.shape
++                    and keys.data_ptr() == target.data_ptr() and keys.stride() == target.stride()):
++                self.value_storage[..., start:end, :].copy_(values)
++                self.keys = self.key_storage[..., :end, :]
++                self.values = self.value_storage[..., :end, :]
++                return self.keys, self.values
++        return super().update(keys, values, *args, **kwargs)
++
++
++@contextmanager
++def patched_cache_rope(model, mode, *, verify=False):
++    if mode != "cache":
++        with patched_model_rope(model.config.model_type, mode, verify=verify):
++            yield
++        return
++    family = model.config.model_type
++    module = import_module(f"transformers.models.{family}.modeling_{family}")
++    original_rope = module.apply_rotary_pos_emb
++    target = ContextVar("rope_direct_key", default=None)
++    owners = []
++    verified_layers = 0
++
++    def wrap(attention, original):
++        @wraps(original)
++        def forward(hidden_states, *args, past_key_values=None, **kwargs):
++            destination = None
++            if past_key_values is not None and hidden_states.shape[-2] >= 16:
++                layer = past_key_values.layers[attention.layer_idx]
++                if isinstance(layer, RopeCapacityKVLayer) and layer.is_initialized:
++                    start = layer.get_seq_length()
++                    end = start + hidden_states.shape[-2]
++                    if end > layer.capacity:
++                        raise ValueError("Rotary key append exceeds the cache capacity")
++                    destination = layer.key_storage[..., start:end, :]
++            token = target.set(destination)
++            try:
++                return original(hidden_states, *args, past_key_values=past_key_values, **kwargs)
++            finally:
++                target.reset(token)
++        return forward
++
++    def replacement(q, k, cosine, sine, unsqueeze_dim=1):
++        nonlocal verified_layers
++        destination = target.get()
++        if destination is None:
++            return original_rope(q, k, cosine, sine, unsqueeze_dim=unsqueeze_dim)
++        if not compatible(q,k,cosine,sine,unsqueeze_dim):
++            raise ValueError("Captured cache append requires compatible FP16 rotary inputs")
++        if verify:
++            expected = original_rope(q,k,cosine,sine,unsqueeze_dim=unsqueeze_dim)
++        actual = rotate(q,k,cosine,sine,inplace=True,key_target=destination)
++        if verify:
++            for reference,value in zip(expected,actual,strict=True):
++                if not torch.equal(reference.view(torch.int16),value.view(torch.int16)):
++                    raise AssertionError("The cache append changed Q/K bits")
++            if expected[0].stride() != actual[0].stride():
++                raise AssertionError("The cache append changed query strides")
++            verified_layers += 1
++        return actual
++
++    module.apply_rotary_pos_emb = replacement
++    try:
++        for layer in model.model.layers:
++            attention = layer.self_attn
++            original = attention.forward
++            owners.append((attention, original))
++            attention.forward = wrap(attention, original)
++        yield
++        if verify and verified_layers != len(owners):
++            raise AssertionError("The audit did not exercise every direct rotary cache append")
++    finally:
++        for attention, original in owners:
++            attention.forward = original
++        module.apply_rotary_pos_emb = original_rope
+diff --git a/experiments/compact_moe_route/retired_norm_workspace.py b/experiments/compact_moe_route/retired_norm_workspace.py
+index d11b4a7499251c7ee1028130f08c4fc6f31194a5..bc283188c28806e72de9420ec73c03bf670144d2 100644
+--- a/experiments/compact_moe_route/retired_norm_workspace.py
++++ b/experiments/compact_moe_route/retired_norm_workspace.py
+@@ -4,6 +4,7 @@ from dataclasses import dataclass
+ 
+ import torch
+ import triton
++import triton.language as tl
+ 
+ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
+ from experiments.compact_moe_route.joint_route import _prepare_workspace_route
+@@ -34,9 +35,10 @@ class Schedule:
+ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budget, mode, *, column_tile=128,
+                       tiled_route=False):
+     """Keep FC1 in one external buffer and place FC2 after its input is dead."""
+-    max_assignments = 8192 if tiled_route else 4096
++    expert_block = max(2, triton.next_power_of_2(experts))
++    max_assignments = min(65536, 256 * (8192 // expert_block)) if tiled_route else 4096
+     if (not 0 < chunk <= tokens or not 1 <= chunk * top_k <= max_assignments
+-            or mode not in ("local", "prefix", "external", "matched") or column_tile not in (64, 128)):
++            or mode not in ("local", "prefix", "external", "matched", "slab") or column_tile not in (64, 128)):
+         raise ValueError("Expected a supported chunk, panel mode and column tile")
+     capacity = chunk * top_k
+     metadata = 2 * round_allocation(capacity * 2) + round_allocation(experts * 4)
+@@ -51,7 +53,8 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+             raise ValueError("The layer budget cannot hold this FC1 chunk")
+         external_width = max(0, (arena_limit - activation) // (assignments * column_tile) * column_tile)
+         norm_start = first if mode == "local" else 0
+-        norm_width = (end - norm_start) * hidden // (assignments * column_tile) * column_tile
++        norm_end = tokens if mode == "slab" else end
++        norm_width = (norm_end - norm_start) * hidden // (assignments * column_tile) * column_tile
+         use_norm = mode != "external" and norm_width > external_width
+         width = min(hidden, norm_width if use_norm else external_width)
+         if not width:
+@@ -62,7 +65,28 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+     return Schedule(tuple(stripes), metadata, peak_external, capacity)
+ 
+ 
+-def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *, tiled_route=False):
++@triton.jit
++def _restore_norm(residual, inv_rms, weight, destination, HIDDEN: tl.constexpr,
++                  COUNT: tl.constexpr, TILE: tl.constexpr):
++    elements = tl.program_id(0) * TILE + tl.arange(0, TILE)
++    keep = elements < COUNT
++    x = tl.load(residual + elements, keep, 0).to(tl.float32)
++    scale = tl.load(inv_rms + elements // HIDDEN, keep, 0)
++    normalized = (x * scale).to(tl.float16)
++    gamma = tl.load(weight + elements % HIDDEN).to(tl.float32)
++    tl.store(destination + elements, normalized.to(tl.float32) * gamma, keep)
++
++
++def restore_norm(residual, inv_rms, weight, destination):
++    rows, hidden = residual.shape
++    tile = 1024
++    _restore_norm[(triton.cdiv(rows * hidden, tile),)](residual, inv_rms, weight, destination,
++                                                      hidden, rows * hidden, tile)
++    return destination
++
++
++def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *,
++                     tiled_route=False, recompute_norm=None, inline_norm=None, panel_rebuild=None):
+     """Write a residual in place and use only rows whose FC1 has completed.
+ 
+     The caller owns the contiguous RMSNorm activation and its routed inputs.
+@@ -76,7 +100,7 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+     token_ids, ends, inverse = maps
+     route = Route(token_ids, ends, inverse)
+     config = {"BLOCK_M": block_m}
+-    with torch.cuda.device(a.device):
++    with torch.cuda.device(residual.device):
+         for stripe in plan.stripes:
+             first, end, width = stripe.first, stripe.end, stripe.width
+             rows = end - first
+@@ -88,13 +112,30 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+                     raise ValueError("This larger window requires tiled route preparation")
+                 _route_small[(1,)](chunk_ids, token_ids, ends, inverse, None, assignments, experts, top_k,
+                                    max(16, triton.next_power_of_2(assignments)), max(2, triton.next_power_of_2(experts)))
+-            grouped_gemm_direct(a[first:end], up, ends, out=activation, token_ids=token_ids[:assignments],
+-                                swiglu=True, config=config)
++            source_norm = None
++            if panel_rebuild is not None:
++                inv_rms, gamma = panel_rebuild
++                offset = align(assignments * intermediate)
++                target = scratch[offset:offset + rows * hidden].view(rows, hidden)
++                normalized = restore_norm(residual[first:end], inv_rms[first:end], gamma, target)
++            elif inline_norm is not None and (first or a is None):
++                inv_rms, gamma = inline_norm
++                normalized = residual[first:end]
++                source_norm = inv_rms[first:end], gamma
++            elif recompute_norm is None or (a is not None and first == 0):
++                normalized = a[first:end]
++            else:
++                normalized = recompute_norm(first, end)
++            grouped_gemm_direct(normalized, up, ends, out=activation, token_ids=token_ids[:assignments],
++                                swiglu=True, config=config, source_norm=source_norm)
++            del normalized
+             if stripe.norm_start is None:
+                 offset = align(assignments * intermediate)
+                 panel_storage = scratch[offset:offset + assignments * width]
+             else:
+-                dead = a[stripe.norm_start:end].view(-1)
++                reconstitute = recompute_norm is not None or inline_norm is not None
++                norm_end = a.shape[0] if reconstitute else end
++                dead = a[stripe.norm_start:norm_end].view(-1)
+                 panel_storage = dead[:assignments * width]
+             panel = panel_storage.view(assignments, width)
+             for col in range(0, hidden, width):
+diff --git a/experiments/compact_moe_route/summarize_output_workspace_trace.py b/experiments/compact_moe_route/summarize_output_workspace_trace.py
+index aad6b58183b3ec4f24b5ac5f744798dc02fddbb8..6f04b6321f094904afbdc6d6307b79211164e57e 100644
+--- a/experiments/compact_moe_route/summarize_output_workspace_trace.py
++++ b/experiments/compact_moe_route/summarize_output_workspace_trace.py
+@@ -73,7 +73,10 @@ def trace_rows(database, expert_stages=False):
+             span_ns = active[-1][1] - active[0][0]
+             row.update(gpu_kernel_launches=len(events), gpu_kernel_active_ns=active_ns, gpu_kernel_span_ns=span_ns,
+                        gpu_interkernel_gap_ns=span_ns - active_ns)
+-            for stage in ("route_metadata", "fc1", "fc2"):
++            stages["route_metadata"].extend((begin, stop) for begin, stop, name in events
++                                            if name in ("_joint_route_histogram", "_joint_route_prefix"))
++            stages["norm_restore"] = [(begin, stop) for begin, stop, name in events if name == "_restore_norm"]
++            for stage in ("route_metadata", "fc1", "fc2", "norm_restore"):
+                 intervals = stages[stage]
+                 row[f"{stage}_launches"] = len(intervals)
+                 row[f"{stage}_sum_ns"] = sum(stop - begin for begin, stop in intervals)

@@ -1,0 +1,13 @@
+scenario,prefix,tokens,allocator,cap_mib,repeat,mode,exit
+granite31-empty,0,8192,expandable,7042,0,inplace,0
+granite31-empty,0,8192,expandable,7042,0,cache,0
+granite31-empty,0,8192,expandable,7042,1,cache,0
+granite31-empty,0,8192,expandable,7042,1,inplace,0
+granite31-cached,1024,2048,native,0,0,inplace,0
+granite31-cached,1024,2048,native,0,0,cache,0
+granite31-cached,1024,2048,native,0,1,cache,0
+granite31-cached,1024,2048,native,0,1,inplace,0
+olmoe-cached,512,2048,native,0,0,inplace,0
+olmoe-cached,512,2048,native,0,0,cache,0
+olmoe-cached,512,2048,native,0,1,cache,0
+olmoe-cached,512,2048,native,0,1,inplace,0
