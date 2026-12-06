@@ -3779,3 +3779,71 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
 ```
 
 [Qwen checkpoint route, projection and allocation checks](cutoff-local-alphabet-tree-qwen-layer.csv)
+
+#### Centered trees with a density-dependent cutoff index
+
+The centered tree encodes the assignment's expert label and row
+residue. The cutoff index answers a separate predecessor query.
+The builder now supports the ordinary four-word bitmap cutoff index
+with the same tree body. The mixed route feeds the recovered expert
+and residue to that bitmap lookup. Its preparation can emit the
+residue-only intermediate and its fixed-capacity mode still chooses
+packed assignments or the tree on each replay.
+
+`cutoff="smallest"` selects the cutoff index from exact allocation
+sizes for the input shape. It requires no device-to-host read. The
+dense cost includes all bitmap words and one absolute prefix for
+each four words. The prefix uses 16 or 32 bits according to the
+maximum cutoff count. The EF16 calculation includes its packed lows,
+unary highs and zero-sample directory. Common expert ends and the
+assignment payload have the same sizes under either choice.
+
+Use `--compare-cutoffs --bounded --prepare-peak` in the tree
+allocation benchmark to compare both cutoff encodings, their tree
+variants and the shape-based selection. The graph verifier accepts
+`--cutoff smallest` and the checkpoint layer benchmark accepts
+`--tree-cutoff smallest`.
+
+In all 68 complete routing cases, the predicted cutoff bytes
+matched actual allocation. Switching the cutoff representation
+changed the raw and tree routes by exactly the same byte delta.
+All variants matched the assignment bodies, both maps and FP16
+combine. The selection chose four-word bitmaps for all 12
+Granite rows and EF16 for all 28 Qwen rows. It chose each format
+on different synthetic densities. Four synthetic rows exercised
+the transition from 16-bit prefixes at 65,535 cutoffs to 32-bit
+prefixes above that count.
+
+| Granite, 2,048 tokens, residue 2, 16,384-slot tree window | Resident metadata (B) |
+|---|---:|
+| Plain EF16 | 17,024 |
+| Plain four-word cutoff | 16,768 |
+| Tree with EF16 | 16,882 |
+| Tree with four-word cutoff | 16,626 |
+
+The table uses six captured routes. At this density, the cutoff
+index saves 256 bytes and the tree saves another 142 bytes at
+the medians. The shape-based option selects the combined format.
+
+[Cutoff selection, byte accounting and routing checks](cutoff-local-alphabet-tree-cutoff-selection.csv)
+
+The Granite checkpoint layer rerun with `--tree-cutoff smallest`
+matched the mixed-width reference at FC1, FC2, isolated combine and
+the final routed output in all 180 comparisons. The combined
+representation compressed four of the six captures at each length
+in a 16,384-slot window. The table reports medians across all six.
+
+| Granite format | Tokens | Resident metadata (B) | Prepare peak (B) | Whole routed block peak (B) |
+|---|---:|---:|---:|---:|
+| Plain four-word cutoff | 2,048 | 16,768 | 18,432 | 50,349,056 |
+| Fused tree with four-word cutoff | 2,048 | 16,626 | 24,576 | 50,349,056 |
+| Plain four-word cutoff | 4,096 | 33,408 | 35,328 | 100,697,088 |
+| Fused tree with four-word cutoff | 4,096 | 33,034 | 45,056 | 100,697,088 |
+
+[Granite checkpoint comparison with cutoff selection](cutoff-local-alphabet-tree-cutoff-granite-layer.csv)
+
+All 128 bounded fused replays with `--cutoff smallest` reproduced
+the expected payload, both maps and FP16 combine. All 48 Granite
+replays used smaller reserved and used byte counts than the
+EF16-backed tree.
+[Cutoff selection during CUDA Graph replay](cutoff-local-alphabet-tree-cutoff-graph.csv)

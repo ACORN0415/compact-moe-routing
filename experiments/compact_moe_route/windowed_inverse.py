@@ -174,6 +174,20 @@ def _encode_inverse_tiles(ids, checkpoints, totals, ends, packed, cutoffs, cutof
     tl.store(packed + output_word, result, (local_word < tile_words) & (output_word < words))
 
 
+def _ef_cutoff_layout(universe, count, interval, low_adjustment, sample_counts):
+    low = max(0, (universe // count).bit_length() - 1 + low_adjustment)
+    buckets = triton.cdiv(universe, 1 << low)
+    high_bits = count + buckets
+    count_samples = sample_counts and (count <= 255 or count <= 65535 < high_bits)
+    if count_samples and count <= 255:
+        dtype = torch.uint8
+    elif count_samples or high_bits <= 65535:
+        dtype = torch.uint16
+    else:
+        dtype = torch.int32
+    return low, high_bits, triton.cdiv(buckets, interval), dtype, count_samples
+
+
 def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, directory_stride=0,
                              forecast_stride=0, slot_certificate=False, relative_forecast=False,
                              rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=0,
@@ -198,8 +212,8 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
         raise ValueError("Scan, sample and low-width options require Elias–Fano cutoffs")
     if ef_fused_samples and not ef_grouped_samples:
         raise ValueError("Fused sample construction requires grouped samples")
-    if _residue_only and not ef_cutoffs:
-        raise ValueError("The internal residue stream requires Elias–Fano cutoffs")
+    if _residue_only and not (ef_cutoffs or bitmap_cutoffs == 4):
+        raise ValueError("The internal residue stream requires Elias–Fano or four-word cutoff bitmaps")
     if interleaved_local_directory and not paired_local_directory:
         raise ValueError("Interleaving requires paired local directories")
     if paired_local_directory and (not compact_local_directory or wide_local_groups):
@@ -280,21 +294,11 @@ def prepare_windowed_inverse(ids, experts, *, tiles_per_window=4, rank_bits=0, d
             raise ValueError("Elias–Fano sampling interval must be 8, 16, or 32")
         cutoff_bins = triton.cdiv(tokens, 1 << rank_bits)
         universe = experts * cutoff_bins
-        default_low_bits = (universe // cutoff_count).bit_length() - 1
-        cutoff_bits = max(0, default_low_bits + ef_low_adjustment)
-        buckets = triton.cdiv(universe, 1 << cutoff_bits)
-        high_bits = cutoff_count + buckets
+        cutoff_bits, high_bits, ef_sample_count, sample_dtype, count_samples = _ef_cutoff_layout(
+            universe, cutoff_count, cutoff_interval, ef_low_adjustment, ef_count_samples or ef_grouped_samples,
+        )
         cutoffs = torch.zeros(triton.cdiv(cutoff_count * cutoff_bits, 32), dtype=torch.uint32, device=ids.device)
         cutoff_highs = torch.zeros(triton.cdiv(high_bits, 32), dtype=torch.uint32, device=ids.device)
-        sample_dtype = torch.uint16 if high_bits <= 65535 else torch.int32
-        if ef_count_samples or ef_grouped_samples:
-            if cutoff_count <= 255:
-                sample_dtype = torch.uint8
-                count_samples = True
-            elif cutoff_count <= 65535 < high_bits:
-                sample_dtype = torch.uint16
-                count_samples = True
-        ef_sample_count = triton.cdiv(buckets, cutoff_interval)
         if ef_grouped_samples and sample_dtype == torch.uint16 and 7 * cutoff_interval * (1 << cutoff_bits) < 4096:
             groups = triton.cdiv(ef_sample_count, 8)
             # Every patched group spans at least 256 distinct cutoffs.

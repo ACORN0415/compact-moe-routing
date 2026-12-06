@@ -39,7 +39,7 @@ def four_leaf_inputs():
         yield f"four_leaf_{window}", ids[:, None], 256, (2, 3)
 
 
-def check_graph(ids, experts, bits, window, fused_emitter=False):
+def check_graph(ids, experts, bits, window, fused_emitter=False, cutoff="ef16"):
     plain = uniform_like(ids, experts)
     payloads = [check_tree(a, experts, bits, window, 2, 256, compact=True, centered=True) for a in (plain, ids)]
     if any(payloads[0][1][1:]):
@@ -56,7 +56,8 @@ def check_graph(ids, experts, bits, window, fused_emitter=False):
         references.append(((order // a.shape[-1]).int(), ranks, combine(source, ranks, probs, token_tiles=True)))
 
     def emit():
-        route = prepare_alphabet_tree(x, experts, rank_bits=bits, window=window, bounded=True, fused=fused_emitter)
+        route = prepare_alphabet_tree(x, experts, rank_bits=bits, window=window, bounded=True, fused=fused_emitter,
+                                      cutoff=cutoff)
         select, rank = maps(x, route)
         tokens = select().clone()
         ranks = rank().clone()
@@ -94,6 +95,7 @@ def main():
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("--granite", nargs=2, metavar=("MODEL", "CORPUS"))
     parser.add_argument("--fused", action="store_true", help="Use one packed population scan per window")
+    parser.add_argument("--cutoff", choices=("ef16", "bitmap4", "smallest"), default="ef16")
     args = parser.parse_args()
     qwen = {layer: ids for _, _, offset, layer, ids, _ in qwen_cases(args.qwen_trace)
             if offset == 64 and len(ids) == 12288}
@@ -114,7 +116,7 @@ def main():
     for name, ids, experts, widths in cases:
         for bits in widths:
             for window in (2048, 16384):
-                for result in check_graph(ids, experts, bits, window, args.fused):
+                for result in check_graph(ids, experts, bits, window, args.fused, args.cutoff):
                     writer.writerow((name, *ids.shape, experts, bits, window, *result))
         sys.stdout.flush()
 

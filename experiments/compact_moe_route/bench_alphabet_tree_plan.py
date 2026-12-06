@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from experiments.compact_moe_route.alphabet_builder import prepare_alphabet_cutoffs
-from experiments.compact_moe_route.alphabet_tree_builder import plan_alphabet_tree, prepare_alphabet_tree
+from experiments.compact_moe_route.alphabet_tree_builder import centered_cutoff_bytes, plan_alphabet_tree, prepare_alphabet_tree
 from experiments.compact_moe_route.bench import bytes_used
 from experiments.compact_moe_route.bench_alphabet_tree import check_tree, tree_plan, words_for
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
@@ -24,6 +24,15 @@ from moe_forward import combine
 
 def split_at(plan):
     return plan[1] if plan is not None else 0
+
+
+def cutoff_prefix_cases():
+    for tokens in (8192, 8193):
+        # A 2,048-slot window sees only half the experts. Across the input,
+        # shifting by one token crosses the 65,535-cutoff prefix-width boundary.
+        expert_base = (np.arange(tokens, dtype=np.int32) // 64 % 2) * 32
+        ids = expert_base[:, None] + np.arange(32, dtype=np.int32)
+        yield "synthetic", "cutoff_prefix_width", 0, 0, ids, 64
 
 
 def check_plan(ids, experts, bits, window, cuda):
@@ -79,12 +88,30 @@ def check_routes(x, experts, bits, window, payload, reference, args):
         builders["tree_fused"] = partial(tree, fused=True)
         if args.bounded:
             builders["tree_fused_bounded"] = partial(tree, fused=True, bounded=True)
+    if args.compare_cutoffs:
+        builders["bitmap4"] = partial(prepare_windowed_inverse, x, experts, rank_bits=bits, tiles_per_window=8,
+                                     bitmap_cutoffs=4)
+        builders["tree_bitmap4"] = partial(tree, cutoff="bitmap4", fused=args.fused)
+        builders["tree_smallest"] = partial(tree, cutoff="smallest", fused=args.fused)
+        if args.bounded:
+            builders["tree_bitmap4_bounded"] = partial(builders["tree_bitmap4"], bounded=True)
+            builders["tree_smallest_bounded"] = partial(builders["tree_smallest"], bounded=True)
     sizes = []
     plain_words = words_for(x.numel(), (experts - 1).bit_length() + bits)
     expected_payload = torch.from_numpy(payload)
     source, probabilities, tokens, ranks, expected = reference
+    cutoff_stats = ()
+    if args.compare_cutoffs:
+        ef16, bitmap4 = centered_cutoff_bytes(*x.shape, experts, bits)
+        selected = "bitmap4" if bitmap4 < ef16 else "ef16"
+        cutoff_stats = (ef16, bitmap4, selected)
     for name, build in builders.items():
         route = build()
+        if args.compare_cutoffs and name in ("ef16", "bitmap4"):
+            expected_bytes = bitmap4 if name == "bitmap4" else ef16
+            assert bytes_used(route) - route.words.nbytes - route.offsets.nbytes == expected_bytes
+        if name.startswith("tree_smallest"):
+            assert (route.cutoffs is None) == (selected == "bitmap4")
         if name.endswith("_bounded"):
             header = len(payload) if len(payload) < plain_words else 0
             assert route.words[0].item() == header
@@ -108,8 +135,12 @@ def check_routes(x, experts, bits, window, payload, reference, args):
                           "tree_bounded": builders["tree_bounded"]}
         if args.fused:
             graph_builders["tree_fused_bounded"] = builders["tree_fused_bounded"]
+        if args.compare_cutoffs:
+            graph_builders["bitmap4"] = builders["bitmap4"]
+            graph_builders["tree_bitmap4_bounded"] = builders["tree_bitmap4_bounded"]
+            graph_builders["tree_smallest_bounded"] = builders["tree_smallest_bounded"]
         graph_times = time_batched(graph_builders, 47)
-    return (*sizes, True, *peaks, *times.values(), *graph_times.values())
+    return (*sizes, True, *peaks, *times.values(), *graph_times.values(), *cutoff_stats)
 
 
 def main():
@@ -121,6 +152,7 @@ def main():
     parser.add_argument("--timing", action="store_true", help="Record preparation times on an idle GPU")
     parser.add_argument("--bounded", action="store_true", help="Include the fixed-capacity tree route")
     parser.add_argument("--fused", action="store_true", help="Compare the packed population scan emitter")
+    parser.add_argument("--compare-cutoffs", action="store_true", help="Compare EF16 and dense four-word cutoffs")
     parser.add_argument("--graph-timing", action="store_true", help="Time replay of graph-capturable preparations")
     args = parser.parse_args()
     if args.graph_timing and not args.bounded:
@@ -134,6 +166,8 @@ def main():
         cases.extend(granite_cases(*args.granite, device="cuda"))
     if args.density_sweep:
         cases.extend(count_sample_density_cases())
+    if args.compare_cutoffs:
+        cases.extend(cutoff_prefix_cases())
     writer = csv.writer(sys.stdout, lineterminator="\n")
     fields = ("model", "sample", "offset", "layer", "tokens", "top_k", "experts", "rank_bits", "window", "windows",
               "recoded_windows", "plain_assignment_bytes", "assignment_bytes", "live_plan_bytes", "plan_exact")
@@ -144,6 +178,10 @@ def main():
         names += ("tree_fused",)
         if args.bounded:
             names += ("tree_fused_bounded",)
+    if args.compare_cutoffs:
+        names += ("bitmap4", "tree_bitmap4", "tree_smallest")
+        if args.bounded:
+            names += ("tree_bitmap4_bounded", "tree_smallest_bounded")
     fields += tuple(f"{name}_bytes" for name in names)
     fields += ("route_exact",)
     if args.prepare_peak:
@@ -154,7 +192,11 @@ def main():
         graph_names = ("ef16", "flat_bounded", "tree_bounded")
         if args.fused:
             graph_names += ("tree_fused_bounded",)
+        if args.compare_cutoffs:
+            graph_names += ("bitmap4", "tree_bitmap4_bounded", "tree_smallest_bounded")
         fields += tuple(f"{name}_graph_prepare_us" for name in graph_names)
+    if args.compare_cutoffs:
+        fields += ("ef16_cutoff_bytes", "bitmap4_cutoff_bytes", "smallest_cutoff")
     writer.writerow(fields)
     for model, sample, offset, layer, ids, experts in cases:
         x = torch.as_tensor(ids.copy(), device="cuda", dtype=torch.int32)

@@ -8,7 +8,7 @@ import triton.language as tl
 
 from experiments.compact_moe_route.alphabet_builder import _width
 from experiments.compact_moe_route.packed_inverse import _unpack_row
-from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
+from experiments.compact_moe_route.windowed_inverse import _ef_cutoff_layout, prepare_windowed_inverse
 
 
 class AlphabetTreePlan(NamedTuple):
@@ -331,14 +331,38 @@ def _emit(source, ids, words, prefix, labels, inverse, windows, offsets, totals,
                        index, valid, alphabet, expert_bits, rank_bits, separate)
 
 
-def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=True, bounded=False, fused=False):
+def centered_cutoff_bytes(tokens, top_k, experts, rank_bits):
+    """Space costs excluding the shared assignment data and expert ends."""
+    count = (tokens * top_k - 1) >> rank_bits
+    if count < 1:
+        raise ValueError("cutoff byte comparison requires at least one cutoff")
+    universe = experts * triton.cdiv(tokens, 1 << rank_bits)
+    low, high, samples, dtype, _ = _ef_cutoff_layout(universe, count, 16, 0, True)
+    ef16 = 4 * (triton.cdiv(count * low, 32) + triton.cdiv(high, 32)) + dtype.itemsize * samples
+    words = triton.cdiv(universe, 32)
+    bitmap4 = 4 * words + (2 if count <= 65535 else 4) * triton.cdiv(words, 4)
+    return ef16, bitmap4
+
+
+def prepare_alphabet_tree(ids, experts, *, rank_bits, window, separate_residues=True, bounded=False, fused=False,
+                          cutoff="ef16"):
     """Build a centered CUDA tree with exact eager allocation or a graph-safe arena."""
     if ids.ndim != 2 or experts < 2 or not ids.numel() or not 1 <= ids.shape[1] <= min(experts, 32):
         raise ValueError("the shared cutoff route requires token-by-top-k IDs and at least two experts")
+    if rank_bits not in (2, 3) or ids.numel() <= (1 << rank_bits):
+        raise ValueError("centered trees require residue width 2 or 3 and at least one cutoff")
+    if cutoff == "smallest":
+        ef16, bitmap4 = centered_cutoff_bytes(*ids.shape, experts, rank_bits)
+        cutoff = "bitmap4" if bitmap4 < ef16 else "ef16"
     tile_routes = ids.shape[1] << ((256 // ids.shape[1]).bit_length() - 1)
     separate_residues = separate_residues and tile_routes * rank_bits % 32 == 0
-    options = dict(rank_bits=rank_bits, tiles_per_window=8, ef_cutoffs=16, ef_bidirectional=True,
-                   ef_count_samples=True, ef_low_probes=8)
+    options = dict(rank_bits=rank_bits, tiles_per_window=8)
+    if cutoff == "ef16":
+        options.update(ef_cutoffs=16, ef_bidirectional=True, ef_count_samples=True, ef_low_probes=8)
+    elif cutoff == "bitmap4":
+        options["bitmap_cutoffs"] = 4
+    else:
+        raise ValueError("cutoff must be ef16, bitmap4 or smallest")
     with torch.cuda.device(ids.device):
         plan = plan_alphabet_tree(ids, experts, rank_bits, window)
         bits = (experts - 1).bit_length()

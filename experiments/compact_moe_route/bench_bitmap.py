@@ -35,7 +35,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
             batched_timing=False, ticket_output=False, inverse_only=False, packed_inverse=False, ticket_byte_ends=False,
             plane_groups=(), windowed_inverse=(), quotient_bits=(), quotient_directory=(0,), quotient_leaf=(0,), quotient_forecast=(), quotient_slot=(), quotient_relative=(), rounded_cutoffs=False, ef_cutoffs=False, bitmap_cutoffs=(),
             local_cutoffs=(), staged_local_rank=False, local_combine_blocks=(), local_combine_reuse=(),
-            ef_bidirectional=False, ef_low_split=False, tree_windows=(), tree_rank_bits=2, allocation_only=False):
+            ef_bidirectional=False, ef_low_split=False, tree_windows=(), tree_rank_bits=2, tree_cutoff="ef16",
+            allocation_only=False):
     if activation not in ("swiglu", "relu"):
         raise ValueError(f"Unsupported expert activation {activation}")
     swiglu = activation == "swiglu"
@@ -68,7 +69,8 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         for window in tree_windows:
             preparations[f"flat_{window}"] = partial(prepare_alphabet_cutoffs, ids, experts, rank_bits=tree_rank_bits,
                                                       window=window, separate_residues=True)
-            tree = partial(prepare_alphabet_tree, ids, experts, rank_bits=tree_rank_bits, window=window)
+            tree = partial(prepare_alphabet_tree, ids, experts, rank_bits=tree_rank_bits, window=window,
+                           cutoff=tree_cutoff)
             preparations[f"tree_eager_{window}"] = tree
             preparations[f"tree_fused_{window}"] = partial(tree, fused=True)
             preparations[f"tree_bounded_{window}"] = partial(tree, fused=True, bounded=True)
@@ -252,17 +254,22 @@ def compare(inputs, weights, seed, upstream, blocks, slot_output=False, slot_swe
         for name, route in routes.items():
             result = results[name]
             mode, used = name, result["metadata_bytes"]
+            backend = ""
+            if name.startswith("tree_"):
+                backend = "bitmap4" if route.cutoffs is None else "ef16"
             if name.startswith("tree_bounded_"):
                 body = route.words[0].item()
-                mode = "tree" if body else "ef16"
+                mode = "tree" if body else backend
                 if body:
                     used -= route.words.nbytes - 4 * (body + 1)
             elif name.startswith("tree_"):
-                mode = "tree" if abs(route.cutoff_interval) & (1 << 17) else "ef16"
+                mode = "tree" if abs(route.cutoff_interval) & (1 << 17) else backend
             elif name.startswith("flat_"):
                 mode = "flat" if route.directory is not None else "ef16"
             result.update(route_mode=mode, used_metadata_bytes=used, reference_max_abs_vs_hf=hf_abs,
                           reference_rel_l2_vs_hf=hf_l2)
+            if tree_cutoff != "ef16":
+                result["tree_cutoff"] = backend
     if coded_bench:
         for name, route in routes.items():
             results[name].update(coded_route_metrics(lookup_ids, route, forecast_metrics=bool(quotient_forecast or quotient_slot or quotient_relative)))
@@ -351,6 +358,7 @@ def main():
     parser.add_argument("--local-combine-reuse", type=int, choices=(2, 4), nargs="+", default=())
     parser.add_argument("--tree-windows", type=int, choices=(2048, 16384), nargs="+", default=())
     parser.add_argument("--tree-rank-bits", type=int, choices=(2, 3), default=2)
+    parser.add_argument("--tree-cutoff", choices=("ef16", "bitmap4", "smallest"), default="ef16")
     parser.add_argument("--allocation-only", action="store_true", help="Check outputs and allocator peaks without timing")
     args = parser.parse_args()
     if args.ef_bidirectional and (not args.ef_cutoffs or not args.quotient_bits):
@@ -381,6 +389,7 @@ def main():
                                         local_combine_reuse=args.local_combine_reuse,
                                         ef_bidirectional=args.ef_bidirectional, ef_low_split=args.ef_low_split,
                                         tree_windows=args.tree_windows, tree_rank_bits=args.tree_rank_bits,
+                                        tree_cutoff=args.tree_cutoff,
                                         allocation_only=args.allocation_only):
                     row = {"model": model, "split": split, "tokens": size, "layer": layer, **measured}
                     if writer is None:
