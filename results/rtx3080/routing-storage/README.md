@@ -3891,3 +3891,20 @@ all 68 fixed-capacity cases. The largest peak reduction was
 37,376 bytes.
 
 [Compact-plan byte, allocation and exactness checks](cutoff-local-alphabet-tree-compact-plan.csv)
+
+The bounded fused graph check reproduced all 128 rows of the
+previous cutoff-selection graph CSV, including both formats in
+the same capture. Checkpoint reruns matched FC1, FC2, isolated
+combine and final routed outputs in all 180 Granite rows and
+30 Qwen rows. The Qwen rerun used the two 12,288-token trace
+inputs, the pinned layer-19 expert weights and the same seeded
+synthetic activations and probabilities.
+
+For the tree variants, preparation peak fell by up to 2,048
+bytes in Granite and by 37,376 or 5,120 bytes in Qwen, depending
+on window size. Full routed-block peaks were equal in all paired
+tree comparisons. Those peaks are dominated by the expert
+projection allocations in these runs.
+
+[Granite checkpoint rerun](cutoff-local-alphabet-tree-compact-plan-granite.csv) ·
+[Qwen checkpoint rerun](cutoff-local-alphabet-tree-compact-plan-qwen.csv)
