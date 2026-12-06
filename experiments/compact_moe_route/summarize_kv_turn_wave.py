@@ -63,7 +63,7 @@ def summarize(path):
         raise ValueError(f"Wave kernels preceded the incumbent prelude in {path.name}")
     duration = {lane: sum(b - a for a, b in intervals) for lane, intervals in active.items()}
     common = intersection(active["append"], active["decode"])
-    if run["schedule"] != "overlap" and common:
+    if run["schedule"] not in ("overlap", "paired_overlap") and common:
         raise ValueError(f"Serialized control has overlapping kernels in {path.name}")
     row = {
         "capture": path.stem, "model": run["model"], "policy": run["policy"], "schedule": run["schedule"],

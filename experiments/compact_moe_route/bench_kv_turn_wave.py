@@ -2,7 +2,7 @@
 
 import argparse
 from dataclasses import dataclass
-from itertools import accumulate
+from itertools import accumulate, zip_longest
 import json
 from pathlib import Path
 from statistics import median
@@ -27,7 +27,7 @@ from experiments.compact_moe_route.workspace_output import workspace_sizes
 
 
 STEPS = 5
-SCHEDULES = ("drain_decode_first", "ready_first", "boundary", "overlap")
+SCHEDULES = ("drain_decode_first", "ready_first", "boundary", "overlap", "paired_overlap")
 PEER = ("peer_final", "peer_external")
 POLICIES = ("external", "chunk_local", "future_tokens", *PEER)
 
@@ -111,12 +111,26 @@ def schedule_order(schedule, counts, request_order):
         return decode[:1] + first + decode[1:2] + second + decode[2:]
     if schedule == "overlap":
         return first + decode + second
+    if schedule == "paired_overlap":
+        return tuple(name for pair in zip_longest(first + second, decode) for name in pair if name is not None)
     return (first[0], decode[0], *first[1:], decode[1], second[0], decode[2], *second[1:], decode[3])
+
+
+def replay_dependencies(schedule, names):
+    if schedule == "overlap":
+        return {}
+    if schedule != "paired_overlap":
+        return dict(zip(names[1:], names[:-1], strict=True))
+    append = [name for name in names if name.startswith("append_")]
+    decode = [name for name in names if name.startswith("decode_")]
+    # Each lane stays in FIFO order and waits for the other lane's preceding stage.
+    return dict(zip(append[1:], decode[:len(append) - 1], strict=True)) | dict(zip(decode[1:], append))
 
 
 def replay_wave(schedule, append, decode, prefill_stream, decode_stream, participants, delay_ms,
                 counts, request_order, *, profile_label=None, verify_peer=None):
     names = schedule_order(schedule, counts, request_order)
+    dependencies = replay_dependencies(schedule, names)
     append_names = tuple(f"append_{request}_{i}" for request, chunks in enumerate(counts) for i in range(chunks))
     job = dict(zip(append_names, append, strict=True))
     job.update({f"decode_{step}": stage for step, stage in enumerate(decode)})
@@ -157,7 +171,6 @@ def replay_wave(schedule, append, decode, prefill_stream, decode_stream, partici
         begin = perf_counter()
         prefill_stream.wait_event(start)
         decode_stream.wait_event(start)
-        last = start
         release_b_submit_ms = None
         for name in names:
             if name == "append_1_0":
@@ -168,8 +181,7 @@ def replay_wave(schedule, append, decode, prefill_stream, decode_stream, partici
                 if remaining > 0:
                     sleep(remaining)
                 release_b_submit_ms = (perf_counter() - begin) * 1000
-            launch(name, last if schedule != "overlap" else None)
-            last = times[name]
+            launch(name, times.get(dependencies.get(name)))
         final_append = f"append_{request_order[1]}_{counts[request_order[1]] - 1}"
         join.wait_event(times[final_append])
         join.wait_event(times[f"decode_{STEPS - 1}"])
