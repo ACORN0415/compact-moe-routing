@@ -4804,6 +4804,47 @@ All 420 Granite rows matched the same four stages bitwise. At
 metadata bytes and the prepare peaks were 3,072 and 3,584 bytes.
 [Exchange with Granite expert projections](token-window-checkpoint-exchange-granite.csv)
 
+The timing baseline saw 1–2% video decoder utilization in all
+45 samples and no WSL-visible compute process. The timing run
+stopped at the baseline check.
+
 Add `--exchange-patch-divisors 16` to the coverage allocation
 commands to include the exchange variant. For the CPU comparison,
 run the oracle with `--exchange-oracle` in place of `--route-oracle`.
+
+#### Predict checkpoint anchors from expert ends
+
+The prototype stores each expert's absolute anchors or residuals
+against a linear estimate. For block start `s`, token count `T`
+and expert total `n`, the estimate is `floor(s * n / T)`. The
+decoder derives `n` by differencing the expert ends already in the
+route. The first anchor is zero and is implicit. Each expert's
+16-bit directory entry holds a 13-bit word offset, a two-bit
+width class for 0, 4, 8 or 16 bits, and the prediction flag.
+The word-aligned payload stores absolute values or ZigZag
+residuals, whichever fits the narrower class.
+
+This is a model-plus-residual encoding. LeCo also uses predictive
+residuals and supports direct access. Here the endpoints of the
+model are already determined by the route, so the encoding carries
+no fitted model coefficients.
+[LeCo: Lightweight Compression via Learning Serial Correlations](https://people.iiis.tsinghua.edu.cn/~huanchen/publications/leco-sigmod24.pdf)
+
+| Input | Routes | Median uint16 anchor bytes | Median predicted-or-absolute anchor bytes |
+| --- | ---: | ---: | ---: |
+| Qwen, 12,288 tokens | 6 | 12,288 | 7,808 |
+| Granite, 2,048 tokens | 6 | 256 | 192 |
+| Synthetic density sweep | 12 | 4,608 | 3,108 |
+
+Each row includes the directory and word padding. The CPU decoded
+every anchor exactly on all 24 routes. The clustered 16- and 32-expert cases grow because their
+payloads still use the 16-bit class and need a directory. The CPU
+codec allocates the exact payload size and rejects offsets that
+exceed the directory field. A GPU implementation still needs a
+bounded allocation policy and measurements of FC1 and combine.
+[CPU anchor encoding and round trips](token-window-checkpoint-anchor-projection.csv)
+
+```sh
+flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_checkpoint_anchors QWEN_JSONL \
+  --granite GRANITE_MODEL CORPUS_PARQUET
+```
