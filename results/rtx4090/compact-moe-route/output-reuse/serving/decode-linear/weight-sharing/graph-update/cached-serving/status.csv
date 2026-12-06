@@ -1,0 +1,10 @@
+scenario,decode_sms,strategy,projection,cap_mib,exit
+toolagent,32,scan,head,15186,0
+conversation,all,scan,head,15336,0
+granite31_toolagent,all,scan,attention,7706,0
+toolagent,32,cached,head,15186,0
+conversation,all,cached,head,15336,0
+granite31_toolagent,all,cached,attention,7706,0
+toolagent,32,clone,head,15186,0
+conversation,all,clone,head,15336,0
+granite31_toolagent,all,clone,attention,7706,0

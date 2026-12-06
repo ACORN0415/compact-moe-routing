@@ -1,0 +1,13 @@
+scenario,decode_sms,strategy,projection,cap_mib,exit,graphs_edited,replays,median_update_cpu_us,setup_cpu_ms
+toolagent,32,scan,head,15186,0,2,120,2527.127042,0.0
+conversation,all,scan,head,15336,0,2,120,3145.296127,0.0
+granite31_toolagent,all,scan,attention,7706,0,3,120,6918.696687,0.0
+toolagent,32,cached,head,15186,0,0,63,36.671758,2.61085107922554
+toolagent,32,cached,head,15186,0,2,57,45.441091,2.61085107922554
+conversation,all,cached,head,15336,0,0,63,15.191734,3.384176641702652
+conversation,all,cached,head,15336,0,2,57,23.48423,3.384176641702652
+granite31_toolagent,all,cached,attention,7706,0,0,63,15.165657,5.927048623561859
+granite31_toolagent,all,cached,attention,7706,0,3,57,289.969146,5.927048623561859
+toolagent,32,clone,head,15186,0,0,120,0.0,47.69253358244896
+conversation,all,clone,head,15336,0,0,120,0.0,61.94452941417694
+granite31_toolagent,all,clone,attention,7706,0,0,120,0.0,120.76837196946144

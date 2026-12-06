@@ -14,4 +14,6 @@ RTX 4090에서 PyTorch가 캡처한 원본 Graph를 유지하고, 한 실행 Gra
 
 [전체 모델 대조](serving/README.ko.md)는 RTX 4090에서 세 모델의 같은 Graph를 사용해 커널만 교체했다. 전체 Graph를 매번 검색하는 CPU 비용도 측정했다.
 
+[노드 캐시와 실행 Graph 복제 대조](cached-serving/README.ko.md)는 검색을 캡처 직후 한 번으로 줄이고, 미리 수정한 실행 객체의 설치 시간과 재생 구간 장치 피크를 함께 측정했다.
+
 별도 Nsight Systems 재실행의 1,536개 NVTX 범위를 실제 CUDA Graph 커널 및 정확성 행과 연결했다. 모든 재생에서 선택한 1·4행 커널 심볼, 그리드 X·Y와 블록 폭이 일치했다. 예를 들어 6요청은 행당 한 요청 선택 시 `gridY=6`, 네 요청 선택 시 `gridY=2`였다. [실제 커널 심볼과 그리드](trace-kernels.csv.gz)

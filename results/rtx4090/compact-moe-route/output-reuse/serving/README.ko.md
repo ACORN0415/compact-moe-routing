@@ -2,6 +2,15 @@
 
 RTX 4090에서 Granite 3.0 1B A400M Instruct와 OLMoE-1B-7B-0924-Instruct를 FP16으로 실행했다. 이전에 검증한 메모리 제한 프리필 스케줄과 RMSNorm 입력 버퍼 재사용이 성장하는 KV 캐시와 동시 요청에서도 어떤 효과를 내는지 측정했다. 같은 체크포인트와 WikiText-2를 사용했다. [전체 모델 프리필](../model-budget/README.ko.md) · [모델과 데이터 해시](../../README.ko.md)
 
+## 단일 요청 FP16 출력에 맞춘 디코드와 동시 서빙
+
+후속 대조에는 Granite 3.1 3B A800M Instruct도 포함했다. 기존 cuBLAS 단일 요청의 FP32 합산 순서를 측정해, 두 요청 이상이 Q/K/V/O와 어휘 가중치를 함께 읽어도 각 요청의 원래 FP16 출력을 유지했다. 단계별 GPU 시간과 실제 CPU 공개 지연을 함께 측정했다.
+
+- [Q/K/V/O의 합산 순서와 실제 체크포인트 투영](decode-linear/weight-sharing/README.ko.md)
+- [원래 예약 상한에서 기존 디코드의 어휘 출력층을 바꾼 교차 대조](decode-linear/weight-sharing/serving/shared-output-graphs/README.ko.md) · [어휘 출력층과 병합의 Nsight Systems 측정](decode-linear/weight-sharing/head/serving/nsight/README.ko.md)
+- [CUDA Green Contexts를 적용한 세 모델의 프리필·디코드 동시 실행](green-contexts/holdout/README.ko.md) · [Azure 도착 시각을 재생한 처리량과 프로세스 피크](decode-linear/weight-sharing/serving/trace-queue/README.ko.md)
+- [OLMoE의 어휘 가중치 제자리 재배치](decode-linear/weight-sharing/head/striped/serving/README.ko.md) · [계수 선행 로드의 전체 모델 대조](decode-linear/weight-sharing/head/prefetch/serving/README.ko.md)
+
 ## 단일 단계의 반복 디코드
 
 동일한 모델·정방향 코드로 만든 초기 KV 캐시에서 시작해, 각 디코드 스텝마다 실제 cache를 늘리고 greedy 토큰을 생성했다. 512토큰 프롬프트의 배치 1·4와 256토큰 프롬프트의 배치 8을 측정했다. 조건마다 개발 프롬프트에서 M16·32·64를 탐색한 뒤 입력 보존, 입력 재사용, Int32 경로의 타일을 각각 고정했다. 입력 재사용의 효과만 보려는 대조에서는 입력 보존과 같은 타일·인덱스·라우팅·FC1·FC2·병합을 사용했다. 병합 대상 저장 공간만 달랐다.
