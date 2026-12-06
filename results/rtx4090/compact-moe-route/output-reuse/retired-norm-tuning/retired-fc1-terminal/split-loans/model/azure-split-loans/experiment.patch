@@ -1,0 +1,840 @@
+diff --git a/experiments/claude_grouped_gemm/grouped_gemm.py b/experiments/claude_grouped_gemm/grouped_gemm.py
+index e4b8a148d25df34d023261744c26667207aa7680..1e0e689fdc942e8a179adb5d7a2c560576aac27a 100644
+--- a/experiments/claude_grouped_gemm/grouped_gemm.py
++++ b/experiments/claude_grouped_gemm/grouped_gemm.py
+@@ -94,7 +94,7 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+                prefix_c=None, decode_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0, PREFIX_COLUMNS: tl.constexpr = 0,
+                output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
+                input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
+-               PAGE_STRIDE: tl.constexpr = 0):
++               PAGE_STRIDE: tl.constexpr = 0, secondary_c=None, PRIMARY_OUTPUT_ROWS: tl.constexpr = 0):
+     rows = row_start + tl.arange(0, BLOCK_M)
+     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+     rk = tl.arange(0, BLOCK_K)
+@@ -176,6 +176,11 @@ def _gemm_tile(a_ptr, b_ptr, c_ptr, expert, row_start, row_end, pid_n, N, K,
+     if output_pages is not None:
+         row_base = _page_row_address(c_ptr, output_pages, out_rows, stride_cm, mask_m, PAGE_ELEMENTS, PAGE_STRIDE)
+         c_ptrs = row_base[:, None] + cols[None, :] * stride_cn
++    elif secondary_c is not None:
++        second = out_rows >= PRIMARY_OUTPUT_ROWS
++        out_base = tl.where(second, secondary_c, c_ptr)
++        local_rows = tl.where(second, out_rows - PRIMARY_OUTPUT_ROWS, out_rows)
++        c_ptrs = out_base[:, None] + local_rows[:, None] * stride_cm + cols.to(tl.int64)[None, :] * stride_cn
+     elif prefix_c is not None and pid_n * BLOCK_N < PREFIX_COLUMNS:
+         decode_row = out_rows >= PREFIX_ASSIGNMENTS
+         out_base = tl.where(decode_row, decode_c, prefix_c)
+@@ -254,11 +259,11 @@ def _swizzle(pid, num_slots, N, BLOCK_N: tl.constexpr, GROUP_M: tl.constexpr):
+ 
+ 
+ @triton.jit
+-def _load_bounds(offs_ptr, expert, M):
++def _load_bounds(offs_ptr, expert, M, SORTED_ROW_START: tl.constexpr = 0):
+     start = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
+     end = tl.load(offs_ptr + expert)
+-    start = tl.minimum(tl.maximum(start, 0), M)
+-    end = tl.minimum(tl.maximum(end, start), M)
++    start = tl.minimum(tl.maximum(start - SORTED_ROW_START, 0), M)
++    end = tl.minimum(tl.maximum(end - SORTED_ROW_START, start), M)
+     return start, end
+ 
+ 
+@@ -279,20 +284,21 @@ def grouped_gemm_direct_kernel(
+         output_assignment_rows=None, TOKEN_ASSIGNMENT_TOP_K: tl.constexpr = 1,
+         input_pages=None, output_pages=None, PAGE_ELEMENTS: tl.constexpr = 0, workspace_output_slot=None,
+         PAGE_STRIDE: tl.constexpr = 0, prefix_c=None, PREFIX_ASSIGNMENTS: tl.constexpr = 0,
+-        PREFIX_COLUMNS: tl.constexpr = 0):
++        PREFIX_COLUMNS: tl.constexpr = 0, SORTED_ROW_START: tl.constexpr = 0,
++        secondary_c=None, PRIMARY_OUTPUT_ROWS: tl.constexpr = 0):
+     slot, pid_n = _swizzle(tl.program_id(0), num_slots, N, BLOCK_N, GROUP_M)
+     if tile_owners is None:
+         e_idx = tl.arange(0, BLOCK_E)
+         live = e_idx < E
+         starts = tl.load(offs_ptr + e_idx - 1, mask=live & (e_idx > 0), other=0)
+-        starts = tl.minimum(tl.maximum(starts, 0), M)
++        starts = tl.minimum(tl.maximum(starts - SORTED_ROW_START, 0), M)
+         first_slot = starts // BLOCK_M + e_idx
+         # Find the last expert that has reached its first slot.
+         expert = tl.sum((live & (first_slot <= slot)).to(tl.int32), axis=0) - 1
+         own_first = tl.sum(tl.where(e_idx == expert, first_slot, 0), axis=0)
+     else:
+         expert = tl.load(tile_owners + slot)
+-    start, end = _load_bounds(offs_ptr, expert, M)
++    start, end = _load_bounds(offs_ptr, expert, M, SORTED_ROW_START)
+     if tile_owners is not None:
+         own_first = start // BLOCK_M + expert
+     row_start = start + (slot - own_first) * BLOCK_M
+@@ -320,7 +326,8 @@ def grouped_gemm_direct_kernel(
+                    output_assignment_rows=output_assignment_rows, TOKEN_ASSIGNMENT_TOP_K=TOKEN_ASSIGNMENT_TOP_K,
+                    input_pages=input_pages, output_pages=output_pages, PAGE_ELEMENTS=PAGE_ELEMENTS,
+                    PAGE_STRIDE=PAGE_STRIDE, prefix_c=prefix_c, decode_c=prefix_c,
+-                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS)
++                   PREFIX_ASSIGNMENTS=PREFIX_ASSIGNMENTS, PREFIX_COLUMNS=PREFIX_COLUMNS,
++                   secondary_c=secondary_c, PRIMARY_OUTPUT_ROWS=PRIMARY_OUTPUT_ROWS)
+ 
+ 
+ @triton.jit
+diff --git a/experiments/compact_moe_route/bench_kv_graph_indexed.py b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+index 4501e12a9909fd7e8dfbd036b44f1f24c1a423e6..1d3da1f93d33b33b3212ad5677a416aa07560369 100644
+--- a/experiments/compact_moe_route/bench_kv_graph_indexed.py
++++ b/experiments/compact_moe_route/bench_kv_graph_indexed.py
+@@ -23,6 +23,7 @@ from experiments.compact_moe_route.bench_kv_graph_mixed_service import pool_rese
+ from experiments.compact_moe_route.bench_model_peak_budget import write_csv
+ from experiments.compact_moe_route.bench_output_workspace_model import capture_range
+ from experiments.compact_moe_route.bench_serving_hard_cap import cuda_memory, digest
++from experiments.compact_moe_route.queue_expert_prefill import ELIGIBLE_TOKENS, PLANS, QueueExpertPrefill
+ from experiments.compact_moe_route.bench_serving_workspace import Cohort, advance, prefill
+ from experiments.compact_moe_route.indexed_kv_extents import LayerPageStorage, VariableKVStorage
+ from experiments.compact_moe_route.indexed_kv_storage import OverflowCapacityError, SplitKVStorage, WholeKVStorage
+@@ -298,6 +299,8 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+     unused = set(range(args.slots))
+     next_request = 0
+     admission_times = [None] * len(prompts)
++    incumbents_at_admission = [None] * len(prompts)
++    specialist_waves = []
+     first_times = [None] * len(prompts)
+     completion_times = [None] * len(prompts)
+     blocking_delivery = args.cpu_delivery and delivery is None
+@@ -419,6 +422,7 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+         if can_admit:
+             logical = next_request
+             admission_times[logical] = now - arrivals[logical]
++            incumbents_at_admission[logical] = [request.logical for request in active.values()]
+             slot = min(unused)
+             size = lengths[logical]
+             unused.remove(slot)
+@@ -461,12 +465,18 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+             if active and args.survivor_decode != "none":
+                 peer = streams[1 - slot % args.lanes]
+                 survivors = [(i, request.state) for i, request in active.items()]
+-                (first, state), decoded, _, _, _ = replay_with_decode(
++                (first, state), decoded, wave_ms, prefill_ms, decode_ms = replay_with_decode(
+                     model, owner, local, prompts[logical], size, peer, survivors,
+                     order=args.survivor_decode, overflow_index=overflow, group_decode=group_decode,
+                     publish_arrival=(lambda token: publish_arrival(logical, token)) if publish_in_producer else None,
+                     publish_decode=publish_decode if publish_in_producer else None,
+                 )
++                if args.queue_expert_prefill and size == ELIGIBLE_TOKENS:
++                    specialist_waves.append(dict(
++                        request=logical, wave_ms=wave_ms, prefill_gpu_ms=prefill_ms, decode_gpu_ms=decode_ms,
++                        decoded=[(active[slot].logical, active[slot].decoded_steps + 1)
++                                 for slot, _, _ in decoded],
++                    ))
+             else:
+                 first, state = owner.replay(local, prompts[logical], size, overflow)
+                 if publish_in_producer:
+@@ -594,6 +604,8 @@ def drain_queue(model, prompts, lengths, expected, kv, slot_owner, streams, args
+                     "queue_idle_wait_ms": idle_wait * 1000,
+                     "queue_drain_after_last_arrival_ms": elapsed * 1000 - arrivals[-1],
+                     "queue_admission_each_ms": "|".join(map(str, admission_times)),
++                    "queue_incumbents_at_admission": json.dumps(incumbents_at_admission, separators=(",", ":")),
++                    "queue_specialist_waves": json.dumps(specialist_waves, separators=(",", ":")),
+                     "queue_first_ready_each_ms": "|".join(map(str, first_times)),
+                     "queue_completion_each_ms": "|".join(map(str, completion_times)), "status": "timed"})
+         if sequences is not None:
+@@ -707,6 +719,8 @@ def run(runtime):
+     parser.add_argument("--decode-exact-singleton-norms", action="store_true")
+     parser.add_argument("--prefill-norm-library", type=Path)
+     parser.add_argument("--prefill-exact-rope", action="store_true")
++    parser.add_argument("--queue-expert-prefill", choices=PLANS,
++                        help="Use a fixed specialist schedule at exactly 2048 tokens")
+     parser.add_argument("--queue-whole-spill", action="store_true",
+                         help="Let short requests use empty long slabs and move them on long admission")
+     parser.add_argument("--cut", type=int, default=4)
+@@ -793,6 +807,9 @@ def run(runtime):
+         or sorted(args.queue_arrival_ms) != args.queue_arrival_ms
+     ):
+         parser.error("The queue needs one finite, nondecreasing arrival time per request")
++    if args.queue_expert_prefill and (not args.complete_queue or not page_layers or args.block_m != 16
++                                      or ELIGIBLE_TOKENS not in lengths):
++        parser.error("Use the 2048-token specialist with the layer-page queue and Block M=16")
+     if args.queue_replay is not None:
+         if not args.complete_queue or args.timed_queue or args.queue_arrival_ms is not None:
+             parser.error("Verify a recorded schedule independently of arrival timers")
+@@ -814,6 +831,7 @@ def run(runtime):
+                 or timed.get("decode_exact_singleton_norms", "False") != str(args.decode_exact_singleton_norms)
+                 or timed.get("prefill_exact_norm", "False") != str(args.prefill_norm_library is not None)
+                 or timed.get("prefill_exact_rope", "False") != str(args.prefill_exact_rope)
++                or timed.get("queue_expert_prefill", "") != (args.queue_expert_prefill or "")
+                 or timed["queue_whole_spill"] != str(args.queue_whole_spill)
+                 or (page_layers and (timed.get("kv_layer_page_runs") != str(args.layer_page_runs)
+                                     or timed.get("kv_extent_page_bytes") != str(args.extent_page_bytes or 256)))
+@@ -886,6 +904,7 @@ def run(runtime):
+            "decode_exact_singleton_norms": args.decode_exact_singleton_norms,
+            "prefill_exact_norm": args.prefill_norm_library is not None,
+            "prefill_exact_rope": args.prefill_exact_rope,
++           "queue_expert_prefill": args.queue_expert_prefill,
+            "service_rate": args.service_rate,
+            "replacements": len(victims), "retire_sequence": "|".join(map(str, victims)),
+            "prompt_lengths": "|".join(map(str, lengths)), "arrival_tokens": "|".join(map(str, lengths[args.slots:])),
+@@ -961,6 +980,7 @@ def run(runtime):
+         else:
+             path = KVArenaExperts(*path_args, prefill_fc1_block_n=args.prefill_fc1_block_n,
+                                   prefill_route_store=args.prefill_route_store)
++        specialist = QueueExpertPrefill(model, args.queue_expert_prefill) if args.queue_expert_prefill else None
+         prompts = [prompt_batch(ids, offset, size, 1) for offset, size in zip(offsets, lengths, strict=True)]
+         ref = json.loads(args.oracle.read_text())
+         fingerprint = {"model": row["model"], "offset": args.offset, "tokens": max_length,
+@@ -1062,7 +1082,8 @@ def run(runtime):
+                     table = torch.arange(kv.layers, device=model.device, dtype=torch.int32) * kv.layer_quanta[size]
+                     host_table = torch.empty(kv.layers, dtype=torch.int32, pin_memory=True)
+                     owner = PooledPrefill(page_bank, destinations, table, (), (), prompt.clone(), streams[lane_index],
+-                                          host_table=host_table)
++                                          host_table=host_table,
++                                          specialist=specialist if size == ELIGIBLE_TOKENS else None)
+                     by_shape[key] = owner, shared_pools[lane_index]
+                     continue
+                 overflow, overflow_selector = None, None
+diff --git a/experiments/compact_moe_route/bench_layer_pages.py b/experiments/compact_moe_route/bench_layer_pages.py
+index ba75b3eddc7328c8fae17087c6785fa3798f5f4c..6a80c6cbcd619ad01ea452f2edf5aba364171f6c 100644
+--- a/experiments/compact_moe_route/bench_layer_pages.py
++++ b/experiments/compact_moe_route/bench_layer_pages.py
+@@ -1,6 +1,7 @@
+ """Borrow nonadjacent unwritten KV layer pages during full-model prefill."""
+ 
+ import argparse
++from collections.abc import Callable
+ from contextlib import nullcontext
+ from dataclasses import dataclass
+ import json
+@@ -114,11 +115,13 @@ class PagedPrefill:
+     first: torch.Tensor | None = None
+     token: torch.Tensor | None = None
+ 
+-    def compute(self, model, path):
++    def compute(self, model, path, specialist=None):
+         arena = PageLifetime(self.bank, self.table, self.stream)
+         cache = Cache(layers=[IndexedPrefillLayer(self.destinations, self.table[layer], None, arena, layer)
+                               for layer in range(self.table.numel())])
+         path.use_prefill, path.arena = True, arena
++        if specialist is not None:
++            return specialist(self.prompt, cache)
+         return prefill(model, self.prompt, cache=cache)
+ 
+     def replay(self, index, prompt, length, overflow_index=None):
+@@ -140,10 +143,11 @@ class PagedPrefill:
+ @dataclass
+ class PooledPrefill(PagedPrefill):
+     host_table: torch.Tensor | None = None
++    specialist: Callable | None = None
+ 
+     def prefill(self, model, path, _policy):
+         path.page_elements = self.bank.shape[1]
+-        return self.compute(model, path)
++        return self.compute(model, path, self.specialist)
+ 
+     def replay(self, index, prompt, length, overflow_index=None):
+         pages = overflow_index
+diff --git a/experiments/compact_moe_route/queue_expert_prefill.py b/experiments/compact_moe_route/queue_expert_prefill.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..54afe6c4fb0d5c5225319a3c75f73ef5f3c47ea9
+--- /dev/null
++++ b/experiments/compact_moe_route/queue_expert_prefill.py
+@@ -0,0 +1,69 @@
++"""Use fixed OLMoE expert schedules in the indexed queue's prefill capture."""
++
++import torch
++
++from experiments.compact_moe_route.bench_serving_joint_experts import LayerwiseDecoder
++from experiments.compact_moe_route.bench_serving_workspace import Cohort
++from experiments.compact_moe_route.retired_norm_workspace import plan_retired_norm, run_retired_norm
++from experiments.compact_moe_route.workspace_retired_fc1 import terminal_band
++from experiments.compact_moe_route.workspace_split_fc1 import equal_storage, execute_fc1_loans, plan_fc1_loans
++
++
++PLANS = ("terminal", "joint", "external", "matched_external_spill")
++ELIGIBLE_TOKENS = 2048
++
++
++class QueueExpertPrefill:
++    def __init__(self, model, mode):
++        self.decoder = LayerwiseDecoder(model, 16)
++        self.mode = mode
++        self.experts, self.intermediate, self.hidden = self.decoder.layers[0][2][1].shape
++        self.fanout = model.config.num_experts_per_tok
++        if (model.config.model_type, self.experts, self.intermediate, self.hidden, self.fanout) != (
++            "olmoe", 64, 1024, 2048, 8
++        ):
++            raise ValueError("Trace expert schedules require the validated OLMoE model shape")
++        workspace = 11.25 if mode == "external" else 8.5
++        budget = int(workspace * 2**20)
++        sizes = (536, 672, 840)
++        max_window = max(sizes)
++        self.capacity = max_window * self.fanout
++        self.scratch, _ = equal_storage(self.intermediate, self.experts, self.fanout, budget, max_window)
++        self.private = 0
++        if mode == "terminal":
++            self.plan = plan_retired_norm(ELIGIBLE_TOKENS, self.hidden, self.intermediate, self.experts,
++                                         self.fanout, 512, budget, "prefix", tiled_route=True)
++            self.scratch = max(self.scratch, self.plan.external_elements)
++            self.bands = tuple(terminal_band((s.end - s.first) * self.fanout, self.intermediate,
++                                             self.hidden, s.width, 16, 128) for s in self.plan.stripes)
++        else:
++            external = mode == "external"
++            self.plan = plan_fc1_loans(ELIGIBLE_TOKENS, self.hidden, self.intermediate, self.fanout,
++                                       self.scratch, max_window, 3, enabled=not external,
++                                       fixed=None if external else sizes, terminal=not external)
++            if mode == "matched_external_spill":
++                self.private = max(((step.end - step.first) * self.fanout - step.primary) * self.intermediate
++                                   for step in self.plan)
++
++    def __call__(self, prompt, cache):
++        cohort = Cohort(prompt, cache)
++        inputs = self.decoder.inputs(cohort)
++        device = prompt.device
++        maps = (torch.empty(self.capacity, device=device, dtype=torch.uint16),
++                torch.empty(self.experts, device=device, dtype=torch.int32),
++                torch.empty(self.capacity, device=device, dtype=torch.uint16))
++        for layer, block, weights in self.decoder.layers:
++            residual, (activation, ids, probs) = self.decoder.route(layer, block, inputs)
++            scratch = torch.empty(self.scratch, device=device, dtype=activation.dtype)
++            if self.mode == "terminal":
++                output = run_retired_norm(activation, ids, probs, weights, residual.view(-1, self.hidden),
++                                          self.plan, 16, 1.0, scratch, maps, tiled_route=True,
++                                          terminal_bands=self.bands)
++            else:
++                private = scratch.new_empty(self.private) if self.private else None
++                output = execute_fc1_loans(activation, ids, probs, weights, residual.view(-1, self.hidden),
++                                           self.plan, 1.0, scratch, maps, private_spill=private)
++                del private
++            inputs.hidden = output.view_as(residual)
++            del output, residual, activation, ids, probs, scratch
++        return cohort, self.decoder.output(inputs, cohort, last_only=True)
+diff --git a/experiments/compact_moe_route/retired_norm_workspace.py b/experiments/compact_moe_route/retired_norm_workspace.py
+index d11b4a7499251c7ee1028130f08c4fc6f31194a5..453bc3864be5db59ffee40eee80e86b4cdb9a9a7 100644
+--- a/experiments/compact_moe_route/retired_norm_workspace.py
++++ b/experiments/compact_moe_route/retired_norm_workspace.py
+@@ -8,6 +8,7 @@ import triton
+ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
+ from experiments.compact_moe_route.joint_route import _prepare_workspace_route
+ from experiments.compact_moe_route.workspace_output import align, round_allocation
++from experiments.compact_moe_route.workspace_retired_fc1 import finish_band
+ from moe_forward import _combine_kernel, _route_small, Route
+ 
+ 
+@@ -62,7 +63,8 @@ def plan_retired_norm(tokens, hidden, intermediate, experts, top_k, chunk, budge
+     return Schedule(tuple(stripes), metadata, peak_external, capacity)
+ 
+ 
+-def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *, tiled_route=False):
++def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, scale, scratch, maps, *,
++                     tiled_route=False, terminal_bands=None, disjoint_terminal=None, audit_terminal=False):
+     """Write a residual in place and use only rows whose FC1 has completed.
+ 
+     The caller owns the contiguous RMSNorm activation and its routed inputs.
+@@ -77,7 +79,7 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+     route = Route(token_ids, ends, inverse)
+     config = {"BLOCK_M": block_m}
+     with torch.cuda.device(a.device):
+-        for stripe in plan.stripes:
++        for number, stripe in enumerate(plan.stripes):
+             first, end, width = stripe.first, stripe.end, stripe.width
+             rows = end - first
+             assignments = rows * top_k
+@@ -97,7 +99,8 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+                 dead = a[stripe.norm_start:end].view(-1)
+                 panel_storage = dead[:assignments * width]
+             panel = panel_storage.view(assignments, width)
+-            for col in range(0, hidden, width):
++            terminal = terminal_bands[number] if terminal_bands is not None else None
++            for col in range(0, terminal.column if terminal is not None else hidden, width):
+                 stop = min(hidden, col + width)
+                 source = panel[:, :stop - col]
+                 grouped_gemm_direct(activation, down[..., col:stop], ends, out=source, config=config)
+@@ -109,4 +112,8 @@ def run_retired_norm(a, ids, probabilities, weights, residual, plan, block_m, sc
+                     residual=destination, RESIDUAL_SCALE=scale, RESIDUAL_STRIDE=destination.stride(0),
+                     DONATE_RESIDUAL=True,
+                 )
++            if terminal is not None:
++                finish_band(activation, down, ends, inverse[:assignments], probabilities[first:end],
++                            residual[first:end], panel_storage, terminal, width, block_m, 128, scale,
++                            disjoint_storage=disjoint_terminal, audit=audit_terminal)
+     return residual
+diff --git a/experiments/compact_moe_route/workspace_retired_fc1.py b/experiments/compact_moe_route/workspace_retired_fc1.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2088d51f86c6043c1e2136f8192396e7b08e8886
+--- /dev/null
++++ b/experiments/compact_moe_route/workspace_retired_fc1.py
+@@ -0,0 +1,129 @@
++"""Finish FC2 by streaming sorted rows into FC1 storage retired by earlier launches."""
++
++from dataclasses import dataclass
++
++import triton
++
++from experiments.claude_grouped_gemm.grouped_gemm import (
++    DEFAULT_CONFIG, grouped_gemm_direct, grouped_gemm_direct_kernel, num_row_slots,
++)
++from moe_forward import _combine_kernel
++
++
++@dataclass(frozen=True)
++class TerminalBand:
++    column: int
++    width: int
++    stops: tuple[int, ...]
++
++    @property
++    def first_rows(self):
++        return self.stops[0]
++
++
++def terminal_band(rows, intermediate, hidden, panel_cols, block_m, block_n, *, retired_rows=None):
++    """Keep the original number of FC2 launches or reduce it at the same storage bound."""
++    ordinary = triton.cdiv(hidden, panel_cols)
++    retired_rows = rows if retired_rows is None else retired_rows
++    capacity = rows * panel_cols
++    best = None
++    for column in range(0, hidden, panel_cols):
++        width = hidden - column
++        passes = triton.cdiv(width, panel_cols)
++        if passes < 2 or column % block_n:
++            continue
++        first = capacity // width // block_m * block_m
++        if not 0 < first < rows:
++            continue
++        stops = [first]
++        retired = first
++        while retired < rows:
++            limit = first + min(retired, retired_rows) * intermediate // width
++            bound = rows if limit >= rows else limit // block_m * block_m
++            if bound <= retired:
++                break
++            stops.append(bound)
++            retired = bound
++        if retired != rows or len(stops) > passes:
++            continue
++        panels_before = column // panel_cols
++        key = (panels_before + 1, panels_before + len(stops), -first)
++        if best is None or key < best[0]:
++            best = key, TerminalBand(column, width, tuple(stops))
++    if best is None or best[0][0] >= ordinary:
++        return None
++    return best[1]
++
++
++def _project_rows(activation, weights, offsets, output, first, end, block_m, block_n, spill=None):
++    rows = end - first
++    experts, intermediate, width = weights.shape
++    slots = num_row_slots(rows, experts, block_m)
++    primary_rows = activation.shape[0]
++    secondary = None
++    if spill is not None and first >= primary_rows:
++        source = spill[first - primary_rows:end - primary_rows]
++    else:
++        source = activation[first:end]
++        if spill is not None and end > primary_rows:
++            secondary = spill[:end - primary_rows]
++    cfg = DEFAULT_CONFIG
++    grouped_gemm_direct_kernel[(slots * triton.cdiv(width, block_n),)](
++        source, weights, output, offsets, rows, width, intermediate, experts, slots,
++        *source.stride(), *weights.stride(), *output.stride(),
++        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=cfg["BLOCK_K"],
++        BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=cfg["GROUP_M"],
++        SORTED_ROW_START=first, secondary_a=secondary, PRIMARY_ROWS=source.shape[0],
++        num_warps=cfg["num_warps"], num_stages=cfg["num_stages"],
++    )
++
++
++def finish_band(activation, weights, offsets, inverse, probabilities, residual, panel_storage, band,
++                panel_cols, block_m, block_n, scale, *, disjoint_storage=None, audit=False, spill=None):
++    """Use only FC1 bytes outside the current input span, with one combine after all writes."""
++    primary_rows, intermediate = activation.shape
++    rows = primary_rows + (spill.shape[0] if spill is not None else 0)
++    width = band.width
++    first_rows = band.first_rows
++    first_output = panel_storage[:first_rows * width].view(first_rows, width)
++    suffix_storage = activation.view(-1) if disjoint_storage is None else disjoint_storage
++    suffix_output = suffix_storage[:(rows - first_rows) * width].view(rows - first_rows, width)
++    weights = weights[..., band.column:]
++    if audit:
++        expected = activation.new_empty((rows, width))
++        if spill is None:
++            expected_input = activation
++        else:
++            import torch
++
++            expected_input = torch.cat((activation, spill), dim=0)
++        reference_panel = activation.new_empty((rows, panel_cols))
++        config = {"BLOCK_M": block_m, "BLOCK_N": block_n}
++        for column in range(0, width, panel_cols):
++            stop = min(width, column + panel_cols)
++            panel = reference_panel[:, :stop - column]
++            grouped_gemm_direct(expected_input, weights[..., column:stop], offsets, out=panel, config=config)
++            expected[:, column:stop].copy_(panel)
++    first = 0
++    for stop in band.stops:
++        if first == 0:
++            destination = first_output
++        else:
++            if disjoint_storage is None and (stop - first_rows) * width > min(first, primary_rows) * intermediate:
++                raise AssertionError("FC2 writes must end before the current FC1 input span")
++            destination = suffix_output[first - first_rows:stop - first_rows]
++        _project_rows(activation, weights, offsets, destination, first, stop, block_m, block_n, spill)
++        first = stop
++    if audit:
++        from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
++
++        assert_bitwise_equal(first_output, expected[:first_rows])
++        assert_bitwise_equal(suffix_output, expected[first_rows:])
++    destination = residual[:, band.column:]
++    count = destination.numel()
++    _combine_kernel[(triton.cdiv(count, 256),)](
++        first_output, inverse, probabilities, destination, count,
++        width, destination.stride(0), width, probabilities.shape[-1], 256,
++        residual=destination, RESIDUAL_SCALE=scale, RESIDUAL_STRIDE=destination.stride(0),
++        DONATE_RESIDUAL=True, secondary_rows_source=suffix_output, SOURCE_SPLIT_ROWS=first_rows,
++    )
+diff --git a/experiments/compact_moe_route/workspace_split_fc1.py b/experiments/compact_moe_route/workspace_split_fc1.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c61a814d848b0f1a043cdb38d23267d69aa75d8c
+--- /dev/null
++++ b/experiments/compact_moe_route/workspace_split_fc1.py
+@@ -0,0 +1,204 @@
++"""Plan FC1 loans in older normalization rows and FC2 loans in retired FC1 rows."""
++
++from dataclasses import dataclass
++from functools import lru_cache
++from itertools import accumulate
++
++import torch
++import triton
++
++from experiments.claude_grouped_gemm.grouped_gemm import (
++    DEFAULT_CONFIG, grouped_gemm_direct, grouped_gemm_direct_kernel, num_row_slots,
++)
++from experiments.compact_moe_route.joint_route import _prepare_workspace_route
++from experiments.compact_moe_route.workspace_output import round_allocation
++from experiments.compact_moe_route.workspace_retired_fc1 import _project_rows, finish_band, terminal_band
++from moe_forward import _combine_kernel, _route_small, Route
++
++
++@dataclass(frozen=True)
++class Window:
++    first: int
++    end: int
++    width: int
++    primary: int
++    panel_in_norm: bool
++    terminal: object | None
++
++@dataclass(frozen=True)
++class LoanPlan:
++    windows: tuple[Window, ...]
++    external_elements: int
++    metadata_bytes: int
++    route_capacity: int
++
++    @property
++    def allocated_bytes(self):
++        return 2 * self.external_elements + self.metadata_bytes
++
++
++def count_calls(window, hidden):
++    band = window.terminal
++    if band is None:
++        count = triton.cdiv(hidden, window.width)
++        return count, count
++    return band.column // window.width + len(band.stops), band.column // window.width + 1
++
++
++def equal_storage(intermediate, experts, fanout, budget, max_chunk):
++    maps = 2 * round_allocation(max_chunk * fanout * 2) + round_allocation(experts * 4)
++    capacity = (budget - maps) // 512 * 256
++    if capacity < intermediate * fanout:
++        raise ValueError("The budget cannot hold a single routed token")
++    return capacity, maps
++
++
++def plan_fc1_loans(tokens, hidden, intermediate, fanout, arena, max_chunk, windows,
++                   *, terminal=False, enabled=True, token_tile=8, fixed=None):
++    """Choose fixed boundaries by counting prefill and merge launches on an aligned grid."""
++    panel_tile = 128
++    block_m = 16
++    if tokens % token_tile or windows < 1:
++        raise ValueError("Use a whole number of token tiles and windows")
++
++    @lru_cache(maxsize=None)
++    def choose(first, end):
++        rows = (end - first) * fanout
++        primary = min(rows, arena // intermediate)
++        borrowed = (rows - primary) * intermediate
++        if (borrowed and not enabled) or borrowed > first * hidden:
++            return None
++        new_norm = end * hidden - borrowed
++        external = arena - primary * intermediate
++        norm_width = new_norm // (rows * panel_tile) * panel_tile
++        external_width = external // (rows * panel_tile) * panel_tile
++        width = min(hidden, max(norm_width, external_width))
++        if not width:
++            return None
++        band = (terminal_band(rows, intermediate, hidden, width, block_m, panel_tile, retired_rows=primary)
++                if terminal else None)
++        return Window(first, end, width, primary, norm_width >= external_width, band)
++
++    if fixed is not None:
++        if len(fixed) != windows or sum(fixed) != tokens or any(not 0 < n <= max_chunk for n in fixed):
++            raise ValueError("Fixed sizes must cover the input and fit the route buffers")
++        bounds = (0, *accumulate(fixed))
++        plan = tuple(choose(a, b) for a, b in zip(bounds, bounds[1:]))
++        if not all(plan):
++            raise ValueError("The fixed boundaries cannot fit the workspace")
++        return plan
++
++    @lru_cache(maxsize=None)
++    def best(first, left):
++        if left == 0:
++            return ((0, 0), ()) if first == tokens else None
++        low = max(first + token_tile, tokens - (left - 1) * max_chunk)
++        low = triton.cdiv(low, token_tile) * token_tile
++        high = min(first + max_chunk, tokens - (left - 1) * token_tile)
++        candidates = []
++        for end in range(low, high + 1, token_tile):
++            step = choose(first, end)
++            if step is None:
++                continue
++            remaining = best(end, left - 1)
++            if remaining is not None:
++                (fc2_tail, merge_tail), tail = remaining
++                fc2, merge = count_calls(step, hidden)
++                candidates.append(((fc2 + fc2_tail, merge + merge_tail), (step, *tail)))
++        if not candidates:
++            return None
++        return min(candidates, key=lambda x: (sum(x[0]), x[0], -x[1][0].end))
++
++    result = best(0, windows)
++    if result is None:
++        raise ValueError("This number of windows does not fit")
++    return result[1]
++
++
++def _project_fc1(a, weights, offsets, primary, donor, rows, token_ids):
++    experts, hidden, doubled = weights.shape
++    intermediate = doubled // 2
++    config = DEFAULT_CONFIG
++    block_m, block_n = 16, config["BLOCK_N"]
++    slots = num_row_slots(rows, experts, block_m)
++    grouped_gemm_direct_kernel[(slots * triton.cdiv(intermediate, block_n),)](
++        a, weights, primary, offsets, rows, intermediate, hidden, experts, slots,
++        *a.stride(), *weights.stride(), *primary.stride(),
++        BLOCK_M=block_m, BLOCK_N=block_n, BLOCK_K=config["BLOCK_K"],
++        BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=config["GROUP_M"],
++        token_ids=token_ids, input_rows=a.shape[0], SWIGLU=True,
++        secondary_c=donor, PRIMARY_OUTPUT_ROWS=primary.shape[0],
++        num_warps=config["num_warps"], num_stages=config["num_stages"],
++    )
++
++
++def execute_fc1_loans(a, ids, probs, weights, residual, plan, scale, external, maps, *,
++                      audit=False, private_spill=None):
++    from experiments.compact_moe_route.bench_checkpoint import assert_bitwise_equal
++
++    up, down = weights
++    experts, intermediate, hidden = down.shape
++    fanout = ids.shape[-1]
++    tokens, offsets, inverse = maps
++    route = Route(tokens, offsets, inverse)
++    norm = a.view(-1)
++    for step in plan:
++        first, end = step.first, step.end
++        rows = (end - first) * fanout
++        primary_cells = step.primary * intermediate
++        borrowed = (rows - step.primary) * intermediate
++        if borrowed > first * hidden:
++            raise AssertionError("FC1 spill overlaps unread normalization input")
++        activation = external[:primary_cells].view(step.primary, intermediate)
++        spill_source = norm if private_spill is None else private_spill
++        spill = spill_source[:borrowed].view(rows - step.primary, intermediate) if borrowed else None
++        panel_cells = rows * step.width
++        if step.panel_in_norm:
++            if borrowed + panel_cells > end * hidden:
++                raise AssertionError("FC2 panel reaches live normalization input")
++            panel_storage = norm[borrowed:borrowed + panel_cells]
++        else:
++            panel_storage = external[primary_cells:primary_cells + panel_cells]
++        panel = panel_storage.view(rows, step.width)
++        selected_ids = ids[first:end]
++        if not _prepare_workspace_route(selected_ids, route, activation):
++            if rows > 4096:
++                raise RuntimeError("The shape requires tiled route preparation")
++            _route_small[(1,)](selected_ids, tokens, offsets, inverse, None, rows, experts, fanout,
++                               max(16, triton.next_power_of_2(rows)), max(2, triton.next_power_of_2(experts)))
++        normalized = a[first:end]
++        if audit:
++            untouched_fc1 = a[first:].clone()
++            untouched_fc2 = a[end:].clone()
++            oracle = grouped_gemm_direct(normalized, up, offsets, token_ids=tokens[:rows], swiglu=True,
++                                         config={"BLOCK_M": 16})
++        _project_fc1(normalized, up, offsets, activation, spill, rows, tokens[:rows])
++        if audit:
++            assert_bitwise_equal(a[first:], untouched_fc1)
++            assert_bitwise_equal(activation, oracle[:step.primary])
++            if spill is not None:
++                assert_bitwise_equal(spill, oracle[step.primary:])
++        stop = step.terminal.column if step.terminal is not None else hidden
++        for col in range(0, stop, step.width):
++            end_col = min(stop, col + step.width)
++            source = panel[:, :end_col - col]
++            down_slice = down[..., col:end_col]
++            _project_rows(activation, down_slice, offsets, source, 0, rows, 16, 128, spill)
++            if audit:
++                expected = oracle.new_empty((rows, step.width))[:, :end_col - col]
++                grouped_gemm_direct(oracle, down_slice, offsets, out=expected, config={"BLOCK_M": 16})
++                assert_bitwise_equal(source, expected)
++            destination = residual[first:end, col:end_col]
++            count = destination.numel()
++            _combine_kernel[(triton.cdiv(count, 256),)](
++                source, inverse[:rows], probs[first:end], destination, count,
++                source.stride(0), destination.stride(0), end_col - col, fanout, 256,
++                residual=destination, RESIDUAL_SCALE=scale, RESIDUAL_STRIDE=destination.stride(0),
++                DONATE_RESIDUAL=True,
++            )
++        if step.terminal is not None:
++            finish_band(activation, down, offsets, inverse[:rows], probs[first:end], residual[first:end],
++                        panel_storage, step.terminal, step.width, 16, 128, scale, spill=spill, audit=audit)
++        if audit:
++            assert_bitwise_equal(a[end:], untouched_fc2)
++    return residual
+diff --git a/moe_forward.py b/moe_forward.py
+index 8be8e1bc470f9f16fee801ff31cd96044648109a..b51d57779073a68fba2247865f3d7ebb2322cf85 100644
+--- a/moe_forward.py
++++ b/moe_forward.py
+@@ -219,7 +219,8 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+                     prefix_source=None, decode_source=None, PREFIX_COLUMNS: tl.constexpr = 0,
+                     COLUMN_MAJOR_ROWS: tl.constexpr = 0, source_pages=None, PAGE_ELEMENTS: tl.constexpr = 0,
+                     SOURCE_PAGE_PAIR: tl.constexpr = False, PAGE_STRIDE: tl.constexpr = 0,
+-                    secondary_output=None):
++                    secondary_output=None, secondary_rows_source=None,
++                    SOURCE_SPLIT_ROWS: tl.constexpr = 0):
+     pid, lanes = tl.program_id(0), tl.arange(0, block)
+     if COLUMN_MAJOR_ROWS:
+         token = tl.full((block,), 0, tl.int32) + pid % COLUMN_MAJOR_ROWS
+@@ -265,6 +266,11 @@ def _combine_kernel(source, inverse, probabilities, output, total,
+         elif source_pages is not None:
+             source_cell = _page_row_address(source, source_pages, row64, source_stride, live,
+                                             PAGE_ELEMENTS, PAGE_STRIDE) + column
++        elif secondary_rows_source is not None:
++            later = row64 >= SOURCE_SPLIT_ROWS
++            base = tl.where(later, secondary_rows_source, source)
++            local_row = tl.where(later, row64 - SOURCE_SPLIT_ROWS, row64)
++            source_cell = base + local_row * source_stride + column
+         elif prefix_source is not None:
+             prefix = column < PREFIX_COLUMNS
+             decode_row = row64 >= first_rows
+diff --git a/run_split_expert_queue.py b/run_split_expert_queue.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..c5ea59f4c6cb503bb7a970fafc111bcaa5cf50f0
+--- /dev/null
++++ b/run_split_expert_queue.py
+@@ -0,0 +1,112 @@
++"""Run static OLMoE expert schedules under the same Azure arrivals and native cap."""
++
++import argparse
++import csv
++import gzip
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++
++def read(path):
++    with path.open(newline="") as handle:
++        return next(csv.DictReader(handle))
++
++
++def load_workload(data, archive, output, offset):
++    if archive is None:
++        previous = data / "joint-queue-delivery" / f"olmoe-{offset}-0.25-1-pinned_stream.csv"
++        oracle = data / "indexed-azure-trace" / f"olmoe-{offset}-oracle.json"
++        return read(previous), oracle
++    with gzip.open(archive / "olmoe.csv.gz", "rt", newline="") as source:
++        row, = [
++            row for row in csv.DictReader(source)
++            if (row["offset"], row["status"], row["case"]) == (str(offset), "timed", "attention2-head4")
++        ]
++    oracle = output / f"olmoe-{offset}-oracle.json"
++    with gzip.open(archive / f"olmoe-{offset}-oracle.json.gz", "rb") as source:
++        oracle.write_bytes(source.read())
++    return row, oracle
++
++
++def run(command, path, log):
++    with log.open("w") as output:
++        result = subprocess.run([sys.executable, "-u", "-m",
++                                 "experiments.compact_moe_route.bench_kv_graph_indexed", *command],
++                                stdout=output, stderr=subprocess.STDOUT, timeout=300)
++    return read(path)["status"] if result.returncode == 0 and path.exists() else f"exit{result.returncode}"
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("data", type=Path)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--trace-archive", type=Path)
++    parser.add_argument("--offsets", type=int, nargs="+", default=[204800, 114688])
++    parser.add_argument("--trials", type=int, default=5)
++    parser.add_argument("--arms", nargs="+", default=["terminal", "joint", "external", "matched_external_spill",
++                                                     "terminal_repeat"])
++    args = parser.parse_args()
++    if args.trials < 1 or len(set(args.arms)) != len(args.arms):
++        parser.error("Use a positive trial count and distinct labeled arms")
++    args.output.mkdir(parents=True, exist_ok=False)
++    (args.output / "runner.pid").write_text(f"{os.getpid()}\n")
++    corpus = args.data / "granite-input/wikitext-2-raw-v1/test-00000-of-00001.parquet"
++    fixed = ["--decode-gemv-library", os.environ["ROUTE_QUEUE_PREFETCH_LIBRARY"], "--decode-attention-rows", "2",
++             "--decode-vocabulary-rows", "4", "--decode-router-selection", "fused",
++             "--fused-selector-library", os.environ["ROUTE_QUEUE_FUSED_LIBRARY"],
++             "--expert-entry-library", os.environ["ROUTE_QUEUE_EXACT_ENTRY_LIBRARY"],
++             "--decode-exact-singleton-norms", "--prefill-norm-library", os.environ["ROUTE_QUEUE_NORM_LIBRARY"],
++             "--prefill-exact-rope"]
++    workloads = {
++        offset: load_workload(args.data, args.trace_archive, args.output, offset) for offset in args.offsets
++    }
++    with (args.output / "status.csv").open("w", newline="") as status:
++        writer = csv.writer(status, lineterminator="\n")
++        writer.writerow(("trial", "offset", "arm", "timed", "exact", "host_exact"))
++        status.flush()
++        for trial in range(args.trials):
++            for offset in args.offsets:
++                shift = (trial + args.offsets.index(offset)) % len(args.arms)
++                order = args.arms[shift:] + args.arms[:shift]
++                if args.offsets.index(offset) % 2:
++                    order.reverse()
++                old, oracle = workloads[offset]
++                common = [str(oracle), "--mode", "direct", "--cap-mib", "15360", "--block-m", "16",
++                          "--low-mib", "8.5", "--high-mib", "18", "--offset", str(offset),
++                          "--prefill-policy", "arena_big_borrow", "--lanes", "2", "--survivor-decode",
++                          "overlap", "--decode-on-prefill-stream", "--share-shape-pools",
++                          "--match-static-output-copies", "--slots", "8", "--kv-overflow", "layer_pages",
++                          "--layer-page-runs", "0", "--short-limit", "1024", "--long-slot-count", "2",
++                          "--complete-queue", "--queue-decode-plan", "direct_slots", "--steps", old["steps"],
++                          "--prompt-lengths", *old["prompt_lengths"].split("|"),
++                          "--queue-output-lengths", *old["queue_output_lengths"].split("|"), *fixed]
++                for arm in order:
++                    stem = args.output / f"{trial}-{offset}-{arm}"
++                    prefix = [str(args.data / "olmoe-input"), str(corpus)]
++                    plan = [*common, "--queue-expert-prefill", arm.removesuffix("_repeat")]
++                    measured = stem.with_suffix(".csv")
++                    timed = run([*prefix, str(measured), *plan, "--timed-queue", "--cpu-delivery",
++                                 "--queue-host-delivery", "pinned_stream", "--queue-warmup",
++                                 "--queue-warmup-all-ready", "--queue-arrival-ms",
++                                 *old["queue_arrival_ms"].split("|")], measured, stem.with_suffix(".log"))
++                    exact, host_exact = "skipped", False
++                    if timed == "timed":
++                        result = stem.with_suffix(".exact.csv")
++                        exact = run([*prefix, str(result), *plan, "--queue-replay", str(measured)],
++                                    result, stem.with_suffix(".exact.log"))
++                        key = "queue_generated_token_ids"
++                        host_exact = json.loads(read(measured)[key]) == json.loads(old[key])
++                    row = trial, offset, arm, timed, exact, host_exact
++                    writer.writerow(row)
++                    status.flush()
++                    print(*row, flush=True)
++                    if timed != "timed" or exact != "ok" or not host_exact:
++                        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())

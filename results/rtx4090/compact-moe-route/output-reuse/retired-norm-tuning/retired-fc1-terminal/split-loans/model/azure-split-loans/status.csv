@@ -1,0 +1,11 @@
+trial,offset,arm,timed,exact,host_exact
+0,204800,terminal,timed,ok,True
+0,204800,joint,timed,ok,True
+0,204800,external,timed,ok,True
+0,204800,matched_external_spill,timed,ok,True
+0,204800,terminal_repeat,timed,ok,True
+0,114688,terminal,timed,ok,True
+0,114688,terminal_repeat,timed,ok,True
+0,114688,matched_external_spill,timed,ok,True
+0,114688,external,timed,ok,True
+0,114688,joint,timed,ok,True
