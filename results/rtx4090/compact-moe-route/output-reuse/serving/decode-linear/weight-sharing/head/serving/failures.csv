@@ -1,0 +1,3 @@
+scenario,decode_sms,case,cap_mib,exit,phase,kind,requested
+toolagent,32,paired,15186,1,capture,native_oom,2.00 MiB
+conversation,all,paired,15336,1,capture,native_oom,2.00 MiB

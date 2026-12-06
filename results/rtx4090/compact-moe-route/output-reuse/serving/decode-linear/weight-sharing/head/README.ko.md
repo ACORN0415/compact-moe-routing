@@ -17,3 +17,5 @@ Granite 3.0과 3.1의 어휘 출력층은 FP16 49,155행, OLMoE는 50,304행이�
 실제 체크포인트가 디코드 중 어휘 출력층에 넘긴 입력을 사용했다. 오프셋 112640에서 각 경로의 타일과 입력 배치를 정한 뒤 별도 오프셋 174080의 재생 중앙값을 기록했다. 주소 배열 경로는 GPU 주소 배열을 사전 배치했고, gather 경로의 시간에는 입력 복사를 포함했다. 총 5,472개 Graph 지연을 기록했다. 반복 측정을 제외한 모델·입력·정책별 검사에서 FP16 원소 89,762,856개가 단일 요청 cuBLAS와 비트 일치했다. 이 실험의 지연은 출력층만 포함한다. [Granite 3.0](granite.csv.gz) · [Granite 3.1](granite31.csv.gz) · [OLMoE](olmoe.csv.gz) · [실행 상태](status.csv)
 
 [앞 실험과 같은 방식으로 커널을 빌드한 뒤](../README.ko.md) `python -m experiments.compact_moe_route.bench_exact_decode_head MODEL CORPUS LIBRARY OUTPUT.csv`를 실행한다.
+
+[후속 전체 모델 대조](serving/README.ko.md)는 어휘 출력층 이외의 연산을 고정하고 실제로 두 번의 기존 디코드와 프리필을 함께 실행했다. 그 실행에 사용한 커널은 마지막 어휘 타일에서 분기하기 전에 셔플 참여 레인을 ballot으로 계산한다.

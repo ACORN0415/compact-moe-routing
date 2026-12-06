@@ -11,10 +11,11 @@ __global__ void decode_gemv(const __half* weights, const __half* inputs,
                             int input_width, int output_width, int batch) {
     const int lane = threadIdx.x % Lanes;
     const int output_col = blockIdx.x * Outputs + threadIdx.x / Lanes;
-    if (output_col >= output_width) {
+    const bool valid = output_col < output_width;
+    const unsigned mask = __ballot_sync(0xffffffffu, valid);
+    if (!valid) {
         return;
     }
-    const unsigned mask = __activemask();
     const int first_row = blockIdx.y * Rows;
     const __half* row_inputs[Rows];
     float accumulators[Rows] = {};
