@@ -77,6 +77,9 @@ ordered combine can reconstruct the ranks in place.
   launch and no UInt8 workspace. On JetMoE this route holds 1,720 B (59%
   below UInt8 IDs) at the UInt8 route's lookup times. On Granite it holds
   11,244 B (−33%) with the same combine time and 16–19% slower maps.
+  Aligning the words to windows (section 36) packs and counts in one launch:
+  the route then prepares in 3.1–4.1 µs and runs whole Granite layers and
+  reuse loops at the UInt8 route's speed.
 - Backward pass (section 33): the combine's backward lookups (row gradients
   and probability gradients) read every compact route within 0–5% of mixed
   arrays at 2,048 tokens and within 1% at 12,288 tokens. All formats return
@@ -7976,4 +7979,83 @@ Limits:
   probabilities in another kernel.
 
 [Checks](prob-order-checks.csv) (columns `in_place_equal`, `in_place_prepare_peak_bytes`)
+
+## 36. Window-aligned packed words: pack and count in one launch
+
+Section 32 left the bit-packed route with a slower preparation than the
+UInt8 route (4.4–5.0 against 2.8–3.5 µs), because packing was a separate
+launch. A window's IDs did not start at a word boundary, so the per-window
+counting kernel could not also write the words.
+
+**The change.** Every checkpoint window now starts at a new word. One kernel
+per window counts the window's experts and writes its words. With the fused
+scan of section 30 preparation is two launches. The cost is at most one
+partly used word per window: 4–16 B on the measured routes.
+
+Window alignment also simplifies the lookups. A window's prefix starts at
+word 0 of that window, so the per-word prefix count needs no boundary test.
+
+### Correctness
+
+672 check rows, all exact. They add five ragged shapes whose token counts are
+not multiples of a window or of the IDs per word (1,000, 777, 1,541, 513 and
+3 tokens; 3 to 256 experts; top-2 to top-8).
+
+### Results
+
+Same paired runs as section 34 (no external decode load, control within
+±2%). "Before" is the unaligned layout of section 32 with a separate pack
+launch.
+
+| Case | Route | Resident B | Prep µs | FC1 µs | rank µs | Combine vs mixed |
+|---|---|---:|---:|---:|---:|---:|
+| JetMoE 2,048 | checkpoint 512, UInt8 IDs | 4,176 | 2.8 | 2.5 | 2.4 | 1.03–1.04 |
+| JetMoE 2,048 | bit-packed, before | 1,720 | 4.4 | 2.5 | 2.5 | 1.03–1.04 |
+| JetMoE 2,048 | **bit-packed, window-aligned** | 1,728 | 3.1 | 2.6 | 2.6 | 1.04–1.06 |
+| Granite 2,048 | checkpoint 512, UInt8 IDs | 16,704 | 3.3 | 3.7 | 3.7 | 1.01–1.05 |
+| Granite 2,048 | bit-packed, before | 11,244 | 5.0 | 4.4 | 4.3 | 1.02–1.04 |
+| Granite 2,048 | **bit-packed, window-aligned** | 11,248 | 4.1 | 4.2 | 4.1 | 1.02–1.06 |
+| 16 experts, 12,288 | checkpoint 512, UInt8 IDs | 99,104 | 3.6 | 6.4 | 6.4 | 0.99–1.00 |
+| 16 experts, 12,288 | bit-packed, before | 49,952 | 5.4 | 7.4 | 7.4 | 1.00 |
+| 16 experts, 12,288 | **bit-packed, window-aligned** | 49,952 | 4.0 | 6.8 | 6.8 | 0.99–1.00 |
+| Qwen 12,288 (8-bit IDs) | checkpoint 512, UInt8 IDs | 111,104 | 5.2 | 7.0 | 6.9 | 1.00 |
+| Qwen 12,288 (8-bit IDs) | bit-packed, window-aligned | 111,104 | 5.9 | 6.8 | 6.7 | 1.00 |
+
+Whole Granite layers (ratio to mixed arrays) and reuse:
+
+| Route | 128 tokens | 512 tokens | 2,048 tokens | 64 lookup pairs per preparation |
+|---|---:|---:|---:|---:|
+| checkpoint 512, UInt8 IDs | 0.945–0.952 | 0.939–0.960 | 0.963–0.965 | 0.99–1.03 |
+| bit-packed, before (section 32) | 0.960–0.966 | 0.950–0.959 | 0.966–0.968 | 1.01–1.06 |
+| **bit-packed, window-aligned** | 0.947–0.961 | 0.945–0.954 | 0.964–0.967 | 1.00–1.04 |
+
+Backward lookups are unchanged within the control's spread (JetMoE
+1.00–1.02, Granite 1.02–1.05, Qwen 1.00–1.03 against mixed arrays).
+
+### What this shows
+
+- **Preparation.** 4.4 → 3.1 µs on JetMoE and 5.0 → 4.1 µs on Granite. The
+  gap to the UInt8 route shrinks from 1.5–1.6× to 1.1–1.25×.
+- **Granite: the bit-packed route now matches the UInt8 route end to end**
+  (whole layers within 0.6%, reuse within 0.5%) while holding 33% fewer
+  bytes. Before, it was 1–1.5% slower at 128–512 tokens.
+- **Long windows gain in lookups too.** With 4,096 IDs per window the maps
+  are 0.2–0.9 µs faster than before, and on Qwen they are faster than the
+  UInt8 route's. Qwen saves no bytes, though.
+- **JetMoE loses a little in lookups.** With 1,024 IDs per window the extra
+  window arithmetic per ID costs 0.1–0.2 µs per map and about 1% of the
+  combine. Preparation gains 1.3 µs, so a forward pass still comes out ahead.
+
+Limits:
+
+- At most one partly used word per window (4–16 B here).
+- The per-window kernel packs a whole window in one program, so its latency
+  grows with the window. Windows above 512 tokens were not tried.
+- The JetMoE lookup regression is small but real; the unaligned layout
+  remains better for workloads that prepare once and look up many times with
+  short windows.
+
+[Checks](packed-checkpoint-checks.csv) · [stage timing](prob-order-timing.csv) ·
+[whole layers](full-layer-routes.csv) · [reuse](route-reuse.csv) ·
+[backward lookups](backward-lookups.csv)
 

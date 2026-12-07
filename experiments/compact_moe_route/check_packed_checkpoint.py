@@ -26,7 +26,14 @@ def main():
     parser.add_argument("--jetmoe", type=Path)
     args = parser.parse_args()
     rows = []
-    for model, sample, kind, ids, probs, experts, hidden in cases(args.qwen, args.granite, args.jetmoe):
+    def ragged():  # token counts that are not multiples of a window or of the IDs per word
+        g = torch.Generator().manual_seed(11)
+        for tokens, experts, top_k in ((1000, 32, 8), (777, 8, 2), (1541, 20, 6), (513, 256, 8), (3, 3, 2)):
+            ids = torch.stack([torch.randperm(experts, generator=g)[:top_k] for _ in range(tokens)]).int()
+            probs = torch.rand(tokens, top_k, generator=g).half()
+            yield "random", f"{tokens}x{experts}x{top_k}", "softmax", ids, probs, experts, 256
+
+    for model, sample, kind, ids, probs, experts, hidden in [*cases(args.qwen, args.granite, args.jetmoe), *ragged()]:
         if kind not in ("real", "softmax"):
             continue
         ids, probs = ids.cuda().contiguous(), probs.cuda().contiguous()

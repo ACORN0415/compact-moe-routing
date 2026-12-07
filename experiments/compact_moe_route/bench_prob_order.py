@@ -82,7 +82,9 @@ def main():
             return packed_ids.pack_ids(ids, experts), prepare_checkpoints(ids, experts, window_tokens=window)
 
         prepares["checkpoint_packed_ids"] = prepare_packed
-        prepares["checkpoint_packed_direct"] = prepare_packed  # same route, lookups read the words in-kernel
+        # Window-aligned words, packed and counted in one launch; lookups read the words in-kernel.
+        prepares["checkpoint_packed_direct"] = partial(packed_checkpoint_route.prepare_packed_checkpoints, ids, experts,
+                                                       window_tokens=window)
         if experts <= 32:
             prepares["prob_order_mask"] = partial(prob_order_route.prepare_prob_order_route, ids, probs, experts,
                                                   window_tokens=window, set_code="mask")
@@ -123,12 +125,13 @@ def main():
         combines["checkpoint_packed_ids"] = lambda: combine_checkpoints(
             source, packed_ids.unpack_ids(words, experts, unpacked), probs, packed_route)
         top_k = ids.shape[1]
-        selects["checkpoint_packed_direct"] = partial(packed_checkpoint_route.expand_packed, words, packed_route, out,
-                                                      tokens, top_k, expert_order=True)
-        ranks["checkpoint_packed_direct"] = partial(packed_checkpoint_route.expand_packed, words, packed_route, out,
-                                                    tokens, top_k, expert_order=False)
-        combines["checkpoint_packed_direct"] = partial(packed_checkpoint_route.combine_packed, source, words, probs,
-                                                       packed_route)
+        direct_words, direct_route = routes["checkpoint_packed_direct"]
+        selects["checkpoint_packed_direct"] = partial(packed_checkpoint_route.expand_packed, direct_words, direct_route,
+                                                      out, tokens, top_k, expert_order=True)
+        ranks["checkpoint_packed_direct"] = partial(packed_checkpoint_route.expand_packed, direct_words, direct_route,
+                                                    out, tokens, top_k, expert_order=False)
+        combines["checkpoint_packed_direct"] = partial(packed_checkpoint_route.combine_packed, source, direct_words,
+                                                       probs, direct_route)
         route = routes["prob_order"]
         space = prob_order_route.workspaces(route, tokens)
         selects["prob_order"] = partial(prob_order_route.expand_prob_order, route, tokens, space, out, expert_order=True)
@@ -173,7 +176,7 @@ def main():
             "prob_order": prob_order_route.resident_bytes(route, allocated=True),
         }
         resident["checkpoint_packed_ids"] = words.nbytes + packed_route.checkpoints.nbytes + packed_route.offsets.nbytes
-        resident["checkpoint_packed_direct"] = resident["checkpoint_packed_ids"]
+        resident["checkpoint_packed_direct"] = packed_checkpoint_route.resident_bytes(direct_words, direct_route)
         if experts <= 32:
             resident["prob_order_mask"] = prob_order_route.resident_bytes(routes["prob_order_mask"], allocated=True)
         for name in tie_variants:

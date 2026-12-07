@@ -65,12 +65,13 @@ def _backward_ids(source, grad_out, grad_source, grad_probs, ids, checkpoints, e
                   window_routes: tl.constexpr, window_block: tl.constexpr, tile_tokens: tl.constexpr,
                   tile_block: tl.constexpr, row_bits: tl.constexpr, hidden: tl.constexpr, block: tl.constexpr,
                   blocks: tl.constexpr, bits: tl.constexpr, per_word: tl.constexpr, word_block: tl.constexpr,
-                  word_prefix: tl.constexpr):
+                  word_prefix: tl.constexpr, window_words: tl.constexpr):
     """Checkpoint route with UInt8/int32 IDs (bits == 0) or bit-packed words."""
     tile_routes: tl.constexpr = tile_tokens * top_k
     start = tl.program_id(0) * tile_routes
     slot, rows, valid = _rows(ids, checkpoints, ends, start, tokens * top_k, experts, window_routes, window_block,
-                              tile_routes, tile_block, expert_block, bits, per_word, word_block, word_prefix)
+                              tile_routes, tile_block, expert_block, bits, per_word, word_block, word_prefix,
+                              window_words)
     ordered = tl.sort(tl.where(valid, (slot << row_bits) | rows, 0x7fffffff), descending=False)
     token_in_tile = tl.arange(0, tile_tokens)
     token = tl.program_id(0) * tile_tokens + token_in_tile
@@ -139,7 +140,8 @@ def backward_checkpoints(source, grad_out, ids, probs, route, *, packed=False, t
         tokens, top_k, triton.next_power_of_2(top_k), experts, triton.next_power_of_2(experts), window_routes,
         triton.next_power_of_2(window_routes), tile_tokens, triton.next_power_of_2(tile_tokens * top_k),
         (tokens * top_k - 1).bit_length(), hidden, block, triton.cdiv(hidden, block), bits, per_word,
-        _word_block(window_routes, per_word), packed and _use_word_prefix(None, window_routes))
+        _word_block(window_routes, per_word), packed and _use_word_prefix(None, window_routes),
+        triton.cdiv(window_routes, per_word))
     return grad_source, grad_probs
 
 
