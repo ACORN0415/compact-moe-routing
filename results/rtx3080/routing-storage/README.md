@@ -80,6 +80,11 @@ ordered combine can reconstruct the ranks in place.
   Aligning the words to windows (section 36) packs and counts in one launch:
   the route then prepares in 3.1–4.1 µs and runs whole Granite layers and
   reuse loops at the UInt8 route's speed.
+- Whole Qwen layers (section 37): with the checkpoint's 256 layer-19 expert
+  matrices the two grouped GEMMs take 95–98% of a layer, so every route
+  format lands within 1% of mixed arrays. The checkpoint routes are the
+  fastest (0.992–0.997×) and the smallest route (probability order with
+  alphabet sets, 26% below the checkpoint route) costs at most 1%.
 - Backward pass (section 33): the combine's backward lookups (row gradients
   and probability gradients) read every compact route within 0–5% of mixed
   arrays at 2,048 tokens and within 1% at 12,288 tokens. All formats return
@@ -8059,3 +8064,65 @@ Limits:
 [whole layers](full-layer-routes.csv) · [reuse](route-reuse.csv) ·
 [backward lookups](backward-lookups.csv)
 
+
+
+## 37. Whole Qwen layers: the route format is worth at most 1%
+
+Sections 27 and 34 timed whole layers only on Granite (32 experts, hidden
+1,536 or less). This section repeats the measurement on Qwen layer 19: the
+traced expert IDs (256 experts, top-8) on the checkpoint's own layer-19
+expert matrices (2,048 → 2×512 → 2,048, float16).
+
+One call prepares the route, builds the FC1 map, runs both grouped GEMMs and
+combines. Every format's layer output equals the mixed-array output bitwise.
+`Route only` is the same call without the GEMMs. Ratios are per-round ratios
+to mixed arrays (31 shuffled rounds; median, with the two trace offsets 64
+and 800 given as a range). The trace has no activations or probabilities, so
+these are synthetic (normal activations; renormalized top-8 softmax of
+normal logits, float16). No external decode load; the same-code control is
+within ±0.5%.
+
+| Route | 512 tokens | 2,048 tokens | 12,288 tokens | Route only, 512 | 2,048 | 12,288 |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (µs) | 2,727–2,903 | 4,293–4,401 | 12,515–12,654 | 59 | 154–156 | 713–720 |
+| mixed arrays, control | 1.000–1.005 | 0.999–1.004 | 0.998–1.000 | 1.00 | 1.00 | 1.00 |
+| sampled bidirectional bitmap | 0.992–0.995 | 0.996–0.998 | 1.001–1.002 | 0.58 | 0.80 | 0.96–0.97 |
+| rounded cutoffs | 0.994–1.002 | 0.993–0.996 | 1.000–1.001 | 0.65–0.66 | 0.80 | 0.96–0.97 |
+| Elias–Fano cutoffs | 0.993–0.998 | 0.996–0.999 | 0.999–1.003 | 0.70 | 0.81 | 0.96 |
+| **checkpoint 512, UInt8 IDs** | 0.993–0.995 | 0.993–0.995 | 0.996–0.997 | 0.64 | 0.78–0.79 | 0.93–0.94 |
+| **checkpoint 512, bit-packed (8-bit) IDs** | 0.992 | 0.993–0.994 | 0.993–0.995 | 0.66 | 0.79 | 0.93–0.94 |
+| probability order, alphabet sets | 1.009–1.011 | 1.004–1.007 | 1.000–1.001 | 1.35–1.36 | 1.06–1.08 | 1.00–1.01 |
+| probability order, alphabet sets, direction bit | 1.007–1.009 | 1.002–1.005 | 0.997–0.999 | 1.32–1.33 | 1.05–1.06 | 1.00–1.01 |
+
+### What this shows
+
+- **The GEMMs dominate.** Routing (preparation, FC1 map and combine) is 2%
+  of the layer at 512 tokens, 3.6% at 2,048 and 5.7% at 12,288. The
+  interquartile ranges of the layer ratios overlap for all formats at
+  12,288 tokens.
+- **The checkpoint routes are still the fastest layer**, by 0.3–0.8%. Their
+  route-only time is 0.64× mixed arrays at 512 tokens and 0.93–0.94× at
+  12,288, the lowest of all formats at 2,048 and 12,288 tokens. At 512
+  tokens the sampled bitmap has the lowest route-only time (0.58×).
+- **The smallest strictly lossless route costs at most 1%.** The alphabet
+  probability-order route holds 81,268–82,280 B at 12,288 tokens on these
+  inputs (26–27% below checkpoints with UInt8 IDs at 111,104 B, 45% below
+  the Elias–Fano cutoffs at 148,480 B). Its
+  route-only time is 1.33–1.36× mixed arrays at 512 tokens but level at
+  12,288, and the layer is 0.7–1.1% slower at 512 tokens, 0.2–0.7% at 2,048
+  and level at 12,288.
+- So on a 256-expert layer the choice between lossless routes can be made on
+  resident bytes and preparation peak alone. On Granite (section 36 run)
+  routing is 8–12% of the mixed-array layer, and the format moved the layer
+  by 3–7%.
+
+Limits:
+
+- Synthetic activations and probabilities (real IDs and real weights). The
+  exception count of the probability-order route depends on real
+  probabilities. With these it is 131–136 per 12,288 tokens without the
+  direction bit and 0 with it.
+- One layer, two trace offsets.
+- A faster grouped GEMM would raise the route's share.
+
+[Qwen whole layers](full-layer-qwen.csv) · [telemetry](full-layer-qwen-telemetry.csv)
