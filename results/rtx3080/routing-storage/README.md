@@ -66,6 +66,13 @@ ordered combine can reconstruct the ranks in place.
   9× faster. The bit-mask probability-order route with single-launch lookups
   (section 29) is 1–5% faster than mixed arrays (0.950–0.988×), level with
   the Elias–Fano cutoffs, at 46–47% fewer bytes than either.
+- A third real model (section 31): JetMoE-8B's first MoE layer (8 experts,
+  top-2, bfloat16 probabilities). Every format is exact there too. With two
+  slots the order is worth one bit, so bit-packed IDs with checkpoints are
+  the smallest fast route (1,720 B at 2,048 tokens) and the bit-mask route is
+  54% larger. The bit-mask route wins when `E + 2 < k·ceil(log2 E)` bits per
+  token: Granite (32 experts, top-8) and the 16-expert density inputs, where
+  16-bit masks hold 43% fewer bytes than bit-packed IDs.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
   the section 30 run without external decode load. Bytes charge UInt8 router
   IDs where a route reads them. Combine is the ratio to mixed arrays.
@@ -7399,5 +7406,116 @@ Limits:
 ```sh
 python -m experiments.compact_moe_route.check_checkpoint_scan results/rtx3080/routing-storage/checkpoint-scan-checks.csv \
   --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT
+```
+
+## 31. A third real model, and when the bit-mask route is the right choice
+
+Sections 26–30 measured the probability-order routes on Granite (32 experts,
+top-8, real float16 probabilities) and on Qwen IDs with synthetic
+probabilities. This section adds a second real router and narrower masks.
+
+**JetMoE-8B, first MoE layer.** 8 experts, top-2. The router selects with
+`topk` and applies softmax to the two selected logits, so slots are in
+descending probability order. Probabilities are bfloat16, the model's own
+dtype. `capture_jetmoe_routes.py` records the router output for WikiText
+prompts at four offsets and 512, 2,048 and 4,096 tokens (12 routes, 26,624
+tokens).
+
+**Narrow masks.** The bit mask is now stored as uint8 for up to 8 experts and
+uint16 for up to 16, instead of always int32.
+
+### Correctness
+
+640 check rows, all exact. The 96 new rows are the 12 JetMoE routes with both
+set codes, with and without the direction bit, at 128- and 512-token windows.
+408 graph replays were repeated and are exact.
+
+JetMoE has 103 tied tokens in 26,624 (0.39%). Without the direction bit all
+103 are exceptions. With it there are none. For two slots this always holds
+when the router sorts: the two possible orders are the two tie directions.
+
+### JetMoE stages
+
+Paired as before (31 shuffled rounds, no external decode load, control
+within ±1% except one 4,096-token preparation at −6%). Medians in µs over
+four routes per size; bytes count the whole arena.
+
+| Tokens | Route | Resident B | Prep | Prep peak B | FC1 | rank | Combine vs mixed |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 2,048 | mixed arrays | 16,416 | 28.4 | 81,920 | 2.0 | 1.1 | 1.00 |
+| 2,048 | Elias–Fano cutoffs | 3,232 | 10.5 | 5,632 | 2.6 | 2.5 | 1.33–1.52 |
+| 2,048 | checkpoint 512, UInt8 IDs | 4,176 | 2.9 | 1,024 | 2.4 | 2.4 | 1.04 |
+| 2,048 | **checkpoint 512, bit-packed IDs** | **1,720** | 4.5 | 3,072 | 3.5 | 3.5 | 1.06–1.07 |
+| 2,048 | bit-mask sets (uint8), direction bit | 2,644 | 5.2 | 12,800 | 2.0 | 2.4 | 1.04–1.05 |
+| 2,048 | alphabet sets, direction bit | 1,896 | 15.0 | 14,848 | 5.6 | 6.7 | 1.15–1.17 |
+| 4,096 | mixed arrays | 32,800 | 88.8 | 273,920 | 2.7 | 1.2 | 1.00 |
+| 4,096 | Elias–Fano cutoffs | 6,432 | 10.5 | 8,192 | 2.8 | 2.8 | 1.35–1.36 |
+| 4,096 | checkpoint 512, UInt8 IDs | 8,336 | 2.8 | 1,024 | 2.6 | 2.6 | 1.03 |
+| 4,096 | **checkpoint 512, bit-packed IDs** | **3,424** | 4.5 | 4,608 | 3.6 | 3.6 | 1.04 |
+| 4,096 | bit-mask sets (uint8), direction bit | 5,268 | 5.2 | 23,040 | 2.1 | 2.5 | 1.02–1.03 |
+| 4,096 | alphabet sets, direction bit | 3,768 | 15.0 | 24,576 | 6.0 | 7.0 | 1.09 |
+
+### 16 experts, top-8 (density inputs, 12,288 tokens)
+
+| Route | Resident B | FC1 | rank | Combine vs mixed |
+|---|---:|---:|---:|---:|
+| Elias–Fano cutoffs | 86,080 | 4.7 | 4.4 | 1.00–1.01 |
+| checkpoint 512, UInt8 IDs | 99,104 | 6.9 | 6.5 | 0.99 |
+| checkpoint 512, bit-packed IDs | 49,952 | 8.7 | 8.2 | 0.98–0.99 |
+| bit-mask sets (int32, section 29) | 53,428 | 4.5 | 9.8 | 0.99 |
+| **bit-mask sets (uint16), direction bit** | **28,452** | 4.2 | 9.3 | 0.97–0.98 |
+| alphabet sets, direction bit | 25,480 | 14.4 | 14.8 | 0.99–1.00 |
+
+(This run's absolute preparation times for the 16-expert cases were about
+three times higher than usual for every method, mixed arrays included, so
+they are not listed. The ratios to mixed arrays were unchanged: 0.07 for the
+checkpoint route and 0.16–0.17 for the bit-mask route.)
+
+### What this shows
+
+- **Every format stays exact on a second real router**, with bfloat16
+  probabilities and two slots.
+- **With two slots, bit-packed IDs win.** JetMoE's slot order is worth one
+  bit per token and two 3-bit IDs take 6 bits. A mask takes 8 bits plus the
+  direction bit. So the checkpoint route with bit-packed IDs is the smallest
+  fast route: 1,720 B, 59% below UInt8 IDs and 47% below the Elias–Fano
+  cutoffs. The bit-mask route is 54% larger than that. It keeps faster maps
+  (FC1 2.0 against 3.5 µs, rank 2.4 against 3.5 µs) and a 1–2% faster
+  combine.
+- **Rule for the set code.** Per token the bit-mask route stores `E` mask
+  bits, one direction bit and one arena bit (the `tokens / 32` arena of 4-byte
+  entries). Bit-packed IDs store `k·ceil(log2 E)` bits. The mask is smaller
+  when `E + 2 < k·ceil(log2 E)`:
+
+  | Model shape | Mask route bits | Packed ID bits | Smaller |
+  |---|---:|---:|---|
+  | JetMoE, Mixtral: 8 experts, top-2 | 10 | 6 | packed IDs |
+  | 16 experts, top-8 | 18 | 32 | mask (−43% measured) |
+  | Granite: 32 experts, top-8 | 34 | 40 | mask (−20% measured) |
+  | Qwen: 256 experts, top-8 | 258 | 64 | packed IDs, or alphabet sets |
+
+- **A weakness of the cutoff control.** On JetMoE the Elias–Fano cutoff
+  combine costs 33–52% more than mixed arrays, against 3–4% for the
+  checkpoint route. With 8 experts each expert holds a quarter of the tokens
+  and its cutoff search is long.
+
+Limits:
+
+- Only JetMoE's first layer is on this machine, so there is one layer at
+  twelve prompt positions.
+- The alphabet variant is the smallest in used bytes on JetMoE but not once
+  the fixed arena is counted, and its maps are 2–3× slower.
+- For two slots the arena is never used by a sorting router. A two-slot
+  variant could drop it and store the order bit alone. That was not built,
+  because bit-packed IDs would still be smaller.
+
+[Checks](prob-order-checks.csv) · [stage timing](prob-order-timing.csv) ·
+[telemetry](prob-order-telemetry.csv)
+
+```sh
+python -m experiments.compact_moe_route.capture_jetmoe_routes JETMOE_PREFIX WIKITEXT_PARQUET JETMOE_ROUTE_PT   # under the GPU lock
+python -m experiments.compact_moe_route.check_prob_order results/rtx3080/routing-storage/prob-order-checks.csv \
+  --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT --jetmoe JETMOE_ROUTE_PT
+python -m experiments.compact_moe_route.bench_prob_order QWEN_JSONL GRANITE_ROUTE_PT --jetmoe JETMOE_ROUTE_PT   # under the GPU lock
 ```
 

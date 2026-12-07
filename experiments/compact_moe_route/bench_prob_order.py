@@ -50,11 +50,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("qwen_trace", type=Path)
     parser.add_argument("granite_route", type=Path)
+    parser.add_argument("--jetmoe", type=Path, help="routes from capture_jetmoe_routes")
     parser.add_argument("--rounds", type=int, default=31)
     parser.add_argument("--window", type=int, default=512)
     args = parser.parse_args()
     writer = None
-    for model, sample, kind, ids, probs, experts, hidden in cases(args.qwen_trace, args.granite_route):
+    for model, sample, kind, ids, probs, experts, hidden in cases(args.qwen_trace, args.granite_route, args.jetmoe):
         if kind not in ("real", "softmax") or ids.shape[0] < 2048:
             continue
         if model == "granite" and not sample.rstrip("0123456789") + "|" + sample[len(sample.rstrip("0123456789")):] \

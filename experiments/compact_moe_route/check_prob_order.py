@@ -28,7 +28,11 @@ def descending_probs(shape, experts, seed):
     return logits.softmax(-1).half().sort(1, descending=True).values[:, :shape[1]].contiguous()
 
 
-def cases(qwen, granite):
+def cases(qwen, granite, jetmoe=None):
+    if jetmoe is not None:  # real bfloat16 router output of JetMoE-8B layer 0: 8 experts, top-2
+        for route in torch.load(jetmoe, map_location="cpu"):
+            yield "jetmoe", f"{route['split']}_{route['tokens']}", "real", route["ids"].contiguous(), \
+                route["probabilities"].contiguous(), route["experts"], 1024
     for model, layer, split, ids, experts, probs in load_granite(granite, with_probs=True):
         yield model, f"{split}{layer}", "real", ids, probs, experts, 1024
         if layer in (0, 11, 23):
@@ -60,10 +64,11 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--granite", type=Path, required=True)
     parser.add_argument("--qwen", type=Path, required=True)
+    parser.add_argument("--jetmoe", type=Path, help="routes from capture_jetmoe_routes")
     parser.add_argument("--windows", type=int, nargs="+", default=[128, 512])
     args = parser.parse_args()
     rows = []
-    for model, sample, kind, ids, probs, experts, hidden in cases(args.qwen, args.granite):
+    for model, sample, kind, ids, probs, experts, hidden in cases(args.qwen, args.granite, args.jetmoe):
         ids, probs = ids.cuda().contiguous(), probs.cuda().contiguous()
         tokens, top_k = ids.shape
         expected = stable_maps(ids, experts)

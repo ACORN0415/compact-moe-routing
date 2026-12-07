@@ -104,7 +104,7 @@ def _mask_prepare(ids, probs, masks, sorted_probs, exceptions, count, flips, tok
     e = tl.load(ids + address, valid, 0).to(tl.int32)
     raw = tl.load(probs + address, valid, 0)
     p = raw.to(tl.float32)
-    tl.store(masks + token, tl.sum(tl.where(valid, 1 << e, 0), axis=1), token < tokens)
+    tl.store(masks + token, tl.sum(tl.where(valid, 1 << e, 0), axis=1).to(masks.dtype.element_ty), token < tokens)
     position = tl.zeros((tile, k_block), tl.int32)
     rank = tl.zeros((tile, k_block), tl.int32)
     reverse = tl.zeros((tile, k_block), tl.int32)
@@ -226,7 +226,7 @@ def _mask_restore(masks, sorted_probs, slot_ids, slot_probs, flips, tokens, expe
     """Expand each token's expert bit mask and write IDs and probabilities in descending-probability order."""
     token = tl.program_id(0) * block + tl.arange(0, block)
     valid = token < tokens
-    word = tl.load(masks + token, valid, 0)
+    word = tl.load(masks + token, valid, 0).to(tl.int32)
     expert = tl.arange(0, expert_block)
     bits = ((word[:, None] >> expert[None, :]) & 1) * ((expert[None, :] < experts) & valid[:, None])
     place = tl.cumsum(bits, axis=1) - bits
@@ -422,10 +422,11 @@ def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexp
 
 
 def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None, set_code="alphabet",
-                             tie_bits=False):
+                             tie_bits=False, narrow_masks=True):
     """set_code: "alphabet" (window-alphabet rank, section 16) or "mask" (one int32 bit mask per token, <= 32 experts).
 
     tie_bits adds one tie-direction bit per token and shrinks the default arena from tokens / 16 to tokens / 32.
+    narrow_masks stores the bit masks as uint8 for up to 8 experts and uint16 for up to 16.
     """
     tokens, top_k = ids.shape
     if top_k > 8 or tokens > 65536:
@@ -441,7 +442,8 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
         if experts > 32:
             raise ValueError("bit-mask sets hold at most 32 experts")
         # One pass builds masks, expert-order probabilities and exceptions; the counts come from the checkpoint kernels.
-        masks = torch.empty(tokens, dtype=torch.int32, device=ids.device)
+        mask_dtype = torch.uint8 if experts <= 8 else torch.uint16 if experts <= 16 else torch.int32
+        masks = torch.empty(tokens, dtype=mask_dtype if narrow_masks else torch.int32, device=ids.device)
         sorted_probs = torch.empty_like(probs)
         _mask_prepare[(triton.cdiv(tokens, 32),)](ids, probs, masks, sorted_probs, exceptions, count, bits, tokens,
                                                   capacity, top_k, triton.next_power_of_2(top_k), 32, tie_bits)

@@ -27,7 +27,7 @@ class MaskRoute(NamedTuple):
 
 @triton.jit
 def _bits(masks, token, valid, experts: tl.constexpr, expert_block: tl.constexpr):
-    word = tl.load(masks + token, valid, 0)
+    word = tl.load(masks + token, valid, 0).to(tl.int32)  # masks may be uint8 or uint16 for few experts
     expert = tl.arange(0, expert_block)
     return ((word[:, None] >> expert[None, :]) & 1) * ((expert[None, :] < experts) & valid[:, None])
 
