@@ -8782,3 +8782,66 @@ Limits:
 
 [Timing](prob-order-timing.csv) · [checks](prob-order-checks.csv) ·
 [graph replays](prob-order-graph.csv)
+
+## 43. The ATen ops against stored sort maps, whole layer, stock PyTorch only
+
+A review of the PyTorch fork (`moe-checkpoint-routing-aten`) pointed out that
+its commits compare the ATen kernels only with the Triton kernels (where
+ATen is 3–34% slower) and never with the usual way of routing in PyTorch:
+sort the IDs, keep the gather and inverse maps. This section measures that,
+with the source-built fork alone and no Triton. Every method builds its
+route, gathers the expert inputs, runs the gate/up and down grouped GEMMs
+(`torch.nn.functional.grouped_mm`, bfloat16) and reduces to token order.
+
+- `sorted_maps_gather`: stable sort, int64 gather and inverse maps, reduction
+  by gathering (tokens, top-k, hidden) and summing in FP32.
+- `sorted_maps_int32`: the same with int32 maps.
+- `sorted_maps_scatter`: stable sort, gather map and sorted probabilities,
+  reduction by `index_add_`.
+- `aten_checkpoint`: `_moe_checkpoint_route`, `_permute`, `_combine`.
+
+31 paired shuffled rounds of 5 calls, ratios to `sorted_maps_gather`:
+
+| Case | Method | Kept bytes | Layer peak | Layer time (ratio) | Route-only time (ratio) |
+| --- | --- | --- | --- | --- | --- |
+| Granite, 2,048 tokens, 6 layers | sorted maps (int64) | 262,272 | 192.4 MB | 3.2–3.7 ms (1) | 1.04–1.09 ms (1) |
+| | sorted maps (int32) | 131,200 | 192.3 MB | 0.948–1.032 | 0.989–1.042 |
+| | sorted + `index_add_` | 163,968 | 168.3 MB | 0.982–1.087 | 1.105–1.131 |
+| | ATen checkpoint | 320 | 120.1 MB | 2.3–2.6 ms (0.679–0.752) | 0.20 ms (0.181–0.190) |
+| Qwen, 2,048 tokens, 3 layers | sorted maps (int64) | 263,168 | 192.4 MB | 12.3–13.8 ms (1) | 1.10–1.13 ms (1) |
+| | ATen checkpoint | 2,560 | 96.1 MB | 0.928–0.933 | 0.20 ms (0.185–0.191) |
+| Qwen, 12,288 tokens, 3 layers | sorted maps (int64) | 1,573,888 | 1,154.6 MB | 16.4–17.2 ms (1) | 4.8–5.1 ms (1) |
+| | sorted + `index_add_` | 984,064 | 1,010.1 MB | 1.051–1.061 | 1.172–1.193 |
+| | ATen checkpoint | 12,800 | 536.1 MB | 12.4–13.4 ms (0.763–0.780) | 1.0 ms (0.207–0.216) |
+
+What this shows:
+
+- Against stock PyTorch ops the checkpoint ops are a latency gain, not only
+  a storage gain: the routing part is about 5× faster and the whole layer
+  7–32% faster. The upper quartile of every layer ratio is below 1 (at most
+  0.979 on Qwen 2,048 tokens, 0.902 on Granite).
+- The layer's peak allocation above inputs and weights falls 38–54%. That
+  comes almost entirely from the reduction, which never materializes the
+  gathered (tokens, top-k, hidden) tensor; the route itself is 0.1% of the
+  baseline peak (0.07–0.14%), so the smaller route is not what lowers it.
+- Only the checkpoint output equals the slot-order FP32 reference bitwise in
+  all 12 cases. The sum-based baselines match in 3–4 of 12 (difference up to
+  1.2e-4), because their accumulation order is not the slot order.
+
+Limits:
+
+- The baseline is what a user can write with stock ops, not a tuned kernel.
+  Sections 37–40 show that against tuned Triton kernels over mixed arrays the
+  whole layer differs by 4% at most. So the gain here is mostly "fused native
+  kernels instead of sort + gather + sum", and a fused combine over stored
+  maps would get most of the time and peak benefit too. What is specific to
+  the checkpoint format is the kept bytes (320 B against 131–262 KB).
+- Expert weights are random with reduced shapes (hidden 1,024; inner 512 for
+  Granite, 256 for Qwen); routes and Granite probabilities are real, Qwen
+  probabilities are softmax values.
+- Measured under external GPU load (8–83% utilization in the telemetry
+  columns), one RTX 3080, the fork at 5038af1.
+- `grouped_mm` with 256 groups costs about 11 ms regardless of the tokens,
+  which is why the Qwen 2,048-token layers gain least.
+
+[Whole layers with ATen ops](aten-layer.csv)
