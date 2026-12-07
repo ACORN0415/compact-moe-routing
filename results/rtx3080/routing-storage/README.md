@@ -5698,7 +5698,7 @@ the probability tensor has the router's size in every format:
 |---|---:|---:|---:|
 | Granite 2,048 tokens, 512-token windows | 6,464 | 16,704 | 65,856 |
 | Granite 2,048 tokens, 128-token windows | 7,232 | 17,472 | 66,624 |
-| Qwen 4,096 tokens, 512-token windows | 29,696 | 37,888 | 136,192 |
+| Qwen 4,096 tokens, 512-token windows | 29,696 | 37,376 | 135,680 |
 
 All 159 checks passed bitwise against the expert-sorted stable route.
 They cover all 96 Granite cases, 20 Qwen cases (every fourth layer at
@@ -5723,7 +5723,7 @@ Limits: the decode is `k` dependent binary searches per token. The prefix
 recount repeats it for up to `W - 1` tokens per tile. FC1 and combine
 cost is therefore expected to exceed the checkpoint route over borrowed
 IDs, but it is unmeasured. The GPU still had external Windows load
-during this work. Qwen savings over borrowed UInt8 IDs are 22% here and
+during this work. Qwen savings over borrowed UInt8 IDs are 21% here and
 need 49-bit packing.
 [Combinadic route checks](combinadic-route-checks.csv)
 
