@@ -5942,3 +5942,57 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.benc
   --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL --force --rounds 6 \
   --formats checkpoint128 checkpoint512 staged128 staged512 alphabet128 alphabet512
 ```
+
+## 17. Where routing bytes matter
+
+`routing_bytes_model.py` puts routing state next to the tensors a training
+step keeps anyway. It uses Granite (H=1024, I=512, E=32, k=8, 24 layers)
+and Qwen3.6-35B-A3B (H=2048, I=512, E=256, k=8, 40 layers) from their
+configs, with a grouped-GEMM SwiGLU expert block in BF16. The activations
+autograd keeps per MoE layer are the gathered input, the FC1 output, the
+SwiGLU output and the expert output: `T*k*(2H + 6I)` bytes. Routing state
+kept for backward:
+
+| Design | Granite T=2048 | Share | Qwen T=2048 | Share |
+|---|---:|---:|---:|---:|
+| explicit (int64 gather index + int32 slot map) | 196,608 B | 0.167% | 196,608 B | 0.106% |
+| checkpoint (W512, router IDs borrowed from topk) | 320 B | 0.0003% | 2,560 B | 0.0014% |
+| checkpoint + int32 gather index saved by `x[map]` | 65,856 B | 0.056% | 68,096 B | 0.037% |
+
+The shares do not depend on T (checked at 2,048, 16,384 and 65,536
+tokens). So in training, routing state is well under 0.2% of what autograd
+keeps, whatever the format. The checkpoint route's training benefit is
+time (prepare without a sort, section 15), not memory. Its memory benefit
+appears only when the gather map is not saved either. That needs a gather
+op that rebuilds rows in backward, and its backward is the combine with
+unit weights.
+
+Routing bytes do dominate when routes are themselves the stored data.
+One example is routing replay for MoE reinforcement learning. The routes
+an inference engine chose during rollouts are recorded and replayed in
+training so that training uses the same experts. Per million rollout
+tokens across all layers:
+
+| Format | Granite B/token/layer | Granite total | Qwen B/token/layer | Qwen total |
+|---|---:|---:|---:|---:|
+| int32 IDs | 32 | 768 MB | 32 | 1,280 MB |
+| UInt8 IDs | 8 | 192 MB | 8 | 320 MB |
+| combinadic rank (section 12) | 3.0 | 72 MB | 6.125 | 245 MB |
+| window alphabet W512 (section 14, + E-bit mask per window) | 2.99 | 71.7 MB | 5.74 | 229.7 MB |
+
+Here order-free ranks cut storage 2.6× (Qwen) and 2.7× (Granite) below
+UInt8 IDs, and 5.2× / 10.7× below int32. The window alphabet adds only 6%
+for Qwen. These ranks drop the router's slot order, which replay does not
+need, because combine is order-free up to rounding (section 10). That is
+the main limitation for bitwise replay. The probabilities must still come
+from the training-time router, or be stored separately in ascending
+expert order.
+
+This is a byte model, not a measurement. Stored routes are compared by the
+sizes measured in sections 12 and 14 on the real Qwen and Granite routes.
+The activation terms count only the expert block's saved tensors.
+[Routing bytes model](routing-bytes-model.csv)
+
+```sh
+python -m experiments.compact_moe_route.routing_bytes_model results/rtx3080/routing-storage/routing-bytes-model.csv
+```
