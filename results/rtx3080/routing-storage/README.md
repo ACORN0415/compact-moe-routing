@@ -6147,9 +6147,9 @@ With 512-token segments, the parallel format keeps the 25% (Qwen) and 14%
 (Granite) savings of the serial exact-k coder in section 18. The two used
 different coded data, so the numbers are close but not directly
 comparable. 128-token segments give up about 3 points in exchange for 4×
-more independent decoders. The coder spends the first 5-30% of its
-decisions per token on the experts most likely to appear. That keeps the
-search short: 149 of 256 decisions for Qwen and 24 of 32 for Granite.
+more independent decoders. Visiting likely experts first keeps the
+search short: 149 of 256 decisions per token for Qwen and 24 of 32 for
+Granite.
 
 The reference coder is still pure Python, with float probabilities that
 encoder and decoder compute identically. A GPU or C++ version would use
