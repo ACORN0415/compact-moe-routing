@@ -64,10 +64,12 @@ def main():
         reference = combine(source, expected[2], probs, token_tiles=True)
         tied = int((probs[:, :-1] == probs[:, 1:]).any(1).sum())
         descending = int((probs[:, :-1] >= probs[:, 1:]).all(1).sum())
-        for window in args.windows:
+        for window, set_code in [(w, c) for w in args.windows for c in ("alphabet", "mask") if c != "mask" or experts <= 32]:
             capacity = tokens if kind in ("all_equal", "unsorted", "coarse_ties") else None
-            route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, capacity=capacity)
-            default = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window)
+            route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, capacity=capacity,
+                                                              set_code=set_code)
+            default = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window,
+                                                                set_code=set_code)
             space = prob_order_route.workspaces(route, tokens)
             slot_ids, slot_probs = prob_order_route.restore(route, tokens, space)
             out = torch.empty(ids.numel(), dtype=torch.int32, device="cuda")
@@ -84,10 +86,11 @@ def main():
             }
             count = int(route.count)
             rows.append(dict(model=model, sample=sample, probabilities=kind, tokens=tokens, experts=experts, top_k=top_k,
-                             window=window, descending_tokens=descending, tied_tokens=tied, exceptions=count,
+                             window=window, set_code=set_code, descending_tokens=descending, tied_tokens=tied, exceptions=count,
                              default_capacity=default.exceptions.numel(),
                              fits_default_capacity=count <= default.exceptions.numel(),
-                             set_route_bytes=alphabet_route.resident_bytes(route.base), exception_bytes=8 * count,
+                             set_route_bytes=prob_order_route.resident_bytes(route) - 8 * min(count, route.exceptions.numel()) - 4,
+                             exception_bytes=8 * count,
                              resident_bytes=prob_order_route.resident_bytes(route),
                              uint8_ids_plus_checkpoints=ids.numel() + route.base.offsets.nbytes + route.base.checkpoints.nbytes,
                              **checks, all_equal=all(checks.values())))

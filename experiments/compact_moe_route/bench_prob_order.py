@@ -77,6 +77,9 @@ def main():
                                                   window_tokens=window)
         prepares["prob_order"] = partial(prob_order_route.prepare_prob_order_route, ids, probs, experts,
                                          window_tokens=window)
+        if experts <= 32:
+            prepares["prob_order_mask"] = partial(prob_order_route.prepare_prob_order_route, ids, probs, experts,
+                                                  window_tokens=window, set_code="mask")
         routes = {name: prepare() for name, prepare in prepares.items()}
         selects, ranks, combines, resident = {}, {}, {}, {}
         for name in ("mixed_arrays", "mixed_arrays#control", "cutoff_ef16"):
@@ -97,6 +100,14 @@ def main():
         selects["prob_order"] = partial(prob_order_route.expand_prob_order, route, tokens, space, out, expert_order=True)
         ranks["prob_order"] = partial(prob_order_route.expand_prob_order, route, tokens, space, out, expert_order=False)
         combines["prob_order"] = partial(prob_order_route.combine_prob_order, source, route, tokens, space)
+        if experts <= 32:
+            masked = routes["prob_order_mask"]
+            mask_space = prob_order_route.workspaces(masked, tokens)
+            selects["prob_order_mask"] = partial(prob_order_route.expand_prob_order, masked, tokens, mask_space, out,
+                                                 expert_order=True)
+            ranks["prob_order_mask"] = partial(prob_order_route.expand_prob_order, masked, tokens, mask_space, out,
+                                               expert_order=False)
+            combines["prob_order_mask"] = partial(prob_order_route.combine_prob_order, source, masked, tokens, mask_space)
         free = routes["alphabet_order_free"]
         space = dict(space, sorted_ids=torch.empty_like(space["slot_ids"]))
         selects["alphabet_order_free"] = partial(alphabet_route.expand_alphabet, free, tokens, expert_order=True,
@@ -122,6 +133,8 @@ def main():
             "alphabet_order_free": alphabet_route.resident_bytes(free),
             "prob_order": prob_order_route.resident_bytes(route, allocated=True),
         }
+        if experts <= 32:
+            resident["prob_order_mask"] = prob_order_route.resident_bytes(routes["prob_order_mask"], allocated=True)
         from experiments.compact_moe_route.bench import bytes_used
         resident["mixed_arrays"] = bytes_used(routes["mixed_arrays"])
         resident["cutoff_ef16"] = bytes_used(routes["cutoff_ef16"])
@@ -133,7 +146,7 @@ def main():
             row = dict(model=model, sample=sample, probabilities=kind, tokens=tokens, experts=experts, hidden=hidden,
                        window=window, method=name, slot_order_kept=name != "alphabet_order_free", outputs_equal=True,
                        resident_bytes=resident[name], prepare_peak_bytes=peaks[name],
-                       exceptions=int(route.count) if name == "prob_order" else "")
+                       exceptions=int(route.count) if name.startswith("prob_order") else "")
             for stage, result in stages.items():
                 us, ratio, q1, q3 = result.get(name, ("", "", "", ""))
                 row.update({f"{stage}_us": us, f"{stage}_ratio": ratio, f"{stage}_q1": q1, f"{stage}_q3": q3})

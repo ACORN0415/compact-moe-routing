@@ -6643,7 +6643,8 @@ combine must keep anyway, so the order costs no bytes beyond the exceptions.
 
 ### Correctness
 
-All 116 checks passed. In every case:
+All 214 checks passed (116 with the window-alphabet set code and 98 with
+the bit-mask set code described below). In every case:
 
 - the restored IDs equal the router's IDs;
 - the restored probabilities are bitwise equal;
@@ -6669,7 +6670,7 @@ checkpoint route is charged UInt8 IDs.
 
 Times are medians in µs at a 512-token window, from 31 shuffled rounds. The
 same-code control stayed within ±5% for every stage except the 12,288-token
-combine. External load was present (GPU utilization 38–100%, median 85%).
+combine. External load was present (GPU utilization 37–100%, median 83%).
 
 | Case | Method | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -6677,7 +6678,8 @@ combine. External load was present (GPU utilization 38–100%, median 85%).
 | Granite 2,048 | Elias–Fano cutoffs | 17,024 | 11.4 | 18,944 | 3.3 | 3.2 | 1.03–1.04 |
 | Granite 2,048 | checkpoint 512 | 16,704 | 4.6 | 1,024 | 3.8 | 3.7 | 1.03–1.04 |
 | Granite 2,048 | order-free alphabet (section 16) | 6,484 | 24.6 | 43,008 | 12.6 | — | 1.19–1.20 |
-| Granite 2,048 | **probability order** | **7,512** | 28.3 | 43,008 | 10.0 | 11.6 | 1.19–1.21 |
+| Granite 2,048 | **probability order** | **7,512** | 28.3 | 43,008 | 10.0 | 11.6 | 1.20–1.21 |
+| Granite 2,048 | **probability order, bit-mask sets** | 9,540 | 17.9 | 43,520 | 6.0 | 7.6 | 1.12 |
 | Qwen 2,048 | mixed arrays | 66,560 | 43.5 | 539,136 | 2.1 | 1.2 | 1.00 |
 | Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.9 | 34,816 | 4.1 | 4.0 | 1.02–1.03 |
 | Qwen 2,048 | checkpoint 512 | 18,944 | 5.1 | 2,560 | 4.0 | 3.9 | 1.02–1.03 |
@@ -6691,6 +6693,17 @@ combine. External load was present (GPU utilization 38–100%, median 85%).
 
 The order-free alphabet row does not keep slot order. It is listed only to
 show what restoring the order costs on top of it.
+
+### A cheaper set code for up to 32 experts
+
+The order rule does not depend on how the sets are stored. For models with at
+most 32 experts, one int32 bit mask per token (section 11) replaces the
+window-alphabet rank. Decoding a mask needs no table search.
+
+On Granite this variant holds 9,540 B, which is 43% below the checkpoint
+route with UInt8 IDs. It prepares in 17.9 µs and builds the FC1 and rank maps
+in 6.0 and 7.6 µs, about 1.6–2.1× the checkpoint route. Its combine costs 12%
+more than mixed arrays. It does not apply to Qwen's 256 experts.
 
 ### What this shows
 
@@ -6711,7 +6724,8 @@ show what restoring the order costs on top of it.
   the order. At 12,288 tokens the wider probes cost more than they save
   (24.2 against 20.6 µs for FC1).
 - **Trade-off.** The checkpoint route with UInt8 IDs remains the better
-  default. The probability-order route fits when routing state is held for a
+  default. For up to 32 experts, the bit-mask variant is the middle point:
+  43% fewer bytes for about twice the map time. The probability-order route fits when routing state is held for a
   long time and read rarely, for example state saved across many layers for a
   later backward pass.
 

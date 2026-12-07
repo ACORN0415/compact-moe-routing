@@ -22,12 +22,12 @@ import torch
 import triton
 import triton.language as tl
 
-from experiments.compact_moe_route import alphabet_route
-from experiments.compact_moe_route.checkpoint_route import combine_checkpoints, expand_checkpoints
+from experiments.compact_moe_route import alphabet_route, mask_route
+from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, combine_checkpoints, expand_checkpoints
 
 
 class ProbOrderRoute(NamedTuple):
-    base: alphabet_route.AlphabetRoute  # sets as window-alphabet ranks, probabilities in ascending expert order
+    base: NamedTuple  # AlphabetRoute or MaskRoute: sets, with probabilities in ascending expert order
     exceptions: torch.Tensor  # int64 (capacity,): token << 32 | 4-bit positions per slot, in arbitrary order
     count: torch.Tensor  # int32 (1,): exceptions found; lookups are valid only if count <= capacity
 
@@ -120,6 +120,34 @@ def _decode_restore(words, bit_offsets, table, alphabet, sizes, sorted_probs, sl
 
 
 @triton.jit
+def _mask_restore(masks, sorted_probs, slot_ids, slot_probs, tokens, experts: tl.constexpr,
+                  expert_block: tl.constexpr, top_k: tl.constexpr, k_block: tl.constexpr, block: tl.constexpr):
+    """Expand each token's expert bit mask and write IDs and probabilities in descending-probability order."""
+    token = tl.program_id(0) * block + tl.arange(0, block)
+    valid = token < tokens
+    word = tl.load(masks + token, valid, 0)
+    expert = tl.arange(0, expert_block)
+    bits = ((word[:, None] >> expert[None, :]) & 1) * ((expert[None, :] < experts) & valid[:, None])
+    place = tl.cumsum(bits, axis=1) - bits
+    column = tl.arange(0, k_block)
+    e = tl.zeros((block, k_block), tl.int32)
+    for j in tl.static_range(top_k):
+        chosen = tl.sum(tl.where((bits != 0) & (place == j), expert[None, :], 0), axis=1)
+        e = tl.where(column[None, :] == j, chosen[:, None], e)
+    present = valid[:, None] & (column[None, :] < top_k)
+    raw = tl.load(sorted_probs + token[:, None] * top_k + column[None, :], present, 0)
+    p = raw.to(tl.float32)
+    rank = tl.zeros((block, k_block), tl.int32)
+    for i in tl.static_range(top_k):
+        other = tl.load(sorted_probs + token * top_k + i, valid, 0).to(tl.float32)
+        before = (other[:, None] > p) | ((other[:, None] == p) & (i < column[None, :]))
+        rank += before.to(tl.int32)
+    target = token[:, None] * top_k + rank
+    tl.store(slot_ids + target, e.to(slot_ids.dtype.element_ty), present)
+    tl.store(slot_probs + target, raw, present)
+
+
+@triton.jit
 def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexpr, k_block: tl.constexpr):
     """Rewrite one exception token from the default order to its stored slot order."""
     index = tl.program_id(0)
@@ -138,14 +166,18 @@ def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexp
         tl.store(slot_probs + token * top_k + slot, tl.gather(p, source, 0), valid)
 
 
-def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None):
+def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None, set_code="alphabet"):
+    """set_code: "alphabet" (window-alphabet rank, section 16) or "mask" (one int32 bit mask per token, <= 32 experts)."""
     tokens, top_k = ids.shape
     if top_k > 8:
         raise ValueError("exception codes hold at most 8 slots")
     if capacity is None:
         capacity = max(16, tokens // 16)
     ids, probs = ids.contiguous(), probs.contiguous()
-    base = alphabet_route.prepare_alphabet_route(ids, probs, experts, window_tokens=window_tokens)
+    if set_code == "mask":
+        base = mask_route.prepare_mask_route(ids, probs, experts, window_tokens=window_tokens)
+    else:
+        base = alphabet_route.prepare_alphabet_route(ids, probs, experts, window_tokens=window_tokens)
     exceptions = torch.empty(capacity, dtype=torch.int64, device=ids.device)
     count = torch.zeros(1, dtype=torch.int32, device=ids.device)
     _exceptions[(triton.cdiv(tokens, 64),)](ids, probs, exceptions, count, tokens, capacity, top_k,
@@ -153,23 +185,39 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
     return ProbOrderRoute(base, exceptions, count)
 
 
+def _is_mask(route):
+    return isinstance(route.base, mask_route.MaskRoute)
+
+
+def _checkpoints(route):
+    base = route.base
+    return CheckpointRoute(base.offsets, base.checkpoints, base.window_tokens)
+
+
 def resident_bytes(route, *, allocated=False):
     """Base route plus the exceptions in use (or the whole arena with allocated=True)."""
     capacity = route.exceptions.numel()
     used = capacity if allocated else min(int(route.count), capacity)
-    return alphabet_route.resident_bytes(route.base) + 8 * used + route.count.nbytes
+    base = route.base
+    if _is_mask(route):
+        set_bytes = base.masks.nbytes + base.offsets.nbytes + base.checkpoints.nbytes
+    else:
+        set_bytes = alphabet_route.resident_bytes(base)
+    return set_bytes + 8 * used + route.count.nbytes
 
 
 def workspaces(route, tokens):
     """Transient lookup buffers; allocate once outside a captured graph."""
     base = route.base
     experts = base.offsets.numel()
-    windows = base.bit_offsets.numel() - 1
-    device = base.words.device
-    return dict(slot_ids=torch.empty(tokens, base.top_k, dtype=alphabet_route.workspace_dtype(experts), device=device),
-                slot_probs=torch.empty_like(base.probs),
-                alphabet=torch.empty((windows, experts), dtype=torch.int32, device=device),
-                sizes=torch.empty(windows + 1, dtype=torch.int32, device=device))
+    device = base.offsets.device
+    space = dict(slot_ids=torch.empty(tokens, base.top_k, dtype=alphabet_route.workspace_dtype(experts), device=device),
+                 slot_probs=torch.empty_like(base.probs))
+    if not _is_mask(route):
+        windows = base.bit_offsets.numel() - 1
+        space.update(alphabet=torch.empty((windows, experts), dtype=torch.int32, device=device),
+                     sizes=torch.empty(windows + 1, dtype=torch.int32, device=device))
+    return space
 
 
 def restore(route, tokens, space, *, patch=True, block=None):
@@ -181,18 +229,23 @@ def restore(route, tokens, space, *, patch=True, block=None):
     base = route.base
     top_k = base.top_k
     experts = base.offsets.numel()
-    windows = base.bit_offsets.numel() - 1
     k_block = triton.next_power_of_2(top_k)
-    if experts > 256:
-        raise ValueError("the two-level search covers at most 256 experts")
     if block is None:
         block = 16
-    alphabet_route._active_lists[(windows,)](base.checkpoints, base.offsets, space["alphabet"], space["sizes"], experts,
-                                             triton.next_power_of_2(experts), windows)
-    _decode_restore[(triton.cdiv(tokens, block),)](
-        base.words, base.bit_offsets, base.table, space["alphabet"], space["sizes"], base.probs,
-        space["slot_ids"], space["slot_probs"], tokens, experts, top_k, k_block, experts > 16,
-        base.window_tokens, block)
+    if _is_mask(route):
+        _mask_restore[(triton.cdiv(tokens, block),)](base.masks, base.probs, space["slot_ids"], space["slot_probs"],
+                                                     tokens, experts, triton.next_power_of_2(experts), top_k, k_block,
+                                                     block)
+    else:
+        if experts > 256:
+            raise ValueError("the two-level search covers at most 256 experts")
+        windows = base.bit_offsets.numel() - 1
+        alphabet_route._active_lists[(windows,)](base.checkpoints, base.offsets, space["alphabet"], space["sizes"],
+                                                 experts, triton.next_power_of_2(experts), windows)
+        _decode_restore[(triton.cdiv(tokens, block),)](
+            base.words, base.bit_offsets, base.table, space["alphabet"], space["sizes"], base.probs,
+            space["slot_ids"], space["slot_probs"], tokens, experts, top_k, k_block, experts > 16,
+            base.window_tokens, block)
     if patch:
         capacity = route.exceptions.numel()
         _patch[(capacity,)](space["slot_ids"], space["slot_probs"], route.exceptions, route.count, capacity, top_k, k_block)
@@ -202,10 +255,9 @@ def restore(route, tokens, space, *, patch=True, block=None):
 def expand_prob_order(route, tokens, space, destination, *, expert_order):
     """FC1 map (expert_order=True) or the slot-order rank map."""
     ids, _ = restore(route, tokens, space, patch=not expert_order)
-    return expand_checkpoints(ids, alphabet_route.checkpoint_view(route.base), destination, expert_order=expert_order,
-                              tile_tokens="auto")
+    return expand_checkpoints(ids, _checkpoints(route), destination, expert_order=expert_order, tile_tokens="auto")
 
 
 def combine_prob_order(source, route, tokens, space):
     ids, probs = restore(route, tokens, space)
-    return combine_checkpoints(source, ids, probs, alphabet_route.checkpoint_view(route.base))
+    return combine_checkpoints(source, ids, probs, _checkpoints(route))
