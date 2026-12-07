@@ -5675,3 +5675,61 @@ process caused it.
 flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.check_mask_route \
   results/rtx3080/routing-storage/mask-route-checks.csv --granite GRANITE_ROUTE_PT
 ```
+
+## 12. Bit-packed combinadic route on CUDA
+
+This section implements the combinadic code from section 10 for up to 256
+experts and top-16, with ranks of at most 63 bits. Preparation runs one
+Triton program per window. It ranks each slot among its token's experts,
+writes the probabilities in that ascending order and sums
+`C(e_i, i)` from a binomial table. It then ORs the rank into a
+bit-packed `int32` word stream with atomics, spanning up to three words.
+The window's expert counts form checkpoints as before. A lookup decodes
+each token greedily, from `i = k` down to 1. Each step binary-searches
+the table column `C(., i)` below the previous expert, in
+`ceil(log2(E + 1))` steps. The recount of the window prefix decodes 32
+tokens at a time. The tile's own tokens then give expert-major rows from
+an exclusive token-wise sum of expert hits.
+
+Resident index bytes include offsets, checkpoints and the packed ranks;
+the probability tensor has the router's size in every format:
+
+| Route | Packed ranks + checkpoints (B) | Checkpoints + borrowed UInt8 IDs (B) | Checkpoints + borrowed int32 IDs (B) |
+|---|---:|---:|---:|
+| Granite 2,048 tokens, 512-token windows | 6,464 | 16,704 | 65,856 |
+| Granite 2,048 tokens, 128-token windows | 7,232 | 17,472 | 66,624 |
+| Qwen 4,096 tokens, 512-token windows | 29,696 | 37,888 | 136,192 |
+
+All 159 checks passed bitwise against the expert-sorted stable route.
+They cover all 96 Granite cases, 20 Qwen cases (every fourth layer at
+two 4,096-token offsets, with synthetic probabilities) and 40 synthetic
+cases. The synthetic cases include partial last windows, 60, 64, 128 and
+256 experts, top-4 and top-6, and a single token. Three CUDA Graph
+replays with changing router outputs also matched. Each check compares
+the decoded sets, reordered probabilities, offsets, checkpoints, both
+maps and the BF16 combine.
+
+The first version counted the window's `(token, slot)` IDs with
+`tl.histogram(tl.reshape(block_2d, ...), mask=tl.reshape(mask_2d, ...))`.
+With Triton 3.8 it miscounted whenever the mask was partly false. The
+same values loaded as a flat 1D block, or histogrammed without a mask,
+counted correctly. The fix counts flat loads at preparation and compares
+expert lanes during the prefix recount. Every earlier masked histogram
+in this repository takes a directly loaded 1D block; only histogram
+outputs are reshaped there, so earlier results are unaffected.
+[Histogram repro](../../../experiments/compact_moe_route/check_histogram_reshape.py)
+
+Limits: the decode is `k` dependent binary searches per token. The prefix
+recount repeats it for up to `W - 1` tokens per tile. FC1 and combine
+cost is therefore expected to exceed the checkpoint route over borrowed
+IDs, but it is unmeasured. The GPU still had external Windows load
+during this work. Qwen savings over borrowed UInt8 IDs are 22% here and
+need 49-bit packing.
+[Combinadic route checks](combinadic-route-checks.csv)
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.check_mask_route \
+  results/rtx3080/routing-storage/combinadic-route-checks.csv --format combinadic \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.check_histogram_reshape
+```
