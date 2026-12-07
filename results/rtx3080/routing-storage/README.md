@@ -42,6 +42,18 @@ ordered combine can reconstruct the ranks in place.
   peak. Its FC1 and rank maps cost 1.2–2.0× the cutoffs (rank) because each
   tile recounts its window prefix. The fused combine is within 2–4% of mixed
   arrays on Granite.
+- Sizing the lookup tile to the GPU (section 24) removes most of that lookup
+  penalty. Checkpoint-128 then matches or beats the Elias–Fano cutoffs on
+  every real case at equal bytes, and checkpoint-512 is 25% smaller on Qwen
+  at 0.90–1.29× the cutoffs' lookup time.
+- Combine differences can only be resolved at 2,048 tokens under the external
+  load (section 25). There every compact format costs 1–8% over mixed arrays.
+- Smallest strictly lossless route (section 26): store each token's expert
+  set and recover the slot order by sorting the stored probabilities, with an
+  exception list for ties. It restores the router's exact ID and probability
+  tensors in all 214 checks. Resident bytes fall 55% (Granite) and 19% (Qwen)
+  below checkpoints plus UInt8 IDs, at 2.6–3.7× the map time. A bit-mask
+  variant for up to 32 experts saves 43% at about 2× the map time.
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
   router's ID tensor dominates the resident route. Entropy-coding the IDs
   with the free per-window counts saves at most 18% for Qwen and 7% for
@@ -6600,6 +6612,14 @@ Sections 10–22 saved bytes by dropping the router's slot order, which is why
 they are not lossless under this study's criterion. Section 9 showed that
 with slot order kept, the IDs can shrink by at most 7–18%. This section
 removes that conflict for routers that emit slots in score order.
+
+**Fixed-width ordered codes do not help.** A code that keeps slot order
+inside the ID code itself gains little. Indexing each slot into the window's
+active experts, or ranking the ordered k-tuple among them, stays within 10%
+of packed IDs on Qwen (7.20 against 8 bits per assignment at a 64-token
+alphabet window, mask included) and within 2.4% on Granite (4.88 against 5
+bits). [Ordered alphabet sizes](ordered-alphabet-sizes.csv), from
+`python -m experiments.compact_moe_route.ordered_alphabet_sizes`.
 
 **Observation.** The slot order is not independent information when the
 probabilities are kept. In all 98,304 real Granite tokens (48 layers × 2,048
