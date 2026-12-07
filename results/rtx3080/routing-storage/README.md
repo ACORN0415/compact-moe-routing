@@ -5632,3 +5632,46 @@ Preparation and lookup times are unmeasured.
 python -m experiments.compact_moe_route.order_free_sets results/rtx3080/routing-storage/order-free-sets.csv \
   --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT
 ```
+
+## 11. Expert-mask route on CUDA
+
+This section implements the order-free mask from section 10 for up to 32
+experts. Preparation runs one Triton program per window. It ORs each
+token's top-k IDs into an `int32` mask and writes the token's
+probabilities in ascending expert order. The slot is the population
+count of the lower mask bits. It also stores the window's expert counts,
+then scans them into checkpoints and inclusive expert ends as in the
+checkpoint route. A lookup tile expands its tokens' masks into a
+token-by-expert bit matrix. An exclusive cumulative sum over tokens,
+plus the checkpoint and the recounted window prefix, gives each
+assignment's expert-major row. An exclusive cumulative sum over experts
+gives its canonical slot. Unlike the checkpoint route, the tile needs no
+sort. Combine adds the weighted rows in ascending expert order.
+
+After preparation the route keeps masks, offsets, checkpoints and the
+reordered probabilities. The router's ID tensor is no longer read. For
+the 2,048-token Granite prefills the resident index is 8,512 bytes at
+512-token windows and 9,280 bytes at 128-token windows. The checkpoint
+route reads a borrowed 16,384-byte UInt8 or 65,536-byte int32 ID tensor
+plus 320 or 1,088 bytes. Both formats keep a probability tensor of the
+same size.
+
+All 123 checks passed bitwise. They cover 96 real Granite cases (24
+layers × two prefills × windows of 128 and 512) and 24 synthetic cases.
+The synthetic cases include a single token, unaligned windows,
+65,536 top-1 assignments and clustered routes with 1–32 experts. They
+compare masks, reordered probabilities, offsets, checkpoints, the FC1
+gather map, the slot-to-row map and the BF16 combine. The reference
+for every comparison is the expert-sorted stable route from section 10.
+In three CUDA Graph replays the router IDs and probabilities changed
+between replays, and the gather map, offsets and combine still matched.
+
+Timing is deferred. During this work the Windows desktop held the GPU
+at 18–45% utilization with SM clocks of 390–465 MHz. No WSL-visible
+process caused it.
+[Mask route checks](mask-route-checks.csv)
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.check_mask_route \
+  results/rtx3080/routing-storage/mask-route-checks.csv --granite GRANITE_ROUTE_PT
+```
