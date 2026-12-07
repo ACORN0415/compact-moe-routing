@@ -6550,6 +6550,23 @@ Limits:
 - These are timings under load. The same-code control bounds the run-to-run
   drift at about 10%.
 
+**Run without external load.** Run c repeated run b after the external video
+decode stopped (decoder 0%, GPU utilization at a median of 7%). The ratios
+did not move:
+
+| Ratio (per case) | Run b, under load | Run c, no decode load |
+|---|---:|---:|
+| checkpoint-128 auto / EF cutoffs, Qwen | 0.75–1.10 | 0.73–1.09 |
+| checkpoint-128 auto / EF cutoffs, Granite | 0.88–0.97 | 0.87–0.97 |
+| checkpoint-512 auto / EF cutoffs, Qwen | 0.90–1.29 | 0.87–1.28 |
+| checkpoint-512 auto / EF cutoffs, Granite | 1.11–1.25 | 1.12–1.25 |
+| auto / old default tile, Qwen | 0.72–0.84 | 0.72–0.85 |
+| auto / old default tile, Granite | 0.54–0.67 | 0.54–0.68 |
+
+So the map timings taken under load in sections 23–24 hold. Only the large
+combines needed the quieter GPU (section 25).
+[Run c](checkpoint-tile-sweep-c.csv)
+
 **UInt8 IDs are a timed configuration.** Sections 23–26 charge the
 checkpoint route for UInt8 router IDs. A paired run timed the same lookups on
 UInt8 and int32 ID tensors, after checking every map and combine output on
