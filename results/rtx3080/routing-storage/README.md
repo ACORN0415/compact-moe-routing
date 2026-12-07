@@ -7936,3 +7936,44 @@ Limits:
 [whole layers](full-layer-routes.csv) · [telemetry](full-layer-routes-telemetry.csv) ·
 [backward lookups](backward-lookups.csv) · [telemetry](backward-lookups-telemetry.csv)
 
+## 35. Reorder the probabilities in place to cut the bit-mask preparation peak
+
+In section 34 the bit-mask route has the largest preparation peak of the
+compact routes (43,520 B on Granite against 1,024 B for the checkpoint route
+and 18,944 B for the Elias–Fano cutoffs). Three quarters of that peak is not
+route state. It is the copy of the probabilities in ascending expert order
+(2 B per assignment), which replaces the router's slot-order tensor.
+
+`in_place_probs=True` writes the reordered probabilities into the caller's
+tensor instead. This is safe because a preparation program loads all
+probabilities of its 32 tokens before it stores any, and programs cover
+disjoint tokens. The route then owns the tensor. The slot-order values are
+recovered by the restore step, bitwise.
+
+| Case | Peak with a copy | Peak in place | Resident B (used) |
+|---|---:|---:|---:|
+| Granite 2,048 | 43,520 | 10,752 | 8,776 |
+| JetMoE 2,048 | 12,800 | 4,608 | 2,388 |
+| 16 experts, 12,288 tokens | 226,304 | 29,696 | 26,916 |
+
+The in-place peak is the route itself plus the unused part of the arena.
+On Granite it is below both cutoff controls (18,944 and 20,992 B) and the
+bit-packed route (12,288 B).
+
+Correctness: in all 284 bit-mask check rows the in-place route equals the
+copying route (masks, probabilities, checkpoints, direction bits, exception
+set), it reuses the caller's tensor, and restoring it returns the router's
+probabilities bitwise. The kernel is the same, so preparation time is
+unchanged; it was not timed again, because a timing loop cannot call an
+in-place preparation twice on the same tensor.
+
+Limits:
+
+- The caller must give up the slot-order probability tensor. A consumer that
+  needs it between preparation and lookup has to keep a copy or run the
+  restore step.
+- Only the bit-mask sets support it. The alphabet sets build their
+  probabilities in another kernel.
+
+[Checks](prob-order-checks.csv) (columns `in_place_equal`, `in_place_prepare_peak_bytes`)
+

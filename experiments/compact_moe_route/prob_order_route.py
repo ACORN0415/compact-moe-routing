@@ -422,11 +422,13 @@ def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexp
 
 
 def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None, set_code="alphabet",
-                             tie_bits=False, narrow_masks=True):
+                             tie_bits=False, narrow_masks=True, in_place_probs=False):
     """set_code: "alphabet" (window-alphabet rank, section 16) or "mask" (one int32 bit mask per token, <= 32 experts).
 
     tie_bits adds one tie-direction bit per token and shrinks the default arena from tokens / 16 to tokens / 32.
     narrow_masks stores the bit masks as uint8 for up to 8 experts and uint16 for up to 16.
+    in_place_probs (bit-mask sets only) reorders the caller's probability tensor into expert order instead of
+    allocating a copy. The route then owns that tensor; the slot-order values come back through restore().
     """
     tokens, top_k = ids.shape
     if top_k > 8 or tokens > 65536:
@@ -444,7 +446,8 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
         # One pass builds masks, expert-order probabilities and exceptions; the counts come from the checkpoint kernels.
         mask_dtype = torch.uint8 if experts <= 8 else torch.uint16 if experts <= 16 else torch.int32
         masks = torch.empty(tokens, dtype=mask_dtype if narrow_masks else torch.int32, device=ids.device)
-        sorted_probs = torch.empty_like(probs)
+        # In place is safe: a program loads all probabilities of its tokens before it stores any, and tiles are disjoint.
+        sorted_probs = probs if in_place_probs else torch.empty_like(probs)
         _mask_prepare[(triton.cdiv(tokens, 32),)](ids, probs, masks, sorted_probs, exceptions, count, bits, tokens,
                                                   capacity, top_k, triton.next_power_of_2(top_k), 32, tie_bits)
         counts = prepare_checkpoints(ids, experts, window_tokens=window_tokens)
