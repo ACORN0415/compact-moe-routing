@@ -8,6 +8,39 @@ produced by the router are excluded for every format. GPU allocator peak is repo
 separately. Experiments use an RTX 3080 (SM86), PyTorch 2.14.0+cu132, Triton 3.8.0,
 and Transformers 5.22.2.
 
+## Summary
+
+The recommended format is the token-window checkpoint route
+([details](#token-window-checkpoints-without-slot-codes)). It stores each
+expert's local count at every internal boundary of a fixed token window,
+plus 32-bit expert ends. Lookups reuse the router's top-k ID tensor, so the
+format keeps no per-slot payload. Each tile recounts its window prefix and
+groups its own slots stably by expert. This yields both stable maps, and
+ordered combine can reconstruct the ranks in place.
+
+| Format | Qwen 12,288 tokens (B) | Granite 2,048 tokens (B) |
+|---|---:|---:|
+| Mixed-width maps (baseline) | 590,848 | 65,664 |
+| Sampled bidirectional bitmap | 443,392 | 8,832 |
+| Rounded cutoffs (section 8) | 160,768 | 19,072 |
+| Checkpoints every 128 tokens | 49,664 | 1,088 |
+| Checkpoints every 512 tokens | 12,800 | 320 |
+
+- Correctness: the expert ends, both stable maps and FP16 combine matched the
+  stable-sort reference bitwise. This held in 432 CUDA Graph replays with
+  changing inputs and with real Qwen layer-19 and Granite expert weights at FC1,
+  FC2, combine and full-layer output.
+- Later subsections refine the checkpoint route. They add adaptive and packed
+  checkpoints, shared patch slots and predictive anchors. These cut Granite
+  4,096-token metadata to about 1.6 KB within a fixed, graph-capturable arena.
+- Lookups also read the original int32 ID tensor (393,216 B for Qwen, 65,536 B
+  for Granite). The table excludes it, as it excludes the router output for
+  every format.
+- Open: the speed of checkpoint preparation and lookup against the baselines
+  is unmeasured. Every timing attempt since the checkpoint subsections stopped
+  at the baseline check. Windows desktop GPU load (3–42% utilization, video
+  decode) was present, and WSL cannot see or stop that load.
+
 ## 1. Sampled prefixes for the bidirectional bitmap
 
 The existing bitmap stores an absolute row prefix beside each 32-token word.
