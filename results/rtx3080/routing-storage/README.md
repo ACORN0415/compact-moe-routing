@@ -6831,6 +6831,8 @@ measured routes of the target model.
 expert ID instead of ascending gives 588 instead of 1,058 exceptions on the
 real float16 Granite routes, and 5,184 instead of 5,738 in bfloat16. The
 route keeps the ascending rule.
+[Exception rates](prob-order-exception-rates.csv), from
+`python -m experiments.compact_moe_route.prob_order_exception_rates OUT.csv --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT`.
 
 Limits:
 
