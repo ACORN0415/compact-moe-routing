@@ -6543,3 +6543,53 @@ Limits:
 ```sh
 python -m experiments.compact_moe_route.checkpoint_tile_sweep QWEN_JSONL GRANITE_ROUTE_PT   # run a and b under the GPU lock
 ```
+
+## 25. Paired combine timing: what the load allows us to resolve
+
+Section 23 could not resolve Qwen combine differences. This run pairs the
+methods more tightly:
+
+- All methods are shuffled inside each of 41 rounds (8 combines per graph
+  replay).
+- Each method is reported as its per-round ratio to mixed arrays, so slow
+  drift cancels.
+- A second copy of mixed arrays is the same-code control.
+- The staged checkpoint combine uses the `auto` lookup tile of section 24.
+
+Every output matched the stable-sort combine bitwise before timing. External
+load was present: GPU utilization had a median of 41% and a range of 37–100%.
+
+**Resolved cases (2,048 tokens).** The control's ratio is 0.998–1.000 with an
+interquartile range below 1.1%. The table gives the range of per-case median
+ratios to mixed arrays, over three Qwen layers (hidden 2,048, about 109 µs)
+and six Granite cases (hidden 1,024, about 57 µs).
+
+| Method | Qwen, 2,048 tokens | Granite, 2,048 tokens |
+|---|---:|---:|
+| mixed arrays (control copy) | 0.998–1.000 | 0.998–1.000 |
+| checkpoint 128, fused | 1.020–1.029 | 1.011–1.034 |
+| checkpoint 512, fused | 1.023–1.035 | 1.029–1.046 |
+| checkpoint 128, auto rank map then combine | 1.031–1.033 | 1.050–1.059 |
+| checkpoint 512, auto rank map then combine | 1.036–1.041 | 1.064–1.070 |
+| Elias–Fano cutoffs | 1.018–1.036 | 1.032–1.040 |
+| rounded cutoffs | 1.019–1.034 | 1.066–1.081 |
+
+Every compact format costs 1–8% over mixed arrays in the combine. The fused
+checkpoint combine costs 1.1–4.6%, the same band as the Elias–Fano cutoffs
+(1.8–4.0%). The staged form adds a further 1–3 points on Granite, where the
+combine itself is short.
+
+**Unresolved cases (4,096 and 12,288 Qwen tokens).** The same-code control
+has an interquartile range of 0.70–1.40, and at 4,096 tokens the timings are
+bimodal (about 270 and 380 µs). No method's median ratio leaves that band.
+So under this load, combine differences on outputs of 16 MB and more cannot
+be measured, for any format. This is a limit of the measurement condition,
+not evidence that the formats are equal there. The map timings of sections
+23–24 are unaffected: their control drift stayed near 1–2% at the median.
+
+[Paired combine](checkpoint-combine-paired.csv) ·
+[telemetry](checkpoint-combine-paired-telemetry.csv)
+
+```sh
+python -m experiments.compact_moe_route.checkpoint_combine_paired QWEN_JSONL GRANITE_ROUTE_PT   # under the GPU lock
+```
