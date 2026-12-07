@@ -6121,3 +6121,43 @@ segments and priors with the exact-k stop of section 18 is untested.
 python -m experiments.compact_moe_route.segmented_codes results/rtx3080/routing-storage/segmented-codes.csv \
   --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
 ```
+
+## 20. One coder: segments, a shipped prior and the exact-k stop
+
+`segmented_coder.py` combines sections 18 and 19 in a real range coder.
+Each S-token segment is its own stream. It starts its adaptive counts from
+a one-byte-per-entry prior table fit on other data of the same model:
+Granite development for the validation part, and the first Qwen half for
+the second half. So the table would ship with the model, not with the
+routes. Inside a segment, experts are visited by descending recency count,
+then by descending prior rate, then by index. Coding stops at k experts
+(section 18). The byte counts include each stream's 5 flush bytes and a
+uint32 offset per segment. Coded data: Granite validation layers 0, 11
+and 23 (2,048 tokens each), and Qwen layers 3, 19 and 35 (second half,
+6,601 tokens each). All 12 round trips are lossless.
+
+| Model | Segment | Bytes | Bits per assignment | vs combinadic | vs UInt8 | Segment overhead | Decisions per token |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen | 128 | 95,218 | 4.81 | −21.5% | −39.9% | 1.5% | 149 |
+| Qwen | 512 | 91,104 | 4.60 | −24.9% | −42.5% | 0.4% | 148 |
+| Granite | 128 | 16,531 | 2.69 | −10.3% | −66.4% | 2.6% | 24 |
+| Granite | 512 | 15,922 | 2.59 | −13.6% | −67.6% | 0.7% | 24 |
+
+With 512-token segments, the parallel format keeps the 25% (Qwen) and 14%
+(Granite) savings of the serial exact-k coder in section 18. The two used
+different coded data, so the numbers are close but not directly
+comparable. 128-token segments give up about 3 points in exchange for 4×
+more independent decoders. The coder spends the first 5-30% of its
+decisions per token on the experts most likely to appear. That keeps the
+search short: 149 of 256 decisions for Qwen and 24 of 32 for Granite.
+
+The reference coder is still pure Python, with float probabilities that
+encoder and decoder compute identically. A GPU or C++ version would use
+integer counts with the same contexts, and its throughput is the next
+thing to measure.
+[Segmented range coder round trips](segmented-coder.csv)
+
+```sh
+python -m experiments.compact_moe_route.segmented_coder results/rtx3080/routing-storage/segmented-coder.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+```
