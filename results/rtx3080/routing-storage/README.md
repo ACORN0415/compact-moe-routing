@@ -8890,7 +8890,7 @@ to mixed arrays (int32 at these sizes):
   the 65,536-token batch cut into eight segments the lookups time the same as
   the plain route in the same rounds (67.3 against 67.3 µs, 72.4 against
   72.4 µs), so the base load is not measurable.
-- Correctness: 22 route checks (offsets, both maps, bitwise combine), among
+- Correctness: 21 route checks (offsets, both maps, bitwise combine), among
   them segments of 512–2,048 tokens on standard inputs, one segment per
   window, and 131,072 tokens that all pick the same eight experts (the
   largest stored count, 65,024).
