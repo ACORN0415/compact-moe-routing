@@ -6978,9 +6978,14 @@ decode load (decoder 0%).
   faster at 2,048 tokens, at 46% fewer bytes than checkpoints plus UInt8 IDs.
   The alphabet variant costs 5–9% at 128–512 tokens and under 1% at 2,048
   tokens, at 58% fewer bytes.
-- **The route is a small share of the layer.** Route work is 5–10% of the
+- **The route is a small share of the layer.** Route work is 9–12% of the
   layer for mixed arrays and 5–7% for the checkpoint route. The grouped GEMMs
   take the rest.
+- **Break-even for reuse.** From the Granite stage times of section 26, mixed
+  arrays cost about 36 µs more to prepare and save about 1.2 µs per FC1 map
+  and 1.5 µs per combine. A route would have to serve roughly 13 FC1-plus-
+  combine pairs per preparation before mixed arrays win. This figure is
+  derived from the stage medians, not measured as a reuse run.
 
 Limits:
 
