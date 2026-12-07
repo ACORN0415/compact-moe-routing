@@ -289,6 +289,15 @@ def restore(route, tokens, space, *, patch=True, block=None, fan=None):
 
 def expand_prob_order(route, tokens, space, destination, *, expert_order):
     """FC1 map (expert_order=True) or the slot-order rank map."""
+    base = route.base
+    if expert_order and _is_mask(route):
+        # The FC1 map does not depend on slot order, so it is read straight from the bit masks.
+        experts = base.offsets.numel()
+        tile = min(base.window_tokens, 64)
+        mask_route._expand[(triton.cdiv(tokens, tile),)](
+            base.masks, base.checkpoints, base.offsets, destination, tokens, experts, base.window_tokens, tile,
+            triton.next_power_of_2(experts), base.window_tokens, base.top_k, True)
+        return destination
     ids, _ = restore(route, tokens, space, patch=not expert_order)
     return expand_checkpoints(ids, _checkpoints(route), destination, expert_order=expert_order, tile_tokens="auto")
 
