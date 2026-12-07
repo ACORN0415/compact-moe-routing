@@ -23,7 +23,9 @@ import triton
 import triton.language as tl
 
 from experiments.compact_moe_route import alphabet_route, mask_route
-from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, combine_checkpoints, expand_checkpoints
+from experiments.compact_moe_route.checkpoint_route import (
+    CheckpointRoute, combine_checkpoints, expand_checkpoints, prepare_checkpoints,
+)
 
 
 class ProbOrderRoute(NamedTuple):
@@ -65,6 +67,45 @@ def _exceptions(ids, probs, exceptions, count, tokens, capacity, top_k: tl.const
             factorial = factorial * (top_k - s)
         lehmer = tl.sum(tl.where(valid, digit * weight[None, :], 0), axis=1)
         first = tl.atomic_add(count, found)  # arena order is arbitrary; every token appears once
+        index = first + tl.cumsum(differs) - differs
+        tl.store(exceptions + index, (token << 16) | lehmer, (differs != 0) & (index < capacity))
+
+
+@triton.jit
+def _mask_prepare(ids, probs, masks, sorted_probs, exceptions, count, tokens, capacity, top_k: tl.constexpr,
+                  k_block: tl.constexpr, tile: tl.constexpr):
+    """Bit masks, probabilities in ascending expert order and the exception list, in one pass over the router output."""
+    token = tl.program_id(0) * tile + tl.arange(0, tile)
+    slot = tl.arange(0, k_block)
+    valid = (token[:, None] < tokens) & (slot[None, :] < top_k)
+    address = token[:, None] * top_k + slot[None, :]
+    e = tl.load(ids + address, valid, 0).to(tl.int32)
+    raw = tl.load(probs + address, valid, 0)
+    p = raw.to(tl.float32)
+    tl.store(masks + token, tl.sum(tl.where(valid, 1 << e, 0), axis=1), token < tokens)
+    position = tl.zeros((tile, k_block), tl.int32)
+    rank = tl.zeros((tile, k_block), tl.int32)
+    for i in tl.static_range(top_k):
+        other_p = tl.load(probs + token * top_k + i, token < tokens, 0).to(tl.float32)
+        other = tl.load(ids + token * top_k + i, token < tokens, 0).to(tl.int32)
+        position += (other[:, None] < e).to(tl.int32)
+        before = (other_p[:, None] > p) | ((other_p[:, None] == p) & (other[:, None] < e))
+        rank += before.to(tl.int32)
+    tl.store(sorted_probs + token[:, None] * top_k + position, raw, valid)
+    differs = (tl.sum((valid & (rank != slot[None, :])).to(tl.int32), axis=1) != 0).to(tl.int32)
+    found = tl.sum(differs)
+    if found != 0:
+        digit = tl.zeros((tile, k_block), tl.int32)
+        for t in tl.static_range(top_k):
+            later = tl.sum(tl.where(slot[None, :] == t, position, 0), axis=1)
+            digit += ((later[:, None] < position) & (slot[None, :] < t)).to(tl.int32)
+        weight = tl.zeros((k_block,), tl.int32)
+        factorial = 1
+        for s in tl.static_range(top_k - 1, -1, -1):
+            weight = tl.where(slot == s, factorial, weight)
+            factorial = factorial * (top_k - s)
+        lehmer = tl.sum(tl.where(valid, digit * weight[None, :], 0), axis=1)
+        first = tl.atomic_add(count, found)
         index = first + tl.cumsum(differs) - differs
         tl.store(exceptions + index, (token << 16) | lehmer, (differs != 0) & (index < capacity))
 
@@ -206,12 +247,20 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
     if capacity is None:
         capacity = max(16, tokens // 16)
     ids, probs = ids.contiguous(), probs.contiguous()
-    if set_code == "mask":
-        base = mask_route.prepare_mask_route(ids, probs, experts, window_tokens=window_tokens)
-    else:
-        base = alphabet_route.prepare_alphabet_route(ids, probs, experts, window_tokens=window_tokens)
     exceptions = torch.empty(capacity, dtype=torch.int32, device=ids.device)
     count = torch.zeros(1, dtype=torch.int32, device=ids.device)
+    if set_code == "mask":
+        if experts > 32:
+            raise ValueError("bit-mask sets hold at most 32 experts")
+        # One pass builds masks, expert-order probabilities and exceptions; the counts come from the checkpoint kernels.
+        masks = torch.empty(tokens, dtype=torch.int32, device=ids.device)
+        sorted_probs = torch.empty_like(probs)
+        _mask_prepare[(triton.cdiv(tokens, 64),)](ids, probs, masks, sorted_probs, exceptions, count, tokens, capacity,
+                                                  top_k, triton.next_power_of_2(top_k), 64)
+        counts = prepare_checkpoints(ids, experts, window_tokens=window_tokens)
+        base = mask_route.MaskRoute(masks, sorted_probs, counts.offsets, counts.checkpoints, window_tokens, top_k)
+        return ProbOrderRoute(base, exceptions, count)
+    base = alphabet_route.prepare_alphabet_route(ids, probs, experts, window_tokens=window_tokens)
     _exceptions[(triton.cdiv(tokens, 64),)](ids, probs, exceptions, count, tokens, capacity, top_k,
                                             triton.next_power_of_2(top_k), 64)
     return ProbOrderRoute(base, exceptions, count)

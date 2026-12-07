@@ -56,12 +56,13 @@ ordered combine can reconstruct the ranks in place.
   tensors in all 270 checks. Resident bytes fall 58% (Granite) and 20–22%
   (Qwen) below checkpoints plus UInt8 IDs, at 2.4–3.4× the map time. A
   bit-mask variant for up to 32 experts saves 46% with a faster FC1 map and a
-  2.2× slower rank map.
+  2.2× slower rank map. Its one-pass preparation takes 7.9 µs, below the
+  Elias–Fano cutoffs' 11.1 µs.
 - End to end (section 27): in whole Granite layers with real weights, the
   checkpoint route gives the fastest layer, 3–7% faster than mixed arrays,
   because the route is prepared on every forward pass and its preparation is
-  9× faster. The bit-mask probability-order route is as fast as mixed arrays
-  (0.983–1.002×).
+  9× faster. The bit-mask probability-order route is 2–4% faster than mixed
+  arrays (0.963–0.978×) at 46% fewer bytes than the checkpoint route.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
   the section 26 run without external decode load. Bytes charge UInt8 router
   IDs where a route reads them. Combine is the ratio to mixed arrays.
@@ -72,7 +73,7 @@ ordered combine can reconstruct the ranks in place.
   | Elias–Fano cutoffs | 17,024 | 11.1 | 3.2 | 3.1 | 1.03–1.04 |
   | checkpoint 512 | 16,704 | 4.5 | 3.7 | 3.7 | 1.02–1.04 |
   | checkpoint 512, bit-packed IDs | 11,244 | 5.8 | 4.8 | 4.7 | 1.04–1.05 |
-  | probability order, bit-mask sets | 9,028 | 17.8 | 3.0 | 8.0 | 1.10–1.12 |
+  | probability order, bit-mask sets | 9,028 | 7.9 | 3.0 | 8.0 | 1.10–1.13 |
   | probability order, alphabet sets | 7,000 | 27.8 | 9.8 | 11.9 | 1.18–1.23 |
 
   | Qwen, 12,288 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
@@ -6812,7 +6813,7 @@ video decode load (decoder 0%), so the 12,288-token combine is resolved too.
 | Granite 2,048 | checkpoint 512, bit-packed IDs | 11,244 | 5.8 | 12,288 | 4.8 | 4.7 | 1.04–1.05 |
 | Granite 2,048 | order-free alphabet (section 16) | 6,484 | 23.9 | 43,008 | 12.3 | — | 1.16–1.21 |
 | Granite 2,048 | **probability order** | **7,000** | 27.8 | 43,008 | 9.8 | 11.9 | 1.18–1.23 |
-| Granite 2,048 | **probability order, bit-mask sets** | 9,028 | 17.8 | 43,008 | 3.0 | 8.0 | 1.10–1.12 |
+| Granite 2,048 | **probability order, bit-mask sets** | 9,028 | 7.9 | 43,008 | 3.0 | 8.0 | 1.10–1.13 |
 | Qwen 2,048 | mixed arrays | 66,560 | 43.3 | 539,136 | 2.0 | 1.2 | 1.00 |
 | Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.8 | 34,816 | 4.1 | 4.0 | 1.02–1.03 |
 | Qwen 2,048 | checkpoint 512 | 18,944 | 5.0 | 2,560 | 4.1 | 4.0 | 1.02 |
@@ -6882,11 +6883,23 @@ most 32 experts, one int32 bit mask per token (section 11) replaces the
 window-alphabet rank. Decoding a mask needs no table search.
 
 On Granite this variant holds 9,028 B, which is 46% below the checkpoint
-route with UInt8 IDs. It prepares in 17.8 µs. Its FC1 map takes 3.0 µs,
+route with UInt8 IDs. Its FC1 map takes 3.0 µs,
 faster than the checkpoint route's 3.7 µs, because that map does not depend
 on slot order and is read straight from the masks. Its rank map takes 8.0 µs,
 about 2.2× the checkpoint route. Its combine costs 10–12% more than mixed
 arrays. It does not apply to Qwen's 256 experts.
+
+Preparation is one fused kernel plus the checkpoint count. For each token the
+kernel sorts the top-k slots by expert ID once and from that writes the bit
+mask, the probabilities in expert order and, when the probability sort would
+not reproduce the slot order, the exception entry. The first version ran
+these as separate launches and took 17.8 µs. The fused version takes 7.9 µs on
+Granite and 8.9 µs on the 12,288-token density inputs (0.18–0.20× mixed
+arrays, same-code control within ±1%). That is below the Elias–Fano cutoffs
+(11.1 µs) and 1.7× the checkpoint route (4.6 µs). The mask row in the table
+above is from this rerun (31 shuffled rounds, decoder 0%); the other rows
+moved by at most 0.3 µs. All 270 checks and 200 graph replays were repeated
+with the fused kernel and are exact.
 
 ### What this shows
 
@@ -7005,22 +7018,26 @@ decode load (decoder 0%).
 | 128 | mixed arrays | 279.9 | 1.00 | 26.5 | 1.00 |
 | 128 | Elias–Fano cutoffs | 270.5 | 0.958–0.969 | 15.4 | 0.58–0.59 |
 | 128 | checkpoint 512, UInt8 IDs | 265.3 | 0.934–0.949 | 12.3 | 0.46–0.47 |
-| 128 | probability order, bit-mask sets | 278.9 | 0.987–1.001 | 25.5 | 0.89–0.97 |
+| 128 | probability order, bit-mask sets | 273.8 | 0.970–0.978 | 19.3 | 0.66–0.73 |
 | 128 | probability order, alphabet sets | 302.5 | 1.071–1.100 | 46.8 | 1.70–1.78 |
 | 512 | mixed arrays | 370.3 | 1.00 | 44.5 | 1.00 |
 | 512 | Elias–Fano cutoffs | 357.5 | 0.957–0.966 | 27.1 | 0.61 |
 | 512 | checkpoint 512, UInt8 IDs | 351.2 | 0.937–0.948 | 24.2 | 0.54–0.55 |
-| 512 | probability order, bit-mask sets | 371.3 | 0.992–1.002 | 41.9 | 0.94–0.95 |
+| 512 | probability order, bit-mask sets | 360.9 | 0.963–0.977 | 31.6 | 0.71 |
 | 512 | probability order, alphabet sets | 392.1 | 1.052–1.059 | 62.5 | 1.40–1.41 |
 | 2,048 | mixed arrays | 1,042.5 | 1.00 | 98.7 | 1.00 |
 | 2,048 | Elias–Fano cutoffs | 1,013.4 | 0.972–0.976 | 69.8 | 0.70–0.71 |
 | 2,048 | checkpoint 512, UInt8 IDs | 1,004.8 | 0.963–0.968 | 67.5 | 0.68–0.69 |
-| 2,048 | probability order, bit-mask sets | 1,024.9 | 0.983–0.985 | 85.4 | 0.86–0.87 |
+| 2,048 | probability order, bit-mask sets | 1,022.0 | 0.973–0.976 | 75.1 | 0.75–0.77 |
 | 2,048 | probability order, alphabet sets | 1,048.2 | 1.004–1.008 | 106.2 | 1.07–1.09 |
 
 The bit-mask variant builds its FC1 map straight from the masks with the
 section-11 kernel, because that map does not depend on slot order. Only the
 combine restores the order.
+
+The bit-mask rows are from a rerun with its fused preparation (section 26).
+In that rerun the mixed-array medians were 280.3, 371.6 and 1,049.8 µs, and
+the other formats' ratios moved by at most 0.006.
 
 ### What this shows
 
@@ -7033,9 +7050,9 @@ combine restores the order.
   preparation is paid on every forward pass. The per-stage lookup penalty of
   sections 23–24 is therefore more than repaid.
 - **The smallest routes cost little or nothing end to end.** The bit-mask
-  probability-order route is never slower than mixed arrays by more than
-  0.2%, and is 1.5–1.7% faster at 2,048 tokens, at 46% fewer bytes than
-  checkpoints plus UInt8 IDs. The alphabet variant costs 5–10% at 128–512
+  probability-order route is 2–4% faster than mixed arrays at every size, and
+  within 1% of the Elias–Fano cutoffs, at 46% fewer bytes than checkpoints
+  plus UInt8 IDs. The alphabet variant costs 5–10% at 128–512
   tokens and under 1% at 2,048 tokens, at 58% fewer bytes.
 - **The route is a small share of the layer.** Route work is 9–12% of the
   layer for mixed arrays and 5–7% for the checkpoint route. The grouped GEMMs
@@ -7057,7 +7074,7 @@ The control copy stayed within 0.995–1.006.
 |---|---:|---:|---:|---:|
 | checkpoint 512, UInt8 IDs | 0.64–0.66 | 0.88–0.90 | 0.98–1.01 | 1.01–1.03 |
 | Elias–Fano cutoffs | 0.70–0.71 | 0.89–0.90 | 0.97–0.99 | 0.99–1.01 |
-| probability order, bit-mask sets | 0.83–0.84 | 0.98–1.00 | 1.06–1.08 | 1.08–1.10 |
+| probability order, bit-mask sets | 0.72–0.74 | 0.95–0.97 | 1.05–1.07 | 1.08–1.10 |
 | probability order, alphabet sets | 1.03–1.04 | 1.17–1.19 | 1.24–1.27 | 1.27–1.29 |
 
 - The checkpoint route is 34–36% cheaper than mixed arrays for a single
@@ -7065,8 +7082,8 @@ The control copy stayed within 0.995–1.006.
 - The Elias–Fano cutoffs follow the same curve and stay level with mixed
   arrays at 64 pairs. They are the better choice above about 16 pairs.
 - The probability-order routes pay their decode on every combine. The
-  bit-mask variant is 16–17% ahead for a single pass, level at 4 pairs and
-  8–10% behind at 64. Both are storage formats rather than repeated-lookup
+  bit-mask variant is 26–28% ahead for a single pass, 3–5% ahead at 4 pairs
+  and 8–10% behind at 64. Both are storage formats rather than repeated-lookup
   formats.
 
 Limits:
