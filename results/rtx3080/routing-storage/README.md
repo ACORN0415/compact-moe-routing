@@ -6164,37 +6164,38 @@ python -m experiments.compact_moe_route.segmented_coder results/rtx3080/routing-
 
 ## 21. Native decode throughput of segmented routes
 
-`native/route_decoder.cpp` is a C++ decoder for section 20's streams. It
-visits experts by recency bucket and then by the static prior order, which
-is the same order the Python encoder sorts into. It uses the same double
-precision probability expression, so it reads the Python-encoded bytes
-unchanged. `segmented_decoder_bench.py` encodes one Granite layer (11,
-validation, 2,048 tokens) and one Qwen layer (19, second half, 6,602
-tokens) with a shipped prior. It then decodes the streams with 1, 4 and
-12 threads (best of 20 runs). Segments are spread across threads, and
-every run checks its output against the original routes. All runs were
-lossless. The 12-core CPU was shared with a PyTorch build (load average
-about 3.6) during the run.
+`native/route_decoder.cpp` is a C++ decoder for section 20's streams. For
+each token it counting-sorts the static prior order into recency buckets,
+highest recency first. That reproduces the order the Python encoder sorts
+into. It uses the same double precision probability expression, so it
+reads the Python-encoded bytes unchanged. `segmented_decoder_bench.py`
+encodes one Granite layer (11, validation, 2,048 tokens) and one Qwen
+layer (19, second half, 6,602 tokens) with a shipped prior. It then
+decodes the streams with 1, 4 and 12 threads (best of 20 runs). Segments
+are spread across threads, and every run checks its output against the
+original routes. All runs were lossless. The 12-core CPU was shared with
+a PyTorch build (load average about 3.8) during the run.
 
 | Model | Segment | 1 thread | 4 threads | 12 threads |
 |---|---:|---:|---:|---:|
-| Qwen layer 19 | 128 | 0.38 M tokens/s | 0.95 M | 1.26 M |
-| Qwen layer 19 | 512 | 0.35 M | 0.98 M | 1.15 M |
-| Granite layer 11 | 128 | 1.96 M | 3.86 M | 2.12 M |
-| Granite layer 11 | 512 | 2.05 M | 4.13 M | 2.54 M |
+| Qwen layer 19 | 128 | 0.55 M tokens/s | 1.68 M | 2.15 M |
+| Qwen layer 19 | 512 | 0.55 M | 1.79 M | 2.40 M |
+| Granite layer 11 | 128 | 2.33 M | 4.48 M | 2.16 M |
+| Granite layer 11 | 512 | 2.28 M | 4.68 M | 2.49 M |
 
-A single thread decodes a Qwen layer at about 0.36 M tokens/s, or 2.9 M
-assignments/s. That is roughly 150 binary decisions per token at about
-55 M decisions/s. Granite is 5× faster, with 24 decisions per token. The
-inputs are small: 2,048 Granite tokens are 16 or 4 segments, so 12
-threads mostly measure thread start-up. Scaling should be judged from
-the Qwen rows. Replaying a million rollout tokens over 40 Qwen layers
-(40 M layer-tokens) would take about 110 s on one thread and 30-35 s on
-12 threads, by this rate. That is slower than reading UInt8 IDs. It can
-run ahead of training as a background loader, but it is not free. The
-decoder has not been optimized: it rescans the expert order for each
-recency bucket, uses double-precision probabilities, and has no GPU
-version.
+A single thread decodes a Qwen layer at 0.55 M tokens/s, or 4.4 M
+assignments/s. That is about 150 binary decisions per token at 82 M
+decisions/s. The first version rescanned the expert order for every
+recency bucket and reached only 0.38 M tokens/s. Replacing the double
+division with an integer expression changed nothing (0.55 M), so the
+remaining cost is the serial range decoder and its branches. Granite
+decodes 4× faster, with 24 decisions per token. Its inputs are small:
+2,048 tokens are only 16 or 4 segments, so 12 threads mostly measure
+thread start-up. Judge scaling from the Qwen rows. By these rates,
+replaying a million rollout tokens over 40 Qwen layers (40 M layer-tokens)
+takes about 73 s on one thread and 17-19 s on 12 threads. That is slower
+than reading UInt8 IDs. It can run ahead of training as a background
+loader, but it is not free. There is no GPU version.
 [Native decode throughput](segmented-decoder-throughput.csv)
 
 ```sh

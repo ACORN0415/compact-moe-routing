@@ -58,38 +58,37 @@ struct Model {
 void decode_segment(const Model& m, const uint8_t* data, size_t size, int tokens, int32_t* out) {
   const int states = m.history + 1;
   std::vector<int> seen(m.experts * states, 0), hits(m.experts * states, 0), recent(m.experts, 0);
-  std::vector<int> ring(static_cast<size_t>(m.history) * m.top_k + 1, 0);
+  std::vector<int> visit(m.experts), bucket_start(states + 1);
   std::vector<char> found(m.experts);
   Decoder dec(data, size);
   for (int t = 0; t < tokens; ++t) {
+    // Counting sort of the static prior order into recency buckets, highest
+    // recency first: the visit order of the encoder.
+    std::fill(bucket_start.begin(), bucket_start.end(), 0);
+    for (int e = 0; e < m.experts; ++e) bucket_start[m.history - recent[e] + 1]++;
+    for (int b = 0; b < states; ++b) bucket_start[b + 1] += bucket_start[b];
+    for (int j = 0; j < m.experts; ++j) {
+      const int e = m.order[j];
+      visit[bucket_start[m.history - recent[e]]++] = e;
+    }
     std::fill(found.begin(), found.end(), 0);
-    int count = 0, position = 0;
-    bool done = false;
-    // Visit experts by descending recency count, then the static prior order.
-    for (int n = m.history; n >= 0 && !done; --n) {
-      for (int j = 0; j < m.experts && !done; ++j) {
-        const int e = m.order[j];
-        if (recent[e] != n) continue;
-        if (count == m.top_k) { done = true; break; }
-        if (m.experts - position == m.top_k - count) {
-          // Every expert from here on is chosen: finish the remaining order.
-          for (int n2 = n; n2 >= 0; --n2)
-            for (int j2 = (n2 == n ? j : 0); j2 < m.experts; ++j2)
-              if (recent[m.order[j2]] == n2) found[m.order[j2]] = 1;
-          count = m.top_k;
-          done = true;
-          break;
-        }
-        const int s = e * states + n;
-        double p = (hits[s] + m.weight * m.rates[s]) / (seen[s] + m.weight) * (1 << kBits);
-        uint32_t p1 = static_cast<uint32_t>(static_cast<int64_t>(p));
-        p1 = std::min<uint32_t>(std::max<uint32_t>(p1, 1), (1u << kBits) - 1);
-        const int b = dec.bit(p1);
-        if (b) { found[e] = 1; ++count; }
-        ++seen[s];
-        hits[s] += b;
-        ++position;
+    int count = 0;
+    for (int position = 0; position < m.experts; ++position) {
+      if (count == m.top_k) break;
+      if (m.experts - position == m.top_k - count) {
+        for (int j = position; j < m.experts; ++j) found[visit[j]] = 1;
+        break;
       }
+      const int e = visit[position];
+      const int s = e * states + recent[e];
+      double p = (hits[s] + m.weight * m.rates[s]) / (seen[s] + m.weight) * (1 << kBits);
+      uint32_t p1 = static_cast<uint32_t>(static_cast<int64_t>(p));
+      p1 = std::min<uint32_t>(std::max<uint32_t>(p1, 1), (1u << kBits) - 1);
+      const int b = dec.bit(p1);
+      found[e] = static_cast<char>(found[e] | b);
+      count += b;
+      ++seen[s];
+      hits[s] += b;
     }
     int k = 0;
     for (int e = 0; e < m.experts; ++e)
