@@ -42,6 +42,15 @@ def cases(qwen, granite):
         yield "qwen36", f"layers_concat_{tokens}", stream[:tokens].contiguous(), 256, 512, 65536, True
     # Eight segments where one would do: what the extra base load costs against the plain route.
     yield "qwen36", "layers_concat_65536_seg8192", stream[:65536].contiguous(), 256, 512, 8192, True
+    # Density inputs at two segments: uniform and skewed (Zipf-weighted) top-k draws.
+    for experts, top_k in ((8, 2), (64, 2), (32, 8), (256, 8), (256, 32)):
+        for skew in (False, True):
+            g = torch.Generator().manual_seed(experts * 100 + top_k)
+            scores = torch.rand(131072, experts, generator=g)
+            if skew:
+                scores = scores.log() * torch.arange(1, experts + 1).float()  # Gumbel-style: expert e weighted 1/e
+            ids = scores.topk(top_k, 1).indices.int().contiguous()
+            yield "synthetic", f"{'zipf' if skew else 'uniform'}_{experts}x{top_k}_131072", ids, experts, 512, 65536, True
     parts = [ids for _, _, _, ids, _ in load_granite(granite)]
     experts = next(iter(load_granite(granite)))[4]
     yield "granite", f"layers_concat_{sum(len(p) for p in parts)}", torch.cat(parts).contiguous(), experts, 512, 65536, True
@@ -88,9 +97,12 @@ def main():
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--repeats", type=int, default=4)
+    parser.add_argument("--only", help="run only samples whose name contains this text")
     args = parser.parse_args()
     rows = []
     for model, sample, ids, experts, window, segment_tokens, timed in cases(args.qwen, args.granite):
+        if args.only and args.only not in sample:
+            continue
         ids = ids.cuda().contiguous()
         tokens, top_k = ids.shape
         g = torch.Generator(device="cuda").manual_seed(17)

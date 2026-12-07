@@ -8911,4 +8911,25 @@ Limits:
   first row group, which is why only its same-round comparison is quoted.
 - Rows per batch are limited to 2^28 routes by the combine's packed key.
 
-[Segmented checkpoints](segmented-checkpoints.csv)
+### Density inputs at 131,072 tokens
+
+Uniform and skewed (expert e weighted 1/e) top-k draws, two segments, same
+pairing. Ratios to int32 mixed arrays, uniform / skewed:
+
+| Experts × top-k | Bytes (mixed) | Prepare | FC1 map | Rank map | Combine |
+| --- | --- | --- | --- | --- | --- |
+| 8 × 2 | 4,144 (2,097,184) | 0.083 / 0.084 | 0.29 / 0.13 | 3.06 / 2.95 | 1.031 / 1.026 |
+| 64 × 2 | 33,152 (2,097,408) | 0.083 / 0.100 | 1.89 / 0.21 | 4.52 / 3.13 | 1.020 / 1.025 |
+| 32 × 8 | 16,576 (8,388,736) | 0.037 / 0.039 | 0.49 / 0.15 | 3.09 / 2.93 | 1.007 / 1.004 |
+| 256 × 8 | 132,608 (8,389,632) | 0.045 / 0.045 | 2.19 / 0.19 | 2.97 / 2.97 | 1.003 / 1.008 |
+| 256 × 32 | 132,608 (33,555,456) | 0.024 / 0.025 | 3.52 / 0.86 | 5.28 / 5.33 | 1.110 / 1.084 |
+
+All ten are exact. The pattern of the real batches holds: 63–506× fewer
+bytes, preparation 10–42× faster, the rank map 3–5× a copy of the stored
+array (9–227 µs more), the combine within 3% except top-32 (1.08–1.11 with
+quartiles 0.93–1.27, same-code control 0.83–1.13, so not resolved from
+noise in this run). The FC1 map of mixed arrays is itself 3–5× slower on the
+skewed draws, which is why the recount wins there.
+
+[Segmented checkpoints](segmented-checkpoints.csv) ·
+[density inputs](segmented-checkpoints-density.csv)

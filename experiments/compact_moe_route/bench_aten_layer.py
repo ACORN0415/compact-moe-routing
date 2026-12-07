@@ -142,6 +142,13 @@ def cases(args):
             g = torch.Generator().manual_seed(layer)
             probs = (torch.randn(tokens, 256, generator=g) * 1.5).softmax(-1).sort(1, descending=True).values
             yield "qwen36", f"layer{layer}", ids, probs[:, :ids.shape[1]].contiguous(), 256, 1024, 256
+    # Beyond one 65,536-token segment: the trace's layers one after another, smaller hidden size to fit 10 GB.
+    stream = layers.permute(1, 0, 2).reshape(-1, layers.shape[-1])
+    for tokens in args.large_tokens:
+        ids = stream[:tokens].contiguous()
+        g = torch.Generator().manual_seed(tokens)
+        probs = (torch.randn(tokens, 16, generator=g) * 1.5).softmax(-1).sort(1, descending=True).values
+        yield "qwen36", f"layers_concat_{tokens}", ids, probs[:, :ids.shape[1]].contiguous(), 256, 256, 128
 
 
 @torch.inference_mode()
@@ -153,6 +160,8 @@ def main():
     parser.add_argument("--rounds", type=int, default=31)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--window", type=int, default=512)
+    parser.add_argument("--large-tokens", type=int, nargs="*", default=[],
+                        help="extra batches above 65,536 tokens (needs the segmented ops)")
     args = parser.parse_args()
     rows = []
     for model, sample, ids, probs, experts, hidden, inner in cases(args):
