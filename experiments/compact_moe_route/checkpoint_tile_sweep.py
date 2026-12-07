@@ -47,6 +47,8 @@ def main():
     parser.add_argument("granite_route", type=Path)
     parser.add_argument("--windows", type=int, nargs="+", default=(128, 512))
     parser.add_argument("--tiles", type=int, nargs="+", default=(8, 16, 32, 64, 128))
+    parser.add_argument("--pairwise-tiles", type=int, nargs="*", default=(4, 8, 16, 32),
+                        help="tile sizes for the sort-free pairwise ranking")
     args = parser.parse_args()
     writer = None
     for model, sample, array, experts in cases(args.qwen_trace, args.granite_route):
@@ -65,6 +67,17 @@ def main():
                 out = torch.empty(ids.numel(), dtype=torch.int32, device="cuda")
                 selects[name] = lambda r=route, t=tile, o=out: expand_checkpoints(ids, r, o, expert_order=True, tile_tokens=t)
                 ranks[name] = lambda r=route, t=tile, o=out: expand_checkpoints(ids, r, o, expert_order=False, tile_tokens=t)
+                torch.testing.assert_close(selects[name]().long(), expected[1].long(), rtol=0, atol=0)
+                torch.testing.assert_close(ranks[name]().long(), expected[2].long(), rtol=0, atol=0)
+            for tile in args.pairwise_tiles:
+                if tile > window:
+                    continue
+                name = f"checkpoint{window}_pairwise{tile}"
+                out = torch.empty(ids.numel(), dtype=torch.int32, device="cuda")
+                selects[name] = lambda r=route, t=tile, o=out: expand_checkpoints(ids, r, o, expert_order=True,
+                                                                               tile_tokens=t, pairwise=True)
+                ranks[name] = lambda r=route, t=tile, o=out: expand_checkpoints(ids, r, o, expert_order=False,
+                                                                             tile_tokens=t, pairwise=True)
                 torch.testing.assert_close(selects[name]().long(), expected[1].long(), rtol=0, atol=0)
                 torch.testing.assert_close(ranks[name]().long(), expected[2].long(), rtol=0, atol=0)
         select_us, rank_us = time_batched(selects, 43), time_batched(ranks, 47)

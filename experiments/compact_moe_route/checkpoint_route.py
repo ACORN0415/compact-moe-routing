@@ -1052,7 +1052,39 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
                            anchor_sample_groups, shifted_anchors, anchor_unit_bytes, grouped_anchors, inline_anchor_groups)
 
 
-def expand_checkpoints(ids, route, destination, *, expert_order, tile_tokens=None):
+@triton.jit
+def _expand_pairwise(ids, checkpoints, ends, destination, size: tl.constexpr, top_k: tl.constexpr,
+                     experts: tl.constexpr, window_routes: tl.constexpr, window_block: tl.constexpr,
+                     tile_routes: tl.constexpr, tile_block: tl.constexpr, expert_block: tl.constexpr,
+                     expert_order: tl.constexpr):
+    """Plain checkpoints only: rank a tile by counting equal earlier IDs instead of sorting it."""
+    start = tl.program_id(0) * tile_routes
+    local = tl.arange(0, tile_block)
+    index = start + local
+    valid = (local < tile_routes) & (index < size)
+    selected = tl.load(ids + index, valid, 0).to(tl.int32)
+    selected = tl.where(valid, selected, experts + local)  # padding never matches an expert or other padding
+    window = start // window_routes
+    expert = tl.arange(0, expert_block)
+    base = tl.load(ends + expert - 1, (0 < expert) & (expert < experts), 0)
+    base += tl.load(checkpoints + (window - 1) * experts + expert, (window > 0) & (expert < experts), 0).to(tl.int32)
+    if tile_routes < window_routes:
+        prior_routes = start % window_routes
+        if prior_routes != 0:
+            earlier_local = tl.arange(0, window_block)
+            earlier = earlier_local < prior_routes
+            prior = tl.load(ids + start - prior_routes + earlier_local, earlier, 0).to(tl.int32)
+            base += tl.histogram(prior, expert_block, mask=earlier)
+    same = (selected[None, :] == selected[:, None]) & (local[None, :] < local[:, None])
+    occurrence = tl.sum(same.to(tl.int32), axis=1)
+    row = tl.gather(base, tl.minimum(selected, experts - 1), 0) + occurrence
+    if expert_order:
+        tl.store(destination + row, index // top_k, valid)
+    else:
+        tl.store(destination + index, row, valid)
+
+
+def expand_checkpoints(ids, route, destination, *, expert_order, tile_tokens=None, pairwise=False):
     """Recount the original token-by-slot IDs to materialize either stable map.
 
     tile_tokens defaults to min(window, 1024 // top_k rounded down to a power of two).
@@ -1074,6 +1106,15 @@ def expand_checkpoints(ids, route, destination, *, expert_order, tile_tokens=Non
         tile_tokens = min(route.window_tokens, 1 << ((1024 // top_k).bit_length() - 1))
     tile_routes = tile_tokens * top_k
     capacity = 0 if route.anchor_directory is None else route.anchors.nbytes // route.anchor_unit_bytes
+    if pairwise:
+        if route.packed or route.anchors is not None or tile_routes > 256:
+            raise ValueError("pairwise ranking needs plain checkpoints and at most 256 routes per tile")
+        with torch.cuda.device(ids.device):
+            _expand_pairwise[(triton.cdiv(ids.numel(), tile_routes),)](
+                ids, route.checkpoints, route.offsets, destination, ids.numel(), top_k, experts, window_routes,
+                triton.next_power_of_2(window_routes), tile_routes, triton.next_power_of_2(tile_routes),
+                triton.next_power_of_2(experts), expert_order)
+        return destination
     with torch.cuda.device(ids.device):
         _expand_checkpoints[(triton.cdiv(ids.numel(), tile_routes),)](
             ids, route.checkpoints, route.anchors, route.anchor_directory, route.patches, route.patch_offsets, route.offsets,

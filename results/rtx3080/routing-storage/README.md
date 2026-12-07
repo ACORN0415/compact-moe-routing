@@ -6586,6 +6586,23 @@ So the map timings taken under load in sections 23–24 hold. Only the large
 combines needed the quieter GPU (section 25).
 [Run c](checkpoint-tile-sweep-c.csv)
 
+**Negative result: ranking without the sort.** A tile's stable rank can also
+be computed without sorting, by counting for every route the earlier routes of
+the tile with the same expert. Run d timed this pairwise form at 4–32 tokens
+per tile (32–256 routes), after checking every map. It is slower than the
+sorted `auto` tile in every case but one:
+
+| Case (rank map, median µs) | sorted, auto tile | pairwise 4 | pairwise 8 | pairwise 16 |
+|---|---:|---:|---:|---:|
+| Granite, checkpoint 128 | 2.9 | 2.8 | 3.9 | 7.0 |
+| Granite, checkpoint 512 | 3.7 | 4.7 | 4.9 | 7.9 |
+| Qwen, checkpoint 128 | 5.7 | 9.2 | 14.6 | 28.7 |
+| Qwen, checkpoint 512 | 6.9 | 18.1 | 20.7 | 31.3 |
+
+The comparison count grows with the square of the tile, and small tiles
+recount a longer prefix. The sort stays. `expand_checkpoints(..., pairwise=True)`
+is kept only to reproduce this run. [Run d](checkpoint-tile-sweep-d.csv)
+
 **UInt8 IDs are a timed configuration.** Sections 23–26 charge the
 checkpoint route for UInt8 router IDs. A paired run timed the same lookups on
 UInt8 and int32 ID tensors, after checking every map and combine output on
