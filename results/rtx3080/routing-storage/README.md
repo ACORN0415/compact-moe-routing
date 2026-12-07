@@ -90,7 +90,8 @@ ordered combine can reconstruct the ranks in place.
   8–13 µs, below the Elias–Fano cutoffs' 11–21 µs) and looks up in two
   launches. Whole Granite layers with it went from 0.4–8.6% slower than
   mixed arrays to between 1% slower and 2% faster, at 59% fewer bytes than
-  the Elias–Fano cutoffs.
+  the Elias–Fano cutoffs. Decoding once per layer brings it to 2.5–3.4%
+  faster, within 0.1–1.5% of the cutoffs.
 - Backward pass (section 33): the combine's backward lookups (row gradients
   and probability gradients) read every compact route within 0–5% of mixed
   arrays at 2,048 tokens and within 1% at 12,288 tokens. All formats return
@@ -8255,6 +8256,31 @@ Limits:
 - In the section 34 stage table the 16-expert case ran during a slow GPU
   spell in this run (all methods' preparation 2.7× slower); its preparation
   numbers above come from the paired preparation run instead.
+
+### Decode once per layer
+
+In a forward pass the layer calls two lookups, the FC1 map and the combine,
+and each decoded the sets on its own. Restoring the slot-order tensors once
+into the transient workspace and running both checkpoint lookups on it saves
+one decode launch. The workspace is the one the staged lookups already use,
+so resident bytes and peak do not change. Outputs stay bitwise equal.
+
+Whole layers, ratio to mixed arrays (a separate run with the same protocol):
+
+| Layer | Tokens | Decode per lookup | Decode once | Elias–Fano cutoffs | Route only, decode once |
+|---|---:|---:|---:|---:|---:|
+| Granite | 128 | 0.999–1.011 | 0.974–0.987 | 0.956–0.975 | 0.78–0.83 |
+| Granite | 512 | 0.985–0.993 | 0.966–0.974 | 0.958–0.962 | 0.75–0.78 |
+| Granite | 2,048 | 0.981–0.982 | 0.974–0.975 | 0.973–0.974 | 0.76–0.78 |
+| Qwen | 512 | 1.000–1.002 | 0.996–1.000 | 0.996–0.999 | 0.85 |
+| Qwen | 2,048 | 0.998–0.999 | 0.996–0.998 | 0.995–0.998 | 0.87 |
+| Qwen | 12,288 | 0.997 | 0.995–0.997 | 1.001–1.003 | 0.96–0.97 |
+
+With one decode per layer the smallest route runs whole Granite layers
+2.5–3.4% faster than mixed arrays and within 0.1–1.5% of the Elias–Fano
+cutoffs, at 59% fewer resident bytes. On Qwen it matches the cutoffs at
+every size at 39% fewer bytes. It only helps when both lookups run close
+together; a held route (backward pass, reuse) still decodes per lookup.
 
 [Fused-preparation checks](alphabet-fused-prepare-checks.csv) ·
 [preparation timing](alphabet-prepare.csv) · [stage timing](prob-order-timing.csv) ·

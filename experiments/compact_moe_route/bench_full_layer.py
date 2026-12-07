@@ -85,6 +85,15 @@ def layer_calls(a, ids, probs, gate_up, down, window):
         source = experts_out(route.base.offsets, fc1) if gemm else rows
         return prob_order_route.combine_prob_order(source, route, tokens, space)
 
+    def prob_order_once(gemm=True):
+        """Alphabet sets decoded once per layer: the FC1 map and the combine share the restored workspace."""
+        route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, tie_bits=True)
+        slot_ids, slot_probs = prob_order_route.restore(route, tokens, spaces["alphabet"])
+        counts = prob_order_route._checkpoints(route)
+        expand_checkpoints(slot_ids, counts, fc1, expert_order=True, tile_tokens="auto")
+        source = experts_out(route.base.offsets, fc1) if gemm else rows
+        return combine_checkpoints(source, slot_ids, slot_probs, counts)
+
     first = prepare_route(ids, experts, kernel_sort=True, index_layout="mixed")
     rows = experts_out(first.offsets, first.tokens)
     spaces = {code: prob_order_route.workspaces(
@@ -94,7 +103,8 @@ def layer_calls(a, ids, probs, gate_up, down, window):
              "sampled_bidir": bitmap, "cutoff_rounded": lambda gemm=True: cutoff(gemm, True),
              f"checkpoint_{window}_uint8": checkpoint, f"checkpoint_{window}_packed": packed,
              "prob_order_alphabet": lambda gemm=True: prob_order("alphabet", gemm),
-             "prob_order_alphabet_ties": lambda gemm=True: prob_order("alphabet", gemm, True)}
+             "prob_order_alphabet_ties": lambda gemm=True: prob_order("alphabet", gemm, True),
+             "prob_order_alphabet_ties_decode_once": prob_order_once}
     if experts <= 32:
         calls.update({"prob_order_mask": lambda gemm=True: prob_order("mask", gemm),
                       "prob_order_mask_ties": lambda gemm=True: prob_order("mask", gemm, True)})
