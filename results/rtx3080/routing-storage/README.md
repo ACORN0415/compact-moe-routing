@@ -85,6 +85,12 @@ ordered combine can reconstruct the ranks in place.
   format lands within 1% of mixed arrays. The checkpoint routes are the
   fastest (0.992–0.997×) and the smallest route (probability order with
   alphabet sets, 26% below the checkpoint route) costs at most 1%.
+- The smallest route made fast (section 38): the alphabet probability-order
+  route now prepares in 3–4 launches instead of 7 (30–36 µs down to
+  8–13 µs, below the Elias–Fano cutoffs' 11–21 µs) and looks up in two
+  launches. Whole Granite layers with it went from 0.4–8.6% slower than
+  mixed arrays to between 1% slower and 2% faster, at 59% fewer bytes than
+  the Elias–Fano cutoffs.
 - Backward pass (section 33): the combine's backward lookups (row gradients
   and probability gradients) read every compact route within 0–5% of mixed
   arrays at 2,048 tokens and within 1% at 12,288 tokens. All formats return
@@ -108,6 +114,7 @@ ordered combine can reconstruct the ranks in place.
   | checkpoint 512, bit-packed IDs read in-kernel (section 32) | 11,244 | 5.0 | 4.4 | 4.3 | 1.02–1.04 |
   | probability order, bit-mask sets, direction bit (sections 28–30) | 9,028 | 6.3 | 3.0 | 5.1 | 1.03 |
   | probability order, alphabet sets, direction bit | 7,000 | 27.1 | 9.9 | 11.1 | 1.17–1.19 |
+  | the same with fused preparation and lookups (section 38) | 7,000 | 7.2 | 8.7 | 9.1 | 1.12–1.19 |
 
   | Qwen, 12,288 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
   |---|---:|---:|---:|---:|---:|
@@ -115,6 +122,7 @@ ordered combine can reconstruct the ranks in place.
   | Elias–Fano cutoffs | 148,480 | 21.1 | 7.6 | 6.5 | 0.99–1.01 |
   | checkpoint 512 | 111,104 | 5.2 | 7.0 | 6.8 | 0.99–1.00 |
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
+  | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
   router's ID tensor dominates the resident route. Entropy-coding the IDs
@@ -8126,3 +8134,129 @@ Limits:
 - A faster grouped GEMM would raise the route's share.
 
 [Qwen whole layers](full-layer-qwen.csv) · [telemetry](full-layer-qwen-telemetry.csv)
+
+## 38. The alphabet route in three launches: the smallest route stops being the slowest
+
+The probability-order route with window-alphabet sets is the smallest
+strictly lossless route on every real case (7,000 B on Granite, 59% below
+the Elias–Fano cutoffs). It was also the slowest: 27–36 µs to prepare and
+whole Granite layers 0.4–8% slower than mixed arrays (sections 27, 34, 37).
+Most of that time was launch count, not work.
+
+**Preparation: 7 launches → 3 (4 for large count matrices).** Before: clear
+the rank words, count per window, prefix-sum the window bit offsets, pack
+the ranks, scan the checkpoints, scan the expert ends, find the exceptions.
+Now:
+
+1. Count per window (unchanged).
+2. One scan program: running window counts, expert ends, window bit offsets,
+   and it clears the exception count. Count matrices above 4,096 entries
+   keep the per-expert checkpoint scan as a separate launch.
+3. One pass over the router output in 32-token tiles: ranks,
+   expert-order probabilities, tie-direction bits and exceptions.
+
+Step 3 needs no cleared buffer. A tile of 32 tokens with equal-width ranks
+fills a whole number of 32-bit words, and full windows hold a multiple of 32
+tokens. So each program owns its words, clears them and ORs its ranks in.
+The stored format does not change.
+
+**Lookups: 3–4 launches → 2.** A decode block lies inside one window. The
+program rebuilds that window's active experts from the two checkpoint rows
+and maps local indices to experts by binary search over the running active
+count. This replaces the active-list launch and its workspace. The decode
+also scans the exception arena in place of the patch launch, and for the
+FC1 map it skips the probabilities because that map does not depend on slot
+order.
+
+**Arena scan by use, not by size.** The first version scanned the whole
+arena in every tile. One exception among 12,288 tokens then cost 2–5 µs,
+more than the patch launch it replaced. Tiles now scan only the entries in
+use, 64 at a time, and run the token match only for a chunk that holds one
+of their tokens. The cost follows the exception count. The bit-mask route
+uses the same scan.
+
+### Correctness
+
+- 380 rows compare the fused preparation with the separate passes field by
+  field (used rank words, bit offsets, probabilities, checkpoints, ends,
+  exception set and count, direction bits), including six ragged shapes.
+  All equal.
+- The 640 restore/map/combine rows and the 408 CUDA Graph replays of
+  section 28 pass unchanged.
+
+### Results
+
+No external decode load; controls within ±1%. Preparation is a paired run
+of the separate passes against the fused pass (31 shuffled rounds).
+
+| Case | Separate µs | Fused µs | Ratio | Elias–Fano cutoffs µs | Checkpoints, UInt8 µs |
+|---|---:|---:|---:|---:|---:|
+| JetMoE 2,048 (8 experts, top-2) | 16.5 | 6.5 | 0.39 | 10.3 | 3.1 |
+| Granite 2,048 (32, top-8) | 31.0 | 8.3 | 0.27 | 11.1 | 3.7 |
+| Qwen 2,048 (256, top-8) | 32.9 | 9.9 | 0.30 | 11.9 | 3.7 |
+| Qwen 12,288 | 36.2 | 13.2 | 0.37 | 21.1 | 5.1 |
+| 16 experts, 12,288 | 31.7 | 10.2 | 0.32 | 18.6 | 4.0 |
+| 64 experts, 12,288 | 32.6 | 11.1 | 0.34 | 19.0 | 4.7 |
+
+Lookups with the direction bit, before → after (same bytes):
+
+| Case | Resident B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|
+| JetMoE 2,048 | 1,896 | 5.7 → 4.3 | 6.8 → 4.5 | 1.14–1.16 → 1.09–1.10 |
+| Granite 2,048 | 7,000 | 10.0 → 8.7 | 11.1 → 9.1 | 1.16–1.22 → 1.12–1.19 |
+| Qwen 2,048 | 15,576 | 11.0 → 10.9 | 12.0 → 11.1 | 1.11–1.12 → 1.09–1.10 |
+| Qwen 12,288 | 90,472 | 16.9 → 16.3 | 18.7 → 17.4 | 1.01 → 1.01 |
+
+Whole layers, ratio to mixed arrays (Granite: six real layers per size;
+Qwen layer 19 as in section 37). "Before" is the section 36 and 37 runs.
+
+| Layer | Tokens | Alphabet route before | Alphabet route now | Elias–Fano cutoffs | Checkpoints, UInt8 |
+|---|---:|---:|---:|---:|---:|
+| Granite | 128 | 1.067–1.086 | 0.996–1.010 | 0.961–0.969 | 0.944–0.951 |
+| Granite | 512 | 1.045–1.059 | 0.986–1.005 | 0.958–0.972 | 0.942–0.956 |
+| Granite | 2,048 | 1.004–1.007 | 0.980–0.982 | 0.972–0.973 | 0.963–0.965 |
+| Qwen | 512 | 1.007–1.009 | 0.997–1.001 | 0.992–0.999 | 0.993–0.995 |
+| Qwen | 2,048 | 1.002–1.005 | 0.994–0.999 | 0.994–0.998 | 0.993–0.994 |
+| Qwen | 12,288 | 0.997–0.999 | 0.995–0.997 | 0.995–0.999 | 0.990–0.992 |
+
+Route only (no GEMMs): Granite 1.68–1.76 → 0.95–1.01 at 128 tokens,
+1.39 → 0.86–0.89 at 512 and 1.06–1.07 → 0.81–0.84 at 2,048. Qwen
+1.32–1.33 → 0.96 at 512, 1.05–1.06 → 0.91–0.92 at 2,048 and
+1.00–1.01 → 0.97–0.98 at 12,288.
+
+### What this shows
+
+- **The preparation gap to the controls is closed.** The alphabet route now
+  prepares faster than the Elias–Fano cutoffs on every case (0.55–0.83×
+  their time) while holding 39–59% fewer bytes. It is still 2.1–2.7× the
+  checkpoint route's preparation, which stores no sets.
+- **The smallest lossless route no longer slows a layer.** With it, whole
+  Granite layers are level with mixed arrays at 128 tokens and 2% faster at
+  2,048. On Qwen it is within the control's spread at every size.
+- **Lookups improve less.** The combinadic unranking is real work: maps are
+  still 1.7–2.6× the checkpoint route's and the Granite combine stays
+  12–19% above mixed arrays. The bit-mask route (9,028 B, combine
+  1.01–1.06) remains the better choice when lookups repeat per preparation.
+
+Prior work and difference: nothing here is a new code. The stored format is
+the window-alphabet combinadic of section 16 with the probability-order
+rule of sections 26 and 28. The change is that word-aligned 32-token tiles
+let the encoder run without a cleared buffer or a second pass, and that the
+decoder derives the alphabet from the checkpoints it already reads.
+
+Limits:
+
+- The in-tile arena scan reads up to eight 64-entry chunks when the arena is
+  full. That adversarial case (every token an exception) is checked for
+  correctness but not timed.
+- Arenas above 512 entries still use the patch launch.
+- The fused preparation needs windows that are multiples of 32 tokens (all
+  supported window sizes are).
+- In the section 34 stage table the 16-expert case ran during a slow GPU
+  spell in this run (all methods' preparation 2.7× slower); its preparation
+  numbers above come from the paired preparation run instead.
+
+[Fused-preparation checks](alphabet-fused-prepare-checks.csv) ·
+[preparation timing](alphabet-prepare.csv) · [stage timing](prob-order-timing.csv) ·
+[Granite layers](full-layer-routes.csv) · [Qwen layers](full-layer-qwen.csv)
+
