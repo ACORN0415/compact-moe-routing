@@ -93,7 +93,7 @@ def rank_width(experts, top_k):
 
 
 @triton.jit
-def _masks_at(words, codec, table, token, valid, width: tl.constexpr, top_k: tl.constexpr,
+def _masks_at(words, table, token, valid, width: tl.constexpr, top_k: tl.constexpr,
               classes: tl.constexpr, two_halves: tl.constexpr):
     """Decode the tokens' ranks to int32 expert masks."""
     bit = token * width
@@ -124,15 +124,15 @@ def _masks_at(words, codec, table, token, valid, width: tl.constexpr, top_k: tl.
 
 
 @triton.jit
-def _bits(words, codec, table, token, valid, experts: tl.constexpr, expert_block: tl.constexpr,
+def _bits(words, table, token, valid, experts: tl.constexpr, expert_block: tl.constexpr,
           width: tl.constexpr, top_k: tl.constexpr, classes: tl.constexpr, two_halves: tl.constexpr):
-    word = _masks_at(words, codec, table, token, valid, width, top_k, classes, two_halves)
+    word = _masks_at(words, table, token, valid, width, top_k, classes, two_halves)
     expert = tl.arange(0, expert_block)
     return ((word[:, None] >> expert[None, :]) & 1) * ((expert[None, :] < experts) & valid[:, None])
 
 
 @triton.jit
-def _tile_rows(words, codec, table, checkpoints, ends, first, tokens, experts: tl.constexpr,
+def _tile_rows(words, table, checkpoints, ends, first, tokens, experts: tl.constexpr,
                window_tokens: tl.constexpr, tile_tokens: tl.constexpr, expert_block: tl.constexpr,
                window_block: tl.constexpr, width: tl.constexpr, top_k: tl.constexpr, classes: tl.constexpr,
                two_halves: tl.constexpr):
@@ -146,10 +146,10 @@ def _tile_rows(words, codec, table, checkpoints, ends, first, tokens, experts: t
         if prior != 0:
             local = tl.arange(0, window_block)
             earlier = local < prior
-            base += tl.sum(_bits(words, codec, table, first - prior + local, earlier, experts, expert_block, width,
+            base += tl.sum(_bits(words, table, first - prior + local, earlier, experts, expert_block, width,
                                  top_k, classes, two_halves), 0)
     token = first + tl.arange(0, tile_tokens)
-    bits = _bits(words, codec, table, token, token < tokens, experts, expert_block, width, top_k, classes,
+    bits = _bits(words, table, token, token < tokens, experts, expert_block, width, top_k, classes,
                  two_halves)
     rank = tl.cumsum(bits, 0) - bits
     place = tl.cumsum(bits, 1) - bits
@@ -157,12 +157,12 @@ def _tile_rows(words, codec, table, checkpoints, ends, first, tokens, experts: t
 
 
 @triton.jit
-def _slot_rows(words, codec, table, checkpoints, ends, first, tokens, experts: tl.constexpr,
+def _slot_rows(words, table, checkpoints, ends, first, tokens, experts: tl.constexpr,
                window_tokens: tl.constexpr, tile_tokens: tl.constexpr, expert_block: tl.constexpr,
                window_block: tl.constexpr, width: tl.constexpr, top_k: tl.constexpr, k_block: tl.constexpr,
                classes: tl.constexpr, two_halves: tl.constexpr):
     """Stable rows of a tile's assignments, indexed by ascending-expert position within the token."""
-    token, bits, rows, place = _tile_rows(words, codec, table, checkpoints, ends, first, tokens, experts,
+    token, bits, rows, place = _tile_rows(words, table, checkpoints, ends, first, tokens, experts,
                                           window_tokens, tile_tokens, expert_block, window_block, width, top_k,
                                           classes, two_halves)
     column = tl.arange(0, k_block)
@@ -242,24 +242,24 @@ def _prepare(ids, probs, words, sorted_probs, codec, encode, exceptions, count, 
 
 
 @triton.jit
-def _expand(words, codec, table, checkpoints, ends, destination, tokens, experts: tl.constexpr,
+def _expand(words, table, checkpoints, ends, destination, tokens, experts: tl.constexpr,
             window_tokens: tl.constexpr, tile_tokens: tl.constexpr, expert_block: tl.constexpr,
             window_block: tl.constexpr, width: tl.constexpr, top_k: tl.constexpr, classes: tl.constexpr,
             two_halves: tl.constexpr):
     """FC1 map. It does not depend on slot order, so it needs neither probabilities nor exceptions."""
-    token, bits, rows, place = _tile_rows(words, codec, table, checkpoints, ends, tl.program_id(0) * tile_tokens,
+    token, bits, rows, place = _tile_rows(words, table, checkpoints, ends, tl.program_id(0) * tile_tokens,
                                           tokens, experts, window_tokens, tile_tokens, expert_block, window_block,
                                           width, top_k, classes, two_halves)
     tl.store(destination + rows, tl.broadcast_to(token[:, None], rows.shape), bits != 0)
 
 
 @triton.jit
-def _rank_map(words, codec, table, checkpoints, ends, probs, flips, exceptions, count, destination, tokens,
+def _rank_map(words, table, checkpoints, ends, probs, flips, exceptions, count, destination, tokens,
               top_k: tl.constexpr, k_block: tl.constexpr, experts: tl.constexpr, window_tokens: tl.constexpr,
               tile_tokens: tl.constexpr, expert_block: tl.constexpr, window_block: tl.constexpr,
               width: tl.constexpr, classes: tl.constexpr, two_halves: tl.constexpr, tie_bits: tl.constexpr,
               capacity: tl.constexpr, arena_block: tl.constexpr):
-    token, canon = _slot_rows(words, codec, table, checkpoints, ends, tl.program_id(0) * tile_tokens, tokens,
+    token, canon = _slot_rows(words, table, checkpoints, ends, tl.program_id(0) * tile_tokens, tokens,
                               experts, window_tokens, tile_tokens, expert_block, window_block, width, top_k,
                               k_block, classes, two_halves)
     rank, p, present = _tile_slots(probs, flips, exceptions, count, token, token < tokens, top_k, k_block,
@@ -268,13 +268,13 @@ def _rank_map(words, codec, table, checkpoints, ends, probs, flips, exceptions, 
 
 
 @triton.jit
-def _combine(source, words, codec, table, checkpoints, ends, probs, flips, exceptions, count, output, source_stride,
+def _combine(source, words, table, checkpoints, ends, probs, flips, exceptions, count, output, source_stride,
              tokens, top_k: tl.constexpr, k_block: tl.constexpr, experts: tl.constexpr,
              window_tokens: tl.constexpr, tile_tokens: tl.constexpr, expert_block: tl.constexpr,
              window_block: tl.constexpr, width: tl.constexpr, classes: tl.constexpr, two_halves: tl.constexpr,
              hidden: tl.constexpr, block: tl.constexpr, column_tiles: tl.constexpr, tie_bits: tl.constexpr,
              capacity: tl.constexpr, arena_block: tl.constexpr):
-    token, canon = _slot_rows(words, codec, table, checkpoints, ends, tl.program_id(0) * tile_tokens, tokens,
+    token, canon = _slot_rows(words, table, checkpoints, ends, tl.program_id(0) * tile_tokens, tokens,
                               experts, window_tokens, tile_tokens, expert_block, window_block, width, top_k,
                               k_block, classes, two_halves)
     active = token < tokens
@@ -294,7 +294,7 @@ def _combine(source, words, codec, table, checkpoints, ends, probs, flips, excep
 
 
 @triton.jit
-def _restore(words, codec, table, sorted_probs, slot_ids, slot_probs, flips, exceptions, count, tokens,
+def _restore(words, table, sorted_probs, slot_ids, slot_probs, flips, exceptions, count, tokens,
              experts: tl.constexpr, expert_block: tl.constexpr, top_k: tl.constexpr, k_block: tl.constexpr,
              block: tl.constexpr, width: tl.constexpr, classes: tl.constexpr, two_halves: tl.constexpr,
              tie_bits: tl.constexpr, capacity: tl.constexpr, arena_block: tl.constexpr,
@@ -302,7 +302,7 @@ def _restore(words, codec, table, sorted_probs, slot_ids, slot_probs, flips, exc
     """Write each token's IDs and probabilities in router slot order."""
     token = tl.program_id(0) * block + tl.arange(0, block)
     valid = token < tokens
-    bits = _bits(words, codec, table, token, valid, experts, expert_block, width, top_k, classes, two_halves)
+    bits = _bits(words, table, token, valid, experts, expert_block, width, top_k, classes, two_halves)
     place = tl.cumsum(bits, axis=1) - bits
     expert = tl.arange(0, expert_block)
     column = tl.arange(0, k_block)
@@ -357,7 +357,7 @@ def shared_bytes(base):
 def expand_fc1(base, tokens, destination):
     experts, expert_block, width, top_k, classes, two = _shape(base)
     tile = min(base.window_tokens, 64)
-    _expand[(triton.cdiv(tokens, tile),)](base.words, base.codec, base.table, base.checkpoints, base.offsets,
+    _expand[(triton.cdiv(tokens, tile),)](base.words, base.table, base.checkpoints, base.offsets,
                                           destination, tokens, experts, base.window_tokens, tile, expert_block,
                                           base.window_tokens, width, top_k, classes, two)
     return destination
@@ -370,7 +370,7 @@ def rank_map(route, tokens, destination):
     capacity = route.exceptions.numel()
     tie_bits = route.flips is not None
     _rank_map[(triton.cdiv(tokens, tile),)](
-        base.words, base.codec, base.table, base.checkpoints, base.offsets, base.probs,
+        base.words, base.table, base.checkpoints, base.offsets, base.probs,
         route.flips if tie_bits else route.count, route.exceptions, route.count, destination, tokens, top_k,
         triton.next_power_of_2(top_k), experts, base.window_tokens, tile, expert_block, base.window_tokens, width,
         classes, two, tie_bits, capacity, min(64, triton.next_power_of_2(capacity)))
@@ -386,7 +386,7 @@ def combine(source, route, tokens, *, tile_tokens=8, block=128, column_tiles=8):
     output = source.new_empty((tokens, hidden))
     column_tiles = min(column_tiles, triton.cdiv(hidden, block))
     _combine[(triton.cdiv(tokens, tile_tokens), triton.cdiv(hidden, block * column_tiles))](
-        source, base.words, base.codec, base.table, base.checkpoints, base.offsets, base.probs,
+        source, base.words, base.table, base.checkpoints, base.offsets, base.probs,
         route.flips if tie_bits else route.count, route.exceptions, route.count, output, source.stride(0), tokens,
         top_k, triton.next_power_of_2(top_k), experts, base.window_tokens, tile_tokens, expert_block,
         base.window_tokens, width, classes, two, hidden, block, column_tiles, tie_bits, capacity,
@@ -400,7 +400,7 @@ def restore(route, tokens, space, *, block=32, inline=True):
     capacity = route.exceptions.numel()
     tie_bits = route.flips is not None
     _restore[(triton.cdiv(tokens, block),)](
-        base.words, base.codec, base.table, base.probs, space["slot_ids"], space["slot_probs"],
+        base.words, base.table, base.probs, space["slot_ids"], space["slot_probs"],
         route.flips if tie_bits else route.count, route.exceptions, route.count, tokens, experts, expert_block,
         top_k, triton.next_power_of_2(top_k), block, width, classes, two, tie_bits, capacity,
         min(64, triton.next_power_of_2(capacity)), inline)

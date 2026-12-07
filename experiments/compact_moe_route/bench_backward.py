@@ -88,6 +88,10 @@ def main():
                                                                    set_code="mask", tie_bits=True)
                 calls["prob_order_mask_ties"] = partial(backward_route.backward_prob_order, source, grad_out, masked)
                 resident["prob_order_mask_ties"] = prob_order_route.resident_bytes(masked, allocated=True)
+                ranked = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window,
+                                                                   set_code="ranked", tie_bits=True)
+                calls["prob_order_ranked_ties"] = partial(backward_route.backward_prob_order, source, grad_out, ranked)
+                resident["prob_order_ranked_ties"] = prob_order_route.resident_bytes(ranked, allocated=True)
             expected_source, expected_probs = calls["mixed_arrays"]()
             for name, call in calls.items():
                 got_source, got_probs = call()

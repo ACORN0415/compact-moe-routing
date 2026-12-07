@@ -39,7 +39,7 @@ def main():
     source = torch.randn(ids.numel(), 1024, device="cuda", dtype=torch.float16,
                          generator=torch.Generator(device="cuda").manual_seed(17))
     rows = []
-    for set_code, tie_bits in [(c, b) for c in ("alphabet", "mask") for b in (False, True)]:
+    for set_code, tie_bits in [(c, b) for c in ("alphabet", "mask", "ranked") for b in (False, True)]:
         ids_in, probs_in = torch.empty_like(ids), torch.empty_like(probs)
         ids_in.copy_(ids)
         probs_in.copy_(probs)
@@ -53,7 +53,9 @@ def main():
             prob_order_route.expand_prob_order(route, tokens, space, fc1, expert_order=True)
             prob_order_route.expand_prob_order(route, tokens, space, rank, expert_order=False)
             out = prob_order_route.combine_prob_order(source, route, tokens, space)
-            return route.count, space["slot_ids"], space["slot_probs"], out
+            # Restore explicitly: single-launch lookups (bit masks, ranked masks) do not fill the workspace.
+            slot_ids, slot_probs = prob_order_route.restore(route, tokens, space)
+            return route.count, slot_ids, slot_probs, out
 
         run()
         graph = torch.cuda.CUDAGraph()

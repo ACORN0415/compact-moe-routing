@@ -47,7 +47,7 @@ def main():
         fc1 = torch.empty(ids.numel(), dtype=torch.int32, device="cuda")
         spaces = {code: prob_order_route.workspaces(
             prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=args.window, set_code=code),
-            tokens) for code in ("alphabet", "mask")}
+            tokens) for code in ("alphabet", "mask", "ranked")}
 
         def mixed(n):
             route = prepare_route(ids, experts, kernel_sort=True, index_layout="mixed")
@@ -93,7 +93,9 @@ def main():
                    f"checkpoint_{args.window}_uint8": checkpoint, f"checkpoint_{args.window}_packed": packed,
                    "prob_order_mask": lambda n: ordered("mask", n),
                    "prob_order_mask_ties": lambda n: ordered("mask", n, True),
-                   "prob_order_alphabet": lambda n: ordered("alphabet", n)}
+                   "prob_order_ranked_ties": lambda n: ordered("ranked", n, True),
+                   "prob_order_alphabet": lambda n: ordered("alphabet", n),
+                   "prob_order_alphabet_ties": lambda n: ordered("alphabet", n, True)}
         for name, call in formats.items():
             assert torch.equal(call(2).view(torch.int16), reference.view(torch.int16)), name
         for n in args.reuse:

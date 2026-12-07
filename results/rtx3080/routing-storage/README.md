@@ -8407,8 +8407,34 @@ Limits:
 - At most 32 experts (the mask kernels' limit) and ranks of at most 30 bits.
 - Lookups are still slower than bit masks by the decode, most visibly in the
   rank map at 12,288 tokens with 32 experts (10.2 against 8.3 µs).
-- Backward lookups and route reuse were not measured for this route.
+- A held route pays the decode on every lookup (next subsection).
 
-[Checks](prob-order-checks.csv) · [stage timing](prob-order-timing.csv) ·
-[whole layers](full-layer-routes.csv)
+### Held routes: CUDA Graph replay, reuse and backward lookups
+
+- **Graph replay.** 612 replays (alphabet, bit-mask and ranked sets, with
+  and without the direction bit, arena sized for every token) with changing
+  inputs under one captured graph, including the all-exception inputs: all
+  exact. The check now restores the router tensors explicitly, because
+  single-launch lookups never fill the ID workspace.
+- **Reuse** (Granite 2,048 tokens, one preparation then n FC1-map and
+  combine pairs, ratio to mixed arrays):
+
+  | Route | n = 1 | 4 | 16 | 64 |
+  |---|---:|---:|---:|---:|
+  | Elias–Fano cutoffs | 0.70–0.72 | 0.89–0.91 | 0.96–0.99 | 0.99–1.01 |
+  | checkpoints, UInt8 IDs | 0.62–0.64 | 0.87–0.88 | 0.96–0.99 | 0.99–1.01 |
+  | bit masks, direction bit | 0.65–0.67 | 0.87–0.88 | 0.95–0.97 | 0.98–1.00 |
+  | **ranked masks, direction bit** | 0.69–0.70 | 0.90–0.92 | 0.99–1.01 | 1.01–1.04 |
+  | alphabet sets, direction bit | 0.78–0.80 | 1.04–1.06 | 1.14–1.17 | 1.17–1.20 |
+
+  Ranked masks stay ahead of mixed arrays up to about 16 lookup pairs per
+  preparation and cost 1–4% beyond that. The alphabet route costs 17–20%.
+- **Backward lookups** (row gradients and probability gradients in one
+  launch, bitwise equal to mixed arrays): JetMoE 1.01–1.02× mixed arrays at
+  2,048 and 4,096 tokens, Granite 0.99–1.05× (control 0.96–1.03), the same
+  as the bit-mask route.
+
+[Checks](prob-order-checks.csv) · [graph replays](prob-order-graph.csv) ·
+[stage timing](prob-order-timing.csv) · [whole layers](full-layer-routes.csv) ·
+[reuse](route-reuse.csv) · [backward lookups](backward-lookups.csv)
 
