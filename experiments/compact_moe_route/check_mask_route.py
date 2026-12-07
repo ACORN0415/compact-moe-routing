@@ -7,7 +7,8 @@ from pathlib import Path
 import torch
 
 from experiments.compact_moe_route.combinadic_route import (
-    combine_combinadic_route, decode_ranks, expand_combinadic_route, prepare_combinadic_route,
+    combine_combinadic_route, combine_staged, decode_ranks, expand_combinadic_route, expand_staged,
+    prepare_combinadic_route,
 )
 from experiments.compact_moe_route.id_entropy import load_granite, load_qwen
 from experiments.compact_moe_route.mask_route import combine_mask_route, expand_mask_route, prepare_mask_route
@@ -80,7 +81,19 @@ class CombinadicFormat:
         return -(-route.rank_bits * route.probs.shape[0] // 8)
 
 
-FORMATS = {"mask": MaskFormat, "combinadic": CombinadicFormat}
+class StagedCombinadicFormat(CombinadicFormat):
+    name = "combinadic-staged"
+
+    @staticmethod
+    def expand(route, tokens, expert_order):
+        return expand_staged(route, tokens, expert_order=expert_order)
+
+    @staticmethod
+    def combine(source, route, tokens):
+        return combine_staged(source, route, tokens)
+
+
+FORMATS = {"mask": MaskFormat, "combinadic": CombinadicFormat, "combinadic-staged": StagedCombinadicFormat}
 
 
 def check(fmt, ids, probs, experts, window_tokens, hidden, generator):
@@ -136,7 +149,7 @@ def main():
             for w in (128, 512):
                 cases.append((f"{model}/{part}/{layer}", ids, probs, experts, w))
     shapes = [(1, 1, 1), (33, 8, 2), (511, 32, 8), (513, 32, 8), (4099, 16, 4), (65536, 32, 1)]
-    if fmt is CombinadicFormat:
+    if issubclass(fmt, CombinadicFormat):
         shapes += [(700, 64, 6), (1025, 60, 4), (2048, 128, 8), (3000, 256, 8)]
     for tokens, experts, top_k in shapes:
         for clustered in (False, True):

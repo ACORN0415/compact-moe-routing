@@ -5733,3 +5733,49 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.chec
   --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
 flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.check_histogram_reshape
 ```
+
+## 13. Store combinadic ranks, decode them once per lookup
+
+Section 12 decodes ranks inside every lookup tile. Each 8-token combine
+tile repeats `k` binary searches for every earlier token in its window.
+A short smoke run under the external load suggested its combine was an
+order of magnitude slower than the checkpoint route over borrowed IDs.
+That run was not a measurement and is not recorded as a result.
+
+The staged variant keeps the packed ranks as resident state. Before a
+lookup it decodes every token once, in parallel and independently, into
+a temporary ID workspace. That workspace is UInt8 below 256 experts and
+Int16 at 256, because the checkpoint tile pads loads with `E`. The
+slot-ordered checkpoint kernels then run unchanged. Their checkpoints
+depend only on per-window counts, so the combinadic route's own
+checkpoints serve the decoded, expert-ordered IDs directly. Combine
+then adds rows in ascending expert order, matching section 10.
+
+This changes the trade-off. Resident bytes stay at the packed rank size
+(section 12 table). Each lookup adds a transient workspace of `T*k` bytes
+(UInt8) or `2*T*k` bytes (Int16), plus one decode launch. The workspace
+can be shared across layers. This suits routes that must stay alive for
+a long time but are read rarely. One example is the per-layer routing
+that training keeps for backward. With 24 Granite layers at 2,048
+tokens, resident routing drops from 24 × 65,856 bytes (int32 IDs plus
+512-token checkpoints) to 24 × 6,464 bytes, plus one shared
+16,384-byte workspace.
+
+All 159 checks passed bitwise, using the same cases as section 12. That
+includes all 96 Granite cases, 20 Qwen cases, the synthetic edge cases
+and three CUDA Graph replays with changing router outputs. Each check
+compares the gather map, the slot-to-row map and the BF16 combine.
+`bench_order_free.py` times the explicit, checkpoint, mask, combinadic
+and staged routes in one paired, rotated run with a same-code control.
+It refuses to time unless the GPU stays at no more than 5% utilization,
+with no video decode, for 30 consecutive seconds. Timing remains
+deferred.
+[Staged combinadic checks](combinadic-staged-checks.csv)
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.check_mask_route \
+  results/rtx3080/routing-storage/combinadic-staged-checks.csv --format combinadic-staged \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_order_free OUT.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+```

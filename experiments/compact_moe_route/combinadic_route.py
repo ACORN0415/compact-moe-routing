@@ -253,3 +253,40 @@ def combine_combinadic_route(source, route, tokens, *, tile_tokens=8, block=128,
         tokens, route.rank_bits, **_meta(experts, route.top_k), window_tokens=route.window_tokens,
         tile_tokens=tile_tokens, chunk=chunk, hidden=hidden, block=block)
     return output
+
+
+# Staged lookups: decode every token once into a temporary ID workspace, then
+# reuse the slot-ordered checkpoint kernels. Checkpoints depend only on window
+# counts, so the combinadic route's checkpoints serve the decoded IDs as-is.
+
+def workspace_dtype(experts):
+    # The checkpoint tile pads loads with `experts`, which must stay representable.
+    return torch.uint8 if experts < 256 else torch.int16
+
+
+def decode_to_workspace(route, tokens, workspace=None):
+    experts = route.offsets.numel()
+    if workspace is None:
+        workspace = torch.empty(tokens, route.top_k, dtype=workspace_dtype(experts), device=route.words.device)
+    _decode_kernel[(triton.cdiv(tokens, 64),)](route.words, route.table, workspace, tokens, route.rank_bits,
+                                               **_meta(experts, route.top_k), block=64)
+    return workspace
+
+
+def checkpoint_view(route):
+    from experiments.compact_moe_route.checkpoint_route import CheckpointRoute
+    return CheckpointRoute(route.offsets, route.checkpoints, route.window_tokens)
+
+
+def expand_staged(route, tokens, *, expert_order, workspace=None, destination=None):
+    from experiments.compact_moe_route.checkpoint_route import expand_checkpoints
+    ids = decode_to_workspace(route, tokens, workspace)
+    if destination is None:
+        destination = torch.empty(ids.numel(), dtype=torch.int32, device=ids.device)
+    return expand_checkpoints(ids, checkpoint_view(route), destination, expert_order=expert_order)
+
+
+def combine_staged(source, route, tokens, *, workspace=None):
+    from experiments.compact_moe_route.checkpoint_route import combine_checkpoints
+    ids = decode_to_workspace(route, tokens, workspace)
+    return combine_checkpoints(source, ids, route.probs, checkpoint_view(route))
