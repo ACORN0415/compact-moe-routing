@@ -14,6 +14,11 @@ enough for top_k <= 8). Lookups rebuild the exact (tokens, top_k) ID
 and probability tensors in slot order, then run the unchanged checkpoint
 lookups. Correctness never depends on the descending-order assumption; only
 the exception count does.
+
+With tie_bits=True the route also keeps one bit per token that selects the
+tie-break direction (ascending or descending expert ID). Almost every tie is a
+single pair of equal stored probabilities, so one of the two directions
+reproduces the slot order and the token needs no exception entry.
 """
 
 from typing import NamedTuple
@@ -32,11 +37,12 @@ class ProbOrderRoute(NamedTuple):
     base: NamedTuple  # AlphabetRoute or MaskRoute: sets, with probabilities in ascending expert order
     exceptions: torch.Tensor  # int32 (capacity,): token << 16 | Lehmer code of the slot permutation, any order
     count: torch.Tensor  # int32 (1,): exceptions found; lookups are valid only if count <= capacity
+    flips: torch.Tensor | None = None  # int32 (ceil(tokens / 32),): bit t set = token t breaks ties by descending ID
 
 
 @triton.jit
-def _exceptions(ids, probs, exceptions, count, tokens, capacity, top_k: tl.constexpr, k_block: tl.constexpr,
-                tile: tl.constexpr):
+def _exceptions(ids, probs, exceptions, count, flips, tokens, capacity, top_k: tl.constexpr, k_block: tl.constexpr,
+                tile: tl.constexpr, tie_bits: tl.constexpr):
     """Find the tokens whose slot order breaks the rule and append their codes to the arena."""
     token = tl.program_id(0) * tile + tl.arange(0, tile)
     slot = tl.arange(0, k_block)
@@ -46,13 +52,25 @@ def _exceptions(ids, probs, exceptions, count, tokens, capacity, top_k: tl.const
     p = tl.load(probs + address, valid, 0).to(tl.float32)
     position = tl.zeros((tile, k_block), tl.int32)
     rank = tl.zeros((tile, k_block), tl.int32)
+    reverse = tl.zeros((tile, k_block), tl.int32)
     for i in tl.static_range(top_k):
         other_p = tl.load(probs + token * top_k + i, token < tokens, 0).to(tl.float32)
         other = tl.load(ids + token * top_k + i, token < tokens, 0).to(tl.int32)
         position += (other[:, None] < e).to(tl.int32)
         before = (other_p[:, None] > p) | ((other_p[:, None] == p) & (other[:, None] < e))
         rank += before.to(tl.int32)
+        if tie_bits:
+            before = (other_p[:, None] > p) | ((other_p[:, None] == p) & (other[:, None] > e))
+            reverse += before.to(tl.int32)
     differs = (tl.sum((valid & (rank != slot[None, :])).to(tl.int32), axis=1) != 0).to(tl.int32)
+    if tie_bits:
+        # Tokens that only the descending-ID tie-break reproduces set their bit and need no exception entry.
+        flip = differs * (tl.sum((valid & (reverse != slot[None, :])).to(tl.int32), axis=1) == 0).to(tl.int32)
+        differs = differs - flip
+        lane = tl.arange(0, tile)
+        for w in tl.static_range(tile // 32):
+            word = tl.sum(tl.where(lane // 32 == w, flip << (lane % 32), 0))
+            tl.store(flips + tl.program_id(0) * (tile // 32) + w, word, tl.program_id(0) * tile + w * 32 < tokens)
     found = tl.sum(differs)
     if found != 0:
         # Lehmer digit of slot s: later slots whose expert sorts before it; weight (top_k - 1 - s)!
@@ -72,8 +90,8 @@ def _exceptions(ids, probs, exceptions, count, tokens, capacity, top_k: tl.const
 
 
 @triton.jit
-def _mask_prepare(ids, probs, masks, sorted_probs, exceptions, count, tokens, capacity, top_k: tl.constexpr,
-                  k_block: tl.constexpr, tile: tl.constexpr):
+def _mask_prepare(ids, probs, masks, sorted_probs, exceptions, count, flips, tokens, capacity, top_k: tl.constexpr,
+                  k_block: tl.constexpr, tile: tl.constexpr, tie_bits: tl.constexpr):
     """Bit masks, probabilities in ascending expert order and the exception list, in one pass over the router output."""
     token = tl.program_id(0) * tile + tl.arange(0, tile)
     slot = tl.arange(0, k_block)
@@ -85,14 +103,26 @@ def _mask_prepare(ids, probs, masks, sorted_probs, exceptions, count, tokens, ca
     tl.store(masks + token, tl.sum(tl.where(valid, 1 << e, 0), axis=1), token < tokens)
     position = tl.zeros((tile, k_block), tl.int32)
     rank = tl.zeros((tile, k_block), tl.int32)
+    reverse = tl.zeros((tile, k_block), tl.int32)
     for i in tl.static_range(top_k):
         other_p = tl.load(probs + token * top_k + i, token < tokens, 0).to(tl.float32)
         other = tl.load(ids + token * top_k + i, token < tokens, 0).to(tl.int32)
         position += (other[:, None] < e).to(tl.int32)
         before = (other_p[:, None] > p) | ((other_p[:, None] == p) & (other[:, None] < e))
         rank += before.to(tl.int32)
+        if tie_bits:
+            before = (other_p[:, None] > p) | ((other_p[:, None] == p) & (other[:, None] > e))
+            reverse += before.to(tl.int32)
     tl.store(sorted_probs + token[:, None] * top_k + position, raw, valid)
     differs = (tl.sum((valid & (rank != slot[None, :])).to(tl.int32), axis=1) != 0).to(tl.int32)
+    if tie_bits:
+        # Tokens that only the descending-ID tie-break reproduces set their bit and need no exception entry.
+        flip = differs * (tl.sum((valid & (reverse != slot[None, :])).to(tl.int32), axis=1) == 0).to(tl.int32)
+        differs = differs - flip
+        lane = tl.arange(0, tile)
+        for w in tl.static_range(tile // 32):
+            word = tl.sum(tl.where(lane // 32 == w, flip << (lane % 32), 0))
+            tl.store(flips + tl.program_id(0) * (tile // 32) + w, word, tl.program_id(0) * tile + w * 32 < tokens)
     found = tl.sum(differs)
     if found != 0:
         digit = tl.zeros((tile, k_block), tl.int32)
@@ -124,9 +154,9 @@ def _radix_search(table, remaining, lo, hi, valid, column: tl.constexpr, row_str
 
 
 @triton.jit
-def _decode_restore(words, bit_offsets, table, alphabet, sizes, sorted_probs, slot_ids, slot_probs, tokens,
+def _decode_restore(words, bit_offsets, table, alphabet, sizes, sorted_probs, slot_ids, slot_probs, flips, tokens,
                     experts: tl.constexpr, top_k: tl.constexpr, k_block: tl.constexpr, fan: tl.constexpr,
-                    window_tokens: tl.constexpr, block: tl.constexpr):
+                    window_tokens: tl.constexpr, block: tl.constexpr, tie_bits: tl.constexpr):
     """Unrank each token's expert set and write IDs and probabilities in descending-probability order."""
     token = tl.program_id(0) * block + tl.arange(0, block)
     valid = token < tokens
@@ -170,9 +200,15 @@ def _decode_restore(words, bit_offsets, table, alphabet, sizes, sorted_probs, sl
     raw = tl.load(sorted_probs + address, present, 0)
     p = raw.to(tl.float32)
     rank = tl.zeros((block, k_block), tl.int32)
+    if tie_bits:
+        flip = ((tl.load(flips + token // 32, valid, 0) >> (token % 32)) & 1) != 0
     for i in tl.static_range(top_k):
         other = tl.load(sorted_probs + token * top_k + i, valid, 0).to(tl.float32)
-        before = (other[:, None] > p) | ((other[:, None] == p) & (i < column[None, :]))
+        if tie_bits:
+            tie = tl.where(flip[:, None], i > column[None, :], i < column[None, :])
+        else:
+            tie = i < column[None, :]
+        before = (other[:, None] > p) | ((other[:, None] == p) & tie)
         rank += before.to(tl.int32)
     target = token[:, None] * top_k + rank
     tl.store(slot_ids + target, e, present)
@@ -180,8 +216,9 @@ def _decode_restore(words, bit_offsets, table, alphabet, sizes, sorted_probs, sl
 
 
 @triton.jit
-def _mask_restore(masks, sorted_probs, slot_ids, slot_probs, tokens, experts: tl.constexpr,
-                  expert_block: tl.constexpr, top_k: tl.constexpr, k_block: tl.constexpr, block: tl.constexpr):
+def _mask_restore(masks, sorted_probs, slot_ids, slot_probs, flips, tokens, experts: tl.constexpr,
+                  expert_block: tl.constexpr, top_k: tl.constexpr, k_block: tl.constexpr, block: tl.constexpr,
+                  tie_bits: tl.constexpr):
     """Expand each token's expert bit mask and write IDs and probabilities in descending-probability order."""
     token = tl.program_id(0) * block + tl.arange(0, block)
     valid = token < tokens
@@ -198,9 +235,15 @@ def _mask_restore(masks, sorted_probs, slot_ids, slot_probs, tokens, experts: tl
     raw = tl.load(sorted_probs + token[:, None] * top_k + column[None, :], present, 0)
     p = raw.to(tl.float32)
     rank = tl.zeros((block, k_block), tl.int32)
+    if tie_bits:
+        flip = ((tl.load(flips + token // 32, valid, 0) >> (token % 32)) & 1) != 0
     for i in tl.static_range(top_k):
         other = tl.load(sorted_probs + token * top_k + i, valid, 0).to(tl.float32)
-        before = (other[:, None] > p) | ((other[:, None] == p) & (i < column[None, :]))
+        if tie_bits:
+            tie = tl.where(flip[:, None], i > column[None, :], i < column[None, :])
+        else:
+            tie = i < column[None, :]
+        before = (other[:, None] > p) | ((other[:, None] == p) & tie)
         rank += before.to(tl.int32)
     target = token[:, None] * top_k + rank
     tl.store(slot_ids + target, e.to(slot_ids.dtype.element_ty), present)
@@ -239,31 +282,37 @@ def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexp
         tl.store(slot_probs + token * top_k + slot, tl.gather(p, source, 0), valid)
 
 
-def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None, set_code="alphabet"):
-    """set_code: "alphabet" (window-alphabet rank, section 16) or "mask" (one int32 bit mask per token, <= 32 experts)."""
+def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None, set_code="alphabet",
+                             tie_bits=False):
+    """set_code: "alphabet" (window-alphabet rank, section 16) or "mask" (one int32 bit mask per token, <= 32 experts).
+
+    tie_bits adds one tie-direction bit per token and shrinks the default arena from tokens / 16 to tokens / 32.
+    """
     tokens, top_k = ids.shape
     if top_k > 8 or tokens > 65536:
         raise ValueError("exception codes hold at most 8 slots and 65,536 tokens")
     if capacity is None:
-        capacity = max(16, tokens // 16)
+        capacity = max(16, tokens // (32 if tie_bits else 16))
     ids, probs = ids.contiguous(), probs.contiguous()
     exceptions = torch.empty(capacity, dtype=torch.int32, device=ids.device)
     count = torch.zeros(1, dtype=torch.int32, device=ids.device)
+    flips = torch.empty(triton.cdiv(tokens, 32), dtype=torch.int32, device=ids.device) if tie_bits else None
+    bits = flips if tie_bits else count  # unused pointer when tie_bits is off
     if set_code == "mask":
         if experts > 32:
             raise ValueError("bit-mask sets hold at most 32 experts")
         # One pass builds masks, expert-order probabilities and exceptions; the counts come from the checkpoint kernels.
         masks = torch.empty(tokens, dtype=torch.int32, device=ids.device)
         sorted_probs = torch.empty_like(probs)
-        _mask_prepare[(triton.cdiv(tokens, 64),)](ids, probs, masks, sorted_probs, exceptions, count, tokens, capacity,
-                                                  top_k, triton.next_power_of_2(top_k), 64)
+        _mask_prepare[(triton.cdiv(tokens, 64),)](ids, probs, masks, sorted_probs, exceptions, count, bits, tokens,
+                                                  capacity, top_k, triton.next_power_of_2(top_k), 64, tie_bits)
         counts = prepare_checkpoints(ids, experts, window_tokens=window_tokens)
         base = mask_route.MaskRoute(masks, sorted_probs, counts.offsets, counts.checkpoints, window_tokens, top_k)
-        return ProbOrderRoute(base, exceptions, count)
+        return ProbOrderRoute(base, exceptions, count, flips)
     base = alphabet_route.prepare_alphabet_route(ids, probs, experts, window_tokens=window_tokens)
-    _exceptions[(triton.cdiv(tokens, 64),)](ids, probs, exceptions, count, tokens, capacity, top_k,
-                                            triton.next_power_of_2(top_k), 64)
-    return ProbOrderRoute(base, exceptions, count)
+    _exceptions[(triton.cdiv(tokens, 64),)](ids, probs, exceptions, count, bits, tokens, capacity, top_k,
+                                            triton.next_power_of_2(top_k), 64, tie_bits)
+    return ProbOrderRoute(base, exceptions, count, flips)
 
 
 def _is_mask(route):
@@ -284,7 +333,7 @@ def resident_bytes(route, *, allocated=False):
         set_bytes = base.masks.nbytes + base.offsets.nbytes + base.checkpoints.nbytes
     else:
         set_bytes = alphabet_route.resident_bytes(base)
-    return set_bytes + 4 * used + route.count.nbytes
+    return set_bytes + 4 * used + route.count.nbytes + (0 if route.flips is None else route.flips.nbytes)
 
 
 def workspaces(route, tokens):
@@ -316,10 +365,12 @@ def restore(route, tokens, space, *, patch=True, block=None, fan=None):
         fan = 16 if tokens <= 4096 else 4
     if block is None:
         block = 16 if fan == 16 else 32
+    tie_bits = route.flips is not None
+    bits = route.flips if tie_bits else route.count
     if _is_mask(route):
         _mask_restore[(triton.cdiv(tokens, block),)](base.masks, base.probs, space["slot_ids"], space["slot_probs"],
-                                                     tokens, experts, triton.next_power_of_2(experts), top_k, k_block,
-                                                     block)
+                                                     bits, tokens, experts, triton.next_power_of_2(experts), top_k,
+                                                     k_block, block, tie_bits)
     else:
         if experts > 256:
             raise ValueError("the two-level search covers at most 256 experts")
@@ -328,8 +379,8 @@ def restore(route, tokens, space, *, patch=True, block=None, fan=None):
                                                  experts, triton.next_power_of_2(experts), windows)
         _decode_restore[(triton.cdiv(tokens, block),)](
             base.words, base.bit_offsets, base.table, space["alphabet"], space["sizes"], base.probs,
-            space["slot_ids"], space["slot_probs"], tokens, experts, top_k, k_block, fan,
-            base.window_tokens, block)
+            space["slot_ids"], space["slot_probs"], bits, tokens, experts, top_k, k_block, fan,
+            base.window_tokens, block, tie_bits)
     if patch:
         capacity = route.exceptions.numel()
         _patch[(capacity,)](space["slot_ids"], space["slot_probs"], route.exceptions, route.count, capacity, top_k, k_block)

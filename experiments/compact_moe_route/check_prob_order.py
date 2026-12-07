@@ -41,6 +41,8 @@ def cases(qwen, granite):
     ids = layers[64:64 + 2048, 19].contiguous()
     g = torch.Generator().manual_seed(5)
     yield "qwen36", "layer19", "all_equal", ids, torch.full(ids.shape, 0.125).half(), 256, 256
+    yield "qwen36", "layer19", "all_equal_descending_ids", ids.sort(1, descending=True).values.contiguous(), \
+        torch.full(ids.shape, 0.125).half(), 256, 256
     yield "qwen36", "layer19", "unsorted", ids, torch.rand(ids.shape, generator=g).half(), 256, 256
     coarse = (torch.rand(ids.shape, generator=g) * 4).floor().div(4).half().sort(1, descending=True).values
     yield "qwen36", "layer19", "coarse_ties", ids, coarse.contiguous(), 256, 256
@@ -70,14 +72,15 @@ def main():
         reference = combine(source, expected[2], probs, token_tiles=True)
         tied = int((probs[:, :-1] == probs[:, 1:]).any(1).sum())
         descending = int((probs[:, :-1] >= probs[:, 1:]).all(1).sum())
-        for window, set_code in [(w, c) for w in args.windows for c in ("alphabet", "mask") if c != "mask" or experts <= 32]:
-            capacity = tokens if kind in ("all_equal", "unsorted", "coarse_ties") else None
-            if kind == "real_bfloat16":
+        for window, set_code, tie_bits in [(w, c, b) for w in args.windows for c in ("alphabet", "mask")
+                                           if c != "mask" or experts <= 32 for b in (False, True)]:
+            capacity = tokens if kind in ("all_equal", "all_equal_descending_ids", "unsorted", "coarse_ties") else None
+            if kind == "real_bfloat16" and not tie_bits:  # with tie bits the default arena must hold bfloat16 too
                 capacity = tokens // 4
             route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, capacity=capacity,
-                                                              set_code=set_code)
+                                                              set_code=set_code, tie_bits=tie_bits)
             default = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window,
-                                                                set_code=set_code)
+                                                                set_code=set_code, tie_bits=tie_bits)
             space = prob_order_route.workspaces(route, tokens)
             slot_ids, slot_probs = prob_order_route.restore(route, tokens, space)
             out = torch.empty(ids.numel(), dtype=torch.int32, device="cuda")
@@ -94,10 +97,14 @@ def main():
             }
             count = int(route.count)
             rows.append(dict(model=model, sample=sample, probabilities=kind, tokens=tokens, experts=experts, top_k=top_k,
-                             window=window, set_code=set_code, descending_tokens=descending, tied_tokens=tied, exceptions=count,
+                             window=window, set_code=set_code, tie_bits=tie_bits,
+                             flipped_tokens=0 if route.flips is None else sum(bin(w & 0xffffffff).count("1") for w in route.flips.tolist()),
+                             descending_tokens=descending, tied_tokens=tied, exceptions=count,
                              default_capacity=default.exceptions.numel(),
                              fits_default_capacity=count <= default.exceptions.numel(),
-                             set_route_bytes=prob_order_route.resident_bytes(route) - 4 * min(count, route.exceptions.numel()) - 4,
+                             set_route_bytes=prob_order_route.resident_bytes(route) - 4 * min(count, route.exceptions.numel()) - 4
+                             - (0 if route.flips is None else route.flips.nbytes),
+                             tie_bit_bytes=0 if route.flips is None else route.flips.nbytes,
                              exception_bytes=4 * count,
                              resident_bytes=prob_order_route.resident_bytes(route),
                              uint8_ids_plus_checkpoints=ids.numel() + route.base.offsets.nbytes + route.base.checkpoints.nbytes,

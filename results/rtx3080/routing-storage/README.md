@@ -53,16 +53,18 @@ ordered combine can reconstruct the ranks in place.
 - Smallest strictly lossless route (section 26): store each token's expert
   set and recover the slot order by sorting the stored probabilities, with an
   exception list for ties. It restores the router's exact ID and probability
-  tensors in all 270 checks. Resident bytes fall 58% (Granite) and 20–22%
+  tensors in all 544 checks. Resident bytes fall 58% (Granite) and 20–22%
   (Qwen) below checkpoints plus UInt8 IDs, at 2.4–3.4× the map time. A
   bit-mask variant for up to 32 experts saves 46% with a faster FC1 map and a
   2.2× slower rank map. Its one-pass preparation takes 7.9 µs, below the
-  Elias–Fano cutoffs' 11.1 µs.
+  Elias–Fano cutoffs' 11.1 µs. One tie-direction bit per token (section 28)
+  cuts the exceptions about 100-fold on float16 and 20-fold on bfloat16 at
+  the same bytes and time, so the default arena also holds bfloat16 routes.
 - End to end (section 27): in whole Granite layers with real weights, the
   checkpoint route gives the fastest layer, 3–7% faster than mixed arrays,
   because the route is prepared on every forward pass and its preparation is
   9× faster. The bit-mask probability-order route is 2–4% faster than mixed
-  arrays (0.963–0.978×) at 46% fewer bytes than the checkpoint route.
+  arrays (0.964–0.978×) at 46% fewer bytes than the checkpoint route.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
   the section 26 run without external decode load. Bytes charge UInt8 router
   IDs where a route reads them. Combine is the ratio to mixed arrays.
@@ -6948,7 +6950,8 @@ With bfloat16 probabilities the default arena (`tokens / 16`, 6.25%) is too
 small: the worst real Granite layer needs 8.1%. An arena of `tokens / 4`
 covers every row above. It costs 1 B per token, half of the 2 B per token
 that the order saves. The default arena costs 0.25 B per token. Flatter routers tie more often, so the arena must be sized from
-measured routes of the target model.
+measured routes of the target model. Section 28 removes most of this
+requirement with one tie-direction bit per token.
 
 **The tie-break direction matters little.** Breaking ties by descending
 expert ID instead of ascending gives 588 instead of 1,058 exceptions on the
@@ -7018,17 +7021,17 @@ decode load (decoder 0%).
 | 128 | mixed arrays | 279.9 | 1.00 | 26.5 | 1.00 |
 | 128 | Elias–Fano cutoffs | 270.5 | 0.958–0.969 | 15.4 | 0.58–0.59 |
 | 128 | checkpoint 512, UInt8 IDs | 265.3 | 0.934–0.949 | 12.3 | 0.46–0.47 |
-| 128 | probability order, bit-mask sets | 273.8 | 0.970–0.978 | 19.3 | 0.66–0.73 |
+| 128 | probability order, bit-mask sets | 273.8 | 0.968–0.978 | 19.4 | 0.67–0.73 |
 | 128 | probability order, alphabet sets | 302.5 | 1.071–1.100 | 46.8 | 1.70–1.78 |
 | 512 | mixed arrays | 370.3 | 1.00 | 44.5 | 1.00 |
 | 512 | Elias–Fano cutoffs | 357.5 | 0.957–0.966 | 27.1 | 0.61 |
 | 512 | checkpoint 512, UInt8 IDs | 351.2 | 0.937–0.948 | 24.2 | 0.54–0.55 |
-| 512 | probability order, bit-mask sets | 360.9 | 0.963–0.977 | 31.6 | 0.71 |
+| 512 | probability order, bit-mask sets | 361.1 | 0.964–0.975 | 31.6 | 0.71–0.72 |
 | 512 | probability order, alphabet sets | 392.1 | 1.052–1.059 | 62.5 | 1.40–1.41 |
 | 2,048 | mixed arrays | 1,042.5 | 1.00 | 98.7 | 1.00 |
 | 2,048 | Elias–Fano cutoffs | 1,013.4 | 0.972–0.976 | 69.8 | 0.70–0.71 |
 | 2,048 | checkpoint 512, UInt8 IDs | 1,004.8 | 0.963–0.968 | 67.5 | 0.68–0.69 |
-| 2,048 | probability order, bit-mask sets | 1,022.0 | 0.973–0.976 | 75.1 | 0.75–0.77 |
+| 2,048 | probability order, bit-mask sets | 1,021.2 | 0.973–0.976 | 75.3 | 0.75–0.77 |
 | 2,048 | probability order, alphabet sets | 1,048.2 | 1.004–1.008 | 106.2 | 1.07–1.09 |
 
 The bit-mask variant builds its FC1 map straight from the masks with the
@@ -7036,8 +7039,9 @@ section-11 kernel, because that map does not depend on slot order. Only the
 combine restores the order.
 
 The bit-mask rows are from a rerun with its fused preparation (section 26).
-In that rerun the mixed-array medians were 280.3, 371.6 and 1,049.8 µs, and
-the other formats' ratios moved by at most 0.006.
+In that rerun (the linked CSV, which also holds the section 28 variant) the
+mixed-array medians were 280.2, 370.4 and 1,060.2 µs, and the other formats'
+ratios moved by at most 0.011.
 
 ### What this shows
 
@@ -7102,3 +7106,108 @@ Limits:
 python -m experiments.compact_moe_route.bench_full_layer GRANITE_MODEL WIKITEXT_PARQUET   # under the GPU lock
 python -m experiments.compact_moe_route.bench_route_reuse GRANITE_ROUTE_PT                # under the GPU lock
 ```
+
+## 28. One tie-direction bit per token: almost no exceptions
+
+Section 26 left one open limit. The exception arena has a fixed size, and
+bfloat16 probabilities tie often enough to overflow the default arena (8.1%
+of tokens in the worst real Granite layer, against 6.25%).
+
+**What the exceptions are.** On the real Granite routes, 1,046 of the 1,058
+float16 exception tokens have exactly one pair of equal stored probabilities,
+and 5,356 of the 5,738 bfloat16 ones. For such a token the slot order is one
+of two orders: the tied pair in ascending or in descending expert ID. The
+section 26 rule fixes one direction for the whole route, so about half of the
+tied tokens become exceptions and each costs 4 B.
+
+**The change.** The route stores one bit per token that selects the
+tie-break direction for that token. Preparation tests both directions in the
+pass that already ranks the slots. A token becomes an exception only if
+neither direction reproduces its slot order. That needs two tied pairs in
+opposite directions, or three or more equal values in a non-monotone order.
+The restore kernels read the bit and flip the tie comparison. The exception
+code and the patch kernel are unchanged. `tie_bits=True` enables it and
+halves the default arena to `tokens / 32`, so the bytes stay the same: the
+bitmap costs 0.125 B per token and the arena shrinks by 0.125 B per token.
+
+### Exceptions
+
+Counts are from the CPU script over all 48 Granite layer routes and the
+synthetic Qwen probabilities of section 26.
+
+| Probabilities | dtype | One direction (section 26) | Direction bit | Worst layer with the bit |
+|---|---|---:|---:|---:|
+| Granite, real, 98,304 tokens | float16 | 1,058 (1.08%) | 6 (0.006%) | 0.05% |
+| Granite, real, 98,304 tokens | bfloat16 | 5,738 (5.84%) | 260 (0.26%) | 0.68% |
+| Qwen IDs, synthetic std 0.5 | float16 | 1.94% | 0.05% | |
+| Qwen IDs, synthetic std 0.5 | bfloat16 | 14.30% | 1.91% | |
+| Qwen IDs, synthetic std 1 | bfloat16 | 8.17% | 0.71% | |
+| Qwen IDs, synthetic std 2 | bfloat16 | 4.52% | 0.25% | |
+| Qwen IDs, synthetic std 4 | bfloat16 | 2.24% | 0.07% | |
+
+The new default arena holds 3.125% of the tokens. Every row above fits. The
+worst real layer fills 22% of it in bfloat16 and 1.6% in float16. Without the
+bit, the bfloat16 rows needed an arena of `tokens / 4` (1 B per token); with
+it the route costs 0.25 B per token for bit and arena together.
+
+### Correctness
+
+The check script now runs every case with and without the bit: 544 rows, all
+exact (IDs, probabilities bitwise, FC1 map, rank map, combine bitwise). The
+real bfloat16 Granite rows run with the default arena when the bit is on and
+fit (at most 8 of 64 entries). A new adversarial case has all probabilities
+equal and IDs in descending order: 2,048 exceptions without the bit, none
+with it. The graph check replays one captured graph over 51 inputs twice for
+each of the four variants: 408 replays, all exact.
+
+### Time and bytes
+
+Same paired method as section 26 (31 shuffled rounds, no external decode
+load, same-code control within ±1% for preparation and combine). Medians in
+µs.
+
+| Case | Route | Resident B | Exceptions | Prep | FC1 | rank | Combine vs mixed |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Granite 2,048 | bit-mask sets | 9,028 | 18–60 | 7.9 | 3.0 | 8.1 | 1.11–1.12 |
+| Granite 2,048 | bit-mask sets, direction bit | 9,028 | 0–1 | 7.8 | 3.0 | 7.2 | 1.09–1.12 |
+| Granite 2,048 | alphabet sets | 7,000 | 18–60 | 27.8 | 9.9 | 12.1 | 1.19–1.20 |
+| Granite 2,048 | alphabet sets, direction bit | 7,000 | 0–1 | 27.7 | 9.9 | 11.1 | 1.17–1.19 |
+| Qwen 2,048 | alphabet sets | 15,064 | 14 | 30.6 | 11.5 | 13.5 | 1.13 |
+| Qwen 2,048 | alphabet sets, direction bit | 15,064 | 0 | 30.2 | 11.2 | 12.1 | 1.11–1.12 |
+| Qwen 12,288 | alphabet sets | 86,632 | 82–84 | 32.3 | 16.7 | 18.9 | 1.01–1.02 |
+| Qwen 12,288 | alphabet sets, direction bit | 86,632 | 0–1 | 31.7 | 17.2 | 19.0 | 1.01–1.02 |
+
+In whole Granite layers the bit-mask route with the bit runs at 0.959–0.979×
+mixed arrays, against 0.964–0.978× without it in the same run.
+
+### What this shows
+
+- **The bit is free in bytes and time.** Resident bytes are identical.
+  Preparation is unchanged within 0.6 µs. At 2,048 tokens the rank map and
+  the combine are about 1 µs faster, because the patch step launches one
+  program per arena entry and the arena is half as long.
+- **The overflow limit moves far away.** Exceptions fall about 100-fold on
+  float16 and 20-fold on bfloat16. The default arena now covers bfloat16
+  routes, which section 26 could only hold with four times the arena bytes.
+- **Prior art and difference.** This is patched coding with a one-bit
+  selector between two predictors. Patched frame-of-reference codes
+  (PFOR) keep outliers in an exception list the same way. The difference
+  here is what is predicted: a per-token permutation, predicted from the
+  payload's own sort order, with the bit choosing the tie direction.
+
+Limits:
+
+- The saving is still not unconditional. A router that does not emit slots in
+  descending score order makes every token an exception, with or without the
+  bit (the `unsorted` case: 2,048 of 2,048).
+- Coarse probabilities with many equal values per token defeat the bit. In
+  the `coarse_ties` case (values in quarters) 1,947 of 2,048 tokens remain
+  exceptions.
+- The Qwen rows use synthetic probabilities.
+- With the bit, float16 routes would fit an arena of `tokens / 256`. That
+  smaller arena was not timed.
+
+[Checks](prob-order-checks.csv) · [graph replays](prob-order-graph.csv) ·
+[exception rates](prob-order-exception-rates.csv) ·
+[stage timing](prob-order-timing.csv) · [whole layers](full-layer-routes.csv)
+

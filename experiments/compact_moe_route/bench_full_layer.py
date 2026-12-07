@@ -56,8 +56,9 @@ def layer_calls(a, ids, probs, gate_up, down, window):
         source = experts_out(route.offsets, fc1) if gemm else rows
         return combine_checkpoints(source, narrow, probs, route)
 
-    def prob_order(set_code, gemm=True):
-        route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, set_code=set_code)
+    def prob_order(set_code, gemm=True, tie_bits=False):
+        route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, set_code=set_code,
+                                                          tie_bits=tie_bits)
         space = spaces[set_code]
         prob_order_route.expand_prob_order(route, tokens, space, fc1, expert_order=True)
         source = experts_out(route.base.offsets, fc1) if gemm else rows
@@ -71,7 +72,8 @@ def layer_calls(a, ids, probs, gate_up, down, window):
     calls = {"mixed_arrays": mixed, "mixed_arrays#control": lambda gemm=True: mixed(gemm), "cutoff_ef16": cutoff,
              f"checkpoint_{window}_uint8": checkpoint,
              "prob_order_alphabet": lambda gemm=True: prob_order("alphabet", gemm),
-             "prob_order_mask": lambda gemm=True: prob_order("mask", gemm)}
+             "prob_order_mask": lambda gemm=True: prob_order("mask", gemm),
+             "prob_order_mask_ties": lambda gemm=True: prob_order("mask", gemm, True)}
     return calls
 
 

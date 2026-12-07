@@ -16,11 +16,18 @@ import torch
 from experiments.compact_moe_route.id_entropy import load_granite
 
 
-def exceptions(ids, probs, descending_ids):
+def fails(ids, probs, descending_ids):
     p = probs.float()
     tie = (ids[:, None, :] > ids[:, :, None]) if descending_ids else (ids[:, None, :] < ids[:, :, None])
     before = (p[:, None, :] > p[:, :, None]) | ((p[:, None, :] == p[:, :, None]) & tie)
-    return int((before.sum(2) != torch.arange(ids.shape[1])).any(1).sum())
+    return (before.sum(2) != torch.arange(ids.shape[1])).any(1)
+
+
+def exceptions(ids, probs, rule):
+    """rule "either" is the per-token tie-direction bit: an exception only if both directions fail."""
+    if rule == "either":
+        return int((fails(ids, probs, False) & fails(ids, probs, True)).sum())
+    return int(fails(ids, probs, rule == "descending").sum())
 
 
 def main():
@@ -32,10 +39,10 @@ def main():
     rows = []
     for model, layer, split, ids, experts, probs in load_granite(args.granite, with_probs=True):
         for dtype in (torch.float16, torch.bfloat16):
-            for rule in ("ascending", "descending"):
+            for rule in ("ascending", "descending", "either"):
                 rows.append(dict(model=model, sample=f"{split}{layer}", probabilities="real", dtype=str(dtype).split(".")[1],
                                  tie_break=rule, tokens=len(ids),
-                                 exceptions=exceptions(ids, probs.to(dtype), rule == "descending")))
+                                 exceptions=exceptions(ids, probs.to(dtype), rule)))
     layers = torch.tensor([json.loads(line)["layers"] for line in args.qwen.read_text().splitlines()], dtype=torch.int32)
     ids = layers[64:64 + 12288, 19]
     for scale in (0.5, 1.0, 2.0, 4.0):
@@ -43,10 +50,10 @@ def main():
         top = (torch.randn(12288, 256, generator=g) * scale).softmax(-1).topk(8, dim=-1).values
         top = top / top.sum(-1, keepdim=True)
         for dtype in (torch.float16, torch.bfloat16):
-            for rule in ("ascending", "descending"):
+            for rule in ("ascending", "descending", "either"):
                 rows.append(dict(model="qwen36", sample="layer19", probabilities=f"synthetic_std{scale}",
                                  dtype=str(dtype).split(".")[1], tie_break=rule, tokens=len(ids),
-                                 exceptions=exceptions(ids, top.to(dtype), rule == "descending")))
+                                 exceptions=exceptions(ids, top.to(dtype), rule)))
     with args.output.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
