@@ -6857,7 +6857,22 @@ bit-packed IDs the route still saves 18–49%. The bit-mask variant holds
 53,028–53,828 B at 16–32 experts: 46% below UInt8 IDs, but 6% above packed
 IDs at 16 experts and 15% below them at 32. These packed figures assume
 exactly `ceil(log2 E)` bits per ID. The timed packed control above keeps
-whole IDs per 32-bit word, which costs up to 7% more.
+whole IDs per 32-bit word, which costs up to 13% more (none at 16 experts,
+6% at 32 and 64, 13% at 128).
+
+The timing run covers the same sweep at 12,288 tokens (medians over the 12
+cases, µs):
+
+| Method | FC1 map | rank map | Combine vs mixed |
+|---|---:|---:|---:|
+| checkpoint 512, UInt8 IDs | 6.5–8.6 | 6.4–7.9 | 1.00 |
+| checkpoint 512, bit-packed IDs | 8.0–9.9 | 7.9–9.5 | 0.99–1.00 |
+| probability order, alphabet sets | 13.2–19.2 | 15.5–21.2 | 1.00–1.02 |
+| probability order, bit-mask sets (16–32 experts) | 12.2–15.5 | 14.5–15.9 | 1.00–1.01 |
+
+So across densities the probability-order route costs about twice the
+checkpoint route's map time, and nothing measurable in a 12,288-token
+combine.
 
 ### A cheaper set code for up to 32 experts
 
