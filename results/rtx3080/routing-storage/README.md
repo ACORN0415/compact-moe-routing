@@ -6037,6 +6037,24 @@ layers take 194,532 bytes, against 242,607 for combinadic ranks (−20%) and
 against 36,864 (−4%) and 98,304 (−64%). Granite layer 0 codes slightly
 above the combinadic size (3.02-3.07 bits), because a 2,048-token stream
 is too short for the adaptive counts to pay off.
+A second mode uses the fact that every token picks exactly k experts. It
+visits experts in descending recency count (ties broken by total count,
+then index), stops once k experts are found, and also stops once every
+remaining expert must be chosen. The order and the stopping point depend
+only on decoded history, so the decoder follows the same path. All
+round trips stay lossless:
+
+| Coder mode | Qwen bytes | vs combinadic | vs UInt8 | Decisions per token | Granite bytes | vs combinadic | vs UInt8 | Decisions per token |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| all E experts | 194,532 | −20% | −39% | 256 | 35,242 | −4% | −64% | 32 |
+| exact k, recency order | 180,969 | −25% | −43% | 133.5 | 31,248 | −15% | −68% | 23.5 |
+
+Stopping at k removes the bits spent confirming absent experts, and it
+halves the Qwen decisions per token. That also halves the serial decode
+work. Qwen's stored routes come to 4.57 bits per assignment and Granite's
+to 2.54, both below the order-free W512 bounds of section 10 (4.66 and
+2.77). Those bounds rank sets inside windows with no model across
+tokens, so this is not a contradiction.
 [Ideal adaptive code lengths](adaptive-codes.csv) ·
 [Range coder round trips](route-coder.csv)
 

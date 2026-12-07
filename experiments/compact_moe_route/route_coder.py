@@ -28,8 +28,10 @@ BITS = 12
 class Encoder:
     def __init__(self):
         self.low, self.range, self.cache, self.cache_size, self.out = 0, 0xFFFFFFFF, 0, 1, bytearray()
+        self.decisions = 0
 
     def bit(self, p1, b):
+        self.decisions += 1
         bound = (self.range >> BITS) * p1
         if b:
             self.range = bound
@@ -92,16 +94,30 @@ def probability(seen, hits):
     return min(max(p, 1), (1 << BITS) - 1)
 
 
-def code_layer(sets, experts, history, encoder=None, decoder=None):
-    """Encode `sets` (list of sorted expert lists) or decode len(sets) tokens."""
+def code_layer(sets, experts, history, top_k, encoder=None, decoder=None, exact_k=False):
+    """Encode `sets` (list of sorted expert lists) or decode len(sets) tokens.
+
+    With exact_k, experts are visited in descending recency count (ties by
+    total count, then index), and coding stops once top_k experts are chosen
+    or once every remaining expert must be chosen.
+    """
     seen = [[0] * (history + 1) for _ in range(experts)]
     hits = [[0] * (history + 1) for _ in range(experts)]
+    total = [0] * experts
     recent = [0] * experts
     window = []
     decoded = []
     for t in range(len(sets)):
         chosen = set(sets[t]) if encoder else set()
-        for e in range(experts):
+        found = set()
+        order = sorted(range(experts), key=lambda e: (-recent[e], -total[e], e)) if exact_k else range(experts)
+        for position, e in enumerate(order):
+            if exact_k:
+                if len(found) == top_k:
+                    break
+                if experts - position == top_k - len(found):
+                    found.update(order[position:])
+                    break
             n = recent[e]
             p1 = probability(seen[e][n], hits[e][n])
             if encoder:
@@ -109,15 +125,16 @@ def code_layer(sets, experts, history, encoder=None, decoder=None):
                 encoder.bit(p1, b)
             else:
                 b = decoder.bit(p1)
-                if b:
-                    chosen.add(e)
+            if b:
+                found.add(e)
             seen[e][n] += 1
             hits[e][n] += b
-        current = sorted(chosen)
+        current = sorted(found)
         decoded.append(current)
         window.append(current)
         for e in current:
             recent[e] += 1
+            total[e] += 1
         if len(window) > history:
             for e in window.pop(0):
                 recent[e] -= 1
@@ -133,19 +150,22 @@ def main():
     parser.add_argument("--granite-layers", type=int, nargs="+", default=[0, 11, 23])
     parser.add_argument("--qwen-history", type=int, default=8)
     parser.add_argument("--granite-history", type=int, default=2)
+    parser.add_argument("--modes", nargs="+", default=["all", "exact-k"], choices=["all", "exact-k"])
     args = parser.parse_args()
     cases = [c for c in load_qwen_full(args.qwen) if c[1] in args.qwen_layers]
     cases += [c for c in load_granite(args.granite) if c[1] in args.granite_layers]
     rows = []
-    for model, layer, part, ids, experts in cases:
+    for (model, layer, part, ids, experts), mode in ((c, m) for c in cases for m in args.modes):
+        exact_k = mode == "exact-k"
         history = args.qwen_history if model == "qwen36" else args.granite_history
         sets = ids.sort(1).values.tolist()
         encoder = Encoder()
-        code_layer(sets, experts, history, encoder=encoder)
-        data = encoder.finish()
-        decoded = code_layer([None] * len(sets), experts, history, decoder=Decoder(data))
         k = ids.shape[1]
+        code_layer(sets, experts, history, k, encoder=encoder, exact_k=exact_k)
+        data = encoder.finish()
+        decoded = code_layer([None] * len(sets), experts, history, k, decoder=Decoder(data), exact_k=exact_k)
         rows.append({"model": model, "layer": layer, "part": part, "tokens": len(sets), "history": history,
+                     "exact_k": exact_k, "decisions_per_token": encoder.decisions / len(sets),
                      "lossless": decoded == sets, "coded_bytes": len(data),
                      "bits_per_assignment": 8 * len(data) / ids.numel(),
                      "combinadic_bytes": math.ceil(math.ceil(math.log2(math.comb(experts, k))) * len(sets) / 8),
