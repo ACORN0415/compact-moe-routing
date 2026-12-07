@@ -59,15 +59,19 @@ def main():
             grad_out = torch.randn(tokens, hidden, device="cuda", dtype=torch.float16, generator=g)
             window = args.window
             prepared = {k: v() for k, v in preparations(ids, experts, (window,)).items()
-                        if k in ("mixed_arrays", "cutoff_ef16")}
+                        if k in ("mixed_arrays", "sampled_bidir", "cutoff_rounded", "cutoff_ef16")}
             mixed, cutoff = prepared["mixed_arrays"], prepared["cutoff_ef16"]
             narrow = ids.to(torch.uint8)
             checkpoint = prepare_checkpoints(narrow, experts, window_tokens=window)
             words, packed_route = packed_checkpoint_route.prepare_packed_checkpoints(ids, experts, window_tokens=window)
             _, cutoff_rank = maps(ids, cutoff)
+            _, rounded_rank = maps(ids, prepared["cutoff_rounded"])
+            _, bitmap_rank = maps(narrow, prepared["sampled_bidir"])
             calls = {
                 "mixed_arrays": partial(backward_route.backward_inverse, source, grad_out, mixed.inverse, probs),
                 "mixed_arrays#control": partial(backward_route.backward_inverse, source, grad_out, mixed.inverse, probs),
+                "sampled_bidir": lambda: backward_route.backward_inverse(source, grad_out, bitmap_rank(), probs),
+                "cutoff_rounded": lambda: backward_route.backward_inverse(source, grad_out, rounded_rank(), probs),
                 "cutoff_ef16": lambda: backward_route.backward_inverse(source, grad_out, cutoff_rank(), probs),
                 f"checkpoint_{window}_uint8": partial(backward_route.backward_checkpoints, source, grad_out, narrow, probs,
                                                       checkpoint),
@@ -75,7 +79,8 @@ def main():
                                                        packed_route, packed=True),
             }
             resident = {"mixed_arrays": bytes_used(mixed), "mixed_arrays#control": bytes_used(mixed),
-                        "cutoff_ef16": bytes_used(cutoff),
+                        "cutoff_ef16": bytes_used(cutoff), "cutoff_rounded": bytes_used(prepared["cutoff_rounded"]),
+                        "sampled_bidir": bytes_used(prepared["sampled_bidir"]) + narrow.nbytes,
                         f"checkpoint_{window}_uint8": narrow.nbytes + checkpoint.checkpoints.nbytes + checkpoint.offsets.nbytes,
                         f"checkpoint_{window}_packed": packed_checkpoint_route.resident_bytes(words, packed_route)}
             if experts <= 32:

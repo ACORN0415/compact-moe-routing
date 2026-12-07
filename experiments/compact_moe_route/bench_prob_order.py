@@ -72,7 +72,7 @@ def main():
                                     probs.gather(1, ids.sort(1).indices), token_tiles=True)
         window = args.window
         prepares = {k: v for k, v in preparations(ids, experts, (window,)).items()
-                    if k in ("mixed_arrays", "cutoff_ef16", f"checkpoint_{window}")}
+                    if k in ("mixed_arrays", "sampled_bidir", "cutoff_rounded", "cutoff_ef16", f"checkpoint_{window}")}
         prepares["mixed_arrays#control"] = prepares["mixed_arrays"]
         prepares["alphabet_order_free"] = partial(alphabet_route.prepare_alphabet_route, ids, probs, experts,
                                                   window_tokens=window)
@@ -95,10 +95,13 @@ def main():
                                      window_tokens=window, set_code=code, tie_bits=True)
         routes = {name: prepare() for name, prepare in prepares.items()}
         selects, ranks, combines, resident = {}, {}, {}, {}
-        for name in ("mixed_arrays", "mixed_arrays#control", "cutoff_ef16"):
+        narrow = ids.to(torch.uint8)
+        for name in ("mixed_arrays", "mixed_arrays#control", "sampled_bidir", "cutoff_rounded", "cutoff_ef16"):
             route = routes[name]
-            selects[name], ranks[name] = maps(ids, route)
-            if name == "cutoff_ef16":
+            selects[name], ranks[name] = maps(narrow if name == "sampled_bidir" else ids, route)
+            if name == "sampled_bidir":  # the bitmap borrows the router IDs, charged below as UInt8
+                combines[name] = partial(combine_bitmap, source, narrow, probs, route)
+            elif name.startswith("cutoff"):
                 combines[name] = partial(combine_bitmap, source, ids if route.uses_router_ids else None, probs, route,
                                          schedule="parallel_ranks")
             else:
@@ -178,6 +181,8 @@ def main():
         from experiments.compact_moe_route.bench import bytes_used
         resident["mixed_arrays"] = bytes_used(routes["mixed_arrays"])
         resident["cutoff_ef16"] = bytes_used(routes["cutoff_ef16"])
+        resident["cutoff_rounded"] = bytes_used(routes["cutoff_rounded"])
+        resident["sampled_bidir"] = bytes_used(routes["sampled_bidir"]) + uint8_ids
         resident["mixed_arrays#control"] = resident["mixed_arrays"]
         peaks = {name: peak_bytes(prepare) for name, prepare in prepares.items()}
         stages = {"prepare": paired(prepares, args.rounds, 8, 41), "select": paired(selects, args.rounds, 32, 43),

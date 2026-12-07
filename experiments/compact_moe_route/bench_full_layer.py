@@ -22,7 +22,7 @@ from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route import packed_checkpoint_route, prob_order_route
 from experiments.compact_moe_route.bench_checkpoint import capture_checkpoint
 from experiments.compact_moe_route.bench_routing_storage import capture_batched_timing, maps
-from experiments.compact_moe_route.bitmap_route import combine_bitmap
+from experiments.compact_moe_route.bitmap_route import combine_bitmap, prepare_bitmap
 from experiments.compact_moe_route.checkpoint_route import combine_checkpoints, expand_checkpoints, prepare_checkpoints
 from experiments.compact_moe_route.windowed_inverse import prepare_windowed_inverse
 from moe_forward import combine, prepare_route
@@ -43,9 +43,18 @@ def layer_calls(a, ids, probs, gate_up, down, window):
         source = experts_out(route.offsets, route.tokens) if gemm else rows
         return combine(source, route.inverse, probs, token_tiles=True)
 
-    def cutoff(gemm=True):
-        route = prepare_windowed_inverse(ids, experts, rank_bits=2, ef_cutoffs=16, ef_bidirectional=True,
-                                         ef_count_samples=True, ef_low_probes=8)
+    def bitmap(gemm=True):
+        route = prepare_bitmap(ids, experts, implicit_gather=True, sample_words=8)
+        select, _ = maps(narrow, route)
+        source = experts_out(route.offsets, select()) if gemm else rows
+        return combine_bitmap(source, narrow, probs, route)
+
+    def cutoff(gemm=True, rounded=False):
+        if rounded:
+            route = prepare_windowed_inverse(ids, experts, rank_bits=2, rounded_cutoffs=True)
+        else:
+            route = prepare_windowed_inverse(ids, experts, rank_bits=2, ef_cutoffs=16, ef_bidirectional=True,
+                                             ef_count_samples=True, ef_low_probes=8)
         select, _ = maps(ids, route)
         source = experts_out(route.offsets, select()) if gemm else rows
         return combine_bitmap(source, ids if route.uses_router_ids else None, probs, route, schedule="parallel_ranks")
@@ -76,6 +85,7 @@ def layer_calls(a, ids, probs, gate_up, down, window):
         prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, set_code=code), tokens)
         for code in ("alphabet", "mask")}
     calls = {"mixed_arrays": mixed, "mixed_arrays#control": lambda gemm=True: mixed(gemm), "cutoff_ef16": cutoff,
+             "sampled_bidir": bitmap, "cutoff_rounded": lambda gemm=True: cutoff(gemm, True),
              f"checkpoint_{window}_uint8": checkpoint, f"checkpoint_{window}_packed": packed,
              "prob_order_alphabet": lambda gemm=True: prob_order("alphabet", gemm),
              "prob_order_mask": lambda gemm=True: prob_order("mask", gemm),

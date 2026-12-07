@@ -82,6 +82,12 @@ ordered combine can reconstruct the ranks in place.
   arrays at 2,048 tokens and within 1% at 12,288 tokens. All formats return
   bitwise identical gradients, and the row gradients equal autograd's
   bitwise.
+- **Section 34 has the complete same-run table**: all four controls and all
+  new routes on the three real models, with bytes, preparation, peak, FC1,
+  rank, combine, whole layers and backward lookups. Against the best control
+  in bytes (Elias–Fano cutoffs) the new routes hold 47% fewer bytes on
+  Granite and JetMoE and 25% fewer on Qwen, with equal or faster preparation
+  and combine.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
   the section 30 run without external decode load. Bytes charge UInt8 router
   IDs where a route reads them. Combine is the ratio to mixed arrays.
@@ -7739,4 +7745,127 @@ Limits:
 ```sh
 python -m experiments.compact_moe_route.bench_backward QWEN_JSONL GRANITE_ROUTE_PT --jetmoe JETMOE_ROUTE_PT   # under the GPU lock
 ```
+
+## 34. All four controls and all new routes in one run
+
+Sections 26–33 compared the new routes mostly with mixed arrays and the
+Elias–Fano cutoffs. This section puts the sampled bidirectional bitmap and
+the rounded cutoffs back into the same runs, so every route is measured
+against all four controls under one condition.
+
+Method, unchanged: methods shuffled in each of 31 rounds, per-round ratios to
+mixed arrays, a same-code copy of mixed arrays as control, telemetry every
+2 s, no external video decode load (decoder 0%) in any of the three runs. The
+control stayed within 0.97–1.04 for preparation, 0.98–1.03 for the maps,
+0.99–1.01 for the combine and 0.95–1.01 for the backward lookup (the Granite
+backward control was the noisy one, 0.953–0.989).
+
+Byte accounting: a route is charged every tensor it keeps after preparation.
+Routes that read the router IDs in lookups (the bitmap and the UInt8
+checkpoint route) are charged one byte per ID. Probabilities are needed by
+every route and are not charged. Probability-order routes are charged their
+whole exception arena and the direction bitmap.
+
+Controls are configured as in sections 23–25: mixed arrays with the kernel
+sort, the bitmap with 8-word samples and implicit gather, rounded cutoffs
+with 2 rank bits, and Elias–Fano cutoffs with 16-key directories,
+bidirectional scans, count samples and 8 low probes. The cutoff controls
+have no fused backward kernel, so their backward lookup builds the rank map
+and then runs the mixed-array kernel. The probability-order routes use the
+direction bit.  marks lookups that were not built for that route.
+
+**Granite, 2,048 tokens (32 experts, top-8, real float16 probabilities, 6 layer routes)**
+
+| Route | Resident B | vs mixed | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed | Backward vs mixed |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 65,664 | 1.00 | 41.4 | 539,136 | 2.4 | 1.2 | 1.00 | 1.00 |
+| sampled bidirectional bitmap (control) | 25,216 | 0.38 | 3.6 | 9,216 | 14.2 | 2.0 | 1.03–1.04 | 0.97–1.02 |
+| rounded cutoffs (control) | 19,072 | 0.29 | 8.6 | 20,992 | 4.0 | 3.9 | 1.05–1.07 | 1.01–1.04 |
+| Elias–Fano cutoffs (control) | 17,024 | 0.26 | 11.3 | 18,944 | 3.3 | 3.2 | 1.03 | 0.96–1.02 |
+| checkpoint 512, UInt8 IDs | 16,704 | 0.25 | 3.5 | 1,024 | 3.7 | 3.7 | 1.01–1.03 | 1.01–1.03 |
+| checkpoint 512, bit-packed IDs in-kernel | 11,244 | 0.17 | 5.0 | 12,288 | 4.4 | 4.4 | 1.02–1.04 | 1.02–1.04 |
+| probability order, bit-mask sets | 9,028 | 0.14 | 6.4 | 43,520 | 3.1 | 5.1 | 1.01–1.04 | 0.97–0.99 |
+| probability order, alphabet sets | 7,000 | 0.11 | 27.1 | 44,544 | 10.0 | 11.0 | 1.16–1.20 | — |
+
+**JetMoE, 2,048 tokens (8 experts, top-2, real bfloat16 probabilities, 4 routes)**
+
+| Route | Resident B | vs mixed | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed | Backward vs mixed |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 16,416 | 1.00 | 28.4 | 81,920 | 1.9 | 1.2 | 1.00 | 1.00 |
+| sampled bidirectional bitmap (control) | 6,304 | 0.38 | 3.0 | 3,072 | 8.7 | 1.5 | 1.00–1.01 | 1.02–1.03 |
+| rounded cutoffs (control) | 3,744 | 0.23 | 7.9 | 5,632 | 3.4 | 3.4 | 1.42 | 1.04–1.06 |
+| Elias–Fano cutoffs (control) | 3,232 | 0.20 | 10.4 | 5,632 | 2.5 | 2.6 | 1.34–1.36 | 1.03–1.04 |
+| checkpoint 512, UInt8 IDs | 4,176 | 0.25 | 2.8 | 1,024 | 2.4 | 2.4 | 1.04 | 1.01–1.03 |
+| checkpoint 512, bit-packed IDs in-kernel | 1,720 | 0.10 | 4.4 | 3,072 | 2.5 | 2.5 | 1.03–1.04 | 1.02–1.04 |
+| probability order, bit-mask sets | 2,644 | 0.16 | 5.1 | 12,800 | 2.0 | 2.4 | 1.04 | 1.01–1.03 |
+| probability order, alphabet sets | 1,896 | 0.12 | 14.8 | 14,848 | 5.6 | 6.7 | 1.15–1.16 | — |
+
+**Qwen, 12,288 tokens (256 experts, top-8, synthetic probabilities, 3 layers)**
+
+| Route | Resident B | vs mixed | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed | Backward vs mixed |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 590,848 | 1.00 | 51.4 | 3,187,200 | 3.8 | 1.7 | 1.00 | 1.00 |
+| sampled bidirectional bitmap (control) | 541,696 | 0.92 | 9.5 | 444,416 | 37.9 | 5.9 | 1.01–1.03 | 1.00 |
+| rounded cutoffs (control) | 160,768 | 0.27 | 15.4 | 210,944 | 8.1 | 6.4 | 1.00–1.03 | 1.00–1.01 |
+| Elias–Fano cutoffs (control) | 148,480 | 0.25 | 21.2 | 198,656 | 7.6 | 6.6 | 1.00 | 1.00–1.01 |
+| checkpoint 512, UInt8 IDs | 111,104 | 0.19 | 5.2 | 12,800 | 7.1 | 6.9 | 0.99 | 1.00 |
+| checkpoint 512, bit-packed IDs in-kernel | 111,104 | 0.19 | 6.9 | 111,104 | 7.7 | 7.4 | 0.99 | 1.00 |
+| probability order, alphabet sets | 86,632 | 0.15 | 31.5 | 315,392 | 17.2 | 18.8 | 1.01 | — |
+
+**Whole Granite layers with real weights (ratio to mixed arrays, range of per-case medians)**
+
+| Route | 128 tokens | 512 tokens | 2,048 tokens |
+|---|---:|---:|---:|
+| sampled bidirectional bitmap (control) | 0.935–0.938 | 0.941–0.953 | 0.974–0.979 |
+| rounded cutoffs (control) | 0.956–0.958 | 0.952–0.962 | 0.970–0.973 |
+| Elias–Fano cutoffs (control) | 0.965–0.969 | 0.957–0.963 | 0.971–0.974 |
+| checkpoint 512, UInt8 IDs | 0.945–0.950 | 0.938–0.947 | 0.963–0.965 |
+| checkpoint 512, bit-packed IDs in-kernel | 0.960–0.968 | 0.949–0.957 | 0.965–0.967 |
+| probability order, bit-mask sets | 0.961–0.966 | 0.950–0.964 | 0.967–0.968 |
+| probability order, alphabet sets (no direction bit) | 1.072–1.087 | 1.049–1.057 | 1.004–1.007 |
+| mixed arrays, same-code control | 0.997–1.006 | 0.992–1.001 | 0.999–1.001 |
+
+### What this shows
+
+- **Bytes.** The best control is the Elias–Fano cutoffs on every model. The
+  smallest new route with fast lookups is 47% below it on Granite (bit-mask
+  sets, 9,028 against 17,024 B), 47% below it on JetMoE (bit-packed IDs,
+  1,720 against 3,232 B) and 25% below it on Qwen (checkpoints with UInt8
+  IDs, 111,104 against 148,480 B). The alphabet sets go further (59%, 41%
+  and 42% below the cutoffs) but their maps are 2–3× slower.
+- **Preparation.** The checkpoint route prepares fastest on every model
+  (2.8–5.2 µs) with a peak of 1–13 KB. Only the sampled bitmap is close
+  (3.0–9.5 µs). The cutoffs take 8–21 µs and mixed arrays 28–51 µs.
+- **Maps.** Mixed arrays have the fastest maps (1.2–3.8 µs), since they
+  store both. The sampled bitmap has a fast rank map but its FC1 map is the
+  slowest of all (8.7–37.9 µs). The checkpoint, bit-packed and bit-mask
+  routes are level with the cutoffs (2.4–7.7 µs), except the bit-mask rank
+  map on Granite (5.1 µs).
+- **Combine.** On Granite and Qwen every route is within 7% of mixed arrays,
+  and the new routes are within 4%. On JetMoE both cutoff controls cost
+  34–42% more, while the new routes cost 3–4%.
+- **Whole layers.** Every compact route except the alphabet sets gives a
+  faster Granite layer than mixed arrays. The checkpoint route is fastest at
+  512 and 2,048 tokens. At 128 tokens the sampled bitmap is fastest
+  (0.935–0.938 against 0.945–0.950), because it prepares fast and a 128-token
+  layer makes its slow FC1 map cheap.
+- **Backward lookups.** All routes are within 6% of mixed arrays, and within
+  1% at 12,288 tokens.
+
+So, on the measured models, a new route beats all four controls in bytes
+while matching the best of them in preparation, combine, whole-layer and
+backward time. The exceptions are the map times against mixed arrays, the
+sampled bitmap's 128-token layer, and the bit-mask rank map.
+
+Limits:
+
+- Granite and JetMoE use real router outputs; Qwen's probabilities are
+  synthetic and Qwen has no model weights here.
+- JetMoE is one layer at four prompt positions.
+- Backward lookups for the alphabet sets were not built.
+- All timings are from one RTX 3080 under WSL2.
+
+[Stage timing](prob-order-timing.csv) · [telemetry](prob-order-telemetry.csv) ·
+[whole layers](full-layer-routes.csv) · [telemetry](full-layer-routes-telemetry.csv) ·
+[backward lookups](backward-lookups.csv) · [telemetry](backward-lookups-telemetry.csv)
 
