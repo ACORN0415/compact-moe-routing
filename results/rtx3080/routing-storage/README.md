@@ -7772,7 +7772,7 @@ with 2 rank bits, and Elias–Fano cutoffs with 16-key directories,
 bidirectional scans, count samples and 8 low probes. The cutoff controls
 have no fused backward kernel, so their backward lookup builds the rank map
 and then runs the mixed-array kernel. The probability-order routes use the
-direction bit.  marks lookups that were not built for that route.
+direction bit. A dash marks lookups that were not built for that route.
 
 **Granite, 2,048 tokens (32 experts, top-8, real float16 probabilities, 6 layer routes)**
 
