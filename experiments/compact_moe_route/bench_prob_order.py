@@ -17,13 +17,13 @@ from pathlib import Path
 
 import torch
 
-from experiments.compact_moe_route import alphabet_route, prob_order_route
+from experiments.compact_moe_route import alphabet_route, packed_ids, prob_order_route
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
 from experiments.compact_moe_route.bench_checkpoint_route import preparations, stable_maps
 from experiments.compact_moe_route.bench_routing_storage import capture_batched_timing, maps
 from experiments.compact_moe_route.bitmap_route import combine_bitmap
 from experiments.compact_moe_route.check_prob_order import cases
-from experiments.compact_moe_route.checkpoint_route import combine_checkpoints, expand_checkpoints
+from experiments.compact_moe_route.checkpoint_route import combine_checkpoints, expand_checkpoints, prepare_checkpoints
 from moe_forward import combine
 
 
@@ -77,6 +77,10 @@ def main():
                                                   window_tokens=window)
         prepares["prob_order"] = partial(prob_order_route.prepare_prob_order_route, ids, probs, experts,
                                          window_tokens=window)
+        def prepare_packed():
+            return packed_ids.pack_ids(ids, experts), prepare_checkpoints(ids, experts, window_tokens=window)
+
+        prepares["checkpoint_packed_ids"] = prepare_packed
         if experts <= 32:
             prepares["prob_order_mask"] = partial(prob_order_route.prepare_prob_order_route, ids, probs, experts,
                                                   window_tokens=window, set_code="mask")
@@ -95,6 +99,17 @@ def main():
         selects[name] = partial(expand_checkpoints, ids, route, out, expert_order=True, tile_tokens="auto")
         ranks[name] = partial(expand_checkpoints, ids, route, out, expert_order=False, tile_tokens="auto")
         combines[name] = partial(combine_checkpoints, source, ids, probs, route)
+        words, packed_route = routes["checkpoint_packed_ids"]
+        unpacked = torch.empty(ids.shape, dtype=torch.uint8, device="cuda")
+
+        def packed_map(expert_order):
+            return expand_checkpoints(packed_ids.unpack_ids(words, experts, unpacked), packed_route, out,
+                                      expert_order=expert_order, tile_tokens="auto")
+
+        selects["checkpoint_packed_ids"] = partial(packed_map, True)
+        ranks["checkpoint_packed_ids"] = partial(packed_map, False)
+        combines["checkpoint_packed_ids"] = lambda: combine_checkpoints(
+            source, packed_ids.unpack_ids(words, experts, unpacked), probs, packed_route)
         route = routes["prob_order"]
         space = prob_order_route.workspaces(route, tokens)
         selects["prob_order"] = partial(prob_order_route.expand_prob_order, route, tokens, space, out, expert_order=True)
@@ -133,6 +148,7 @@ def main():
             "alphabet_order_free": alphabet_route.resident_bytes(free),
             "prob_order": prob_order_route.resident_bytes(route, allocated=True),
         }
+        resident["checkpoint_packed_ids"] = words.nbytes + packed_route.checkpoints.nbytes + packed_route.offsets.nbytes
         if experts <= 32:
             resident["prob_order_mask"] = prob_order_route.resident_bytes(routes["prob_order_mask"], allocated=True)
         from experiments.compact_moe_route.bench import bytes_used

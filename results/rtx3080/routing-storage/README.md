@@ -70,6 +70,7 @@ ordered combine can reconstruct the ranks in place.
   | mixed arrays | 65,664 | 40.6 | 2.5 | 1.2 | 1.00 |
   | Elias–Fano cutoffs | 17,024 | 11.1 | 3.2 | 3.1 | 1.03–1.04 |
   | checkpoint 512 | 16,704 | 4.5 | 3.7 | 3.7 | 1.02–1.04 |
+  | checkpoint 512, bit-packed IDs | 11,244 | 5.8 | 4.8 | 4.7 | 1.04–1.05 |
   | probability order, bit-mask sets | 9,028 | 17.5 | 5.8 | 8.0 | 1.10–1.14 |
   | probability order, alphabet sets | 7,000 | 27.8 | 9.8 | 11.9 | 1.18–1.23 |
 
@@ -6807,22 +6808,31 @@ video decode load (decoder 0%), so the 12,288-token combine is resolved too.
 | Granite 2,048 | mixed arrays | 65,664 | 40.6 | 539,136 | 2.5 | 1.2 | 1.00 |
 | Granite 2,048 | Elias–Fano cutoffs | 17,024 | 11.1 | 18,944 | 3.2 | 3.1 | 1.03–1.04 |
 | Granite 2,048 | checkpoint 512 | 16,704 | 4.5 | 1,024 | 3.7 | 3.7 | 1.02–1.04 |
+| Granite 2,048 | checkpoint 512, bit-packed IDs | 11,244 | 5.8 | 12,288 | 4.8 | 4.7 | 1.04–1.05 |
 | Granite 2,048 | order-free alphabet (section 16) | 6,484 | 23.9 | 43,008 | 12.3 | — | 1.16–1.21 |
 | Granite 2,048 | **probability order** | **7,000** | 27.8 | 43,008 | 9.8 | 11.9 | 1.18–1.23 |
 | Granite 2,048 | **probability order, bit-mask sets** | 9,028 | 17.5 | 43,008 | 5.8 | 8.0 | 1.10–1.14 |
 | Qwen 2,048 | mixed arrays | 66,560 | 43.3 | 539,136 | 2.0 | 1.2 | 1.00 |
 | Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.8 | 34,816 | 4.1 | 4.0 | 1.02–1.03 |
 | Qwen 2,048 | checkpoint 512 | 18,944 | 5.0 | 2,560 | 4.1 | 4.0 | 1.02 |
+| Qwen 2,048 | checkpoint 512, bit-packed IDs | 18,944 | 5.9 | 18,944 | 5.3 | 5.2 | 1.04–1.05 |
 | Qwen 2,048 | order-free alphabet (section 16) | 14,548 | 26.6 | 54,272 | 18.8 | — | 1.16 |
 | Qwen 2,048 | **probability order** | **15,064** | 30.6 | 54,272 | 11.4 | 13.4 | 1.12 |
 | Qwen 12,288 | mixed arrays | 590,848 | 51.6 | 3,187,200 | 3.7 | 1.7 | 1.00 |
 | Qwen 12,288 | Elias–Fano cutoffs | 148,480 | 21.1 | 198,656 | 7.4 | 6.8 | 1.01–1.02 |
 | Qwen 12,288 | checkpoint 512 | 111,104 | 5.2 | 12,800 | 7.1 | 6.9 | 1.00 |
+| Qwen 12,288 | checkpoint 512, bit-packed IDs | 111,104 | 6.8 | 111,104 | 8.3 | 8.0 | 0.99–1.00 |
 | Qwen 12,288 | order-free alphabet (section 16) | 83,556 | 27.5 | 311,808 | 20.0 | — | 1.02 |
 | Qwen 12,288 | **probability order** | **86,632** | 31.7 | 311,808 | 16.9 | 19.0 | 1.01–1.02 |
 
 The order-free alphabet row does not keep slot order. It is listed only to
 show what restoring the order costs on top of it.
+
+The bit-packed row is a further control. It stores the IDs in slot order at
+`ceil(log2 E)` bits each, with whole IDs per 32-bit word, and unpacks them to
+UInt8 before each lookup. For Granite's 32 experts this is 11,244 B, at about
+1 µs more per map than the UInt8 checkpoint route. For Qwen's 256 experts it
+is the UInt8 route itself.
 
 ### Density sweep and the bit-packed control
 
@@ -6845,8 +6855,9 @@ The saving grows as the expert count falls, because the slot order is a
 larger share of a token's information when the set is small. Against
 bit-packed IDs the route still saves 18–49%. The bit-mask variant holds
 53,028–53,828 B at 16–32 experts: 46% below UInt8 IDs, but 6% above packed
-IDs at 16 experts and 15% below them at 32. Bit-packed IDs are a byte
-control only; no packed-ID lookup was built or timed.
+IDs at 16 experts and 15% below them at 32. These packed figures assume
+exactly `ceil(log2 E)` bits per ID. The timed packed control above keeps
+whole IDs per 32-bit word, which costs up to 7% more.
 
 ### A cheaper set code for up to 32 experts
 
@@ -6863,7 +6874,8 @@ in 5.8 and 8.0 µs, about 1.6–2.2× the checkpoint route. Its combine costs
 
 - **Bytes.** This is the smallest strictly lossless route measured so far. It
   is 58% below the checkpoint route with UInt8 IDs on Granite and 20–22%
-  below it on Qwen. The gain equals the slot order's `log2(k!)` bits per
+  below it on Qwen. Against the timed bit-packed control it is 38% smaller on
+  Granite (7,000 against 11,244 B), and the bit-mask variant is 20% smaller. The gain equals the slot order's `log2(k!)` bits per
   token (1.91 bits per assignment) plus the window-alphabet set saving, minus
   the exception arena.
 - **Time.** It is slower than the checkpoint route in every stage:
