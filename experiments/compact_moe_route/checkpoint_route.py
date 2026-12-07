@@ -31,10 +31,13 @@ def anchor_address_unit(capacity_words):
 
 
 @triton.jit
-def _window_counts(ids, checkpoints, ends, size: tl.constexpr, experts: tl.constexpr,
+def _window_counts(ids, checkpoints, ends, clear, size: tl.constexpr, experts: tl.constexpr,
                    window_routes: tl.constexpr, windows: tl.constexpr,
-                   expert_block: tl.constexpr, window_block: tl.constexpr):
+                   expert_block: tl.constexpr, window_block: tl.constexpr, has_clear: tl.constexpr):
     window = tl.program_id(0)
+    if has_clear:  # zero a caller's counter in this launch, in place of a separate fill
+        if window == 0:
+            tl.store(clear, 0)
     local = tl.arange(0, window_block)
     index = window * window_routes + local
     valid = (local < window_routes) & (index < size)
@@ -953,8 +956,11 @@ def _combine_checkpoints(source, ids, checkpoints, anchors, anchor_directory, pa
 def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=False, promotion_limit=0,
                         shared_patch_capacity=0, tile_aware=False, coverage_aware=False, exchange_aware=False,
                         anchor_budget_words=None, balanced_anchors=False, shifted_anchors=False, byte_anchors=False,
-                        tail_scratch=False, grouped_anchors=False, inline_anchor_groups=False, fused_scan=True):
+                        tail_scratch=False, grouped_anchors=False, inline_anchor_groups=False, fused_scan=True,
+                        clear=None):
     """Store local ranks at internal token boundaries and the global expert ends.
+
+    clear (plain layout only) is a one-element counter that the counting launch sets to zero.
 
     fused_scan runs the window scan and the expert-end scan of the plain layout in one single-program launch
     when the count matrix has at most 4,096 entries.
@@ -1061,8 +1067,9 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
                                               expert_block, triton.next_power_of_2(window_routes), num_warps=8)
             _scan_block_counts[(experts,)](checkpoints, ends, experts, windows, triton.next_power_of_2(windows), True)
         else:
-            _window_counts[(windows,)](ids, checkpoints, ends, ids.numel(), experts, window_routes, windows,
-                                       expert_block, triton.next_power_of_2(window_routes))
+            _window_counts[(windows,)](ids, checkpoints, ends, ends if clear is None else clear, ids.numel(),
+                                       experts, window_routes, windows, expert_block,
+                                       triton.next_power_of_2(window_routes), clear is not None)
             window_block = triton.next_power_of_2(max(1, windows - 1))
             if fused_scan and window_block * expert_block <= 4096:  # one program holds the whole count matrix; larger ones are slower
                 _scan_counts[(1,)](checkpoints, ends, experts, windows, window_block, expert_block)

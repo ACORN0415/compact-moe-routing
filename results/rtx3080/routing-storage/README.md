@@ -8691,6 +8691,13 @@ instruction. Copying preparations keep the default.
 - The 924 check rows now run the in-place comparison for every set code
   (sets, probabilities, checkpoints, exceptions, direction bits, restore):
   all equal. 612 graph replays pass.
+- Repeat run for the other kernels: the five check scripts (checkpoint scan,
+  packed checkpoints, fused alphabet preparation, graph replays and the
+  probability-order checks) ran ten times in a row, 30,380 rows in total,
+  with no failure. An audit of every kernel that loads and stores through
+  the same pointer found only prefix scans and the exception patch. There a
+  lane reads back only the address it later writes, and a cross-thread
+  scan or gather sits between the loads and the stores.
 
 ### Results
 
@@ -8742,3 +8749,36 @@ Limits:
 [Stress and timing](in-place-probs.csv) · [checks](prob-order-checks.csv) ·
 [graph replays](prob-order-graph.csv)
 
+
+## 42. One launch fewer for mask and ranked preparation
+
+The mask and ranked routes prepared in four launches: a fill that zeroed the
+exception counter, the tile pass, the window count and the count scan. The
+window-count kernel now takes an optional one-element pointer and its first
+program stores the zero, so the fill is gone. The checkpoint count runs before
+the tile pass; the stored format does not change.
+
+Preparation against mixed arrays on the six Granite layers of the timing run
+(2,048 tokens, 31 paired rounds, CUDA-graph calls):
+
+| Route | Before (µs, ratio) | After (µs, ratio) |
+| --- | --- | --- |
+| masks + tie bits | 6.1–6.8, 0.147–0.165 | 5.4–6.3, 0.129–0.150 |
+| ranked masks + tie bits | 7.2–7.7, 0.174–0.189 | 6.3–7.2, 0.151–0.169 |
+
+Checks after the change: 924 route checks, 612 graph replays, 11,400 in-place
+stress preparations and 450 checkpoint-scan rows, all without a failure.
+
+Limits:
+
+- The saving is one launch, about 0.8 µs; lookups are unchanged.
+- "Before" and "after" are two separate runs, compared through their ratios
+  to mixed arrays in the same run. One Granite layer of the new run
+  (development0) fell in a slow GPU spell with absolute times 4.7× higher;
+  its ratios (0.134, 0.155) are in range and its microseconds are left out
+  of the table.
+- Only the plain checkpoint layout clears the counter. The other layouts
+  ignore the pointer, so a caller using them must still zero it.
+
+[Timing](prob-order-timing.csv) · [checks](prob-order-checks.csv) ·
+[graph replays](prob-order-graph.csv)

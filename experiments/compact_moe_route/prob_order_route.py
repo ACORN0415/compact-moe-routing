@@ -626,13 +626,14 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
         capacity = max(16, tokens // (32 if tie_bits else 16))
     ids, probs = ids.contiguous(), probs.contiguous()
     exceptions = torch.empty(capacity, dtype=torch.int32, device=ids.device)
-    alphabet_fused = set_code == "alphabet" and fused_alphabet
-    count = (torch.empty if alphabet_fused else torch.zeros)(1, dtype=torch.int32, device=ids.device)
+    # The fused alphabet scan and the checkpoint count launch clear the counter; only the old passes need a fill.
+    count = (torch.zeros if set_code == "alphabet" and not fused_alphabet else torch.empty)(
+        1, dtype=torch.int32, device=ids.device)
     flips = torch.empty(triton.cdiv(tokens, 32), dtype=torch.int32, device=ids.device) if tie_bits else None
     bits = flips if tie_bits else count  # unused pointer when tie_bits is off
     if set_code == "ranked":
         from experiments.compact_moe_route import ranked_mask_route
-        base = ranked_mask_route.prepare(ids, probs, experts, exceptions, count, bits, capacity,
+        base = ranked_mask_route.prepare(ids, probs, experts, exceptions, count, flips, capacity,
                                          window_tokens=window_tokens, tie_bits=tie_bits,
                                          in_place_probs=in_place_probs)
         return ProbOrderRoute(base, exceptions, count, flips)
@@ -643,10 +644,10 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
         mask_dtype = torch.uint8 if experts <= 8 else torch.uint16 if experts <= 16 else torch.int32
         masks = torch.empty(tokens, dtype=mask_dtype if narrow_masks else torch.int32, device=ids.device)
         sorted_probs = probs if in_place_probs else torch.empty_like(probs)
+        counts = prepare_checkpoints(ids, experts, window_tokens=window_tokens, clear=count)  # also zeroes count
         _mask_prepare[(triton.cdiv(tokens, 32),)](ids, probs, masks, sorted_probs, exceptions, count, bits, tokens,
                                                   capacity, top_k, triton.next_power_of_2(top_k), 32, tie_bits,
                                                   **in_place_launch(in_place_probs))
-        counts = prepare_checkpoints(ids, experts, window_tokens=window_tokens)
         base = mask_route.MaskRoute(masks, sorted_probs, counts.offsets, counts.checkpoints, window_tokens, top_k)
         return ProbOrderRoute(base, exceptions, count, flips)
     if not fused_alphabet:

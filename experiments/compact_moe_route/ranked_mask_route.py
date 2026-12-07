@@ -338,11 +338,11 @@ def prepare(ids, probs, experts, exceptions, count, flips, capacity, *, window_t
     tables = codec(experts, top_k, ids.device)
     words = torch.empty(triton.cdiv(tokens * width, 32) + 1, dtype=torch.int32, device=ids.device)
     sorted_probs = probs if in_place_probs else torch.empty_like(probs)
-    _prepare[(triton.cdiv(tokens, 32),)](ids, probs, words, sorted_probs, tables, encode, exceptions, count, flips,
-                                         tokens, capacity, top_k, triton.next_power_of_2(top_k), 32, width,
-                                         triton.next_power_of_2(width), experts > 16, tie_bits,
-                                         **in_place_launch(in_place_probs))
-    counts = prepare_checkpoints(ids, experts, window_tokens=window_tokens)
+    counts = prepare_checkpoints(ids, experts, window_tokens=window_tokens, clear=count)  # also zeroes count
+    _prepare[(triton.cdiv(tokens, 32),)](ids, probs, words, sorted_probs, tables, encode, exceptions, count,
+                                         count if flips is None else flips, tokens, capacity, top_k,
+                                         triton.next_power_of_2(top_k), 32, width, triton.next_power_of_2(width),
+                                         experts > 16, tie_bits, **in_place_launch(in_place_probs))
     return RankedMaskRoute(words, sorted_probs, counts.offsets, counts.checkpoints, window_tokens, top_k, width,
                            tables, decode)
 
