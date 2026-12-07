@@ -94,11 +94,12 @@ def load_qwen(path, tokens):
             yield "qwen36", layer, offset, layers[offset:offset + tokens, layer].int(), 256
 
 
-def load_granite(path):
+def load_granite(path, with_probs=False):
     data = torch.load(path, map_location="cpu")
     for split in ("development", "validation"):
-        for layer, (ids, _) in enumerate(data["batches"][f"{split}/prefill-2048"]):
-            yield "granite", layer, split, ids.reshape(-1, ids.shape[-1]).int(), data["experts"]
+        for layer, (ids, probs) in enumerate(data["batches"][f"{split}/prefill-2048"]):
+            item = ("granite", layer, split, ids.reshape(-1, ids.shape[-1]).int(), data["experts"])
+            yield item + (probs.reshape(ids.reshape(-1, ids.shape[-1]).shape),) if with_probs else item
 
 
 def main():

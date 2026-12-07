@@ -5547,3 +5547,88 @@ recorded as a bound rather than pursued as a format.
 python -m experiments.compact_moe_route.id_entropy results/rtx3080/routing-storage/id-entropy-bounds.csv \
   --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT --distinct-layers 19
 ```
+
+## 10. Order-free token expert sets
+
+Section 9 counts the router's slot order as information. That order is
+the score rank of each token's experts, worth `log2(k!)` bits per token
+(1.91 bits per assignment at top-8). The expert-major rows do not depend
+on it. Rows are stable in token order, so both the FC1 gather map and the
+FC2 rows are the same for any slot order. Only two things use slot order.
+The combine pairs each probability with its expert, and it adds the
+weighted rows in slot order. Sorting each token's slots by expert ID at
+preparation, and permuting the probabilities the same way, keeps every
+assignment and its weight exactly. The route can then drop slot order
+and store only the token's expert set:
+
+- **Combinadic rank.** Sum `C(e_i, i+1)` over the ascending experts
+  `e_1 < ... < e_k`. This gives one fixed-width integer per token with
+  `ceil(log2 C(E, k))` bits. It is 24 bits for Granite (32 experts,
+  top-8) and 49 bits for Qwen (256 experts, top-8). A greedy search over
+  a binomial table decodes it.
+- **Expert mask.** One `E`-bit word per token. Set bits come out in
+  ascending expert order.
+
+Under the per-window incidence bound `sum_e log2 C(W, c_e)`, an
+order-free route needs 2.77 (Granite) and 4.66 (Qwen) bits per
+assignment at 512-token windows. That compares with 4.66 and 6.35 bits
+for the slot-ordered bound in section 9.
+
+| Bits per assignment | Qwen | Granite |
+|---|---:|---:|
+| UInt8 IDs | 8.000 | 8.000 |
+| Packed slot-ordered IDs | 8.000 | 5.000 |
+| Combinadic rank, bit-packed | 6.125 | 3.000 |
+| Combinadic rank in 16/32/64-bit words | 8.000 | 4.000 |
+| Expert mask | 32.000 | 4.000 |
+| Order-free bound, 512-token windows | 4.660 | 2.769 |
+| Order-free bound, 128-token windows | 4.077 | 2.658 |
+
+With 512-token checkpoints (0.156 or 1.125 bits per assignment), a
+Granite route takes 3.16 bits per assignment with packed combinadic
+ranks and 4.16 with masks. That compares with 5.16 for packed IDs. A Qwen
+route takes 7.25 bits per assignment with packed ranks, compared with
+9.13 for UInt8 IDs. After preparation the route no longer needs the
+router's ID tensor.
+
+All 128 real routes passed the checks. These are 40 Qwen layers at two
+4,096-token offsets and 24 Granite layers in two 2,048-token prefills.
+Combinadic and mask codes round-tripped exactly. The FC1 gather map built
+from the expert-sorted slots matched the slot-ordered stable map. The
+expert-major row of every slot matched once its slot was moved to its
+sorted position.
+
+The one semantic change is the combine's summation order. It now runs
+in ascending expert order instead of score order. With BF16 expert rows,
+FP32 accumulation and 256 columns, the reordered FP32 sums differed from
+the slot-order sums in 3.6–7.6% of elements for Granite, using the
+router's actual FP16 probabilities. They differed in 59–61% of elements
+for Qwen, which used synthetic softmax probabilities because the trace
+has no weights. After rounding to BF16, at most 0.01% of elements
+differed. The result stays deterministic, but bitwise equality with a
+score-ordered reference requires the same expert-ordered reference.
+
+Prior work: the combinatorial number system and enumerative coding rank
+k-subsets. The pinned Triton routing builds a token-major expert
+bitmatrix as an intermediate before sorting. GShard-style dispatch
+uses dense token-by-expert masks. Here the set code becomes the only
+resident routing state after preparation. Token-window checkpoints
+supply expert-major ranks, and the probabilities are canonicalized with
+the slots.
+[Combinatorial number system (Knuth, TAOCP 7.2.1.3)](https://www-cs-faculty.stanford.edu/~knuth/taocp.html) ·
+[Triton SortTokens bitmatrix](https://github.com/triton-lang/triton/blob/dd1bbc52b34d202dfe5ffea1e04fb16166c5c04e/python/triton_kernels/triton_kernels/routing.py#L85-L158) ·
+[GShard](https://arxiv.org/abs/2006.16668)
+
+Limits: no CUDA decoder exists yet. A combinadic rank needs `k`
+dependent table searches to decode. The checkpoint lookup decodes every
+token in the window prefix, so this cost repeats in each FC1 and combine
+tile. The mask decodes with population counts but only saves bytes when
+`E/k < 8` (Granite, but not Qwen). Packed 49-bit Qwen ranks cross word
+boundaries. Word-aligned 64-bit ranks save nothing over UInt8 IDs.
+Preparation and lookup times are unmeasured.
+[Order-free set checks](order-free-sets.csv)
+
+```sh
+python -m experiments.compact_moe_route.order_free_sets results/rtx3080/routing-storage/order-free-sets.csv \
+  --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT
+```
