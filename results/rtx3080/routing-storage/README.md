@@ -55,7 +55,8 @@ ordered combine can reconstruct the ranks in place.
   exception list for ties. It restores the router's exact ID and probability
   tensors in all 270 checks. Resident bytes fall 58% (Granite) and 20–22%
   (Qwen) below checkpoints plus UInt8 IDs, at 2.4–3.4× the map time. A
-  bit-mask variant for up to 32 experts saves 46% at about 2× the map time.
+  bit-mask variant for up to 32 experts saves 46% with a faster FC1 map and a
+  2.2× slower rank map.
 - End to end (section 27): in whole Granite layers with real weights, the
   checkpoint route gives the fastest layer, 3–7% faster than mixed arrays,
   because the route is prepared on every forward pass and its preparation is
@@ -71,7 +72,7 @@ ordered combine can reconstruct the ranks in place.
   | Elias–Fano cutoffs | 17,024 | 11.1 | 3.2 | 3.1 | 1.03–1.04 |
   | checkpoint 512 | 16,704 | 4.5 | 3.7 | 3.7 | 1.02–1.04 |
   | checkpoint 512, bit-packed IDs | 11,244 | 5.8 | 4.8 | 4.7 | 1.04–1.05 |
-  | probability order, bit-mask sets | 9,028 | 17.5 | 5.8 | 8.0 | 1.10–1.14 |
+  | probability order, bit-mask sets | 9,028 | 17.8 | 3.0 | 8.0 | 1.10–1.12 |
   | probability order, alphabet sets | 7,000 | 27.8 | 9.8 | 11.9 | 1.18–1.23 |
 
   | Qwen, 12,288 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
@@ -6811,7 +6812,7 @@ video decode load (decoder 0%), so the 12,288-token combine is resolved too.
 | Granite 2,048 | checkpoint 512, bit-packed IDs | 11,244 | 5.8 | 12,288 | 4.8 | 4.7 | 1.04–1.05 |
 | Granite 2,048 | order-free alphabet (section 16) | 6,484 | 23.9 | 43,008 | 12.3 | — | 1.16–1.21 |
 | Granite 2,048 | **probability order** | **7,000** | 27.8 | 43,008 | 9.8 | 11.9 | 1.18–1.23 |
-| Granite 2,048 | **probability order, bit-mask sets** | 9,028 | 17.5 | 43,008 | 5.8 | 8.0 | 1.10–1.14 |
+| Granite 2,048 | **probability order, bit-mask sets** | 9,028 | 17.8 | 43,008 | 3.0 | 8.0 | 1.10–1.12 |
 | Qwen 2,048 | mixed arrays | 66,560 | 43.3 | 539,136 | 2.0 | 1.2 | 1.00 |
 | Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.8 | 34,816 | 4.1 | 4.0 | 1.02–1.03 |
 | Qwen 2,048 | checkpoint 512 | 18,944 | 5.0 | 2,560 | 4.1 | 4.0 | 1.02 |
@@ -6868,11 +6869,11 @@ cases, µs):
 | checkpoint 512, UInt8 IDs | 6.5–8.6 | 6.4–7.9 | 1.00 |
 | checkpoint 512, bit-packed IDs | 8.0–9.9 | 7.9–9.5 | 0.99–1.00 |
 | probability order, alphabet sets | 13.2–19.2 | 15.5–21.2 | 1.00–1.02 |
-| probability order, bit-mask sets (16–32 experts) | 12.2–15.5 | 14.5–15.9 | 1.00–1.01 |
+| probability order, bit-mask sets (16–32 experts) | 3.7–5.3 | 14.5–15.8 | 1.00–1.01 |
 
-So across densities the probability-order route costs about twice the
-checkpoint route's map time, and nothing measurable in a 12,288-token
-combine.
+So across densities the alphabet variant costs about twice the checkpoint
+route's map time, and nothing measurable in a 12,288-token combine. The
+bit-mask variant's FC1 map is faster than the checkpoint route's.
 
 ### A cheaper set code for up to 32 experts
 
@@ -6881,9 +6882,11 @@ most 32 experts, one int32 bit mask per token (section 11) replaces the
 window-alphabet rank. Decoding a mask needs no table search.
 
 On Granite this variant holds 9,028 B, which is 46% below the checkpoint
-route with UInt8 IDs. It prepares in 17.5 µs and builds the FC1 and rank maps
-in 5.8 and 8.0 µs, about 1.6–2.2× the checkpoint route. Its combine costs
-10–14% more than mixed arrays. It does not apply to Qwen's 256 experts.
+route with UInt8 IDs. It prepares in 17.8 µs. Its FC1 map takes 3.0 µs,
+faster than the checkpoint route's 3.7 µs, because that map does not depend
+on slot order and is read straight from the masks. Its rank map takes 8.0 µs,
+about 2.2× the checkpoint route. Its combine costs 10–12% more than mixed
+arrays. It does not apply to Qwen's 256 experts.
 
 ### What this shows
 
@@ -6905,7 +6908,7 @@ in 5.8 and 8.0 µs, about 1.6–2.2× the checkpoint route. Its combine costs
   against 12.3–20.0 µs for FC1.
 - **Trade-off.** The checkpoint route with UInt8 IDs remains the better
   default. For up to 32 experts, the bit-mask variant is the middle point:
-  46% fewer bytes for about twice the map time. The probability-order route fits when routing state is held for a
+  46% fewer bytes, a faster FC1 map and a slower rank map and combine. The probability-order route fits when routing state is held for a
   long time and read rarely, for example state saved across many layers for a
   later backward pass.
 
@@ -7048,22 +7051,23 @@ the route once, then builds the FC1 map and runs the combine N times. It uses
 six real Granite routes (layers 0, 11 and 23, both prefills, 2,048 tokens,
 hidden 1,024) without the GEMMs. Outputs were checked bitwise. The table gives
 the range of per-case median ratios to mixed arrays over 31 shuffled rounds.
-The control copy stayed within 0.994–1.010.
+The control copy stayed within 0.995–1.006.
 
 | Lookup pairs per preparation | 1 | 4 | 16 | 64 |
 |---|---:|---:|---:|---:|
-| checkpoint 512, UInt8 IDs | 0.64–0.66 | 0.89–0.90 | 0.99–1.00 | 1.01–1.03 |
+| checkpoint 512, UInt8 IDs | 0.64–0.66 | 0.88–0.90 | 0.98–1.01 | 1.01–1.03 |
 | Elias–Fano cutoffs | 0.70–0.71 | 0.89–0.90 | 0.97–0.99 | 0.99–1.01 |
-| probability order, bit-mask sets | 0.85–0.86 | 1.03–1.04 | 1.11–1.13 | 1.13–1.15 |
-| probability order, alphabet sets | 1.03–1.04 | 1.18–1.20 | 1.25–1.27 | 1.27–1.29 |
+| probability order, bit-mask sets | 0.83–0.84 | 0.98–1.00 | 1.06–1.08 | 1.08–1.10 |
+| probability order, alphabet sets | 1.03–1.04 | 1.17–1.19 | 1.24–1.27 | 1.27–1.29 |
 
 - The checkpoint route is 34–36% cheaper than mixed arrays for a single
   forward pass, equal at 16 lookup pairs and 1–3% dearer at 64.
 - The Elias–Fano cutoffs follow the same curve and stay level with mixed
   arrays at 64 pairs. They are the better choice above about 16 pairs.
-- The probability-order routes pay their decode on every lookup. The bit-mask
-  variant is ahead only for a single pass. Both are storage formats rather
-  than repeated-lookup formats.
+- The probability-order routes pay their decode on every combine. The
+  bit-mask variant is 16–17% ahead for a single pass, level at 4 pairs and
+  8–10% behind at 64. Both are storage formats rather than repeated-lookup
+  formats.
 
 Limits:
 
