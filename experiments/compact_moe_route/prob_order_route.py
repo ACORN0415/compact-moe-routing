@@ -598,7 +598,8 @@ def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexp
 
 def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None, set_code="alphabet",
                              tie_bits=False, narrow_masks=True, in_place_probs=False, fused_alphabet=True):
-    """set_code: "alphabet" (window-alphabet rank, section 16) or "mask" (one int32 bit mask per token, <= 32 experts).
+    """set_code: "alphabet" (window-alphabet rank, section 16), "mask" (one bit mask per token, <= 32 experts) or
+    "ranked" (the mask's fixed-width subset rank, decoded by table in the lookup kernels, <= 32 experts).
 
     tie_bits adds one tie-direction bit per token and shrinks the default arena from tokens / 16 to tokens / 32.
     narrow_masks stores the bit masks as uint8 for up to 8 experts and uint16 for up to 16.
@@ -614,10 +615,16 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
         capacity = max(16, tokens // (32 if tie_bits else 16))
     ids, probs = ids.contiguous(), probs.contiguous()
     exceptions = torch.empty(capacity, dtype=torch.int32, device=ids.device)
-    alphabet_fused = set_code != "mask" and fused_alphabet
+    alphabet_fused = set_code == "alphabet" and fused_alphabet
     count = (torch.empty if alphabet_fused else torch.zeros)(1, dtype=torch.int32, device=ids.device)
     flips = torch.empty(triton.cdiv(tokens, 32), dtype=torch.int32, device=ids.device) if tie_bits else None
     bits = flips if tie_bits else count  # unused pointer when tie_bits is off
+    if set_code == "ranked":
+        from experiments.compact_moe_route import ranked_mask_route
+        base = ranked_mask_route.prepare(ids, probs, experts, exceptions, count, bits, capacity,
+                                         window_tokens=window_tokens, tie_bits=tie_bits,
+                                         in_place_probs=in_place_probs)
+        return ProbOrderRoute(base, exceptions, count, flips)
     if set_code == "mask":
         if experts > 32:
             raise ValueError("bit-mask sets hold at most 32 experts")
@@ -672,6 +679,15 @@ def _is_mask(route):
     return isinstance(route.base, mask_route.MaskRoute)
 
 
+def _is_ranked(route):
+    return type(route.base).__name__ == "RankedMaskRoute"
+
+
+def _ranked_direct():
+    from experiments.compact_moe_route import ranked_mask_route
+    return ranked_mask_route.DIRECT_EXPERTS
+
+
 def _checkpoints(route):
     base = route.base
     return CheckpointRoute(base.offsets, base.checkpoints, base.window_tokens)
@@ -684,6 +700,9 @@ def resident_bytes(route, *, allocated=False):
     base = route.base
     if _is_mask(route):
         set_bytes = base.masks.nbytes + base.offsets.nbytes + base.checkpoints.nbytes
+    elif _is_ranked(route):
+        from experiments.compact_moe_route import ranked_mask_route
+        set_bytes = ranked_mask_route.set_bytes(base, base.probs.shape[0])
     else:
         set_bytes = alphabet_route.resident_bytes(base)
     return set_bytes + 4 * used + route.count.nbytes + (0 if route.flips is None else route.flips.nbytes)
@@ -696,7 +715,7 @@ def workspaces(route, tokens):
     device = base.offsets.device
     space = dict(slot_ids=torch.empty(tokens, base.top_k, dtype=alphabet_route.workspace_dtype(experts), device=device),
                  slot_probs=torch.empty_like(base.probs))
-    if not _is_mask(route):
+    if not _is_mask(route) and not _is_ranked(route):
         windows = base.bit_offsets.numel() - 1
         space.update(alphabet=torch.empty((windows, experts), dtype=torch.int32, device=device),
                      sizes=torch.empty(windows + 1, dtype=torch.int32, device=device))
@@ -724,6 +743,9 @@ def restore(route, tokens, space, *, patch=True, block=None, fan=None, inline=Tr
         block = 16 if fan == 16 else 32
     tie_bits = route.flips is not None
     bits = route.flips if tie_bits else route.count
+    if _is_ranked(route):
+        from experiments.compact_moe_route import ranked_mask_route
+        return ranked_mask_route.restore(route, tokens, space, inline=patch)
     if _is_mask(route):
         _mask_restore[(triton.cdiv(tokens, block),)](base.masks, base.probs, space["slot_ids"], space["slot_probs"],
                                                      bits, tokens, experts, triton.next_power_of_2(experts), top_k,
@@ -760,6 +782,16 @@ def restore(route, tokens, space, *, patch=True, block=None, fan=None, inline=Tr
 def expand_prob_order(route, tokens, space, destination, *, expert_order):
     """FC1 map (expert_order=True) or the slot-order rank map."""
     base = route.base
+    if _is_ranked(route):
+        from experiments.compact_moe_route import ranked_mask_route
+        if base.offsets.numel() <= ranked_mask_route.DIRECT_EXPERTS:
+            if expert_order:
+                return ranked_mask_route.expand_fc1(base, tokens, destination)
+            return ranked_mask_route.rank_map(route, tokens, destination)
+        # Two-half ranks: decoding a tile's whole window prefix costs more than one decode pass over all tokens.
+        ids, _ = restore(route, tokens, space, patch=not expert_order)
+        return expand_checkpoints(ids, _checkpoints(route), destination, expert_order=expert_order,
+                                  tile_tokens="auto")
     if expert_order and _is_mask(route):
         # The FC1 map does not depend on slot order, so it is read straight from the bit masks.
         experts = base.offsets.numel()
@@ -788,6 +820,10 @@ def combine_prob_order(source, route, tokens, space, *, fused=True, tile_tokens=
 
     Arenas of at most INLINE_ARENA entries are scanned inside each tile; larger ones use a patch launch.
     """
+    if fused and _is_ranked(route) and route.base.offsets.numel() <= _ranked_direct():
+        from experiments.compact_moe_route import ranked_mask_route
+        return ranked_mask_route.combine(source, route, tokens, tile_tokens=tile_tokens, block=block,
+                                         column_tiles=column_tiles)
     if fused and _is_mask(route):
         base = route.base
         top_k, experts, hidden = base.top_k, base.offsets.numel(), source.shape[1]

@@ -98,7 +98,7 @@ def layer_calls(a, ids, probs, gate_up, down, window):
     rows = experts_out(first.offsets, first.tokens)
     spaces = {code: prob_order_route.workspaces(
         prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, set_code=code), tokens)
-        for code in (("alphabet", "mask") if experts <= 32 else ("alphabet",))}
+        for code in (("alphabet", "mask", "ranked") if experts <= 32 else ("alphabet",))}
     calls = {"mixed_arrays": mixed, "mixed_arrays#control": lambda gemm=True: mixed(gemm), "cutoff_ef16": cutoff,
              "sampled_bidir": bitmap, "cutoff_rounded": lambda gemm=True: cutoff(gemm, True),
              f"checkpoint_{window}_uint8": checkpoint, f"checkpoint_{window}_packed": packed,
@@ -107,7 +107,8 @@ def layer_calls(a, ids, probs, gate_up, down, window):
              "prob_order_alphabet_ties_decode_once": prob_order_once}
     if experts <= 32:
         calls.update({"prob_order_mask": lambda gemm=True: prob_order("mask", gemm),
-                      "prob_order_mask_ties": lambda gemm=True: prob_order("mask", gemm, True)})
+                      "prob_order_mask_ties": lambda gemm=True: prob_order("mask", gemm, True),
+                      "prob_order_ranked_ties": lambda gemm=True: prob_order("ranked", gemm, True)})
     return calls
 
 

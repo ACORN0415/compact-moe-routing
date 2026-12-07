@@ -77,8 +77,8 @@ def main():
         reference = combine(source, expected[2], probs, token_tiles=True)
         tied = int((probs[:, :-1] == probs[:, 1:]).any(1).sum())
         descending = int((probs[:, :-1] >= probs[:, 1:]).all(1).sum())
-        for window, set_code, tie_bits in [(w, c, b) for w in args.windows for c in ("alphabet", "mask")
-                                           if c != "mask" or experts <= 32 for b in (False, True)]:
+        for window, set_code, tie_bits in [(w, c, b) for w in args.windows for c in ("alphabet", "mask", "ranked")
+                                           if c == "alphabet" or experts <= 32 for b in (False, True)]:
             capacity = tokens if kind in ("all_equal", "all_equal_descending_ids", "unsorted", "coarse_ties") else None
             if kind == "real_bfloat16" and not tie_bits:  # with tie bits the default arena must hold bfloat16 too
                 capacity = tokens // 4

@@ -92,6 +92,7 @@ def main():
         tie_variants = {"prob_order_ties": "alphabet"}
         if experts <= 32:
             tie_variants["prob_order_mask_ties"] = "mask"
+            tie_variants["prob_order_ranked_ties"] = "ranked"  # the mask's subset rank, table-decoded in-kernel
         for name, code in tie_variants.items():
             prepares[name] = partial(prob_order_route.prepare_prob_order_route, ids, probs, experts,
                                      window_tokens=window, set_code=code, tie_bits=True)

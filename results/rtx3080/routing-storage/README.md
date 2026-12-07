@@ -92,6 +92,13 @@ ordered combine can reconstruct the ranks in place.
   mixed arrays to between 1% slower and 2% faster, at 59% fewer bytes than
   the Elias–Fano cutoffs. Decoding once per layer brings it to 2.5–3.4%
   faster, within 0.1–1.5% of the cutoffs.
+- Ranked masks (section 39): store each token's expert mask as its
+  fixed-width subset rank (24 bits for 32 experts and top-8) and decode it
+  inside the mask kernels with two table reads. On Granite this holds
+  6,980 B, the alphabet route's size (59% below the Elias–Fano cutoffs, 23%
+  below bit masks), with lookups close to the bit-mask route: FC1 map
+  4.0 µs, combine 1.05–1.06× mixed arrays, whole layers 2–4% faster than
+  mixed arrays. It needs a 131 KB decode table shared by all routes.
 - Backward pass (section 33): the combine's backward lookups (row gradients
   and probability gradients) read every compact route within 0–5% of mixed
   arrays at 2,048 tokens and within 1% at 12,288 tokens. All formats return
@@ -116,6 +123,7 @@ ordered combine can reconstruct the ranks in place.
   | probability order, bit-mask sets, direction bit (sections 28–30) | 9,028 | 6.3 | 3.0 | 5.1 | 1.03 |
   | probability order, alphabet sets, direction bit | 7,000 | 27.1 | 9.9 | 11.1 | 1.17–1.19 |
   | the same with fused preparation and lookups (section 38) | 7,000 | 7.2 | 8.7 | 9.1 | 1.12–1.19 |
+  | probability order, ranked masks, direction bit (section 39) | 6,980 | 7.2 | 4.0 | 6.0 | 1.05–1.06 |
 
   | Qwen, 12,288 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
   |---|---:|---:|---:|---:|---:|
@@ -8285,4 +8293,122 @@ together; a held route (backward pass, reuse) still decodes per lookup.
 [Fused-preparation checks](alphabet-fused-prepare-checks.csv) ·
 [preparation timing](alphabet-prepare.csv) · [stage timing](prob-order-timing.csv) ·
 [Granite layers](full-layer-routes.csv) · [Qwen layers](full-layer-qwen.csv)
+
+## 39. Ranked masks: the bit-mask route at the alphabet route's size
+
+After section 38 two probability-order routes remained for up to 32
+experts. Bit masks look up in one launch but spend `experts` bits per token.
+Alphabet sets spend about log2 C(experts, top_k) bits but must unrank each
+token by search, so every lookup is staged through an ID workspace.
+
+**The format.** Store the mask's rank among the C(experts, top_k) masks in a
+fixed width (24 bits for 32 experts and top-8, 14 for 16 and top-8, 5 for 8
+and top-2), with the rank laid out for a constant-time decode. Split the
+mask into its low and high 16 bits. If the low half has j bits set,
+
+    rank = before[j] + low_rank × C(high experts, top_k − j) + high_rank
+
+`before[j]` counts the masks with fewer than j low bits. `low_rank` and
+`high_rank` are each half's rank among 16-bit words with the same number of
+set bits, in increasing value.
+
+**Decode.** Find j by comparing the rank with the class starts, divide once,
+and read each half from one 65,536-entry table of 16-bit words ordered by
+(set bits, value). The class starts, divisors and table bases depend only on
+(experts, top_k), so they are compile-time constants in the kernels: the
+class search and the division by a constant are register arithmetic, and
+only the two table reads touch memory. With at most 16 experts there is one
+half and one read.
+
+**Lookups.** The bit-mask kernels of section 29 run unchanged with the mask
+load replaced by this decode: single-launch FC1 map, rank map and combine,
+with the tie-direction bit and in-tile exception scan. Token t's rank starts
+at bit t × width, so access is random, and preparation uses the word-owning
+32-token tiles of section 38 (two launches plus the checkpoint counts).
+
+### Correctness
+
+924 rows (every case of section 28 for alphabet, bit-mask and ranked sets,
+with and without the direction bit, windows 128 and 512): restored IDs and
+probabilities, expert ends, both maps and the combine are exact.
+
+### Results
+
+No external decode load; controls within ±1%. Resident bytes charge the
+whole exception arena.
+
+| Case | Route | Resident B | Prep µs | Peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Granite 2,048 | Elias–Fano cutoffs | 17,024 | 11.3 | 18,944 | 3.2 | 3.1 | 1.03–1.04 |
+| Granite 2,048 | bit-packed IDs, checkpoints | 11,248 | 4.1 | 12,288 | 4.2 | 4.2 | 1.03–1.04 |
+| Granite 2,048 | bit masks | 9,028 | 6.2 | 43,520 | 3.0 | 5.1 | 1.03–1.04 |
+| Granite 2,048 | alphabet sets | 7,000 | 7.2 | 43,008 | 8.8 | 9.3 | 1.13–1.16 |
+| Granite 2,048 | **ranked masks** | **6,980** | 7.2 | 41,984 | 4.0 | 6.0 | 1.05–1.06 |
+| 32 experts, 12,288 | Elias–Fano cutoffs | 101,504 | 18.8 | 108,544 | 5.4 | 5.1 | 1.01 |
+| 32 experts, 12,288 | bit masks | 53,828 | 8.3 | 251,392 | 5.2 | 8.3 | 0.98–1.00 |
+| 32 experts, 12,288 | alphabet sets | 41,640 | 9.5 | 243,200 | 12.4 | 13.6 | 1.00–1.01 |
+| 32 experts, 12,288 | **ranked masks** | **41,540** | 9.3 | 239,616 | 7.2 | 10.2 | 0.99–1.00 |
+| 16 experts, 12,288 | Elias–Fano cutoffs | 86,080 | 18.6 | 90,112 | 4.4 | 4.4 | 1.01–1.02 |
+| 16 experts, 12,288 | bit-packed IDs, checkpoints | 49,952 | 4.2 | 50,688 | 6.8 | 6.9 | 0.99–1.00 |
+| 16 experts, 12,288 | bit masks | 28,452 | 8.1 | 226,304 | 3.9 | 8.3 | 0.98–1.00 |
+| 16 experts, 12,288 | alphabet sets | 25,480 | 9.3 | 225,792 | 11.3 | 12.6 | 1.00–1.01 |
+| 16 experts, 12,288 | **ranked masks** | **25,380** | 8.7 | 223,744 | 4.7 | 9.1 | 0.98–1.00 |
+| JetMoE 2,048 | bit-packed IDs, checkpoints | 1,728 | 3.1 | 3,072 | 2.6 | 2.6 | 1.04–1.05 |
+| JetMoE 2,048 | bit masks | 2,644 | 5.0 | 12,800 | 2.0 | 2.4 | 1.04–1.05 |
+| JetMoE 2,048 | alphabet sets | 1,896 | 5.8 | 13,312 | 4.3 | 4.5 | 1.09–1.10 |
+| JetMoE 2,048 | **ranked masks** | 1,876 | 6.1 | 12,288 | 2.2 | 2.6 | 1.05–1.06 |
+
+Whole Granite layers, ratio to mixed arrays (six real layers per size):
+
+| Route | 128 tokens | 512 tokens | 2,048 tokens | Route only, 2,048 |
+|---|---:|---:|---:|---:|
+| Elias–Fano cutoffs | 0.957–0.973 | 0.957–0.966 | 0.972–0.973 | 0.70–0.71 |
+| bit masks, direction bit | 0.954–0.967 | 0.951–0.963 | 0.966–0.968 | 0.68–0.70 |
+| alphabet sets, decoded once per layer | 0.965–0.987 | 0.964–0.980 | 0.974–0.975 | 0.76–0.78 |
+| **ranked masks, direction bit** | 0.969–0.982 | 0.961–0.980 | 0.971–0.972 | 0.71–0.73 |
+
+### What this shows
+
+- **Same bytes as the alphabet route, about half its lookup time.** On
+  Granite the FC1 map drops from 8.8 to 4.0 µs, the rank map from 9.3 to
+  6.0 µs and the combine from 1.13–1.16× to 1.05–1.06× mixed arrays, with
+  20 fewer bytes because no window bit offsets are stored.
+- **Against bit masks: 23% fewer bytes on Granite for about 1 µs per map**
+  and 2% of the combine. With 16 experts the saving is 11% for 0.8 µs.
+- **Against the best control in bytes** (Elias–Fano cutoffs) it holds 59%
+  fewer bytes on Granite and prepares 1.6× faster. Its FC1 map is 0.8 µs
+  slower, its rank map 2.9 µs slower, and whole layers are level at 2,048
+  tokens and up to 1.5% slower at 128–512 tokens.
+- **Compile-time class constants were the difference.** With the class
+  starts and divisors loaded from a tensor the same route took 7.3 µs (FC1)
+  and 10.0 µs (rank) on Granite, slower than staging through a workspace.
+  A tile decodes its whole window prefix, so each dependent load in the
+  decode is paid up to 512 times per tile.
+- JetMoE (top-2) is the exception again: bit-packed IDs are 8% smaller,
+  because two slots carry one bit of order and the arena costs more than it.
+
+Prior work and difference: this is enumerative (combinatorial number
+system) coding with the class/offset table decode of Raman, Raman and Rao's
+succinct dictionaries, with 16-bit blocks. RRR stores a class field per
+block. Here the total set-bit count is fixed, so the two class fields are
+folded into one mixed-radix rank and nothing but the rank is stored. Section
+12 ranked the whole set and decoded by search; the split is what makes the
+decode cheap enough to run inside the lookup kernels.
+
+Limits:
+
+- **Shared tables.** Decoding needs a 131,072 B table and encoding another
+  131,072 B, per device, for all routes, layers and shapes. They are not in
+  the resident bytes above. One 2,048-token Granite sequence saves 2,048 B
+  per layer against bit masks, 49 KB over 24 layers, so the decode table is
+  repaid from the third held sequence. A single short route does not repay
+  it. Splitting into 8-bit blocks would shrink the tables to about 1 KB at
+  the cost of two more class splits; that was not tried.
+- At most 32 experts (the mask kernels' limit) and ranks of at most 30 bits.
+- Lookups are still slower than bit masks by the decode, most visibly in the
+  rank map at 12,288 tokens with 32 experts (10.2 against 8.3 µs).
+- Backward lookups and route reuse were not measured for this route.
+
+[Checks](prob-order-checks.csv) · [stage timing](prob-order-timing.csv) ·
+[whole layers](full-layer-routes.csv)
 
