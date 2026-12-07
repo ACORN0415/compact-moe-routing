@@ -44,6 +44,10 @@ def cases(qwen, granite):
     yield "qwen36", "layer19", "unsorted", ids, torch.rand(ids.shape, generator=g).half(), 256, 256
     coarse = (torch.rand(ids.shape, generator=g) * 4).floor().div(4).half().sort(1, descending=True).values
     yield "qwen36", "layer19", "coarse_ties", ids, coarse.contiguous(), 256, 256
+    from experiments.compact_moe_route.bench_sparse_cutoffs import count_sample_density_cases
+    for _, sample, _, _, array, experts in count_sample_density_cases():
+        ids = torch.as_tensor(array.copy(), dtype=torch.int32).contiguous()
+        yield "synthetic", sample, "softmax", ids, descending_probs(ids.shape, experts, experts), experts, 256
     yield "synthetic", "single_token", "softmax", torch.tensor([[3, 1, 2, 0]], dtype=torch.int32), \
         torch.tensor([[0.4, 0.3, 0.2, 0.1]]).half(), 5, 64
 
@@ -97,6 +101,8 @@ def main():
                              exception_bytes=4 * count,
                              resident_bytes=prob_order_route.resident_bytes(route),
                              uint8_ids_plus_checkpoints=ids.numel() + route.base.offsets.nbytes + route.base.checkpoints.nbytes,
+                             packed_ids_plus_checkpoints=-(-ids.numel() * max(1, (experts - 1).bit_length()) // 8)
+                             + route.base.offsets.nbytes + route.base.checkpoints.nbytes,
                              **checks, all_equal=all(checks.values())))
             print(rows[-1], flush=True)
     with args.output.open("w", newline="") as f:

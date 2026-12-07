@@ -53,7 +53,7 @@ ordered combine can reconstruct the ranks in place.
 - Smallest strictly lossless route (section 26): store each token's expert
   set and recover the slot order by sorting the stored probabilities, with an
   exception list for ties. It restores the router's exact ID and probability
-  tensors in all 238 checks. Resident bytes fall 58% (Granite) and 20–22%
+  tensors in all 270 checks. Resident bytes fall 58% (Granite) and 20–22%
   (Qwen) below checkpoints plus UInt8 IDs, at 2.4–3.4× the map time. A
   bit-mask variant for up to 32 experts saves 46% at about 2× the map time.
 - End to end (section 27): in whole Granite layers with real weights, the
@@ -6760,9 +6760,10 @@ combine must keep anyway, so the order costs no bytes beyond the exceptions.
 
 ### Correctness
 
-All 238 checks passed. They cover the window-alphabet set code and the
+All 270 checks passed. They cover the window-alphabet set code and the
 bit-mask set code described below, with float16 probabilities and, for six
-Granite layers, bfloat16 copies with a `tokens / 4` arena. In every case:
+Granite layers, bfloat16 copies with a `tokens / 4` arena. They also cover a
+synthetic density sweep of 16–256 experts. In every case:
 
 - the restored IDs equal the router's IDs;
 - the restored probabilities are bitwise equal;
@@ -6822,6 +6823,30 @@ video decode load (decoder 0%), so the 12,288-token combine is resolved too.
 
 The order-free alphabet row does not keep slot order. It is listed only to
 show what restoring the order costs on top of it.
+
+### Density sweep and the bit-packed control
+
+The sweep uses 12,288 tokens at top-8 with 16–256 experts, uniform and
+128-token-clustered, with float16 softmax probabilities attached in slot
+order. All cases restore exactly. Bytes are at a 512-token window and count
+the whole default exception arena. The controls are the checkpoint route with
+UInt8 IDs and with IDs bit-packed at `ceil(log2 E)` bits.
+
+| Experts | Probability order B (uniform / clustered) | Checkpoint + UInt8 IDs B | Checkpoint + packed IDs B | vs UInt8 | vs packed |
+|---:|---:|---:|---:|---:|---:|
+| 16 | 25,480 / 25,480 | 99,104 | 49,952 | −74% | −49% |
+| 32 | 41,640 / 40,424 | 99,904 | 63,040 | −58% to −60% | −34% to −36% |
+| 64 | 57,064 / 53,800 | 101,504 | 76,928 | −44% to −47% | −26% to −30% |
+| 128 | 72,552 / 66,792 | 104,704 | 92,416 | −31% to −36% | −21% to −28% |
+| 224 | 86,568 / 78,696 | 109,504 | 109,504 | −21% to −28% | −21% to −28% |
+| 256 | 91,240 / 81,960 | 111,104 | 111,104 | −18% to −26% | −18% to −26% |
+
+The saving grows as the expert count falls, because the slot order is a
+larger share of a token's information when the set is small. Against
+bit-packed IDs the route still saves 18–49%. The bit-mask variant holds
+53,028–53,828 B at 16–32 experts: 46% below UInt8 IDs, but 6% above packed
+IDs at 16 experts and 15% below them at 32. Bit-packed IDs are a byte
+control only; no packed-ID lookup was built or timed.
 
 ### A cheaper set code for up to 32 experts
 
