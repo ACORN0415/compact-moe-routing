@@ -5880,9 +5880,9 @@ Three results are large enough to survive the noise:
   checkpoint combine, and W512 makes it worse (940 and 5,097 µs).
 - Staging fixes that. With one decode per lookup, combine is within 6-13%
   of the checkpoint route. The gather map costs 10-17 µs instead of 5-6,
-  and prepare costs 8-21 µs instead of 5. This keeps 9-22× fewer resident
-  bytes than checkpoints over borrowed IDs and 18-20× fewer than the
-  explicit maps.
+  and prepare costs 8-21 µs instead of 5. Resident bytes stay 3.5-10× below
+  checkpoints over borrowed IDs (Qwen 3.5-4.6×, Granite 9.2-10.2×) and
+  6.3-20× below the explicit maps.
 - Prepare scales with the window. One program per window does the
   sorting and packing, so W512 launches 4× fewer programs than W128 and
   prepare takes 2.3-2.5× longer.
