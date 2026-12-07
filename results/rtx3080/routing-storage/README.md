@@ -6733,6 +6733,15 @@ Granite layers, bfloat16 copies with a `tokens / 4` arena. In every case:
 | Adversarial: unsorted probabilities | 2,048 | 5 | 2,048 | — |
 | Adversarial: probabilities in steps of 0.25 | 2,048 | 2,048 | 1,998 | — |
 
+**CUDA Graph replays.** One captured graph holds preparation, the restore
+step, both maps and the combine. It was replayed 200 times (two set codes ×
+two passes × 50 routes) with different contents copied into its static input
+buffers: all 48 real Granite layers, a route where every token is an
+exception and a route with none. Every replay restored the exact tensors and
+matched the reference maps and combine. The exception count ranged from 0 to
+2,048 under the same graph. [Graph replays](prob-order-graph.csv), from
+`python -m experiments.compact_moe_route.check_prob_order_graph OUT.csv --granite GRANITE_ROUTE_PT`.
+
 The adversarial cases are still exact when the exception arena is large
 enough. They need 8 B per token there, which is more than UInt8 IDs.
 
