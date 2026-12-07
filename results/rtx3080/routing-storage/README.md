@@ -5996,3 +5996,64 @@ The activation terms count only the expert block's saved tensors.
 ```sh
 python -m experiments.compact_moe_route.routing_bytes_model results/rtx3080/routing-storage/routing-bytes-model.csv
 ```
+
+## 18. Sequential context coding for stored routes
+
+Routes stored for replay (section 17) are read back whole, so they do not
+need per-token random access. That allows a sequential adaptive code.
+`adaptive_codes.py` measures ideal code lengths on all 40 Qwen layers
+(the full 13,203-token trace per layer) and on all 24 Granite layers (both
+2,048-token parts). Each token's set is coded as E binary decisions. Each
+decision uses a Krichevsky-Trofimov estimate, adapted after every token,
+for one (expert, context) pair. There is no side information.
+
+| Bits per assignment | Qwen | Granite |
+|---|---:|---:|
+| combinadic rank (fixed width, section 12) | 6.125 | 3.000 |
+| static per-window Bernoulli W512 + uint16 counts | 5.899 | 2.928 |
+| adaptive, no context | 5.849 | 2.836 |
+| context: expert in previous token | 5.070 | 2.699 |
+| context: expert in previous two tokens (4 states) | 4.906 | 2.694 |
+| context: count in previous 4 tokens | 4.857 | 2.771 |
+| context: count in previous 8 tokens | 4.825 | 2.807 |
+| context: count in previous 16 tokens | 4.825 | 2.839 |
+
+Routing has temporal locality. In the Qwen decode trace, whether a token
+picks an expert depends strongly on the previous few tokens of the same
+layer. The recency count over 8 tokens comes within 0.17 bits of
+section 10's W512 order-free bound (4.66), which gets per-window counts
+for free. Granite's prefill routes have much less locality. Its best
+context saves 10% over the combinadic rank, and longer histories make it
+worse, because the context states thin out the counts over 2,048 tokens.
+
+`route_coder.py` checks these numbers with a real coder. It uses the
+LZMA-style binary range coder with 12-bit probabilities and the same
+recency contexts (8 tokens for Qwen, 2 for Granite). It encodes and then
+decodes layers 3, 19 and 35 of Qwen and layers 0, 11 and 23 of both
+Granite parts. All nine round trips are lossless. Coded sizes stay within
+0.003 bits per assignment of the ideal for Qwen. In total the coded Qwen
+layers take 194,532 bytes, against 242,607 for combinadic ranks (−20%) and
+316,872 for UInt8 IDs (−39%). The Granite layers take 35,242 bytes,
+against 36,864 (−4%) and 98,304 (−64%). Granite layer 0 codes slightly
+above the combinadic size (3.02-3.07 bits), because a 2,048-token stream
+is too short for the adaptive counts to pay off.
+[Ideal adaptive code lengths](adaptive-codes.csv) ·
+[Range coder round trips](route-coder.csv)
+
+Prior art and limits: context-modeled binary arithmetic coding is standard
+(CABAC, PAQ-style context mixing). What is new here is only the
+measurement that MoE routes have exploitable token-to-token locality, and
+how much of it each context captures. The coder decides E bits per token
+one after another. That is fine for replay storage, where every layer is
+an independent stream and layers can decode in parallel. It is unusable
+for per-token lookups inside a kernel. This reference coder runs in pure
+Python and its speed was not measured. Locality was measured on a single
+13,203-token decode trace. Batched serving that interleaves many requests
+would have to keep one context per request stream to retain it.
+
+```sh
+python -m experiments.compact_moe_route.adaptive_codes results/rtx3080/routing-storage/adaptive-codes.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+python -m experiments.compact_moe_route.route_coder results/rtx3080/routing-storage/route-coder.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+```
