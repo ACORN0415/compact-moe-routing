@@ -7825,6 +7825,73 @@ direction bit. A dash marks lookups that were not built for that route.
 | probability order, alphabet sets (no direction bit) | 1.072–1.087 | 1.049–1.057 | 1.004–1.007 |
 | mixed arrays, same-code control | 0.997–1.006 | 0.992–1.001 | 0.999–1.001 |
 
+### Density inputs (12,288 tokens, top-8, uniform and clustered routing)
+
+Same run. Each row covers the uniform and the clustered input of one expert
+count; times are medians over the two. The same-code control stayed within
+0.99–1.00 for the combine and 1.00–1.01 for preparation. Bit-mask sets exist
+for up to 32 experts.
+
+| Experts | Route | Resident B (uniform / clustered if different) | vs mixed | Prep vs mixed | FC1 µs | rank µs | Combine vs mixed |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 16 | mixed arrays (control) | 589,888 | 1.00 | 1.00 | 9.0 | 1.7 | 1.00 |
+| 16 | sampled bidirectional bitmap (control) | 126,016 | 0.21 | 0.14 | 96.5 | 3.8 | 1.01 |
+| 16 | rounded cutoffs (control) | 110,656 | 0.19 | 0.26 | 6.9 | 6.7 | 1.09–1.17 |
+| 16 | Elias–Fano cutoffs (control) | 86,080 | 0.15 | 0.38–0.39 | 4.4 | 4.4 | 1.00–1.01 |
+| 16 | checkpoint 512, UInt8 IDs | 99,104 | 0.17 | 0.08 | 6.5 | 6.5 | 1.00 |
+| 16 | checkpoint 512, bit-packed IDs in-kernel | 49,952 | 0.08 | 0.11 | 7.4 | 7.4 | 1.00 |
+| 16 | probability order, bit-mask sets | 28,452 | 0.05 | 0.16–0.17 | 4.0 | 9.4 | 0.99 |
+| 16 | probability order, alphabet sets | 25,480 | 0.04 | 0.58 | 13.6 | 14.9 | 1.01 |
+| 32 | mixed arrays (control) | 589,952 | 1.00 | 1.00 | 5.2 | 1.6 | 1.00 |
+| 32 | sampled bidirectional bitmap (control) | 153,728 | 0.26 | 0.29 | 52.4 | 4.6 | 1.01 |
+| 32 | rounded cutoffs (control) | 123,008 | 0.21 | 0.27–0.28 | 7.2 | 6.5 | 1.04–1.06 |
+| 32 | Elias–Fano cutoffs (control) | 101,504 | 0.17 | 0.39–0.40 | 5.4 | 5.1 | 0.99–1.00 |
+| 32 | checkpoint 512, UInt8 IDs | 99,904 | 0.17 | 0.08 | 6.5 | 6.4 | 0.99–1.00 |
+| 32 | checkpoint 512, bit-packed IDs in-kernel | 67,136 | 0.11 | 0.13 | 7.0 | 6.9 | 0.99–1.00 |
+| 32 | probability order, bit-mask sets | 53,828 | 0.09 | 0.17–0.18 | 5.3 | 10.3 | 0.98–0.99 |
+| 32 | probability order, alphabet sets | 41,640 / 40,424 | 0.07 | 0.60 | 14.6 | 15.9 | 1.00–1.01 |
+| 64 | mixed arrays (control) | 590,080 | 1.00 | 1.00 | 3.3 | 1.6 | 1.00 |
+| 64 | sampled bidirectional bitmap (control) | 209,152 | 0.35 | 0.11–0.12 | 29.0 | 5.3 | 1.01–1.02 |
+| 64 | rounded cutoffs (control) | 135,424 | 0.23 | 0.26–0.27 | 7.4 | 6.3 | 1.01–1.03 |
+| 64 | Elias–Fano cutoffs (control) | 116,992 | 0.20 | 0.38–0.39 | 5.5 | 4.9 | 1.00 |
+| 64 | checkpoint 512, UInt8 IDs | 101,504 | 0.17 | 0.09 | 6.6 | 6.5 | 0.99–1.00 |
+| 64 | checkpoint 512, bit-packed IDs in-kernel | 81,844 | 0.14 | 0.13 | 6.9 | 6.8 | 0.99–1.00 |
+| 64 | probability order, alphabet sets | 57,064 / 53,800 | 0.09 | 0.58–0.59 | 15.2 | 16.4 | 1.00–1.01 |
+| 128 | mixed arrays (control) | 590,336 | 1.00 | 1.00 | 2.9 | 1.6 | 1.00 |
+| 128 | sampled bidirectional bitmap (control) | 320,000 | 0.54 | 0.14 | 22.4 | 5.9 | 1.01–1.03 |
+| 128 | rounded cutoffs (control) | 147,968 | 0.25 | 0.27 | 9.8 | 6.1 | 1.01 |
+| 128 | Elias–Fano cutoffs (control) | 132,608 | 0.22 | 0.39 | 7.7 | 5.1 | 1.00 |
+| 128 | checkpoint 512, UInt8 IDs | 104,704 | 0.18 | 0.09 | 8.6 | 6.5 | 0.99–1.00 |
+| 128 | checkpoint 512, bit-packed IDs in-kernel | 104,704 | 0.18 | 0.13 | 10.0 | 7.7 | 0.99–1.00 |
+| 128 | probability order, alphabet sets | 72,552 / 66,792 | 0.12 | 0.61 | 20.4 | 17.9 | 1.00–1.02 |
+| 224 | mixed arrays (control) | 590,720 | 1.00 | 1.00 | 2.2 | 1.6 | 1.00 |
+| 224 | sampled bidirectional bitmap (control) | 486,272 | 0.82 | 0.17 | 13.2 | 6.2 | 1.01–1.03 |
+| 224 | rounded cutoffs (control) | 160,640 | 0.27 | 0.29–0.30 | 7.8 | 6.0 | 1.00–1.01 |
+| 224 | Elias–Fano cutoffs (control) | 149,888 | 0.25 | 0.46–0.47 | 6.3 | 5.0 | 1.00 |
+| 224 | checkpoint 512, UInt8 IDs | 109,504 | 0.19 | 0.10 | 7.2 | 6.8 | 0.99–1.00 |
+| 224 | checkpoint 512, bit-packed IDs in-kernel | 109,504 | 0.19 | 0.13 | 7.7 | 7.3 | 0.99–1.00 |
+| 224 | probability order, alphabet sets | 86,568 / 78,696 | 0.14 | 0.61 | 16.9 | 17.8 | 1.01–1.02 |
+| 256 | mixed arrays (control) | 590,848 | 1.00 | 1.00 | 2.1 | 1.7 | 1.00 |
+| 256 | sampled bidirectional bitmap (control) | 541,696 | 0.92 | 0.18 | 13.1 | 6.3 | 1.01–1.04 |
+| 256 | rounded cutoffs (control) | 160,768 | 0.27 | 0.29–0.30 | 7.8 | 6.0 | 1.00 |
+| 256 | Elias–Fano cutoffs (control) | 148,480 | 0.25 | 0.41 | 6.5 | 5.2 | 1.00 |
+| 256 | checkpoint 512, UInt8 IDs | 111,104 | 0.19 | 0.10 | 7.2 | 6.8 | 0.99–1.00 |
+| 256 | checkpoint 512, bit-packed IDs in-kernel | 111,104 | 0.19 | 0.13 | 7.8 | 7.4 | 0.99–1.00 |
+| 256 | probability order, alphabet sets | 91,240 / 81,960 | 0.15 | 0.62 | 17.1 | 19.0 | 1.01–1.02 |
+
+- The new routes are smaller than every control at every density. Against
+  the Elias–Fano cutoffs the smallest fast route holds 67% fewer bytes at 16
+  experts (bit-mask sets), 47% fewer at 32 (bit-mask sets), 30% fewer at 64
+  (bit-packed IDs) and 21–27% fewer at 128–256 (checkpoints with UInt8 IDs).
+- The Elias–Fano cutoffs are smaller than the checkpoint route with UInt8 IDs
+  only at 16 experts (86,080 against 99,104 B). Bit-packing the IDs reverses
+  that (49,952 B).
+- The sampled bitmap's FC1 map grows as experts get fewer and denser: 13 µs
+  at 256 experts, 96 µs at 16. Its bytes grow the other way, to 92% of mixed
+  arrays at 256 experts.
+- The rounded cutoffs' combine costs 9–17% at 16 experts. Every new route
+  stays within 1% of mixed arrays at this size.
+
 ### What this shows
 
 - **Bytes.** The best control is the Elias–Fano cutoffs on every model. The
