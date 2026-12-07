@@ -6802,6 +6802,36 @@ more than mixed arrays. It does not apply to Qwen's 256 experts.
   long time and read rarely, for example state saved across many layers for a
   later backward pass.
 
+### How the exception rate depends on the router and the dtype
+
+**Routers do sort.** The Hugging Face routers for Qwen3-MoE, Mixtral and the
+Granite MoE models all select with `torch.topk`, which returns values in
+descending order. They then renormalize the top-k values, which keeps the
+order. So ties can only come from rounding to the stored dtype.
+
+**The stored dtype sets the tie rate.** The exception count was recomputed on
+the CPU for float16 and bfloat16 copies of the same probabilities. bfloat16
+keeps 8 significand bits against float16's 11, so it ties more often.
+
+| Probabilities | float16 exceptions | bfloat16 exceptions |
+|---|---:|---:|
+| Granite, real, 98,304 tokens | 1.08% (max 60 of 2,048 per layer) | 5.84% (max 166 of 2,048) |
+| Qwen IDs, synthetic logits with std 0.5 | 1.94% | 14.30% |
+| Qwen IDs, synthetic logits with std 1 | 1.05% | 8.17% |
+| Qwen IDs, synthetic logits with std 2 | 0.55% | 4.52% |
+| Qwen IDs, synthetic logits with std 4 | 0.26% | 2.24% |
+
+With bfloat16 probabilities the default arena (`tokens / 16`, 6.25%) is too
+small: the worst real Granite layer needs 8.1%. An arena of `tokens / 4`
+covers every row above. It costs 2 B per token, about a quarter of what the
+order saves. Flatter routers tie more often, so the arena must be sized from
+measured routes of the target model.
+
+**The tie-break direction matters little.** Breaking ties by descending
+expert ID instead of ascending gives 588 instead of 1,058 exceptions on the
+real float16 Granite routes, and 5,184 instead of 5,738 in bfloat16. The
+route keeps the ascending rule.
+
 Limits:
 
 - The Qwen probabilities are synthetic, because the MLX trace has none. The
