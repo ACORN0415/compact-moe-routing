@@ -5980,9 +5980,9 @@ tokens across all layers:
 | combinadic rank (section 12) | 3.0 | 72 MB | 6.125 | 245 MB |
 | window alphabet W512 (section 14, + E-bit mask per window) | 2.99 | 71.7 MB | 5.74 | 229.7 MB |
 
-Here order-free ranks cut storage 2.6× (Qwen) and 2.7× (Granite) below
-UInt8 IDs, and 5.2× / 10.7× below int32. The window alphabet adds only 6%
-for Qwen. These ranks drop the router's slot order, which replay does not
+Here order-free ranks cut storage 1.3× (Qwen) and 2.7× (Granite) below
+UInt8 IDs, and 5.2× / 10.7× below int32. The window alphabet saves another
+6% for Qwen and nothing for Granite. These ranks drop the router's slot order, which replay does not
 need, because combine is order-free up to rounding (section 10). That is
 the main limitation for bitwise replay. The probabilities must still come
 from the training-time router, or be stored separately in ascending
