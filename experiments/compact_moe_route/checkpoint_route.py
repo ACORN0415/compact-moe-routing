@@ -58,6 +58,20 @@ def _scan_checkpoints(checkpoints, ends, experts: tl.constexpr, windows: tl.cons
 
 
 @triton.jit
+def _scan_counts(checkpoints, ends, experts: tl.constexpr, windows: tl.constexpr, window_block: tl.constexpr,
+                 expert_block: tl.constexpr):
+    """Both scans in one program: running window counts per expert, then the inclusive expert ends."""
+    window = tl.arange(0, window_block)
+    expert = tl.arange(0, expert_block)
+    valid = (window[:, None] < windows - 1) & (expert[None, :] < experts)
+    address = checkpoints + window[:, None] * experts + expert[None, :]
+    count = tl.load(address, valid, 0).to(tl.int32)
+    tl.store(address, tl.cumsum(count, axis=0), valid)
+    total = tl.load(ends + expert, expert < experts, 0) + tl.sum(count, axis=0)
+    tl.store(ends + expert, tl.cumsum(total), expert < experts)
+
+
+@triton.jit
 def _segment_counts(ids, window, size: tl.constexpr, top_k: tl.constexpr,
                     expert_block: tl.constexpr, window_block: tl.constexpr):
     local = tl.arange(0, window_block)
@@ -939,8 +953,12 @@ def _combine_checkpoints(source, ids, checkpoints, anchors, anchor_directory, pa
 def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=False, promotion_limit=0,
                         shared_patch_capacity=0, tile_aware=False, coverage_aware=False, exchange_aware=False,
                         anchor_budget_words=None, balanced_anchors=False, shifted_anchors=False, byte_anchors=False,
-                        tail_scratch=False, grouped_anchors=False, inline_anchor_groups=False):
-    """Store local ranks at internal token boundaries and the global expert ends."""
+                        tail_scratch=False, grouped_anchors=False, inline_anchor_groups=False, fused_scan=True):
+    """Store local ranks at internal token boundaries and the global expert ends.
+
+    fused_scan runs the window scan and the expert-end scan of the plain layout in one single-program launch
+    when the count matrix has at most 4,096 entries.
+    """
     if (ids.ndim != 2 or not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.uint8, torch.int32, torch.int64)
             or not 1 <= ids.shape[0] <= 65536 or not 1 <= ids.shape[1] <= min(32, experts)
             or not 1 <= experts <= 256 or window_tokens not in (32, 64, 128, 256, 512)
@@ -1045,6 +1063,10 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
         else:
             _window_counts[(windows,)](ids, checkpoints, ends, ids.numel(), experts, window_routes, windows,
                                        expert_block, triton.next_power_of_2(window_routes))
+            window_block = triton.next_power_of_2(max(1, windows - 1))
+            if fused_scan and window_block * expert_block <= 4096:  # one program holds the whole count matrix; larger ones are slower
+                _scan_counts[(1,)](checkpoints, ends, experts, windows, window_block, expert_block)
+                return CheckpointRoute(ends, checkpoints, window_tokens)
             if windows > 1:
                 _scan_checkpoints[(experts,)](checkpoints, ends, experts, windows, triton.next_power_of_2(windows - 1))
         _scan_ends[(1,)](ends, experts, expert_block)

@@ -443,14 +443,14 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
         # One pass builds masks, expert-order probabilities and exceptions; the counts come from the checkpoint kernels.
         masks = torch.empty(tokens, dtype=torch.int32, device=ids.device)
         sorted_probs = torch.empty_like(probs)
-        _mask_prepare[(triton.cdiv(tokens, 64),)](ids, probs, masks, sorted_probs, exceptions, count, bits, tokens,
-                                                  capacity, top_k, triton.next_power_of_2(top_k), 64, tie_bits)
+        _mask_prepare[(triton.cdiv(tokens, 32),)](ids, probs, masks, sorted_probs, exceptions, count, bits, tokens,
+                                                  capacity, top_k, triton.next_power_of_2(top_k), 32, tie_bits)
         counts = prepare_checkpoints(ids, experts, window_tokens=window_tokens)
         base = mask_route.MaskRoute(masks, sorted_probs, counts.offsets, counts.checkpoints, window_tokens, top_k)
         return ProbOrderRoute(base, exceptions, count, flips)
     base = alphabet_route.prepare_alphabet_route(ids, probs, experts, window_tokens=window_tokens)
-    _exceptions[(triton.cdiv(tokens, 64),)](ids, probs, exceptions, count, bits, tokens, capacity, top_k,
-                                            triton.next_power_of_2(top_k), 64, tie_bits)
+    _exceptions[(triton.cdiv(tokens, 32),)](ids, probs, exceptions, count, bits, tokens, capacity, top_k,
+                                            triton.next_power_of_2(top_k), 32, tie_bits)
     return ProbOrderRoute(base, exceptions, count, flips)
 
 

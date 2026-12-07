@@ -67,24 +67,24 @@ ordered combine can reconstruct the ranks in place.
   (section 29) is 1–5% faster than mixed arrays (0.950–0.988×), level with
   the Elias–Fano cutoffs, at 46–47% fewer bytes than either.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
-  the section 26 run without external decode load. Bytes charge UInt8 router
+  the section 30 run without external decode load. Bytes charge UInt8 router
   IDs where a route reads them. Combine is the ratio to mixed arrays.
 
   | Granite, 2,048 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
   |---|---:|---:|---:|---:|---:|
-  | mixed arrays | 65,664 | 40.6 | 2.5 | 1.2 | 1.00 |
-  | Elias–Fano cutoffs | 17,024 | 11.1 | 3.2 | 3.1 | 1.03–1.04 |
-  | checkpoint 512 | 16,704 | 4.5 | 3.7 | 3.7 | 1.02–1.04 |
-  | checkpoint 512, bit-packed IDs | 11,244 | 5.8 | 4.8 | 4.7 | 1.04–1.05 |
-  | probability order, bit-mask sets, direction bit (section 29) | 9,028 | 7.9 | 3.1 | 5.1 | 1.02–1.04 |
-  | probability order, alphabet sets | 7,000 | 27.8 | 9.8 | 11.9 | 1.18–1.23 |
+  | mixed arrays | 65,664 | 41.1 | 2.6 | 1.2 | 1.00 |
+  | Elias–Fano cutoffs | 17,024 | 11.3 | 3.2 | 3.2 | 1.02–1.03 |
+  | checkpoint 512 | 16,704 | 3.3 | 3.7 | 3.7 | 1.02–1.03 |
+  | checkpoint 512, bit-packed IDs | 11,244 | 5.0 | 4.8 | 4.8 | 1.04–1.05 |
+  | probability order, bit-mask sets, direction bit (sections 28–30) | 9,028 | 6.3 | 3.0 | 5.1 | 1.03 |
+  | probability order, alphabet sets, direction bit | 7,000 | 27.1 | 9.9 | 11.1 | 1.17–1.19 |
 
   | Qwen, 12,288 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
   |---|---:|---:|---:|---:|---:|
-  | mixed arrays | 590,848 | 51.6 | 3.7 | 1.7 | 1.00 |
-  | Elias–Fano cutoffs | 148,480 | 21.1 | 7.4 | 6.8 | 1.01–1.02 |
-  | checkpoint 512 | 111,104 | 5.2 | 7.1 | 6.9 | 1.00 |
-  | probability order, alphabet sets | 86,632 | 31.7 | 16.9 | 19.0 | 1.01–1.02 |
+  | mixed arrays | 590,848 | 50.8 | 3.7 | 1.7 | 1.00 |
+  | Elias–Fano cutoffs | 148,480 | 21.1 | 7.6 | 6.5 | 0.99–1.01 |
+  | checkpoint 512 | 111,104 | 5.2 | 7.0 | 6.8 | 0.99–1.00 |
+  | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
 
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
   router's ID tensor dominates the resident route. Entropy-coding the IDs
@@ -7327,4 +7327,77 @@ Limits:
 [Checks](prob-order-checks.csv) · [graph replays](prob-order-graph.csv) ·
 [stage timing](prob-order-timing.csv) · [whole layers](full-layer-routes.csv) ·
 [reuse](route-reuse.csv)
+
+## 30. Fewer launches in preparation
+
+A route is prepared on every forward pass, and at these sizes each kernel
+launch costs about 1 µs. This section removes launches from the two
+recommended routes. It does not change any stored byte.
+
+**Checkpoint route.** Preparation ran three launches: count each window,
+scan the window counts per expert, scan the expert ends. The two scans are
+now one single-program kernel. It loads the whole `(windows - 1) × experts`
+count matrix, takes the cumulative sum over windows, and writes the running
+counts and the cumulative expert ends. It is used when the padded matrix has
+at most 4,096 entries. Larger matrices keep the two scans: at 8,192 entries
+(Qwen, 12,288 tokens, 512-token windows) the single program was 5% slower,
+and at 32,768 entries it exceeds the shared-memory limit.
+
+**Bit-mask probability-order route.** Its fused preparation kernel now runs
+32 tokens per program instead of 64. A program's time grows faster than its
+tile (12.9 µs alone at 512 tokens per program against 3.1 µs at 32), so
+shorter tiles are faster as long as each program still writes whole words of
+the direction bitmap.
+
+### Correctness
+
+A new check compares the single-launch scan with the two-launch scan and with
+`torch.bincount` on the CPU: 450 rows, all equal. They cover every real
+route, the density inputs, UInt8 and int32 IDs, windows of 32, 128 and 512
+tokens, and shapes with 1 to 65,536 tokens and 5 to 256 experts. 360 rows
+take the single-launch path. The 544 route checks and 408 graph replays were
+repeated and are exact.
+
+### Preparation time
+
+Same paired run as before (31 shuffled rounds, no external decode load,
+control within ±1%). Medians in µs, with the ratio to mixed arrays.
+
+| Case | Route | Before | Now | Now vs mixed |
+|---|---|---:|---:|---:|
+| Granite 2,048 | checkpoint 512 | 4.6 | 3.3 | 0.081–0.082 |
+| Granite 2,048 | checkpoint 512, bit-packed IDs | 5.9 | 5.0 | 0.12 |
+| Granite 2,048 | bit-mask sets, direction bit | 7.9 | 6.3 | 0.15–0.17 |
+| Granite 2,048 | Elias–Fano cutoffs (control) | 11.3 | 11.3 | 0.27 |
+| Qwen 2,048 | checkpoint 512 | 5.0 | 4.0 | 0.083–0.090 |
+| Qwen 12,288 | checkpoint 512 (two scans kept) | 5.2 | 5.2 | 0.10 |
+
+Lookups are unchanged. In whole Granite layers the checkpoint route stays at
+0.940–0.966× mixed arrays and the bit-mask route at 0.950–0.970×. At 128
+and 512 tokens there is a single window and no window scan to save, so only
+the 2,048-token layers gain (route-only time 67.6 → 66.3 µs for the
+checkpoint route, 70.2 → 68.3 µs for the bit-mask route).
+
+### What this shows
+
+- The checkpoint route now prepares 12× faster than mixed arrays and 3.4×
+  faster than the Elias–Fano cutoffs on Granite.
+- The bit-mask route prepares in 6.3 µs, 1.8× faster than the cutoffs, while
+  holding 47% fewer bytes.
+- The gain is small in a whole layer (about 0.1%), because preparation was
+  already 5–7% of the route work.
+
+Limits:
+
+- The single-launch scan needs the count matrix in one program. Long
+  sequences with many experts keep the two-launch scan.
+- Launch overhead is specific to this machine (WSL2, RTX 3080).
+
+[Scan checks](checkpoint-scan-checks.csv) · [stage timing](prob-order-timing.csv) ·
+[whole layers](full-layer-routes.csv) · [reuse](route-reuse.csv)
+
+```sh
+python -m experiments.compact_moe_route.check_checkpoint_scan results/rtx3080/routing-storage/checkpoint-scan-checks.csv \
+  --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT
+```
 
