@@ -6161,3 +6161,44 @@ thing to measure.
 python -m experiments.compact_moe_route.segmented_coder results/rtx3080/routing-storage/segmented-coder.csv \
   --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
 ```
+
+## 21. Native decode throughput of segmented routes
+
+`native/route_decoder.cpp` is a C++ decoder for section 20's streams. It
+visits experts by recency bucket and then by the static prior order, which
+is the same order the Python encoder sorts into. It uses the same double
+precision probability expression, so it reads the Python-encoded bytes
+unchanged. `segmented_decoder_bench.py` encodes one Granite layer (11,
+validation, 2,048 tokens) and one Qwen layer (19, second half, 6,602
+tokens) with a shipped prior. It then decodes the streams with 1, 4 and
+12 threads (best of 20 runs). Segments are spread across threads, and
+every run checks its output against the original routes. All runs were
+lossless. The 12-core CPU was shared with a PyTorch build (load average
+about 3.6) during the run.
+
+| Model | Segment | 1 thread | 4 threads | 12 threads |
+|---|---:|---:|---:|---:|
+| Qwen layer 19 | 128 | 0.38 M tokens/s | 0.95 M | 1.26 M |
+| Qwen layer 19 | 512 | 0.35 M | 0.98 M | 1.15 M |
+| Granite layer 11 | 128 | 1.96 M | 3.86 M | 2.12 M |
+| Granite layer 11 | 512 | 2.05 M | 4.13 M | 2.54 M |
+
+A single thread decodes a Qwen layer at about 0.36 M tokens/s, or 2.9 M
+assignments/s. That is roughly 150 binary decisions per token at about
+55 M decisions/s. Granite is 5× faster, with 24 decisions per token. The
+inputs are small: 2,048 Granite tokens are 16 or 4 segments, so 12
+threads mostly measure thread start-up. Scaling should be judged from
+the Qwen rows. Replaying a million rollout tokens over 40 Qwen layers
+(40 M layer-tokens) would take about 110 s on one thread and 30-35 s on
+12 threads, by this rate. That is slower than reading UInt8 IDs. It can
+run ahead of training as a background loader, but it is not free. The
+decoder has not been optimized: it rescans the expert order for each
+recency bucket, uses double-precision probabilities, and has no GPU
+version.
+[Native decode throughput](segmented-decoder-throughput.csv)
+
+```sh
+g++ -O3 -march=native -std=c++17 -pthread experiments/compact_moe_route/native/route_decoder.cpp -o route_decoder
+python -m experiments.compact_moe_route.segmented_decoder_bench results/rtx3080/routing-storage/segmented-decoder-throughput.csv \
+  --decoder ./route_decoder --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+```
