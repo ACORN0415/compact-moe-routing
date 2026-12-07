@@ -5476,3 +5476,74 @@ flock /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_b
   --sizes 2048 4096 --checkpoint-windows 512 --checkpoint-fused --adaptive-checkpoints --exchange-patch-divisors 16 \
   --tail-anchor-budget-eighths 5 --grouped-anchor-budget-eighths 5 --inline-anchor-groups --allocation-only
 ```
+
+## 9. Bound the borrowed router IDs with checkpoint counts
+
+The token-window checkpoint route stores 320–12,800 bytes, but lookups
+also read the router's ID tensor. That tensor is 1 byte per assignment
+in UInt8, `ceil(log2 E)` bits when packed, and 4 bytes in the int32
+used above. It is now the largest part of the resident route.
+
+Consecutive checkpoints differ by each expert's exact count in a window.
+A decoder that already holds the checkpoints therefore has a free,
+exact frequency table for every window. With counts `c_1..c_E` over `n`
+slots, an enumerative or arithmetic code needs at least
+`log2(n! / prod c_e!)` bits per window. A second bound also removes
+experts already chosen by the current token, which a sequential decoder
+can track. This section reports both bounds without implementing a
+codec.
+
+Enumerative coding with known counts and semi-static arithmetic coding
+are classical. Interleaved rANS shows that such codes can be decoded in
+parallel on GPUs. Here the frequency table needs no extra bytes,
+because the rank reconstruction already stores it. Checkpoint lookups
+already scan the window prefix in order, which fits a sequential decode.
+[Enumerative source encoding](https://doi.org/10.1109/TIT.1973.1054929) ·
+[Massively parallel ANS decoding on GPUs](https://doi.org/10.1145/3337821.3337888)
+
+All rows use real routes. Qwen3.6-35B-A3B (256 experts, top-8) covers
+40 layers at two disjoint 4,096-token offsets of the decode trace.
+Granite (32 experts, top-8) covers 24 layers of the 2,048-token
+development and validation prefills. Values are bits per assignment,
+totalled over all cases.
+
+| Encoding of the IDs | Qwen | Granite |
+|---|---:|---:|
+| Fixed width, `ceil(log2 E)` | 8.000 | 5.000 |
+| Order-0 entropy with a global table (table excluded) | 6.811 | 4.708 |
+| Previous token's experts vs. others (table excluded) | 6.513 | 4.644 |
+| Window counts, 64 tokens | 5.452 | 4.449 |
+| Window counts, 128 tokens | 5.807 | 4.555 |
+| Window counts, 256 tokens | 6.096 | 4.622 |
+| Window counts, 512 tokens | 6.351 | 4.658 |
+
+The checkpoints add 8.125, 4.125, 2.125 and 1.125 bits per Qwen
+assignment and 1.031, 0.531, 0.281 and 0.156 bits per Granite assignment
+at windows of 64, 128, 256 and 512 tokens. For Granite the 512-token
+window is best: IDs plus checkpoints take 4.81 bits per assignment,
+compared with 5.16 bits for packed 5-bit IDs plus the same checkpoints.
+For Qwen the 512-token window is also best: 7.48 bits per assignment,
+compared with 9.13 bits for UInt8 IDs plus checkpoints. That is 18%
+less resident routing state for Qwen and 7% less for Granite. Removing
+each token's already-chosen experts lowers the layer-19 window bounds
+by a further 2–5% (CSV columns `window*_distinct_ids_bytes`).
+
+Previous-token reuse ranged from 4% (Qwen layer 0) to 61% (Granite).
+Even so, the two-part previous-token model saves less than the
+512-token window counts. Those counts cost no extra table bytes.
+
+Limits: these are lower bounds. A real arithmetic coder adds at most a
+few bytes per window to terminate its state, and interleaved streams add
+per-stream state. No codec or CUDA decoder exists yet, so preparation
+and lookup costs are unknown. A decoder would have to decode the window
+prefix for every FC1 and combine tile. The Qwen trace comes from
+MLX 4-bit decode tokens, not a batched prefill. A useful codec could at
+most remove about 18% (Qwen) or 7% (Granite) of resident routing state.
+That is small next to the checkpoint savings, so this direction is
+recorded as a bound rather than pursued as a format.
+[ID entropy bounds](id-entropy-bounds.csv)
+
+```sh
+python -m experiments.compact_moe_route.id_entropy results/rtx3080/routing-storage/id-entropy-bounds.csv \
+  --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT --distinct-layers 19
+```
