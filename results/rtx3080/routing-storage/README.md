@@ -53,7 +53,7 @@ ordered combine can reconstruct the ranks in place.
 - Smallest strictly lossless route (section 26): store each token's expert
   set and recover the slot order by sorting the stored probabilities, with an
   exception list for ties. It restores the router's exact ID and probability
-  tensors in all 214 checks. Resident bytes fall 55% (Granite) and 19% (Qwen)
+  tensors in all 238 checks. Resident bytes fall 55% (Granite) and 19% (Qwen)
   below checkpoints plus UInt8 IDs, at 2.6–3.7× the map time. A bit-mask
   variant for up to 32 experts saves 43% at about 2× the map time.
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
@@ -6716,8 +6716,9 @@ combine must keep anyway, so the order costs no bytes beyond the exceptions.
 
 ### Correctness
 
-All 214 checks passed (116 with the window-alphabet set code and 98 with
-the bit-mask set code described below). In every case:
+All 238 checks passed. They cover the window-alphabet set code and the
+bit-mask set code described below, with float16 probabilities and, for six
+Granite layers, bfloat16 copies with a `tokens / 4` arena. In every case:
 
 - the restored IDs equal the router's IDs;
 - the restored probabilities are bitwise equal;

@@ -31,6 +31,8 @@ def descending_probs(shape, experts, seed):
 def cases(qwen, granite):
     for model, layer, split, ids, experts, probs in load_granite(granite, with_probs=True):
         yield model, f"{split}{layer}", "real", ids, probs, experts, 1024
+        if layer in (0, 11, 23):
+            yield model, f"{split}{layer}", "real_bfloat16", ids, probs.to(torch.bfloat16), experts, 1024
     layers = torch.tensor([json.loads(line)["layers"] for line in qwen.read_text().splitlines()], dtype=torch.int32)
     for layer in (0, 19, 39):
         for tokens in (2048, 12288):
@@ -59,13 +61,15 @@ def main():
         ids, probs = ids.cuda().contiguous(), probs.cuda().contiguous()
         tokens, top_k = ids.shape
         expected = stable_maps(ids, experts)
-        source = torch.randn(ids.numel(), hidden, device="cuda", dtype=torch.float16,
+        source = torch.randn(ids.numel(), hidden, device="cuda", dtype=probs.dtype,
                              generator=torch.Generator(device="cuda").manual_seed(17))
         reference = combine(source, expected[2], probs, token_tiles=True)
         tied = int((probs[:, :-1] == probs[:, 1:]).any(1).sum())
         descending = int((probs[:, :-1] >= probs[:, 1:]).all(1).sum())
         for window, set_code in [(w, c) for w in args.windows for c in ("alphabet", "mask") if c != "mask" or experts <= 32]:
             capacity = tokens if kind in ("all_equal", "unsorted", "coarse_ties") else None
+            if kind == "real_bfloat16":
+                capacity = tokens // 4
             route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, capacity=capacity,
                                                               set_code=set_code)
             default = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window,
