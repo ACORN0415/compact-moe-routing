@@ -941,7 +941,7 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
                         anchor_budget_words=None, balanced_anchors=False, shifted_anchors=False, byte_anchors=False,
                         tail_scratch=False, grouped_anchors=False, inline_anchor_groups=False):
     """Store local ranks at internal token boundaries and the global expert ends."""
-    if (ids.ndim != 2 or not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.int32, torch.int64)
+    if (ids.ndim != 2 or not ids.is_cuda or not ids.is_contiguous() or ids.dtype not in (torch.uint8, torch.int32, torch.int64)
             or not 1 <= ids.shape[0] <= 65536 or not 1 <= ids.shape[1] <= min(32, experts)
             or not 1 <= experts <= 256 or window_tokens not in (32, 64, 128, 256, 512)
             or (packed or adaptive) and window_tokens != 512 or packed and adaptive):

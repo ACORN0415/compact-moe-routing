@@ -46,8 +46,10 @@ ordered combine can reconstruct the ranks in place.
   penalty. Checkpoint-128 then matches or beats the Elias–Fano cutoffs on
   every real case at equal bytes, and checkpoint-512 is 25% smaller on Qwen
   at 0.90–1.29× the cutoffs' lookup time.
-- Combine differences can only be resolved at 2,048 tokens under the external
-  load (section 25). There every compact format costs 1–8% over mixed arrays.
+- Combine (section 25): every compact format costs 1–8% over mixed arrays at
+  2,048 tokens and 0–3% at 12,288 tokens. The fused checkpoint combine is
+  within ±1% of mixed arrays at 12,288 tokens. The large cases were only
+  resolved once the external video decode stopped.
 - Smallest strictly lossless route (section 26): store each token's expert
   set and recover the slot order by sorting the stored probabilities, with an
   exception list for ties. It restores the router's exact ID and probability
@@ -6427,8 +6429,8 @@ Limits:
   control bounds the drift (table above), but absolute µs would be lower on
   an idle GPU.
 - The Qwen routes come from an MLX 4-bit decode trace, not a batched prefill.
-- The harness reads int32 IDs for checkpoint lookups. The UInt8-ID byte
-  column is an accounting choice, not a timed configuration.
+- The harness reads int32 IDs for checkpoint lookups in this section.
+  Section 24 times the UInt8 configuration and finds no lookup cost.
 
 [Timing run a](checkpoint-vs-baselines-timing-a.csv) ·
 [same-code control run b](checkpoint-vs-baselines-timing-b.csv) ·
@@ -6548,6 +6550,17 @@ Limits:
 - These are timings under load. The same-code control bounds the run-to-run
   drift at about 10%.
 
+**UInt8 IDs are a timed configuration.** Sections 23–26 charge the
+checkpoint route for UInt8 router IDs. A paired run timed the same lookups on
+UInt8 and int32 ID tensors, after checking every map and combine output on
+both. The UInt8/int32 time ratio was 0.94–1.07 for the FC1 and rank maps,
+1.00–1.04 for the fused combine and 0.87–1.00 for preparation, over 24 cases
+(Qwen at 2,048 and 12,288 tokens, Granite, windows 128 and 512). So the byte
+figures with UInt8 IDs cost no lookup time.
+[UInt8 ID timing](checkpoint-uint8-ids.csv) ·
+[telemetry](checkpoint-uint8-ids-telemetry.csv), from
+`python -m experiments.compact_moe_route.checkpoint_uint8_ids QWEN_JSONL GRANITE_ROUTE_PT`.
+
 [Sweep run a](checkpoint-tile-sweep-a.csv) ·
 [run b with auto](checkpoint-tile-sweep-b.csv) ·
 [telemetry](checkpoint-tile-sweep-telemetry.csv)
@@ -6599,8 +6612,31 @@ be measured, for any format. This is a limit of the measurement condition,
 not evidence that the formats are equal there. The map timings of sections
 23–24 are unaffected: their control drift stayed near 1–2% at the median.
 
+**Follow-up without video decode.** The external video decode stopped
+during a later run (decoder 0%, GPU utilization 0–99% with a median of 57%
+from this benchmark itself). The same paired run then resolved the large
+cases. The 12,288-token combine took about 655 µs, against 1,130–1,300 µs
+under the earlier load, and the control stayed within ±1% at the median.
+
+| Method (median ratio to mixed arrays) | Qwen, 4,096 tokens | Qwen, 12,288 tokens |
+|---|---:|---:|
+| mixed arrays (control copy) | 1.000–1.006 | 0.995–1.002 |
+| checkpoint 128, fused | 1.001–1.016 | 0.992–1.003 |
+| checkpoint 512, fused | 1.000–1.018 | 0.994–0.999 |
+| checkpoint 128, auto rank map then combine | 1.013–1.022 | 1.007–1.023 |
+| checkpoint 512, auto rank map then combine | 1.018–1.025 | 1.005–1.022 |
+| Elias–Fano cutoffs | 1.008–1.019 | 1.003–1.006 |
+| rounded cutoffs | 1.013–1.025 | 1.002–1.028 |
+
+At 12,288 tokens the fused checkpoint combine is indistinguishable from mixed
+arrays (within ±1%). The staged form costs up to 2.3%. The larger the
+combine, the smaller the share of the route lookup, so the compact formats'
+overhead shrinks from 1–8% at 2,048 tokens to 0–3% here.
+
 [Paired combine](checkpoint-combine-paired.csv) ·
-[telemetry](checkpoint-combine-paired-telemetry.csv)
+[telemetry](checkpoint-combine-paired-telemetry.csv) ·
+[follow-up](checkpoint-combine-paired-quiet.csv) ·
+[follow-up telemetry](checkpoint-combine-paired-quiet-telemetry.csv)
 
 ```sh
 python -m experiments.compact_moe_route.checkpoint_combine_paired QWEN_JSONL GRANITE_ROUTE_PT   # under the GPU lock
