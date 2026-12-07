@@ -8926,10 +8926,13 @@ pairing. Ratios to int32 mixed arrays, uniform / skewed:
 
 All ten are exact. The pattern of the real batches holds: 63–506× fewer
 bytes, preparation 10–42× faster, the rank map 3–5× a copy of the stored
-array (9–227 µs more), the combine within 3% except top-32 (1.08–1.11 with
-quartiles 0.93–1.27, same-code control 0.83–1.13, so not resolved from
-noise in this run). The FC1 map of mixed arrays is itself 3–5× slower on the
+array (9–227 µs more), the combine within 3% except top-32. There the first
+run gave 1.08–1.11 with quartiles as wide as the same-code control's; a
+repeat with 101 rounds gives medians 1.108 and 1.114 against a control at
+1.000 and 0.998, so the top-32 combine costs about 11% (the in-kernel
+recount and sort of 256 keys per tile; not specific to segments). The FC1 map of mixed arrays is itself 3–5× slower on the
 skewed draws, which is why the recount wins there.
 
 [Segmented checkpoints](segmented-checkpoints.csv) ·
-[density inputs](segmented-checkpoints-density.csv)
+[density inputs](segmented-checkpoints-density.csv) ·
+[top-32 repeat](segmented-checkpoints-top32.csv)
