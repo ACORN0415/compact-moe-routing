@@ -73,6 +73,10 @@ ordered combine can reconstruct the ranks in place.
   54% larger. The bit-mask route wins when `E + 2 < k·ceil(log2 E)` bits per
   token: Granite (32 experts, top-8) and the 16-expert density inputs, where
   16-bit masks hold 43% fewer bytes than bit-packed IDs.
+- Bit-packed IDs read inside the lookup kernels (section 32): no unpack
+  launch and no UInt8 workspace. On JetMoE this route holds 1,720 B (59%
+  below UInt8 IDs) at the UInt8 route's lookup times. On Granite it holds
+  11,244 B (−33%) with the same combine time and 16–19% slower maps.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
   the section 30 run without external decode load. Bytes charge UInt8 router
   IDs where a route reads them. Combine is the ratio to mixed arrays.
@@ -82,7 +86,7 @@ ordered combine can reconstruct the ranks in place.
   | mixed arrays | 65,664 | 41.1 | 2.6 | 1.2 | 1.00 |
   | Elias–Fano cutoffs | 17,024 | 11.3 | 3.2 | 3.2 | 1.02–1.03 |
   | checkpoint 512 | 16,704 | 3.3 | 3.7 | 3.7 | 1.02–1.03 |
-  | checkpoint 512, bit-packed IDs | 11,244 | 5.0 | 4.8 | 4.8 | 1.04–1.05 |
+  | checkpoint 512, bit-packed IDs read in-kernel (section 32) | 11,244 | 5.0 | 4.4 | 4.3 | 1.02–1.04 |
   | probability order, bit-mask sets, direction bit (sections 28–30) | 9,028 | 6.3 | 3.0 | 5.1 | 1.03 |
   | probability order, alphabet sets, direction bit | 7,000 | 27.1 | 9.9 | 11.1 | 1.17–1.19 |
 
@@ -7517,5 +7521,118 @@ python -m experiments.compact_moe_route.capture_jetmoe_routes JETMOE_PREFIX WIKI
 python -m experiments.compact_moe_route.check_prob_order results/rtx3080/routing-storage/prob-order-checks.csv \
   --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT --jetmoe JETMOE_ROUTE_PT
 python -m experiments.compact_moe_route.bench_prob_order QWEN_JSONL GRANITE_ROUTE_PT --jetmoe JETMOE_ROUTE_PT   # under the GPU lock
+```
+
+## 32. Read bit-packed IDs inside the lookup kernels
+
+Section 31 found that for two slots the smallest fast route is the plain
+checkpoint route with bit-packed IDs. Until now that route was only a
+control: every lookup first unpacked the IDs into a UInt8 workspace with a
+separate launch (`packed_ids.py`), which cost about 1 µs per map and 2–3% of
+a combine, and the workspace is as large as the UInt8 IDs it replaces.
+
+**The change.** `packed_checkpoint_route.py` gives the checkpoint lookups
+their own kernels that read the packed words directly. The stored bytes are
+the same as the control's: IDs in slot order at `ceil(log2 E)` bits each,
+`32 // bits` whole IDs per int32 word, plus plain 512-token checkpoints.
+
+- The tile's own IDs are extracted with one word load, a shift and a mask per
+  ID.
+- The window prefix is recounted in one of two ways. Per ID, as above. Or per
+  word: load each prefix word once and histogram each of its `32 // bits`
+  fields with a constant shift. The per-word form does fewer loads and no
+  per-ID division but calls the histogram once per field. It is used when a
+  window holds at least 2,048 IDs.
+
+### Correctness
+
+632 check rows, all exact: both maps against the stable sort and the combine
+bitwise against the slot-order reference. They cover the Granite, Qwen and
+JetMoE routes and the density inputs, 128- and 512-token windows, two tile
+sizes, and both prefix forms.
+
+### Stages
+
+Paired as before (31 shuffled rounds, no external decode load, control
+within ±1.5%). Medians in µs. All three bit-packed rows of a case hold the
+same bytes.
+
+| Case | Route | Resident B | Prep | FC1 | rank | Combine vs mixed |
+|---|---|---:|---:|---:|---:|---:|
+| JetMoE 2,048 | checkpoint 512, UInt8 IDs | 4,176 | 2.7 | 2.4 | 2.4 | 1.04 |
+| JetMoE 2,048 | bit-packed, unpack first (control) | 1,720 | 4.3 | 3.5 | 3.5 | 1.06–1.07 |
+| JetMoE 2,048 | **bit-packed, read in-kernel** | **1,720** | 4.3 | 2.5 | 2.5 | 1.03–1.04 |
+| JetMoE 2,048 | bit-mask sets, direction bit | 2,644 | 5.1 | 2.0 | 2.4 | 1.04–1.05 |
+| JetMoE 2,048 | Elias–Fano cutoffs | 3,232 | 10.4 | 2.6 | 2.5 | 1.34–1.37 |
+| JetMoE 4,096 | checkpoint 512, UInt8 IDs | 8,336 | 2.9 | 2.6 | 2.5 | 1.02 |
+| JetMoE 4,096 | bit-packed, unpack first (control) | 3,424 | 4.4 | 3.6 | 3.6 | 1.03–1.04 |
+| JetMoE 4,096 | **bit-packed, read in-kernel** | **3,424** | 4.4 | 2.6 | 2.6 | 1.02–1.03 |
+| Granite 2,048 | checkpoint 512, UInt8 IDs | 16,704 | 3.3 | 3.7 | 3.7 | 1.02–1.03 |
+| Granite 2,048 | bit-packed, unpack first (control) | 11,244 | 4.9 | 4.8 | 4.8 | 1.04–1.05 |
+| Granite 2,048 | **bit-packed, read in-kernel** | **11,244** | 5.0 | 4.4 | 4.3 | 1.02–1.04 |
+| Granite 2,048 | bit-mask sets, direction bit | 9,028 | 6.1 | 3.0 | 5.1 | 1.02–1.04 |
+| Qwen 12,288 | checkpoint 512, UInt8 IDs | 111,104 | 5.2 | 7.1 | 6.9 | 0.99 |
+| Qwen 12,288 | bit-packed, unpack first (8 bits, no saving) | 111,104 | 6.8 | 8.3 | 7.9 | 0.99 |
+| Qwen 12,288 | bit-packed, read in-kernel | 111,104 | 6.9 | 7.8 | 7.4 | 0.99 |
+
+Without the per-word prefix the Granite combine was 1.05–1.07 and the Qwen
+12,288-token maps took 9.5 µs, both worse than the unpacking control. With
+it, on JetMoE (1,024 IDs per window) the per-word form was slower than the
+per-ID form (FC1 1.22× against 1.02× the UInt8 route in a separate probe),
+which is why the form is chosen by window length.
+
+### Whole Granite layers and reuse
+
+| Tokens | checkpoint, UInt8 IDs | bit-packed, in-kernel | bit-mask, direction bit | Elias–Fano cutoffs |
+|---:|---:|---:|---:|---:|
+| 128 | 0.945–0.949 | 0.960–0.966 | 0.956–0.966 | 0.965–0.969 |
+| 512 | 0.942–0.948 | 0.950–0.959 | 0.952–0.958 | 0.959–0.967 |
+| 2,048 | 0.963–0.965 | 0.966–0.968 | 0.967–0.968 | 0.972–0.974 |
+
+| Lookup pairs per preparation | 1 | 4 | 16 | 64 |
+|---|---:|---:|---:|---:|
+| checkpoint, UInt8 IDs | 0.62–0.65 | 0.88–0.91 | 0.97–1.01 | 1.00–1.04 |
+| bit-packed, in-kernel | 0.65–0.68 | 0.89–0.92 | 0.99–1.03 | 1.01–1.06 |
+| bit-mask, direction bit | 0.66–0.68 | 0.87–0.90 | 0.96–1.00 | 0.98–1.03 |
+| Elias–Fano cutoffs | 0.70–0.72 | 0.89–0.91 | 0.97–0.99 | 0.99–1.01 |
+
+### What this shows
+
+- **JetMoE: the smallest route is now also as fast as the UInt8 route.**
+  1,720 B against 4,176 B (−59%), with the same FC1, rank and combine times.
+  It is 47% smaller than the Elias–Fano cutoffs and its combine is 30%
+  faster than theirs.
+- **Granite: a second option next to the bit-mask route.** 11,244 B (−33%
+  against UInt8 IDs) with the same combine time and maps 0.6–0.7 µs slower.
+  The bit-mask route is 20% smaller still, with a faster FC1 map and a slower
+  rank map. Whole layers run at the same speed with either (within 0.2%).
+- **No lookup workspace.** The unpacking control wrote a UInt8 tensor as
+  large as the IDs on every lookup. The in-kernel route writes nothing but
+  its result.
+- **Choice by model shape**, for strictly lossless routes with fast lookups:
+
+  | Shape | Route | Bytes vs UInt8 IDs + checkpoints |
+  |---|---|---:|
+  | 8 experts, top-2 (JetMoE) | bit-packed IDs, in-kernel | −59% |
+  | 16 experts, top-8 | bit-mask (uint16), direction bit | −71% |
+  | 32 experts, top-8 (Granite) | bit-mask (int32), direction bit | −46% |
+  | 256 experts, top-8 (Qwen) | UInt8 IDs (alphabet sets: −22%, 2–3× slower maps) | 0% |
+
+Limits:
+
+- The per-word prefix rule (at least 2,048 IDs per window) rests on three
+  shapes: 1,024, 4,096 and 4,096 IDs per window.
+- IDs are packed as whole IDs per 32-bit word, so 5-bit IDs waste 2 bits per
+  word and 3-bit IDs waste 2 bits per word.
+- Preparation still packs with a separate launch (4.3–5.0 µs against 2.7–3.3
+  µs for UInt8 IDs).
+- With 8-bit IDs packing saves nothing, and the UInt8 route stays faster.
+
+[Checks](packed-checkpoint-checks.csv) · [stage timing](prob-order-timing.csv) ·
+[whole layers](full-layer-routes.csv) · [reuse](route-reuse.csv)
+
+```sh
+python -m experiments.compact_moe_route.check_packed_checkpoint results/rtx3080/routing-storage/packed-checkpoint-checks.csv \
+  --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT --jetmoe JETMOE_ROUTE_PT
 ```
 

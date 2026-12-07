@@ -19,7 +19,7 @@ from pathlib import Path
 import torch
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
-from experiments.compact_moe_route import prob_order_route
+from experiments.compact_moe_route import packed_checkpoint_route, prob_order_route
 from experiments.compact_moe_route.bench_checkpoint import capture_checkpoint
 from experiments.compact_moe_route.bench_routing_storage import capture_batched_timing, maps
 from experiments.compact_moe_route.bitmap_route import combine_bitmap
@@ -56,6 +56,12 @@ def layer_calls(a, ids, probs, gate_up, down, window):
         source = experts_out(route.offsets, fc1) if gemm else rows
         return combine_checkpoints(source, narrow, probs, route)
 
+    def packed(gemm=True):
+        words, route = packed_checkpoint_route.prepare_packed_checkpoints(ids, experts, window_tokens=window)
+        packed_checkpoint_route.expand_packed(words, route, fc1, tokens, ids.shape[1], expert_order=True)
+        source = experts_out(route.offsets, fc1) if gemm else rows
+        return packed_checkpoint_route.combine_packed(source, words, probs, route)
+
     def prob_order(set_code, gemm=True, tie_bits=False):
         route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, set_code=set_code,
                                                           tie_bits=tie_bits)
@@ -70,7 +76,7 @@ def layer_calls(a, ids, probs, gate_up, down, window):
         prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, set_code=code), tokens)
         for code in ("alphabet", "mask")}
     calls = {"mixed_arrays": mixed, "mixed_arrays#control": lambda gemm=True: mixed(gemm), "cutoff_ef16": cutoff,
-             f"checkpoint_{window}_uint8": checkpoint,
+             f"checkpoint_{window}_uint8": checkpoint, f"checkpoint_{window}_packed": packed,
              "prob_order_alphabet": lambda gemm=True: prob_order("alphabet", gemm),
              "prob_order_mask": lambda gemm=True: prob_order("mask", gemm),
              "prob_order_mask_ties": lambda gemm=True: prob_order("mask", gemm, True)}

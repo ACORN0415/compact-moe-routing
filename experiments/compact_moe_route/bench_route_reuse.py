@@ -14,7 +14,7 @@ from pathlib import Path
 
 import torch
 
-from experiments.compact_moe_route import prob_order_route
+from experiments.compact_moe_route import packed_checkpoint_route, prob_order_route
 from experiments.compact_moe_route.bench_checkpoint_route import stable_maps
 from experiments.compact_moe_route.bench_full_layer import paired
 from experiments.compact_moe_route.bench_routing_storage import maps
@@ -74,6 +74,13 @@ def main():
                 out = combine_checkpoints(source, narrow, probs, route)
             return out
 
+        def packed(n):
+            words, route = packed_checkpoint_route.prepare_packed_checkpoints(ids, experts, window_tokens=args.window)
+            for _ in range(n):
+                packed_checkpoint_route.expand_packed(words, route, fc1, tokens, ids.shape[1], expert_order=True)
+                out = packed_checkpoint_route.combine_packed(source, words, probs, route)
+            return out
+
         def ordered(code, n, tie_bits=False):
             route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=args.window,
                                                               set_code=code, tie_bits=tie_bits)
@@ -83,7 +90,7 @@ def main():
             return out
 
         formats = {"mixed_arrays": mixed, "mixed_arrays#control": lambda n: mixed(n), "cutoff_ef16": cutoff,
-                   f"checkpoint_{args.window}_uint8": checkpoint,
+                   f"checkpoint_{args.window}_uint8": checkpoint, f"checkpoint_{args.window}_packed": packed,
                    "prob_order_mask": lambda n: ordered("mask", n),
                    "prob_order_mask_ties": lambda n: ordered("mask", n, True),
                    "prob_order_alphabet": lambda n: ordered("alphabet", n)}
