@@ -54,7 +54,7 @@ ordered combine can reconstruct the ranks in place.
   set and recover the slot order by sorting the stored probabilities, with an
   exception list for ties. It restores the router's exact ID and probability
   tensors in all 238 checks. Resident bytes fall 58% (Granite) and 20–22%
-  (Qwen) below checkpoints plus UInt8 IDs, at 2.6–3.8× the map time. A
+  (Qwen) below checkpoints plus UInt8 IDs, at 2.4–3.4× the map time. A
   bit-mask variant for up to 32 experts saves 46% at about 2× the map time.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
   the section 26 run without external decode load. Bytes charge UInt8 router
@@ -62,18 +62,18 @@ ordered combine can reconstruct the ranks in place.
 
   | Granite, 2,048 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
   |---|---:|---:|---:|---:|---:|
-  | mixed arrays | 65,664 | 41.3 | 2.5 | 1.2 | 1.00 |
+  | mixed arrays | 65,664 | 40.6 | 2.5 | 1.2 | 1.00 |
   | Elias–Fano cutoffs | 17,024 | 11.1 | 3.2 | 3.1 | 1.03–1.04 |
-  | checkpoint 512 | 16,704 | 4.6 | 3.7 | 3.7 | 1.02–1.04 |
-  | probability order, bit-mask sets | 9,028 | 17.8 | 5.8 | 8.0 | 1.10–1.14 |
-  | probability order, alphabet sets | 7,000 | 27.9 | 9.8 | 12.0 | 1.18–1.23 |
+  | checkpoint 512 | 16,704 | 4.5 | 3.7 | 3.7 | 1.02–1.04 |
+  | probability order, bit-mask sets | 9,028 | 17.5 | 5.8 | 8.0 | 1.10–1.14 |
+  | probability order, alphabet sets | 7,000 | 27.8 | 9.8 | 11.9 | 1.18–1.23 |
 
   | Qwen, 12,288 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
   |---|---:|---:|---:|---:|---:|
   | mixed arrays | 590,848 | 51.6 | 3.7 | 1.7 | 1.00 |
   | Elias–Fano cutoffs | 148,480 | 21.1 | 7.4 | 6.8 | 1.01–1.02 |
   | checkpoint 512 | 111,104 | 5.2 | 7.1 | 6.9 | 1.00 |
-  | probability order, alphabet sets | 86,632 | 31.9 | 24.1 | 26.2 | 1.02–1.03 |
+  | probability order, alphabet sets | 86,632 | 31.7 | 16.9 | 19.0 | 1.01–1.02 |
 
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
   router's ID tensor dominates the resident route. Entropy-coding the IDs
@@ -6732,8 +6732,10 @@ The implementation uses three lookup kernels:
 
 - One rebuilds each window's active-expert list from the checkpoints.
 - One unranks every token's set and writes IDs and probabilities directly in
-  descending-probability order. Its search over the binomial table uses two
-  16-way steps per slot instead of a 9-step binary search.
+  descending-probability order. Its search over the binomial table replaces
+  the 9-step binary search. Up to 4,096 tokens the kernel is latency-bound
+  and uses two 16-way steps per slot. Above that it is throughput-bound and
+  uses four 4-way steps, which need fewer table loads.
 - One patches the exception tokens. The FC1 map skips this kernel, because it
   does not depend on slot order.
 
@@ -6796,22 +6798,22 @@ video decode load (decoder 0%), so the 12,288-token combine is resolved too.
 
 | Case | Method | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Granite 2,048 | mixed arrays | 65,664 | 41.3 | 539,136 | 2.5 | 1.2 | 1.00 |
+| Granite 2,048 | mixed arrays | 65,664 | 40.6 | 539,136 | 2.5 | 1.2 | 1.00 |
 | Granite 2,048 | Elias–Fano cutoffs | 17,024 | 11.1 | 18,944 | 3.2 | 3.1 | 1.03–1.04 |
-| Granite 2,048 | checkpoint 512 | 16,704 | 4.6 | 1,024 | 3.7 | 3.7 | 1.02–1.04 |
-| Granite 2,048 | order-free alphabet (section 16) | 6,484 | 24.1 | 43,008 | 12.4 | — | 1.16–1.21 |
-| Granite 2,048 | **probability order** | **7,000** | 27.9 | 43,008 | 9.8 | 12.0 | 1.18–1.23 |
-| Granite 2,048 | **probability order, bit-mask sets** | 9,028 | 17.8 | 43,008 | 5.8 | 8.0 | 1.10–1.14 |
-| Qwen 2,048 | mixed arrays | 66,560 | 43.1 | 539,136 | 2.0 | 1.2 | 1.00 |
+| Granite 2,048 | checkpoint 512 | 16,704 | 4.5 | 1,024 | 3.7 | 3.7 | 1.02–1.04 |
+| Granite 2,048 | order-free alphabet (section 16) | 6,484 | 23.9 | 43,008 | 12.3 | — | 1.16–1.21 |
+| Granite 2,048 | **probability order** | **7,000** | 27.8 | 43,008 | 9.8 | 11.9 | 1.18–1.23 |
+| Granite 2,048 | **probability order, bit-mask sets** | 9,028 | 17.5 | 43,008 | 5.8 | 8.0 | 1.10–1.14 |
+| Qwen 2,048 | mixed arrays | 66,560 | 43.3 | 539,136 | 2.0 | 1.2 | 1.00 |
 | Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.8 | 34,816 | 4.1 | 4.0 | 1.02–1.03 |
 | Qwen 2,048 | checkpoint 512 | 18,944 | 5.0 | 2,560 | 4.1 | 4.0 | 1.02 |
-| Qwen 2,048 | order-free alphabet (section 16) | 14,548 | 26.7 | 54,272 | 18.8 | — | 1.16 |
-| Qwen 2,048 | **probability order** | **15,064** | 30.6 | 54,272 | 11.5 | 13.4 | 1.12 |
+| Qwen 2,048 | order-free alphabet (section 16) | 14,548 | 26.6 | 54,272 | 18.8 | — | 1.16 |
+| Qwen 2,048 | **probability order** | **15,064** | 30.6 | 54,272 | 11.4 | 13.4 | 1.12 |
 | Qwen 12,288 | mixed arrays | 590,848 | 51.6 | 3,187,200 | 3.7 | 1.7 | 1.00 |
 | Qwen 12,288 | Elias–Fano cutoffs | 148,480 | 21.1 | 198,656 | 7.4 | 6.8 | 1.01–1.02 |
 | Qwen 12,288 | checkpoint 512 | 111,104 | 5.2 | 12,800 | 7.1 | 6.9 | 1.00 |
-| Qwen 12,288 | order-free alphabet (section 16) | 83,556 | 27.6 | 311,808 | 19.9 | — | 1.02 |
-| Qwen 12,288 | **probability order** | **86,632** | 31.9 | 311,808 | 24.1 | 26.2 | 1.02–1.03 |
+| Qwen 12,288 | order-free alphabet (section 16) | 83,556 | 27.5 | 311,808 | 20.0 | — | 1.02 |
+| Qwen 12,288 | **probability order** | **86,632** | 31.7 | 311,808 | 16.9 | 19.0 | 1.01–1.02 |
 
 The order-free alphabet row does not keep slot order. It is listed only to
 show what restoring the order costs on top of it.
@@ -6823,7 +6825,7 @@ most 32 experts, one int32 bit mask per token (section 11) replaces the
 window-alphabet rank. Decoding a mask needs no table search.
 
 On Granite this variant holds 9,028 B, which is 46% below the checkpoint
-route with UInt8 IDs. It prepares in 17.8 µs and builds the FC1 and rank maps
+route with UInt8 IDs. It prepares in 17.5 µs and builds the FC1 and rank maps
 in 5.8 and 8.0 µs, about 1.6–2.2× the checkpoint route. Its combine costs
 10–14% more than mixed arrays. It does not apply to Qwen's 256 experts.
 
@@ -6835,16 +6837,15 @@ in 5.8 and 8.0 µs, about 1.6–2.2× the checkpoint route. Its combine costs
   token (1.91 bits per assignment) plus the window-alphabet set saving, minus
   the exception arena.
 - **Time.** It is slower than the checkpoint route in every stage:
-  - FC1 and rank maps take 2.6–3.8× the checkpoint route's time.
+  - FC1 and rank maps take 2.4–3.4× the checkpoint route's time.
   - The combine costs 18–23% more than mixed arrays on Granite, 12% more on
-    2,048 Qwen tokens and 2–3% more on 12,288 Qwen tokens.
+    2,048 Qwen tokens and 1–2% more on 12,288 Qwen tokens.
   - Preparation takes 28–32 µs. That is 6× the checkpoint route, but below
     mixed arrays (0.59–0.72×).
 - **Where the time goes.** The cost is the set code, not the order. With the
-  fused 16-way decode the route is as fast as or faster than the order-free
-  alphabet route it is built on at 2,048 tokens, although it also restores
-  the order. At 12,288 tokens the wider probes cost more than they save
-  (24.1 against 19.9 µs for FC1).
+  fused multi-way decode the route is faster than the order-free alphabet
+  route it is built on, although it also restores the order: 9.8–16.9 µs
+  against 12.3–20.0 µs for FC1.
 - **Trade-off.** The checkpoint route with UInt8 IDs remains the better
   default. For up to 32 experts, the bit-mask variant is the middle point:
   46% fewer bytes for about twice the map time. The probability-order route fits when routing state is held for a

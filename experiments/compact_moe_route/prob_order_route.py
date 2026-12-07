@@ -71,9 +71,9 @@ def _exceptions(ids, probs, exceptions, count, tokens, capacity, top_k: tl.const
 
 @triton.jit
 def _radix_search(table, remaining, lo, hi, valid, column: tl.constexpr, row_stride: tl.constexpr,
-                  stride: tl.constexpr):
+                  stride: tl.constexpr, fan: tl.constexpr):
     """Advance lo towards the largest m in [lo, hi] with table[m, column] <= remaining, in steps of `stride`."""
-    probe = tl.arange(0, 16)
+    probe = tl.arange(0, fan)
     mid = lo[:, None] + probe[None, :] * stride
     inside = valid[:, None] & (probe[None, :] > 0) & (mid <= hi[:, None])
     value = tl.load(table + mid.to(tl.int64) * row_stride + column, inside, 0)
@@ -84,7 +84,7 @@ def _radix_search(table, remaining, lo, hi, valid, column: tl.constexpr, row_str
 
 @triton.jit
 def _decode_restore(words, bit_offsets, table, alphabet, sizes, sorted_probs, slot_ids, slot_probs, tokens,
-                    experts: tl.constexpr, top_k: tl.constexpr, k_block: tl.constexpr, wide: tl.constexpr,
+                    experts: tl.constexpr, top_k: tl.constexpr, k_block: tl.constexpr, fan: tl.constexpr,
                     window_tokens: tl.constexpr, block: tl.constexpr):
     """Unrank each token's expert set and write IDs and probabilities in descending-probability order."""
     token = tl.program_id(0) * block + tl.arange(0, block)
@@ -108,9 +108,18 @@ def _decode_restore(words, bit_offsets, table, alphabet, sizes, sorted_probs, sl
     for i in tl.static_range(top_k, 0, -1):
         lo = tl.full(token.shape, i - 1, tl.int32)
         hi = upper - 1
-        if wide:
-            lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 16)
-        lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 1)
+        if fan == 16:
+            if experts > 16:
+                lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 16, 16)
+            lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 1, 16)
+        else:  # fan 4: strides 64, 16, 4, 1 cover 256 experts
+            if experts > 64:
+                lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 64, 4)
+            if experts > 16:
+                lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 16, 4)
+            if experts > 4:
+                lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 4, 4)
+            lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 1, 4)
         remaining -= tl.load(table + lo.to(tl.int64) * (top_k + 1) + i, valid, 0)
         local = tl.where(column[None, :] == i - 1, lo[:, None], local)
         upper = lo
@@ -243,7 +252,7 @@ def workspaces(route, tokens):
     return space
 
 
-def restore(route, tokens, space, *, patch=True, block=None):
+def restore(route, tokens, space, *, patch=True, block=None, fan=None):
     """Rebuild the router's ID and probability tensors in slot order.
 
     With patch=False the exception tokens stay in the default order, which is
@@ -253,8 +262,11 @@ def restore(route, tokens, space, *, patch=True, block=None):
     top_k = base.top_k
     experts = base.offsets.numel()
     k_block = triton.next_power_of_2(top_k)
+    # Few tokens: latency-bound, so two 16-way probes per slot. Many tokens: throughput-bound, so four 4-way probes.
+    if fan is None:
+        fan = 16 if tokens <= 4096 else 4
     if block is None:
-        block = 16
+        block = 16 if fan == 16 else 32
     if _is_mask(route):
         _mask_restore[(triton.cdiv(tokens, block),)](base.masks, base.probs, space["slot_ids"], space["slot_probs"],
                                                      tokens, experts, triton.next_power_of_2(experts), top_k, k_block,
@@ -267,7 +279,7 @@ def restore(route, tokens, space, *, patch=True, block=None):
                                                  experts, triton.next_power_of_2(experts), windows)
         _decode_restore[(triton.cdiv(tokens, block),)](
             base.words, base.bit_offsets, base.table, space["alphabet"], space["sizes"], base.probs,
-            space["slot_ids"], space["slot_probs"], tokens, experts, top_k, k_block, experts > 16,
+            space["slot_ids"], space["slot_probs"], tokens, experts, top_k, k_block, fan,
             base.window_tokens, block)
     if patch:
         capacity = route.exceptions.numel()
