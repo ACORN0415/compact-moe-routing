@@ -18,6 +18,8 @@ from experiments.compact_moe_route.windowed_inverse import _max_pair
 
 @triton.jit
 def _ids_at(words, index, valid, fill, bits: tl.constexpr, per_word: tl.constexpr):
+    if bits == 0:  # unpacked IDs (UInt8 or int32), one per element
+        return tl.where(valid, tl.load(words + index, valid, 0).to(tl.int32), fill)
     word = tl.load(words + index // per_word, valid, 0)
     return tl.where(valid, (word >> ((index % per_word) * bits)) & ((1 << bits) - 1), fill)
 

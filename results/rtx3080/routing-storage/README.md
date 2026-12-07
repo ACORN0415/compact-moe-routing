@@ -77,6 +77,11 @@ ordered combine can reconstruct the ranks in place.
   launch and no UInt8 workspace. On JetMoE this route holds 1,720 B (59%
   below UInt8 IDs) at the UInt8 route's lookup times. On Granite it holds
   11,244 B (−33%) with the same combine time and 16–19% slower maps.
+- Backward pass (section 33): the combine's backward lookups (row gradients
+  and probability gradients) read every compact route within 0–5% of mixed
+  arrays at 2,048 tokens and within 1% at 12,288 tokens. All formats return
+  bitwise identical gradients, and the row gradients equal autograd's
+  bitwise.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
   the section 30 run without external decode load. Bytes charge UInt8 router
   IDs where a route reads them. Combine is the ratio to mixed arrays.
@@ -7634,5 +7639,104 @@ Limits:
 ```sh
 python -m experiments.compact_moe_route.check_packed_checkpoint results/rtx3080/routing-storage/packed-checkpoint-checks.csv \
   --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT --jetmoe JETMOE_ROUTE_PT
+```
+
+## 33. Backward lookups: what a route costs while it is held
+
+Every earlier section timed forward passes. A route's resident bytes matter
+most when it is held from the forward pass to the backward pass, so this
+section measures the lookups the backward pass makes.
+
+The forward combine is `out[t] = Σ_s probs[t, s] · source[row(t, s)]`. For an
+upstream gradient `g` its backward pass needs
+
+- `grad_source[row(t, s)] = probs[t, s] · g[t]`, one write per expert row, and
+- `grad_probs[t, s] = ⟨source[row(t, s)], g[t]⟩`, one dot product per slot.
+
+Both need `row(t, s)` for every slot, which is the slot-order rank map. (The
+backward pass of the FC1 gather is a combine with unit weights, already
+covered by the forward combine timings.)
+
+`backward_route.py` computes both gradients in one launch per format. Each
+format derives `row(t, s)` for a tile of 8 tokens with its forward logic and
+then runs the same scatter and dot code:
+
+| Format | How a tile gets its rows |
+|---|---|
+| mixed arrays | reads the stored inverse map |
+| Elias–Fano cutoffs | builds the rank map with its own lookup, then the mixed-array kernel (two launches) |
+| checkpoint 512, UInt8 IDs | recounts the window prefix, sorts the tile |
+| checkpoint 512, bit-packed IDs | the same, reading the packed words in-kernel |
+| bit-mask sets, direction bit | population counts, probability ranks, in-tile arena scan |
+
+### Correctness
+
+On every case all formats return bitwise identical `grad_source` and
+`grad_probs`. The mixed-array result is checked against torch autograd on a
+float32 copy: `grad_source` is bitwise equal after rounding to float16, and
+`grad_probs` agrees to within one unit of the probability dtype's precision
+(4.9e-4 relative for float16, 3.9e-3 for JetMoE's bfloat16). Autograd sums
+the dot product in a different order, so bitwise equality is not expected
+there.
+
+### Time
+
+Paired as before: 31 shuffled rounds, 4 calls per replay, no external decode
+load. Medians in µs and the range of per-case median ratios to mixed arrays.
+The same-code control stayed within 0.976–1.015.
+
+| Case | Format | Resident B | Backward µs | vs mixed |
+|---|---|---:|---:|---:|
+| Granite 2,048, hidden 1,024 | mixed arrays | 65,664 | 117.8 | 1.00 |
+| Granite 2,048 | Elias–Fano cutoffs | 17,024 | 119.5 | 1.01–1.03 |
+| Granite 2,048 | checkpoint 512, UInt8 IDs | 16,704 | 121.0 | 1.00–1.04 |
+| Granite 2,048 | checkpoint 512, bit-packed IDs | 11,244 | 119.9 | 0.99–1.05 |
+| Granite 2,048 | bit-mask sets, direction bit | 9,028 | 118.1 | 0.98–1.02 |
+| JetMoE 2,048, hidden 2,048 | mixed arrays | 16,416 | 68.5 | 1.00 |
+| JetMoE 2,048 | Elias–Fano cutoffs | 3,232 | 71.2 | 1.02–1.05 |
+| JetMoE 2,048 | checkpoint 512, UInt8 IDs | 4,176 | 69.8 | 1.00–1.03 |
+| JetMoE 2,048 | checkpoint 512, bit-packed IDs | 1,720 | 70.3 | 1.01–1.03 |
+| JetMoE 2,048 | bit-mask sets, direction bit | 2,644 | 70.3 | 1.01–1.04 |
+| JetMoE 4,096 | checkpoint 512, bit-packed IDs | 3,424 | 132.2 | 1.01 |
+| Qwen 2,048, hidden 2,048 | mixed arrays | 66,560 | 224.5 | 1.00 |
+| Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 229.1 | 1.02–1.03 |
+| Qwen 2,048 | checkpoint 512, UInt8 IDs | 18,944 | 225.5 | 1.00–1.02 |
+| Qwen 12,288 | mixed arrays | 590,848 | 1,297.9 | 1.00 |
+| Qwen 12,288 | Elias–Fano cutoffs | 148,480 | 1,307.4 | 1.01 |
+| Qwen 12,288 | checkpoint 512, UInt8 IDs | 111,104 | 1,302.5 | 1.00–1.01 |
+
+### What this shows
+
+- **Holding a compact route across the backward pass costs at most a few
+  percent of the backward lookup.** At 2,048 tokens every compact format is
+  within 0–5% of mixed arrays, which is close to the control's spread
+  (±2.4%). At 12,288 tokens the difference is at most 1%.
+- **The smallest routes are not the slowest.** On Granite the bit-mask route
+  (9,028 B, 14% of mixed arrays) has the lowest median of the compact
+  formats. On JetMoE the bit-packed route (1,720 B, 10% of mixed arrays) is
+  level with the UInt8 route.
+- **Why the gap is small.** The backward lookup moves `2·k` rows of `hidden`
+  values per token (one read and one write per slot), twice the combine's
+  traffic. Finding the rows is a small part of that.
+- **Slot order still matters here.** `grad_probs` is returned in router slot
+  order. The bit-mask route gets that order from the stored probabilities,
+  the direction bits and the exception arena, exactly as in the forward
+  combine.
+
+Limits:
+
+- The Elias–Fano control uses two launches (rank map, then scatter). A fused
+  kernel could be slightly faster.
+- The bit-mask backward lookup needs an arena of at most 512 entries (the
+  in-tile scan). There is no patch-launch fallback for it.
+- Only the combine's backward pass is measured, with synthetic upstream
+  gradients and random expert outputs. The expert GEMM backward passes do
+  not depend on the route format.
+- Qwen probabilities are synthetic.
+
+[Backward timing](backward-lookups.csv) · [telemetry](backward-lookups-telemetry.csv)
+
+```sh
+python -m experiments.compact_moe_route.bench_backward QWEN_JSONL GRANITE_ROUTE_PT --jetmoe JETMOE_ROUTE_PT   # under the GPU lock
 ```
 
