@@ -36,10 +36,12 @@ ordered combine can reconstruct the ranks in place.
 - Lookups also read the original int32 ID tensor (393,216 B for Qwen, 65,536 B
   for Granite). The table excludes it, as it excludes the router output for
   every format.
-- Open: the speed of checkpoint preparation and lookup against the baselines
-  is unmeasured. Every timing attempt since the checkpoint subsections stopped
-  at the baseline check. Windows desktop GPU load (3–42% utilization, video
-  decode) was present, and WSL cannot see or stop that load.
+- Timing against the baselines (section 23, under 35–43% external GPU load
+  with a same-code control run): the checkpoint route prepares 2–4× faster
+  than the cutoffs and 10–12× faster than mixed arrays, with the smallest
+  peak. Its FC1 and rank maps cost 1.2–2.0× the cutoffs (rank) because each
+  tile recounts its window prefix. The fused combine is within 2–4% of mixed
+  arrays on Granite.
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
   router's ID tensor dominates the resident route. Entropy-coding the IDs
   with the free per-window counts saves at most 18% for Qwen and 7% for
@@ -5561,6 +5563,15 @@ python -m experiments.compact_moe_route.id_entropy results/rtx3080/routing-stora
 
 ## 10. Order-free token expert sets
 
+> **Scope note (sections 10–22).** These sections form an auxiliary track.
+> They drop the router's slot order, so the combine adds each token's
+> weighted rows in a different order than the original route. They are
+> therefore not lossless with respect to the original routing under this
+> study's criterion, which requires the exact route including slot order.
+> Sections 18–21 are also sequential replay coders rather than lookup
+> formats. The main line is the slot-order-preserving checkpoint route of
+> sections 7–9 (from 22779f0) and its controls; see section 23.
+
 Section 9 counts the router's slot order as information. That order is
 the score rank of each token's experts, worth `log2(k!)` bits per token
 (1.91 bits per assignment at top-8). The expert-major rows do not depend
@@ -6284,4 +6295,140 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.chec
 flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_order_free OUT.csv \
   --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL --force --rounds 6 \
   --formats checkpoint512 staged512 alphabet512 delta512
+```
+
+## 23. Checkpoint route against the controls: bytes, preparation and lookup
+
+This section closes the open item in the Summary. It times the token-window
+checkpoint route (sections 7–9, from 22779f0) and all four controls in the
+same process, on the same inputs. Every route here keeps the router's slot
+order. Every FC1 map and rank map matched the stable-sort reference (168/168
+rows in each run), and every combine output matched bitwise (216/216).
+
+Inputs:
+
+- Qwen3.6, 12,288 tokens, 256 experts, top-8: 3 layers × 2 offsets.
+- Granite, 2,048 tokens, 32 experts, top-8: development and validation
+  prefills, 3 layers each.
+- Synthetic density sweep: 12,288 tokens at top-8 with 16–256 experts,
+  uniform and 128-token-clustered.
+
+Each timed stage is a CUDA Graph of 32 calls, replayed in a shuffled order
+over 9 rounds (median). Combine uses hidden size 2,048 (Qwen and synthetic)
+or 1,024 (Granite), in two independently shuffled passes.
+
+**Load condition.** External Windows desktop load was present and was not
+waited out. It held 35–43% GPU utilization (median) with 8–10% video decode.
+A second, identical timing run (`-timing-b`) serves as the same-code control:
+
+| Run-to-run drift | Median | p90 | Max |
+|---|---:|---:|---:|
+| Prepare | 1.4% | 7.3% | 83% |
+| FC1 map (select) | 0.9% | 4.4% | 9.5% |
+| Rank map | 0.9% | 4.8% | 12% |
+
+Combine passes drifted 4.1% at the median and 55% at the max. Differences
+smaller than about 10% in the combine are therefore not resolved.
+
+### Bytes, preparation and lookup (run a, medians, µs)
+
+**Resident bytes.** Metadata is what the format stores. For the formats that
+read the router IDs, the second figure counts those IDs as UInt8. The harness
+itself reads int32 IDs for the checkpoint route.
+
+**Lookup columns.** `select` builds the FC1 (expert-major) map and `rank`
+builds the slot→row map.
+
+| Case | Method | Metadata B | + UInt8 IDs | Prep µs | Prep peak B | select µs | rank µs |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Qwen | mixed arrays | 590,848 | — | 58.4 | 3,187,200 | 3.8 | 1.7 |
+| Qwen | sampled bidir bitmap | 443,392 | 541,696 | 9.1 | 444,416 | 37.9 | 5.9 |
+| Qwen | rounded cutoffs | 160,768 | — | 15.2 | 210,944 | 8.1 | 6.6 |
+| Qwen | Elias–Fano cutoffs | 148,480 | — | 21.1 | 198,656 | 7.2 | 6.4 |
+| Qwen | checkpoint 128 | 49,664 | 147,968 | 5.4 | 49,664 | 7.3 | 8.0 |
+| Qwen | checkpoint 512 | 12,800 | 111,104 | 4.9 | 12,800 | 8.7 | 9.2 |
+| Granite | mixed arrays | 65,664 | — | 41.8 | 539,136 | 2.6 | 1.3 |
+| Granite | sampled bidir bitmap | 8,832 | 25,216 | 3.3 | 9,216 | 14.8 | 2.0 |
+| Granite | rounded cutoffs | 19,072 | — | 8.5 | 20,992 | 4.2 | 4.1 |
+| Granite | Elias–Fano cutoffs | 17,024 | — | 11.2 | 18,944 | 3.2 | 3.1 |
+| Granite | checkpoint 128 | 1,088 | 17,472 | 4.0 | 1,536 | 4.8 | 5.3 |
+| Granite | checkpoint 512 | 320 | 16,704 | 4.3 | 1,024 | 5.7 | 6.1 |
+
+Across the density sweep the picture holds:
+
+- Checkpoint metadata grows with experts, from 800 B to 12,800 B at a
+  512-token window.
+- Checkpoint preparation stays at 4.2–5.6 µs, against 49–59 µs for mixed
+  arrays and 19–21 µs for Elias–Fano cutoffs.
+- The checkpoint rank map costs 7.8–9.4 µs at every density.
+- The bitmap's FC1 map degrades at low expert counts: 92–103 µs at 16
+  experts, against 7–8 µs for checkpoints.
+
+### Combine (ratio to mixed arrays, mean of both passes, median over cases)
+
+| Method | Qwen | Granite | Synthetic |
+|---|---:|---:|---:|
+| checkpoint 512, rank map then combine | 0.97 | 1.12 | 0.96 |
+| checkpoint 512, fused | 0.93 | 1.04 | 0.83 |
+| checkpoint 128, fused | 0.93 | 1.02 | 0.98 |
+| Elias–Fano cutoffs | 0.91 | 1.04 | 1.00 |
+| rounded cutoffs | 0.91 | 1.07 | 0.95 |
+| sampled bidir bitmap | 0.99 | 1.05 | 1.00 |
+
+Granite is the only case resolved under this load: pass-to-pass spread was
+below 1% there. On Granite the fused checkpoint combine costs 2–4% more than
+mixed arrays, about the same as the Elias–Fano cutoffs. The staged form costs
+10–12% more. The Qwen and synthetic ratios lie inside the noise.
+
+### What this shows
+
+- **Bytes.** The checkpoint route is the smallest slot-order-preserving
+  format even when it is charged for UInt8 router IDs:
+  - Qwen: 111,104 B, against 148,480 B for Elias–Fano cutoffs (−25%) and
+    590,848 B for mixed arrays (−81%).
+  - Granite: 16,704 B, against 17,024 B for Elias–Fano cutoffs (−2%).
+  - When the IDs are borrowed from the router, checkpoint-512 metadata is
+    12× (Qwen) to 53× (Granite) smaller than the Elias–Fano cutoffs.
+- **Preparation.** The checkpoint route prepares fastest, with the smallest
+  peak: 2–4× faster than the cutoffs, 10–12× faster than mixed arrays, and a
+  peak 64–526× below mixed arrays. Only the bitmap prepares faster, and only
+  on Granite.
+- **Lookup cost.** This is the cost of the checkpoint route. Each FC1 or rank
+  map recounts its window prefix. Against the cutoffs that is 0.9–1.8× for
+  `select` and 1.2–2.0× for `rank`. Against mixed arrays it is 1.8–2.3× for
+  `select` and 4.1–5.4× for `rank`. In absolute terms the gap is at most
+  2.8 µs per map against the cutoffs and 7.5 µs against mixed arrays. The
+  fused combine does its recount inside the combine kernel. On Granite this
+  adds 2–4% to a 57 µs combine, the same as the Elias–Fano cutoffs.
+- **Prior art.** Checkpointed counts are the rank/select sampling of
+  succinct data structures. The cutoffs are the Elias–Fano monotone-sequence
+  compression of 22779f0. The checkpoint route instead reads the router's own
+  IDs and recounts a tile's window prefix inside the lookup kernel (sections
+  7–8), so it stores only per-window counts. The limit is plain from the
+  table: when lookups dominate (many FC1/combine
+  calls per preparation, e.g. repeated backward passes), mixed arrays or
+  cutoffs are faster per call.
+
+Limits:
+
+- All timings were taken under 35–43% external GPU load. The same-code
+  control bounds the drift (table above), but absolute µs would be lower on
+  an idle GPU.
+- The Qwen routes come from an MLX 4-bit decode trace, not a batched prefill.
+- The harness reads int32 IDs for checkpoint lookups. The UInt8-ID byte
+  column is an accounting choice, not a timed configuration.
+
+[Timing run a](checkpoint-vs-baselines-timing-a.csv) ·
+[same-code control run b](checkpoint-vs-baselines-timing-b.csv) ·
+[combine](checkpoint-vs-baselines-combine.csv) ·
+[GPU telemetry, 2 s samples](checkpoint-vs-baselines-telemetry.csv)
+
+```sh
+G=GRANITE_DIR   # holds model/ and wikitext-2-test.parquet
+python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite $G/model $G/wikitext-2-test.parquet --windows 128 512 --timing          # run a, then again as run b
+python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
+  --granite $G/model $G/wikitext-2-test.parquet --windows 128 512 --combine-timing
+# all under: flock -x /tmp/rtx3080-research.lock, with
+# nvidia-smi --query-gpu=timestamp,utilization.gpu,utilization.decoder,clocks.sm,memory.used -l 2
 ```
