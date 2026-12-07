@@ -6075,3 +6075,49 @@ python -m experiments.compact_moe_route.adaptive_codes results/rtx3080/routing-s
 python -m experiments.compact_moe_route.route_coder results/rtx3080/routing-storage/route-coder.csv \
   --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
 ```
+
+## 19. Independent segments with a stored prior
+
+Section 18's coder adapts across a whole layer stream, so one layer decodes
+serially. `segmented_codes.py` cuts each stream into independent S-token
+segments, so that every segment can have its own decoder. A segment
+restarts its adaptive counts. To soften the restart, a stored per-layer
+table holds P(chosen | expert, context state) in one byte per entry, and
+the coder uses it as 64 pseudo-counts at every segment start. The table is
+either fit on the coded data itself (`prior_in`, a two-pass code whose
+table costs `E*(N+1)` bytes per layer) or on other data from the same
+model (`prior_out`). For `prior_out`, Granite development fits the table
+for the validation part, and the first half of the Qwen trace fits it for
+the second half. Coded data: 24 Granite validation layers (2,048 tokens),
+and the second halves of all 40 Qwen layers (6,602 tokens). Ideal code
+lengths in bits per assignment, with recency contexts of 8 tokens for
+Qwen and 2 for Granite:
+
+| Segment | Qwen none | Qwen prior_in | Qwen prior_out | Granite none | Granite prior_in | Granite prior_out |
+|---:|---:|---:|---:|---:|---:|---:|
+| whole stream | 4.873 | | | 2.748 | | |
+| 2048 | 4.843 | 4.671 | 4.740 | 2.748 | 2.730 | 2.737 |
+| 512 | 5.070 | 4.664 | 4.776 | 2.788 | 2.728 | 2.746 |
+| 128 | 5.773 | 4.691 | 4.869 | 2.902 | 2.726 | 2.765 |
+
+Without a prior, 2,048-token segments cost nothing: Qwen even gains a
+little from restarting, because routing drifts over the trace. Shorter
+segments get expensive (+18% at 128 tokens for Qwen). A prior removes
+almost all of that cost. Even fit on different data, 128-token segments
+stay at the whole-stream size, 4.87 bits for Qwen and 2.77 for Granite.
+These are 20% and 8% below the combinadic rank. A million rollout tokens
+in 128-token segments give about 7,800 independent segments per layer,
+which is enough parallelism for a GPU decoder.
+
+The in-sample table costs 0.35 bits per assignment here for Qwen
+(256 × 9 bytes per layer over only 6,602 tokens). It becomes negligible
+over a million tokens, and it is not needed at all when a fixed table
+from earlier data is used (`prior_out`). These are ideal code lengths.
+Section 18 showed the range coder within 0.003 bits of them. Combining
+segments and priors with the exact-k stop of section 18 is untested.
+[Segmented code lengths](segmented-codes.csv)
+
+```sh
+python -m experiments.compact_moe_route.segmented_codes results/rtx3080/routing-storage/segmented-codes.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+```
