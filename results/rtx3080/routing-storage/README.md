@@ -56,6 +56,11 @@ ordered combine can reconstruct the ranks in place.
   tensors in all 238 checks. Resident bytes fall 58% (Granite) and 20–22%
   (Qwen) below checkpoints plus UInt8 IDs, at 2.4–3.4× the map time. A
   bit-mask variant for up to 32 experts saves 46% at about 2× the map time.
+- End to end (section 27): in whole Granite layers with real weights, the
+  checkpoint route gives the fastest layer, 3–6% faster than mixed arrays,
+  because the route is prepared on every forward pass and its preparation is
+  9× faster. The bit-mask probability-order route matches mixed arrays within
+  1.2%.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
   the section 26 run without external decode load. Bytes charge UInt8 router
   IDs where a route reads them. Combine is the ratio to mixed arrays.
@@ -6892,6 +6897,13 @@ Limits:
 - The exception arena has a fixed capacity. A layer with more exceptions than
   the arena holds needs a fallback to stored IDs, which is not built.
   `count` reports the overflow.
+- No fixed-size arena can make the saving unconditional. A fallback that is
+  safe for every input must be able to hold a full permutation per token,
+  which is 16 bits (2 B) per token for eight slots. That is exactly what the
+  order saves. So the saving exists only while the arena is smaller than
+  that, and it depends on the measured tie rate of the target router. A
+  caller outside a captured graph can check `count` after preparation and
+  keep the router IDs for that layer instead.
 - Lookups use transient workspaces of 3 B per assignment (UInt8 IDs and
   float16 probabilities in slot order), so the saving applies to state held
   between lookups, not to the lookup's own peak.
@@ -6907,4 +6919,80 @@ Limits:
 python -m experiments.compact_moe_route.check_prob_order results/rtx3080/routing-storage/prob-order-checks.csv \
   --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT
 python -m experiments.compact_moe_route.bench_prob_order QWEN_JSONL GRANITE_ROUTE_PT   # under the GPU lock
+```
+
+## 27. Whole Granite layers: what the route format costs end to end
+
+Sections 23–26 time the route stages alone. This section times the whole MoE
+layer with each lossless route, so that the stage differences can be read
+against the work they serve.
+
+One timed call does everything a forward pass does after the router:
+
+1. Prepare the route from the router's IDs.
+2. Build the FC1 map.
+3. Run the gate/up grouped GEMM with fused SwiGLU, then the down GEMM, on the
+   checkpoint's real expert weights.
+4. Combine.
+
+Inputs are the captured activations, IDs and probabilities of Granite layers
+0, 12 and 23, for the development and validation prefills at 128, 512 and
+2,048 tokens (18 cases). Every format's layer output matched mixed arrays
+bitwise. `route only` repeats the call without the two GEMMs.
+
+Methods were shuffled in each of 31 rounds. Ratios are per-round ratios to
+mixed arrays; the table gives the range of per-case medians. The same-code
+control's medians stayed within 0.997–1.005. There was no external video
+decode load (decoder 0%).
+
+| Tokens | Method | Whole layer µs | Whole layer vs mixed | Route only µs | Route only vs mixed |
+|---:|---|---:|---:|---:|---:|
+| 128 | mixed arrays | 279.9 | 1.00 | 26.4 | 1.00 |
+| 128 | Elias–Fano cutoffs | 270.3 | 0.962–0.970 | 15.4 | 0.58 |
+| 128 | checkpoint 512, UInt8 IDs | 266.0 | 0.942–0.952 | 12.3 | 0.46–0.47 |
+| 128 | probability order, bit-mask sets | 282.0 | 0.998–1.008 | 27.9 | 0.99–1.06 |
+| 128 | probability order, alphabet sets | 302.6 | 1.074–1.086 | 46.8 | 1.70–1.78 |
+| 512 | mixed arrays | 381.5 | 1.00 | 44.4 | 1.00 |
+| 512 | Elias–Fano cutoffs | 369.0 | 0.958–0.965 | 27.1 | 0.61 |
+| 512 | checkpoint 512, UInt8 IDs | 362.4 | 0.939–0.948 | 24.3 | 0.55 |
+| 512 | probability order, bit-mask sets | 384.1 | 0.999–1.012 | 44.4 | 1.00 |
+| 512 | probability order, alphabet sets | 401.7 | 1.049–1.057 | 62.2 | 1.40–1.41 |
+| 2,048 | mixed arrays | 1,041.2 | 1.00 | 99.2 | 1.00 |
+| 2,048 | Elias–Fano cutoffs | 1,013.1 | 0.971–0.975 | 69.7 | 0.70–0.71 |
+| 2,048 | checkpoint 512, UInt8 IDs | 1,005.3 | 0.963–0.967 | 67.5 | 0.68–0.69 |
+| 2,048 | probability order, bit-mask sets | 1,027.3 | 0.985–0.988 | 88.0 | 0.88–0.89 |
+| 2,048 | probability order, alphabet sets | 1,047.8 | 1.002–1.008 | 106.5 | 1.07–1.08 |
+
+### What this shows
+
+- **The checkpoint route gives the fastest layer.** It is 3–6% faster than
+  mixed arrays end to end at every size, and 1–2% faster than the Elias–Fano
+  cutoffs. Its route work is about half of mixed arrays' at 128–512 tokens.
+- **Preparation decides this, not lookups.** A forward pass prepares the route
+  once and looks it up twice (FC1 and combine). Mixed arrays have the fastest
+  lookups but the slowest preparation (about 41 µs against 4.5 µs), and that
+  preparation is paid on every forward pass. The per-stage lookup penalty of
+  sections 23–24 is therefore more than repaid.
+- **The smallest routes cost little or nothing end to end.** The bit-mask
+  probability-order route matches mixed arrays within 1.2% and is 1.2–1.5%
+  faster at 2,048 tokens, at 46% fewer bytes than checkpoints plus UInt8 IDs.
+  The alphabet variant costs 5–9% at 128–512 tokens and under 1% at 2,048
+  tokens, at 58% fewer bytes.
+- **The route is a small share of the layer.** Route work is 5–10% of the
+  layer for mixed arrays and 5–7% for the checkpoint route. The grouped GEMMs
+  take the rest.
+
+Limits:
+
+- Only Granite has real weights on this machine, so Qwen is not covered.
+- The call prepares the route inside every forward pass. A pipeline that
+  prepares once and reuses the route for many lookups would favor mixed
+  arrays' faster lookups instead.
+- These are forward passes only.
+
+[Whole-layer timing](full-layer-routes.csv) ·
+[telemetry](full-layer-routes-telemetry.csv)
+
+```sh
+python -m experiments.compact_moe_route.bench_full_layer GRANITE_MODEL WIKITEXT_PARQUET   # under the GPU lock
 ```
