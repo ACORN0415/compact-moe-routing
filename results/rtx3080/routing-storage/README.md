@@ -8933,6 +8933,29 @@ repeat with 101 rounds gives medians 1.108 and 1.114 against a control at
 recount and sort of 256 keys per tile; not specific to segments). The FC1 map of mixed arrays is itself 3–5× slower on the
 skewed draws, which is why the recount wins there.
 
+### The top-32 cost is the window, not the format
+
+Sweep of window and combine tile at 131,072 tokens, 256 experts (41 paired
+rounds, combine ratio to mixed arrays; every variant bitwise equal):
+
+| Window | Bytes | top-32, tile 8 | top-32, tile 4 | top-8, tile 8 |
+| --- | --- | --- | --- | --- |
+| 512 | 132,608 | 1.101 | 1.270 | 1.006 |
+| 256 | 263,680 | 1.002 | 1.017 | 1.005 |
+| 128 | 525,824 | 1.001 | 1.003 | 1.006 |
+| 64 | 1,050,112 | 0.958 | 1.000 | 1.007 |
+| 32 | 2,098,688 | 1.015 | 1.007 | 1.009 |
+
+With top-32 a 512-token window holds 16,384 routes and every 8-token tile
+recounts half of them on average. A 256-token window (8,192 routes) removes
+the cost at twice the bytes, still 127× fewer than the 33.6 MB of mixed
+arrays. Tiles of 16 tokens are 14–17% slower at top-32 for every window. So
+the window should be chosen to keep window tokens × top-k at 8,192 routes
+or fewer; top-8 is already there at 512. The top-32 quartiles are wide in
+this run (control 0.90–1.09), so differences of a few percent between the
+windows below 512 are not resolved.
+
 [Segmented checkpoints](segmented-checkpoints.csv) ·
 [density inputs](segmented-checkpoints-density.csv) ·
-[top-32 repeat](segmented-checkpoints-top32.csv)
+[top-32 repeat](segmented-checkpoints-top32.csv) ·
+window sweep [top-32](segmented-window-sweep-top32.csv), [top-8](segmented-window-sweep-top8.csv)
