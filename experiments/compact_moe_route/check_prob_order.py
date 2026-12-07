@@ -1,0 +1,103 @@
+"""Check that the probability-order route restores the router's exact tensors.
+
+For every case the restored (tokens, top_k) IDs and probabilities must equal
+the router's tensors bit for bit, the FC1 and rank maps must equal the stable
+sort, and the combine must equal the slot-order reference bitwise. Granite
+uses its real float16 probabilities. The Qwen trace has no probabilities, so
+it gets float16 softmax values attached in descending slot order. Adversarial
+cases use equal, unsorted and partly tied probabilities.
+"""
+
+import argparse
+import csv
+import json
+from pathlib import Path
+
+import torch
+
+from experiments.compact_moe_route import alphabet_route, prob_order_route
+from experiments.compact_moe_route.bench_checkpoint_route import stable_maps
+from experiments.compact_moe_route.id_entropy import load_granite
+from moe_forward import combine
+
+
+def descending_probs(shape, experts, seed):
+    """float16 softmax probabilities of each token's top-k logits, descending."""
+    g = torch.Generator().manual_seed(seed)
+    logits = torch.randn(shape[0], experts, generator=g) * 1.5
+    return logits.softmax(-1).half().sort(1, descending=True).values[:, :shape[1]].contiguous()
+
+
+def cases(qwen, granite):
+    for model, layer, split, ids, experts, probs in load_granite(granite, with_probs=True):
+        yield model, f"{split}{layer}", "real", ids, probs, experts, 1024
+    layers = torch.tensor([json.loads(line)["layers"] for line in qwen.read_text().splitlines()], dtype=torch.int32)
+    for layer in (0, 19, 39):
+        for tokens in (2048, 12288):
+            ids = layers[64:64 + tokens, layer].contiguous()
+            yield "qwen36", f"layer{layer}", "softmax", ids, descending_probs(ids.shape, 256, layer), 256, 256
+    ids = layers[64:64 + 2048, 19].contiguous()
+    g = torch.Generator().manual_seed(5)
+    yield "qwen36", "layer19", "all_equal", ids, torch.full(ids.shape, 0.125).half(), 256, 256
+    yield "qwen36", "layer19", "unsorted", ids, torch.rand(ids.shape, generator=g).half(), 256, 256
+    coarse = (torch.rand(ids.shape, generator=g) * 4).floor().div(4).half().sort(1, descending=True).values
+    yield "qwen36", "layer19", "coarse_ties", ids, coarse.contiguous(), 256, 256
+    yield "synthetic", "single_token", "softmax", torch.tensor([[3, 1, 2, 0]], dtype=torch.int32), \
+        torch.tensor([[0.4, 0.3, 0.2, 0.1]]).half(), 5, 64
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--granite", type=Path, required=True)
+    parser.add_argument("--qwen", type=Path, required=True)
+    parser.add_argument("--windows", type=int, nargs="+", default=[128, 512])
+    args = parser.parse_args()
+    rows = []
+    for model, sample, kind, ids, probs, experts, hidden in cases(args.qwen, args.granite):
+        ids, probs = ids.cuda().contiguous(), probs.cuda().contiguous()
+        tokens, top_k = ids.shape
+        expected = stable_maps(ids, experts)
+        source = torch.randn(ids.numel(), hidden, device="cuda", dtype=torch.float16,
+                             generator=torch.Generator(device="cuda").manual_seed(17))
+        reference = combine(source, expected[2], probs, token_tiles=True)
+        tied = int((probs[:, :-1] == probs[:, 1:]).any(1).sum())
+        descending = int((probs[:, :-1] >= probs[:, 1:]).all(1).sum())
+        for window in args.windows:
+            capacity = tokens if kind in ("all_equal", "unsorted", "coarse_ties") else None
+            route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window, capacity=capacity)
+            default = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window)
+            space = prob_order_route.workspaces(route, tokens)
+            slot_ids, slot_probs = prob_order_route.restore(route, tokens, space)
+            out = torch.empty(ids.numel(), dtype=torch.int32, device="cuda")
+            checks = {
+                "ids_equal": torch.equal(slot_ids.int(), ids),
+                "probs_bitwise": torch.equal(slot_probs.view(torch.int16), probs.view(torch.int16)),
+                "fc1_equal": torch.equal(prob_order_route.expand_prob_order(route, tokens, space, out, expert_order=True),
+                                         expected[1]),
+                "rank_equal": torch.equal(prob_order_route.expand_prob_order(route, tokens, space, out, expert_order=False),
+                                          expected[2]),
+                "combine_bitwise": torch.equal(prob_order_route.combine_prob_order(source, route, tokens, space)
+                                               .view(torch.int16), reference.view(torch.int16)),
+                "offsets_equal": torch.equal(route.base.offsets, expected[0]),
+            }
+            count = int(route.count)
+            rows.append(dict(model=model, sample=sample, probabilities=kind, tokens=tokens, experts=experts, top_k=top_k,
+                             window=window, descending_tokens=descending, tied_tokens=tied, exceptions=count,
+                             default_capacity=default.exceptions.numel() - 1,
+                             fits_default_capacity=count <= default.exceptions.numel() - 1,
+                             set_route_bytes=alphabet_route.resident_bytes(route.base), exception_bytes=8 * count,
+                             resident_bytes=prob_order_route.resident_bytes(route),
+                             uint8_ids_plus_checkpoints=ids.numel() + route.base.offsets.nbytes + route.base.checkpoints.nbytes,
+                             **checks, all_equal=all(checks.values())))
+            print(rows[-1], flush=True)
+    with args.output.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(len(rows), "rows; failures:", sum(not r["all_equal"] for r in rows))
+
+
+if __name__ == "__main__":
+    main()

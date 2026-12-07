@@ -6593,3 +6593,130 @@ not evidence that the formats are equal there. The map timings of sections
 ```sh
 python -m experiments.compact_moe_route.checkpoint_combine_paired QWEN_JSONL GRANITE_ROUTE_PT   # under the GPU lock
 ```
+
+## 26. Recover slot order from the probabilities: a strictly lossless set route
+
+Sections 10–22 saved bytes by dropping the router's slot order, which is why
+they are not lossless under this study's criterion. Section 9 showed that
+with slot order kept, the IDs can shrink by at most 7–18%. This section
+removes that conflict for routers that emit slots in score order.
+
+**Observation.** The slot order is not independent information when the
+probabilities are kept. In all 98,304 real Granite tokens (48 layers × 2,048
+tokens, float16 probabilities), the slots are in descending probability
+order. Only 1,640 tokens (1.67%) contain a tie.
+
+**Format.**
+
+1. Store each token's expert *set* with any order-free code. Here it is the
+   window-alphabet rank of section 16.
+2. Store the probabilities in ascending expert order. This is the same tensor
+   size as before.
+3. At lookup, sort each token's eight probabilities in descending order, with
+   ties broken by ascending expert ID. This restores the slot order.
+4. Keep an exception for every token whose real order differs from that rule.
+   An exception is one int64: the token index plus a 4-bit position per slot.
+   A small kernel patches those tokens after the sort.
+
+Lookups rebuild the router's exact `(tokens, top_k)` ID and probability
+tensors and then run the unchanged checkpoint lookups. Correctness does not
+depend on the descending-order assumption. A router that does not sort simply
+turns every token into an exception.
+
+**Prior art.** Dropping an order that can be re-derived from a sort key is the
+standard idea behind set and multiset coding ("Toward a source coding theory
+for sets", Varshney and Goyal, 2006). Exception lists are patched coding, as
+in PFOR. What is specific here is the sort key: the probabilities, which the
+combine must keep anyway, so the order costs no bytes beyond the exceptions.
+
+### Correctness
+
+All 116 checks passed. In every case:
+
+- the restored IDs equal the router's IDs;
+- the restored probabilities are bitwise equal;
+- the FC1 and rank maps equal the stable sort;
+- the combine is bitwise equal to the slot-order reference.
+
+| Case | Tokens checked | Tied tokens | Exceptions | Largest per layer |
+|---|---:|---:|---:|---:|
+| Granite, real float16 probabilities, 48 layers | 98,304 | 1,640 | 1,058 (1.08%) | 60 of 2,048 |
+| Qwen IDs with float16 softmax attached, 12,288 tokens × 3 layers | 36,864 | 514 | 249 (0.68%) | 84 |
+| Adversarial: all probabilities equal | 2,048 | 2,048 | 2,048 | — |
+| Adversarial: unsorted probabilities | 2,048 | 5 | 2,048 | — |
+| Adversarial: probabilities in steps of 0.25 | 2,048 | 2,048 | 1,998 | — |
+
+The adversarial cases are still exact when the exception arena is large
+enough. They need 8 B per token there, which is more than UInt8 IDs.
+
+### Bytes and time
+
+Resident bytes count the whole exception arena, sized at `tokens / 16`
+entries. The arena must be fixed in advance for CUDA Graph capture. The
+checkpoint route is charged UInt8 IDs.
+
+Times are medians in µs at a 512-token window, from 31 shuffled rounds. The
+same-code control stayed within ±4% for every stage except the 12,288-token
+combine. External load was present (median 46% GPU utilization).
+
+| Case | Method | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Granite 2,048 | mixed arrays | 65,664 | 41.5 | 539,136 | 2.5 | 1.2 | 1.00 |
+| Granite 2,048 | Elias–Fano cutoffs | 17,024 | 11.4 | 18,944 | 3.3 | 3.2 | 1.03–1.04 |
+| Granite 2,048 | checkpoint 512 | 16,704 | 4.6 | 1,024 | 3.7 | 3.7 | 1.03–1.04 |
+| Granite 2,048 | **probability order** | **7,512** | 50.3 | 102,400 | 11.0 | 13.9 | 1.24–1.27 |
+| Qwen 2,048 | mixed arrays | 66,560 | 43.8 | 539,136 | 2.0 | 1.2 | 1.00 |
+| Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.9 | 34,816 | 3.9 | 3.8 | 1.02–1.03 |
+| Qwen 2,048 | checkpoint 512 | 18,944 | 5.0 | 2,560 | 4.1 | 4.0 | 1.02–1.03 |
+| Qwen 2,048 | **probability order** | **15,576** | 53.0 | 110,080 | 17.6 | 20.2 | 1.60–1.69 |
+| Qwen 12,288 | mixed arrays | 590,848 | 51.8 | 3,187,200 | 3.7 | 1.7 | 1.00 |
+| Qwen 12,288 | Elias–Fano cutoffs | 148,480 | 21.4 | 198,656 | 6.8 | 6.3 | unresolved |
+| Qwen 12,288 | checkpoint 512 | 111,104 | 5.4 | 12,800 | 7.2 | 7.0 | unresolved |
+| Qwen 12,288 | **probability order** | **89,704** | 55.7 | 649,216 | 19.6 | 23.2 | unresolved |
+
+### What this shows
+
+- **Bytes.** This is the smallest strictly lossless route measured so far. It
+  is 55% below the checkpoint route with UInt8 IDs on Granite and 18–19%
+  below it on Qwen. The gain equals the slot order's `log2(k!)` bits per
+  token (1.91 bits per assignment) plus the window-alphabet set saving, minus
+  the exception arena.
+- **Time.** It is the slowest route in every stage:
+  - FC1 and rank maps take 3–5× the checkpoint route's time.
+  - The combine costs 24–27% more than mixed arrays on Granite and 60–69%
+    more on 2,048 Qwen tokens.
+  - Preparation takes 50–56 µs, 10× the checkpoint route and slower than
+    mixed arrays.
+- **Where the time goes.** Most of the cost is inherited from the set code,
+  not from restoring the order. The order-free alphabet route alone already
+  takes 12.6–20.4 µs for FC1, and its combine costs 16–53% more at 2,048
+  tokens. Restoring the order adds about 1.4–3 µs to the rank map and 4–13%
+  to the combine.
+- **Trade-off.** The checkpoint route with UInt8 IDs remains the better
+  default. The probability-order route fits when routing state is held for a
+  long time and read rarely, for example state saved across many layers for a
+  later backward pass.
+
+Limits:
+
+- The Qwen probabilities are synthetic, because the MLX trace has none. The
+  Qwen exception rate is therefore an estimate. Only the Granite rate is
+  measured on real router output.
+- The exception arena has a fixed capacity. A layer with more exceptions than
+  the arena holds needs a fallback to stored IDs, which is not built.
+  `count` reports the overflow.
+- Lookups use transient workspaces of 4 B per assignment (two UInt8 ID
+  tensors and float16 probabilities), so the saving applies to state held
+  between lookups, not to the lookup's own peak.
+- Exception codes hold at most eight slots.
+- The stored probabilities are in expert order. A consumer that needs
+  slot-order probabilities must run the restore step.
+
+[Checks](prob-order-checks.csv) · [timing](prob-order-timing.csv) ·
+[telemetry](prob-order-telemetry.csv)
+
+```sh
+python -m experiments.compact_moe_route.check_prob_order results/rtx3080/routing-storage/prob-order-checks.csv \
+  --qwen QWEN_JSONL --granite GRANITE_ROUTE_PT
+python -m experiments.compact_moe_route.bench_prob_order QWEN_JSONL GRANITE_ROUTE_PT   # under the GPU lock
+```

@@ -1,0 +1,147 @@
+"""Paired timing of the probability-order route against slot-order controls.
+
+Stages: prepare, FC1 map, rank map and combine. All methods are shuffled
+inside each round and reported as per-round ratios to mixed arrays; a second
+copy of mixed arrays is the same-code control. Every method keeps the
+router's slot order, except `alphabet_order_free`, which is listed to show
+what restoring the order costs on top of the section-16 route.
+"""
+
+import argparse
+import csv
+import random
+import statistics
+import sys
+from functools import partial
+from pathlib import Path
+
+import torch
+
+from experiments.compact_moe_route import alphabet_route, prob_order_route
+from experiments.compact_moe_route.bench_checkpoint import peak_bytes
+from experiments.compact_moe_route.bench_checkpoint_route import preparations, stable_maps
+from experiments.compact_moe_route.bench_routing_storage import capture_batched_timing, maps
+from experiments.compact_moe_route.bitmap_route import combine_bitmap
+from experiments.compact_moe_route.check_prob_order import cases
+from experiments.compact_moe_route.checkpoint_route import combine_checkpoints, expand_checkpoints
+from moe_forward import combine
+
+
+def paired(calls, rounds, repeats, seed):
+    timers = {name: capture_batched_timing(call, repeats) for name, call in calls.items()}
+    samples = {name: [] for name in timers}
+    rng = random.Random(seed)
+    for _ in range(rounds):
+        order = list(timers)
+        rng.shuffle(order)
+        for name in order:
+            samples[name].append(timers[name]())
+    base = samples["mixed_arrays"]
+    out = {}
+    for name, values in samples.items():
+        ratios = sorted(v / b for v, b in zip(values, base))
+        out[name] = (statistics.median(values), statistics.median(ratios), ratios[len(ratios) // 4],
+                     ratios[3 * len(ratios) // 4])
+    return out
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("qwen_trace", type=Path)
+    parser.add_argument("granite_route", type=Path)
+    parser.add_argument("--rounds", type=int, default=31)
+    parser.add_argument("--window", type=int, default=512)
+    args = parser.parse_args()
+    writer = None
+    for model, sample, kind, ids, probs, experts, hidden in cases(args.qwen_trace, args.granite_route):
+        if kind not in ("real", "softmax") or ids.shape[0] < 2048:
+            continue
+        if model == "granite" and not sample.rstrip("0123456789") + "|" + sample[len(sample.rstrip("0123456789")):] \
+                in {f"{s}|{l}" for s in ("development", "validation") for l in (0, 11, 23)}:
+            continue
+        hidden = 1024 if model == "granite" else 2048
+        ids, probs = ids.cuda().contiguous(), probs.cuda().contiguous()
+        tokens = ids.shape[0]
+        expected = stable_maps(ids, experts)
+        source = torch.randn(ids.numel(), hidden, device="cuda", dtype=torch.float16,
+                             generator=torch.Generator(device="cuda").manual_seed(17))
+        reference = combine(source, expected[2], probs, token_tiles=True)
+        ordered_reference = combine(source, stable_maps(ids.sort(1).values, experts)[2],
+                                    probs.gather(1, ids.sort(1).indices), token_tiles=True)
+        window = args.window
+        prepares = {k: v for k, v in preparations(ids, experts, (window,)).items()
+                    if k in ("mixed_arrays", "cutoff_ef16", f"checkpoint_{window}")}
+        prepares["mixed_arrays#control"] = prepares["mixed_arrays"]
+        prepares["alphabet_order_free"] = partial(alphabet_route.prepare_alphabet_route, ids, probs, experts,
+                                                  window_tokens=window)
+        prepares["prob_order"] = partial(prob_order_route.prepare_prob_order_route, ids, probs, experts,
+                                         window_tokens=window)
+        routes = {name: prepare() for name, prepare in prepares.items()}
+        selects, ranks, combines, resident = {}, {}, {}, {}
+        for name in ("mixed_arrays", "mixed_arrays#control", "cutoff_ef16"):
+            route = routes[name]
+            selects[name], ranks[name] = maps(ids, route)
+            if name == "cutoff_ef16":
+                combines[name] = partial(combine_bitmap, source, ids if route.uses_router_ids else None, probs, route,
+                                         schedule="parallel_ranks")
+            else:
+                combines[name] = partial(combine, source, route.inverse, probs, token_tiles=True)
+        name, route = f"checkpoint_{window}", routes[f"checkpoint_{window}"]
+        out = torch.empty(ids.numel(), dtype=torch.int32, device="cuda")
+        selects[name] = partial(expand_checkpoints, ids, route, out, expert_order=True, tile_tokens="auto")
+        ranks[name] = partial(expand_checkpoints, ids, route, out, expert_order=False, tile_tokens="auto")
+        combines[name] = partial(combine_checkpoints, source, ids, probs, route)
+        route = routes["prob_order"]
+        space = prob_order_route.workspaces(route, tokens)
+        selects["prob_order"] = partial(prob_order_route.expand_prob_order, route, tokens, space, out, expert_order=True)
+        ranks["prob_order"] = partial(prob_order_route.expand_prob_order, route, tokens, space, out, expert_order=False)
+        combines["prob_order"] = partial(prob_order_route.combine_prob_order, source, route, tokens, space)
+        free = routes["alphabet_order_free"]
+        selects["alphabet_order_free"] = partial(alphabet_route.expand_alphabet, free, tokens, expert_order=True,
+                                                 workspace=space["sorted_ids"], destination=out,
+                                                 alphabet=space["alphabet"], sizes=space["sizes"])
+        combines["alphabet_order_free"] = partial(alphabet_route.combine_alphabet, source, free, tokens,
+                                                  workspace=space["sorted_ids"], alphabet=space["alphabet"],
+                                                  sizes=space["sizes"])
+        for name, call in selects.items():
+            assert torch.equal(call().int(), expected[1]), name
+        for name, call in ranks.items():
+            assert torch.equal(call().int(), expected[2]), name
+        for name, call in combines.items():
+            target = ordered_reference if name == "alphabet_order_free" else reference
+            assert torch.equal(call().view(torch.int16), target.view(torch.int16)), name
+        uint8_ids = ids.numel()
+        resident = {
+            "mixed_arrays": sum(t.nbytes for t in (routes["mixed_arrays"].inverse, routes["mixed_arrays"].tokens,
+                                                    routes["mixed_arrays"].offsets)),
+            "cutoff_ef16": None,
+            f"checkpoint_{window}": routes[f"checkpoint_{window}"].checkpoints.nbytes
+            + routes[f"checkpoint_{window}"].offsets.nbytes + uint8_ids,
+            "alphabet_order_free": alphabet_route.resident_bytes(free),
+            "prob_order": prob_order_route.resident_bytes(route, allocated=True),
+        }
+        from experiments.compact_moe_route.bench import bytes_used
+        resident["mixed_arrays"] = bytes_used(routes["mixed_arrays"])
+        resident["cutoff_ef16"] = bytes_used(routes["cutoff_ef16"])
+        resident["mixed_arrays#control"] = resident["mixed_arrays"]
+        peaks = {name: peak_bytes(prepare) for name, prepare in prepares.items()}
+        stages = {"prepare": paired(prepares, args.rounds, 8, 41), "select": paired(selects, args.rounds, 32, 43),
+                  "rank": paired(ranks, args.rounds, 32, 47), "combine": paired(combines, args.rounds, 8, 59)}
+        for name in prepares:
+            row = dict(model=model, sample=sample, probabilities=kind, tokens=tokens, experts=experts, hidden=hidden,
+                       window=window, method=name, slot_order_kept=name != "alphabet_order_free", outputs_equal=True,
+                       resident_bytes=resident[name], prepare_peak_bytes=peaks[name],
+                       exceptions=int(route.count) if name == "prob_order" else "")
+            for stage, result in stages.items():
+                us, ratio, q1, q3 = result.get(name, ("", "", "", ""))
+                row.update({f"{stage}_us": us, f"{stage}_ratio": ratio, f"{stage}_q1": q1, f"{stage}_q3": q3})
+            if writer is None:
+                writer = csv.DictWriter(sys.stdout, fieldnames=row.keys(), lineterminator="\n")
+                writer.writeheader()
+            writer.writerow(row)
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
