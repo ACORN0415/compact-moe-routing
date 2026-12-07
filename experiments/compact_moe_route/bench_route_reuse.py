@@ -74,9 +74,9 @@ def main():
                 out = combine_checkpoints(source, narrow, probs, route)
             return out
 
-        def ordered(code, n):
+        def ordered(code, n, tie_bits=False):
             route = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=args.window,
-                                                              set_code=code)
+                                                              set_code=code, tie_bits=tie_bits)
             for _ in range(n):
                 prob_order_route.expand_prob_order(route, tokens, spaces[code], fc1, expert_order=True)
                 out = prob_order_route.combine_prob_order(source, route, tokens, spaces[code])
@@ -85,6 +85,7 @@ def main():
         formats = {"mixed_arrays": mixed, "mixed_arrays#control": lambda n: mixed(n), "cutoff_ef16": cutoff,
                    f"checkpoint_{args.window}_uint8": checkpoint,
                    "prob_order_mask": lambda n: ordered("mask", n),
+                   "prob_order_mask_ties": lambda n: ordered("mask", n, True),
                    "prob_order_alphabet": lambda n: ordered("alphabet", n)}
         for name, call in formats.items():
             assert torch.equal(call(2).view(torch.int16), reference.view(torch.int16)), name

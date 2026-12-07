@@ -63,8 +63,9 @@ ordered combine can reconstruct the ranks in place.
 - End to end (section 27): in whole Granite layers with real weights, the
   checkpoint route gives the fastest layer, 3–7% faster than mixed arrays,
   because the route is prepared on every forward pass and its preparation is
-  9× faster. The bit-mask probability-order route is 2–4% faster than mixed
-  arrays (0.964–0.978×) at 46% fewer bytes than the checkpoint route.
+  9× faster. The bit-mask probability-order route with single-launch lookups
+  (section 29) is 1–5% faster than mixed arrays (0.950–0.988×), level with
+  the Elias–Fano cutoffs, at 46–47% fewer bytes than either.
 - Current frontier of strictly lossless (slot-order-preserving) routes, from
   the section 26 run without external decode load. Bytes charge UInt8 router
   IDs where a route reads them. Combine is the ratio to mixed arrays.
@@ -75,7 +76,7 @@ ordered combine can reconstruct the ranks in place.
   | Elias–Fano cutoffs | 17,024 | 11.1 | 3.2 | 3.1 | 1.03–1.04 |
   | checkpoint 512 | 16,704 | 4.5 | 3.7 | 3.7 | 1.02–1.04 |
   | checkpoint 512, bit-packed IDs | 11,244 | 5.8 | 4.8 | 4.7 | 1.04–1.05 |
-  | probability order, bit-mask sets | 9,028 | 7.9 | 3.0 | 8.0 | 1.10–1.13 |
+  | probability order, bit-mask sets, direction bit (section 29) | 9,028 | 7.9 | 3.1 | 5.1 | 1.02–1.04 |
   | probability order, alphabet sets | 7,000 | 27.8 | 9.8 | 11.9 | 1.18–1.23 |
 
   | Qwen, 12,288 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
@@ -7210,4 +7211,120 @@ Limits:
 [Checks](prob-order-checks.csv) · [graph replays](prob-order-graph.csv) ·
 [exception rates](prob-order-exception-rates.csv) ·
 [stage timing](prob-order-timing.csv) · [whole layers](full-layer-routes.csv)
+
+## 29. Look up the bit-mask route in one launch
+
+After sections 26–28 the bit-mask probability-order route was the smallest
+strictly lossless route for up to 32 experts, but its combine cost 9–12% more
+than mixed arrays and its rank map took twice the checkpoint route's time.
+Both lookups first restored the `(tokens, top_k)` ID and probability tensors
+into a workspace, patched the exception tokens, and then ran the checkpoint
+kernels, which recount and sort those IDs again. That is three launches.
+
+**The change.** Both lookups now read the stored route directly, in one
+launch each.
+
+1. A tile expands its tokens' masks into a token-by-expert bit matrix. A
+   cumulative sum over tokens, plus the window checkpoint, gives every
+   assignment's stable row. No ID is rebuilt and nothing is sorted (this part
+   is the section 11 kernel).
+2. The tile ranks each token's stored probabilities, using the token's
+   tie-direction bit. That gives the router slot of each assignment.
+3. The tile scans the exception arena for its own tokens and decodes their
+   Lehmer codes in place. This is possible because the direction bit keeps
+   the arena small (64 entries for 2,048 tokens). Arenas above 512 entries
+   still use a separate patch launch that recomputes the affected output
+   rows.
+4. The combine adds each token's `top_k` expert rows in slot order, with the
+   same `fma` sequence as the reference, so the output is bitwise equal. The
+   rank map writes the rows to their slots instead.
+
+No workspace is written by these two lookups.
+
+### Correctness
+
+All 544 check rows and 408 graph replays were repeated and are exact. The
+rows cover both paths: real routes with the default arena use the in-tile
+scan (18–60 exceptions per layer without the direction bit), and the
+adversarial and graph cases with an arena of `tokens` entries use the patch
+launch (up to 2,048 exceptions).
+
+### Stages
+
+Paired as before: 31 shuffled rounds, no external decode load, same-code
+control within ±2%. Medians in µs; combine is the range of per-case ratios to
+mixed arrays.
+
+| Case | Route | Resident B | Prep | FC1 | rank | Combine vs mixed |
+|---|---|---:|---:|---:|---:|---:|
+| Granite 2,048 | mixed arrays | 65,664 | 41.3 | 2.6 | 1.2 | 1.00 |
+| Granite 2,048 | Elias–Fano cutoffs | 17,024 | 11.3 | 3.3 | 3.2 | 1.02–1.03 |
+| Granite 2,048 | checkpoint 512, UInt8 IDs | 16,704 | 4.6 | 3.7 | 3.7 | 1.03 |
+| Granite 2,048 | checkpoint 512, bit-packed IDs | 11,244 | 5.9 | 4.9 | 4.8 | 1.05 |
+| Granite 2,048 | bit-mask sets, section 28 lookups | 9,028 | 7.8 | 3.0 | 7.2 | 1.09–1.12 |
+| Granite 2,048 | **bit-mask sets, one-launch lookups** | **9,028** | 7.9 | 3.1 | 5.1 | **1.02–1.04** |
+| density 12,288, 16–32 experts | checkpoint 512, UInt8 IDs | 103,104 | 5.1 | 6.6 | 6.5 | 1.00 |
+| density 12,288, 16–32 experts | bit-mask sets, section 28 lookups | 53,428 | 9.2 | 4.5 | 14.4 | 1.01 |
+| density 12,288, 16–32 experts | **bit-mask sets, one-launch lookups** | **53,428** | 9.2 | 4.5 | 9.8 | **0.99** |
+
+(The checkpoint row at 12,288 is the median over all 12 density cases; the
+bit-mask rows cover the four cases with at most 32 experts.)
+
+Without the direction bit the combine also improves at 2,048 tokens
+(1.03–1.04, in-tile scan with 18–60 exceptions). At 12,288 tokens its arena
+of 768 entries exceeds the in-tile limit and the patch launch makes it
+slower (1.02–1.04). The rank map uses the one-launch path only with the
+direction bit.
+
+### Whole Granite layers and reuse
+
+Same runs as section 27, repeated with the one-launch lookups. Ranges of
+per-case median ratios to mixed arrays.
+
+| Tokens | checkpoint 512, UInt8 IDs | Elias–Fano cutoffs | bit-mask sets, direction bit |
+|---:|---:|---:|---:|
+| 128 | 0.946–0.977 | 0.964–1.002 | 0.962–0.988 |
+| 512 | 0.941–0.949 | 0.956–0.966 | 0.950–0.966 |
+| 2,048 | 0.964–0.967 | 0.972–0.975 | 0.970–0.972 |
+
+| Lookup pairs per preparation | 1 | 4 | 16 | 64 |
+|---|---:|---:|---:|---:|
+| checkpoint 512, UInt8 IDs | 0.64–0.66 | 0.88–0.90 | 0.98–1.00 | 1.00–1.03 |
+| Elias–Fano cutoffs | 0.70–0.72 | 0.89–0.90 | 0.97–0.99 | 0.99–1.01 |
+| bit-mask sets, direction bit | 0.67–0.69 | 0.88–0.90 | 0.96–0.99 | 0.99–1.01 |
+
+### What this shows
+
+- **For up to 32 experts the bit-mask probability-order route now matches
+  the Elias–Fano cutoffs in time and halves their bytes.** On Granite it
+  holds 9,028 B against 17,024 B (−47%). It prepares faster (7.9 against
+  11.3 µs), has the same FC1 map and combine times, runs whole layers at the
+  same speed, and follows the same reuse curve up to 64 lookup pairs. Only
+  its rank map is slower (5.1 against 3.2 µs).
+- **Against the checkpoint route** it holds 46% fewer bytes and has the same
+  combine time. Its preparation is 3.3 µs slower, which costs 0.3–1.0% of a
+  whole layer at 128–512 tokens.
+- **It is no longer only a storage format.** Section 27 found it 8–10%
+  behind mixed arrays at 64 lookup pairs per preparation. It is now within
+  ±1.5% there.
+- **Why it works.** The mask already is the per-token expert histogram that
+  the checkpoint kernels rebuild by sorting IDs. Reading it directly removes
+  the restore pass, the workspace writes and the sort. The direction bit
+  makes the exception arena small enough to scan inside each tile.
+
+Limits:
+
+- At most 32 experts. Qwen's 256 experts still use the alphabet set code and
+  the restore path (section 26 timings).
+- The in-tile scan reads the whole arena in every tile that runs while the
+  exception count is non-zero. It is bounded at 512 entries. Routers that
+  need larger arenas fall back to the patch launch.
+- Each exception token on the patch path recounts its window prefix alone,
+  which takes about 5 µs of latency for a single token.
+- The rank map remains 1.4–1.6× the checkpoint route's.
+- Forward passes only.
+
+[Checks](prob-order-checks.csv) · [graph replays](prob-order-graph.csv) ·
+[stage timing](prob-order-timing.csv) · [whole layers](full-layer-routes.csv) ·
+[reuse](route-reuse.csv)
 

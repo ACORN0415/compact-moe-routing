@@ -28,9 +28,13 @@ import triton
 import triton.language as tl
 
 from experiments.compact_moe_route import alphabet_route, mask_route
+from experiments.compact_moe_route.mask_route import _tile_rows
 from experiments.compact_moe_route.checkpoint_route import (
     CheckpointRoute, combine_checkpoints, expand_checkpoints, prepare_checkpoints,
 )
+
+
+INLINE_ARENA = 512  # arenas up to this many entries are scanned inside every lookup tile
 
 
 class ProbOrderRoute(NamedTuple):
@@ -251,6 +255,153 @@ def _mask_restore(masks, sorted_probs, slot_ids, slot_probs, flips, tokens, expe
 
 
 @triton.jit
+def _lehmer_order(lehmer, top_k: tl.constexpr, k_block: tl.constexpr):
+    """Decode a Lehmer code: entry s is the ascending-expert position of the element in slot s."""
+    slot = tl.arange(0, k_block)
+    wanted = tl.zeros((k_block,), tl.int32)
+    used = slot >= top_k
+    weight = 1
+    for s in tl.static_range(top_k - 1, -1, -1):  # weights (top_k - 1 - s)!, smallest first
+        weight = weight * (top_k - 1 - s) if s < top_k - 1 else 1
+    for s in tl.static_range(top_k):
+        digit = (lehmer // weight) % (top_k - s)
+        free = (~used).to(tl.int32)
+        order = tl.cumsum(free) - free
+        chosen = tl.sum(tl.where((free != 0) & (order == digit), slot, 0))
+        wanted = tl.where(slot == s, chosen, wanted)
+        used = used | (slot == chosen)
+        weight = weight // (top_k - 1 - s) if s < top_k - 1 else 1
+    return wanted
+
+
+@triton.jit
+def _mask_slot_rows(masks, checkpoints, ends, first, tokens, experts: tl.constexpr, window_tokens: tl.constexpr,
+                    tile_tokens: tl.constexpr, expert_block: tl.constexpr, window_block: tl.constexpr,
+                    top_k: tl.constexpr, k_block: tl.constexpr):
+    """Stable rows of a tile's assignments, indexed by ascending-expert position within the token."""
+    token, bits, rows, place = _tile_rows(masks, checkpoints, ends, first, tokens, experts, window_tokens,
+                                          tile_tokens, expert_block, window_block)
+    column = tl.arange(0, k_block)
+    canon = tl.zeros((tile_tokens, k_block), tl.int32)
+    for j in tl.static_range(top_k):
+        row = tl.sum(tl.where((bits != 0) & (place == j), rows, 0), axis=1)
+        canon = tl.where(column[None, :] == j, row[:, None], canon)
+    return token, canon
+
+
+@triton.jit
+def _tile_slots(probs, flips, exceptions, count, token, active, top_k: tl.constexpr, k_block: tl.constexpr,
+                tile_tokens: tl.constexpr, capacity: tl.constexpr, arena_block: tl.constexpr,
+                tie_bits: tl.constexpr, inline_exceptions: tl.constexpr):
+    """Router slot of every ascending-expert position of a tile's tokens, and the float32 probabilities.
+
+    With inline_exceptions the tile scans the whole (small) arena for its own tokens and decodes their Lehmer
+    codes, so no separate patch launch is needed.
+    """
+    column = tl.arange(0, k_block)
+    present = active[:, None] & (column[None, :] < top_k)
+    p = tl.load(probs + token[:, None] * top_k + column[None, :], present, 0).to(tl.float32)
+    rank = tl.zeros((tile_tokens, k_block), tl.int32)
+    if tie_bits:
+        flip = ((tl.load(flips + token // 32, active, 0) >> (token % 32)) & 1) != 0
+    for i in tl.static_range(top_k):
+        other = tl.load(probs + token * top_k + i, active, 0).to(tl.float32)
+        if tie_bits:
+            tie = tl.where(flip[:, None], i > column[None, :], i < column[None, :])
+        else:
+            tie = i < column[None, :]
+        rank += ((other[:, None] > p) | ((other[:, None] == p) & tie)).to(tl.int32)
+    if inline_exceptions:
+        used_entries = tl.minimum(tl.load(count), capacity)
+        if used_entries != 0:
+            entry = tl.arange(0, arena_block)
+            code = tl.load(exceptions + entry, entry < used_entries, 0)
+            match = (entry[None, :] < used_entries) & (((code[None, :] >> 16) & 0xffff) == token[:, None])
+            hit = tl.sum(match.to(tl.int32), axis=1) != 0
+            if tl.sum(hit.to(tl.int32)) != 0:
+                lehmer = tl.sum(tl.where(match, code[None, :] & 0xffff, 0), axis=1)
+                used = tl.broadcast_to((column >= top_k)[None, :], (tile_tokens, k_block))
+                exact = tl.zeros((tile_tokens, k_block), tl.int32)
+                weight = 1
+                for s in tl.static_range(top_k - 1, -1, -1):
+                    weight = weight * (top_k - 1 - s) if s < top_k - 1 else 1
+                for s in tl.static_range(top_k):
+                    digit = (lehmer // weight) % (top_k - s)
+                    free = (~used).to(tl.int32)
+                    order = tl.cumsum(free, axis=1) - free
+                    chosen = (free != 0) & (order == digit[:, None])
+                    exact = tl.where(chosen, s, exact)
+                    used = used | chosen
+                    weight = weight // (top_k - 1 - s) if s < top_k - 1 else 1
+                rank = tl.where(hit[:, None], exact, rank)
+    return rank, p, present
+
+
+@triton.jit
+def _mask_combine(source, masks, checkpoints, ends, probs, flips, exceptions, count, output, source_stride, tokens,
+                  top_k: tl.constexpr, k_block: tl.constexpr, experts: tl.constexpr, window_tokens: tl.constexpr,
+                  tile_tokens: tl.constexpr, expert_block: tl.constexpr, window_block: tl.constexpr,
+                  hidden: tl.constexpr, block: tl.constexpr, column_tiles: tl.constexpr, tie_bits: tl.constexpr,
+                  capacity: tl.constexpr, arena_block: tl.constexpr, inline_exceptions: tl.constexpr):
+    """Combine straight from the masks: rows by population counts, added in router slot order."""
+    token, canon = _mask_slot_rows(masks, checkpoints, ends, tl.program_id(0) * tile_tokens, tokens, experts,
+                                   window_tokens, tile_tokens, expert_block, window_block, top_k, k_block)
+    active = token < tokens
+    rank, p, present = _tile_slots(probs, flips, exceptions, count, token, active, top_k, k_block, tile_tokens,
+                                   capacity, arena_block, tie_bits, inline_exceptions)
+    for tile_offset in range(column_tiles):
+        col = (tl.program_id(1) * column_tiles + tile_offset) * block + tl.arange(0, block)
+        valid_out = active[:, None] & (col[None, :] < hidden)
+        accum = tl.full((tile_tokens, block), 0, tl.float32)
+        for s in tl.static_range(top_k):
+            pick = present & (rank == s)
+            row = tl.sum(tl.where(pick, canon, 0), axis=1)
+            weight = tl.sum(tl.where(pick, p, 0), axis=1)
+            value = tl.load(source + row[:, None].to(tl.int64) * source_stride + col[None, :], valid_out, 0)
+            accum = tl.fma(value.to(tl.float32), weight[:, None], accum)
+        tl.store(output + token[:, None].to(tl.int64) * hidden + col[None, :], accum, valid_out)
+
+
+@triton.jit
+def _mask_rank_map(masks, checkpoints, ends, probs, flips, exceptions, count, destination, tokens,
+                   top_k: tl.constexpr, k_block: tl.constexpr, experts: tl.constexpr, window_tokens: tl.constexpr,
+                   tile_tokens: tl.constexpr, expert_block: tl.constexpr, window_block: tl.constexpr,
+                   tie_bits: tl.constexpr, capacity: tl.constexpr, arena_block: tl.constexpr):
+    """Slot-order rank map straight from the masks, with the exception arena scanned in the tile."""
+    token, canon = _mask_slot_rows(masks, checkpoints, ends, tl.program_id(0) * tile_tokens, tokens, experts,
+                                   window_tokens, tile_tokens, expert_block, window_block, top_k, k_block)
+    rank, p, present = _tile_slots(probs, flips, exceptions, count, token, token < tokens, top_k, k_block,
+                                   tile_tokens, capacity, arena_block, tie_bits, True)
+    tl.store(destination + token[:, None] * top_k + rank, canon, present)
+
+
+@triton.jit
+def _mask_combine_patch(source, masks, checkpoints, ends, probs, exceptions, count, capacity, output, source_stride,
+                        tokens, top_k: tl.constexpr, k_block: tl.constexpr, experts: tl.constexpr,
+                        window_tokens: tl.constexpr, expert_block: tl.constexpr, window_block: tl.constexpr,
+                        hidden: tl.constexpr, block: tl.constexpr):
+    """Recompute the output row of one exception token in its stored slot order."""
+    index = tl.program_id(0)
+    if index < tl.minimum(tl.load(count), capacity):
+        code = tl.load(exceptions + index)
+        first = (code >> 16) & 0xffff
+        wanted = _lehmer_order(code & 0xffff, top_k, k_block)
+        token, canon = _mask_slot_rows(masks, checkpoints, ends, first, tokens, experts, window_tokens, 1,
+                                       expert_block, window_block, top_k, k_block)
+        column = tl.arange(0, k_block)
+        p = tl.load(probs + first * top_k + column, column < top_k, 0).to(tl.float32)
+        col = tl.program_id(1) * block + tl.arange(0, block)
+        accum = tl.full((block,), 0, tl.float32)
+        for s in tl.static_range(top_k):
+            pick = (column < top_k) & (column == tl.sum(tl.where(column == s, wanted, 0)))
+            row = tl.sum(tl.where(pick[None, :], canon, 0))
+            weight = tl.sum(tl.where(pick, p, 0))
+            value = tl.load(source + row.to(tl.int64) * source_stride + col, col < hidden, 0)
+            accum = tl.fma(value.to(tl.float32), weight, accum)
+        tl.store(output + first.to(tl.int64) * hidden + col, accum, col < hidden)
+
+
+@triton.jit
 def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexpr, k_block: tl.constexpr):
     """Rewrite one exception token from the default order to its stored slot order."""
     index = tl.program_id(0)
@@ -264,19 +415,7 @@ def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexp
         p = tl.load(slot_probs + token * top_k + slot, valid, 0)
         wide = e.to(tl.int32)
         position = tl.sum((valid[None, :] & (wide[None, :] < wide[:, None])).to(tl.int32), axis=1)
-        wanted = tl.zeros((k_block,), tl.int32)
-        used = slot >= top_k
-        weight = 1
-        for s in tl.static_range(top_k - 1, -1, -1):  # weights (top_k - 1 - s)!, smallest first
-            weight = weight * (top_k - 1 - s) if s < top_k - 1 else 1
-        for s in tl.static_range(top_k):
-            digit = (lehmer // weight) % (top_k - s)
-            free = (~used).to(tl.int32)
-            order = tl.cumsum(free) - free
-            chosen = tl.sum(tl.where((free != 0) & (order == digit), slot, 0))
-            wanted = tl.where(slot == s, chosen, wanted)
-            used = used | (slot == chosen)
-            weight = weight // (top_k - 1 - s) if s < top_k - 1 else 1
+        wanted = _lehmer_order(lehmer, top_k, k_block)
         source = tl.sum(tl.where(valid[None, :] & (position[None, :] == wanted[:, None]), slot[None, :], 0), axis=1)
         tl.store(slot_ids + token * top_k + slot, tl.gather(e, source, 0), valid)
         tl.store(slot_probs + token * top_k + slot, tl.gather(p, source, 0), valid)
@@ -398,10 +537,46 @@ def expand_prob_order(route, tokens, space, destination, *, expert_order):
             base.masks, base.checkpoints, base.offsets, destination, tokens, experts, base.window_tokens, tile,
             triton.next_power_of_2(experts), base.window_tokens, base.top_k, True)
         return destination
+    capacity = route.exceptions.numel()
+    if _is_mask(route) and capacity <= INLINE_ARENA and route.flips is not None:
+        # One launch. Worth it only when exceptions are rare, which the tie-direction bits ensure.
+        experts, top_k, tie_bits = base.offsets.numel(), base.top_k, True
+        tile = min(base.window_tokens, 64)
+        _mask_rank_map[(triton.cdiv(tokens, tile),)](
+            base.masks, base.checkpoints, base.offsets, base.probs, route.flips if tie_bits else route.count,
+            route.exceptions, route.count, destination, tokens, top_k, triton.next_power_of_2(top_k), experts,
+            base.window_tokens, tile, triton.next_power_of_2(experts), base.window_tokens, tie_bits, capacity,
+            triton.next_power_of_2(capacity))
+        return destination
     ids, _ = restore(route, tokens, space, patch=not expert_order)
     return expand_checkpoints(ids, _checkpoints(route), destination, expert_order=expert_order, tile_tokens="auto")
 
 
-def combine_prob_order(source, route, tokens, space):
+def combine_prob_order(source, route, tokens, space, *, fused=True, tile_tokens=8, block=128, column_tiles=8):
+    """Slot-order combine. Bit-mask routes combine straight from the masks unless fused=False.
+
+    Arenas of at most INLINE_ARENA entries are scanned inside each tile; larger ones use a patch launch.
+    """
+    if fused and _is_mask(route):
+        base = route.base
+        top_k, experts, hidden = base.top_k, base.offsets.numel(), source.shape[1]
+        k_block, expert_block = triton.next_power_of_2(top_k), triton.next_power_of_2(experts)
+        tie_bits = route.flips is not None
+        output = source.new_empty((tokens, hidden))
+        column_tiles = min(column_tiles, triton.cdiv(hidden, block))
+        capacity = route.exceptions.numel()
+        inline = capacity <= INLINE_ARENA
+        _mask_combine[(triton.cdiv(tokens, tile_tokens), triton.cdiv(hidden, block * column_tiles))](
+            source, base.masks, base.checkpoints, base.offsets, base.probs, route.flips if tie_bits else route.count,
+            route.exceptions, route.count, output, source.stride(0), tokens, top_k, k_block, experts,
+            base.window_tokens, tile_tokens, expert_block, base.window_tokens, hidden, block, column_tiles, tie_bits,
+            capacity, triton.next_power_of_2(capacity), inline)
+        if inline:
+            return output
+        _mask_combine_patch[(capacity, triton.cdiv(hidden, block))](
+            source, base.masks, base.checkpoints, base.offsets, base.probs, route.exceptions, route.count, capacity,
+            output, source.stride(0), tokens, top_k, k_block, experts, base.window_tokens, expert_block,
+            base.window_tokens, hidden, block)
+        return output
     ids, probs = restore(route, tokens, space)
     return combine_checkpoints(source, ids, probs, _checkpoints(route))
