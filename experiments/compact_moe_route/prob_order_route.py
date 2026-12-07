@@ -596,6 +596,17 @@ def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexp
         tl.store(slot_probs + token * top_k + slot, tl.gather(p, source, 0), valid)
 
 
+def in_place_launch(in_place_probs):
+    """Launch options for a preparation kernel that reorders the probabilities in place.
+
+    A program reads each token's probabilities and later overwrites them. In program order every load precedes
+    every store, but that order only holds within one warp: with several warps, one warp can store a token's
+    reordered values before another warp has loaded them (or before a replica of the same lanes has). This
+    showed up as spurious exceptions with top-2 alphabet sets. One warp per program removes the hazard.
+    """
+    return dict(num_warps=1) if in_place_probs else {}
+
+
 def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None, set_code="alphabet",
                              tie_bits=False, narrow_masks=True, in_place_probs=False, fused_alphabet=True):
     """set_code: "alphabet" (window-alphabet rank, section 16), "mask" (one bit mask per token, <= 32 experts) or
@@ -603,8 +614,8 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
 
     tie_bits adds one tie-direction bit per token and shrinks the default arena from tokens / 16 to tokens / 32.
     narrow_masks stores the bit masks as uint8 for up to 8 experts and uint16 for up to 16.
-    in_place_probs (bit-mask sets only) reorders the caller's probability tensor into expert order instead of
-    allocating a copy. The route then owns that tensor; the slot-order values come back through restore().
+    in_place_probs reorders the caller's probability tensor into expert order instead of allocating a copy
+    (not available with fused_alphabet=False). The route then owns that tensor; the slot-order values come back through restore().
     fused_alphabet builds the alphabet sets, expert-order probabilities and exceptions in one pass over the
     router output (same stored format as the separate passes it replaces).
     """
@@ -631,10 +642,10 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
         # One pass builds masks, expert-order probabilities and exceptions; the counts come from the checkpoint kernels.
         mask_dtype = torch.uint8 if experts <= 8 else torch.uint16 if experts <= 16 else torch.int32
         masks = torch.empty(tokens, dtype=mask_dtype if narrow_masks else torch.int32, device=ids.device)
-        # In place is safe: a program loads all probabilities of its tokens before it stores any, and tiles are disjoint.
         sorted_probs = probs if in_place_probs else torch.empty_like(probs)
         _mask_prepare[(triton.cdiv(tokens, 32),)](ids, probs, masks, sorted_probs, exceptions, count, bits, tokens,
-                                                  capacity, top_k, triton.next_power_of_2(top_k), 32, tie_bits)
+                                                  capacity, top_k, triton.next_power_of_2(top_k), 32, tie_bits,
+                                                  **in_place_launch(in_place_probs))
         counts = prepare_checkpoints(ids, experts, window_tokens=window_tokens)
         base = mask_route.MaskRoute(masks, sorted_probs, counts.offsets, counts.checkpoints, window_tokens, top_k)
         return ProbOrderRoute(base, exceptions, count, flips)
@@ -650,7 +661,7 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
     windows = triton.cdiv(tokens, window_tokens)
     max_bits = max(1, math.ceil(math.log2(math.comb(experts, top_k))))
     words = torch.empty(triton.cdiv(tokens * max_bits, 32) + 2, dtype=torch.int32, device=device)
-    sorted_probs = torch.empty_like(probs)
+    sorted_probs = probs if in_place_probs else torch.empty_like(probs)
     checkpoints = torch.empty((windows - 1, experts), dtype=torch.uint16, device=device)
     ends = torch.empty(experts, dtype=torch.int32, device=device)
     local = torch.empty((windows, experts), dtype=torch.int32, device=device)
@@ -669,7 +680,8 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
                          triton.next_power_of_2(windows + 1), windows > 1 and one_program)
     _alphabet_prepare[(triton.cdiv(tokens, 32),)](
         ids, probs, words, sorted_probs, local, bit_offsets, table, exceptions, count, bits, tokens, capacity, top_k,
-        k_block, experts, window_tokens, 32, triton.next_power_of_2(max_bits), tie_bits)
+        k_block, experts, window_tokens, 32, triton.next_power_of_2(max_bits), tie_bits,
+        **in_place_launch(in_place_probs))
     base = alphabet_route.AlphabetRoute(words, bit_offsets, sorted_probs, ends, checkpoints, table, widths,
                                         window_tokens, top_k)
     return ProbOrderRoute(base, exceptions, count, flips)

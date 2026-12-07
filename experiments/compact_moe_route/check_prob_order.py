@@ -101,28 +101,43 @@ def main():
                 "offsets_equal": torch.equal(route.base.offsets, expected[0]),
             }
             in_place_peak = in_place_equal = ""
+            # Reordering the caller's probability tensor in place must give the same route with a smaller peak.
+            owned = probs.clone()
+            torch.cuda.synchronize()
+            before = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            moved = prob_order_route.prepare_prob_order_route(ids, owned, experts, window_tokens=window,
+                                                              capacity=capacity, set_code=set_code,
+                                                              tie_bits=tie_bits, in_place_probs=True)
+            torch.cuda.synchronize()
+            in_place_peak = torch.cuda.max_memory_allocated() - before
+            before = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            copied = prob_order_route.prepare_prob_order_route(ids, probs, experts, window_tokens=window,
+                                                               capacity=capacity, set_code=set_code,
+                                                               tie_bits=tie_bits)
+            torch.cuda.synchronize()
+            copy_peak = torch.cuda.max_memory_allocated() - before
+            del copied
+            used = min(int(route.count), route.exceptions.numel())
             if set_code == "mask":
-                # Reordering the caller's probability tensor in place must give the same route with a smaller peak.
-                owned = probs.clone()
-                torch.cuda.synchronize()
-                before = torch.cuda.memory_allocated()
-                torch.cuda.reset_peak_memory_stats()
-                moved = prob_order_route.prepare_prob_order_route(ids, owned, experts, window_tokens=window,
-                                                                  capacity=capacity, set_code=set_code,
-                                                                  tie_bits=tie_bits, in_place_probs=True)
-                torch.cuda.synchronize()
-                in_place_peak = torch.cuda.max_memory_allocated() - before
-                used = min(int(route.count), route.exceptions.numel())
-                in_place_equal = (
-                    moved.base.probs.data_ptr() == owned.data_ptr()
-                    and torch.equal(moved.base.probs.view(torch.int16), route.base.probs.view(torch.int16))
-                    and torch.equal(moved.base.masks, route.base.masks)
-                    and torch.equal(moved.base.checkpoints, route.base.checkpoints)
-                    and torch.equal(moved.count, route.count)
-                    and torch.equal(moved.exceptions[:used].sort().values, route.exceptions[:used].sort().values)
-                    and (route.flips is None or torch.equal(moved.flips, route.flips))
-                    and torch.equal(prob_order_route.restore(moved, tokens, space)[1].view(torch.int16),
-                                    probs.view(torch.int16)))
+                sets_equal = torch.equal(moved.base.masks, route.base.masks)
+            elif set_code == "ranked":
+                words = -(-tokens * route.base.width // 32)
+                sets_equal = torch.equal(moved.base.words[:words], route.base.words[:words])
+            else:
+                words = -(-int(route.base.bit_offsets[-1]) // 32)
+                sets_equal = torch.equal(moved.base.words[:words], route.base.words[:words]) \
+                    and torch.equal(moved.base.bit_offsets, route.base.bit_offsets)
+            in_place_equal = (
+                moved.base.probs.data_ptr() == owned.data_ptr() and sets_equal
+                and torch.equal(moved.base.probs.view(torch.int16), route.base.probs.view(torch.int16))
+                and torch.equal(moved.base.checkpoints, route.base.checkpoints)
+                and torch.equal(moved.count, route.count)
+                and torch.equal(moved.exceptions[:used].sort().values, route.exceptions[:used].sort().values)
+                and (route.flips is None or torch.equal(moved.flips, route.flips))
+                and torch.equal(prob_order_route.restore(moved, tokens, space)[1].view(torch.int16),
+                                probs.view(torch.int16)))
             count = int(route.count)
             rows.append(dict(model=model, sample=sample, probabilities=kind, tokens=tokens, experts=experts, top_k=top_k,
                              window=window, set_code=set_code, tie_bits=tie_bits,
@@ -133,7 +148,8 @@ def main():
                              set_route_bytes=prob_order_route.resident_bytes(route) - 4 * min(count, route.exceptions.numel()) - 4
                              - (0 if route.flips is None else route.flips.nbytes),
                              tie_bit_bytes=0 if route.flips is None else route.flips.nbytes,
-                             in_place_prepare_peak_bytes=in_place_peak, in_place_equal=in_place_equal,
+                             prepare_peak_bytes=copy_peak, in_place_prepare_peak_bytes=in_place_peak,
+                             in_place_equal=in_place_equal,
                              exception_bytes=4 * count,
                              resident_bytes=prob_order_route.resident_bytes(route),
                              uint8_ids_plus_checkpoints=ids.numel() + route.base.offsets.nbytes + route.base.checkpoints.nbytes,

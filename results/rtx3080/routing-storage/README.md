@@ -99,6 +99,13 @@ ordered combine can reconstruct the ranks in place.
   below bit masks), with lookups close to the bit-mask route: FC1 map
   4.0 µs, combine 1.05–1.06× mixed arrays, whole layers 2–4% faster than
   mixed arrays. It needs a 131 KB decode table shared by all routes.
+- In-place probabilities for every probability-order route (section 41):
+  the preparation peak on Granite falls from 42–44 KB to 9–11 KB, below
+  both cutoff controls. Extending it exposed a race: with several warps per
+  program a token's reordered values could be stored before another warp had
+  loaded them (28–87% of top-2 alphabet preparations got spurious
+  exceptions). In-place launches now use one warp; 11,400 stress
+  preparations are exact.
 - Backward pass (section 33): the combine's backward lookups (row gradients
   and probability gradients) read every compact route within 0–5% of mixed
   arrays at 2,048 tokens and within 1% at 12,288 tokens. All formats return
@@ -7970,9 +7977,11 @@ route state. It is the copy of the probabilities in ascending expert order
 (2 B per assignment), which replaces the router's slot-order tensor.
 
 `in_place_probs=True` writes the reordered probabilities into the caller's
-tensor instead. This is safe because a preparation program loads all
-probabilities of its 32 tokens before it stores any, and programs cover
-disjoint tokens. The route then owns the tensor. The slot-order values are
+tensor instead. A preparation program loads all probabilities of its 32
+tokens before it stores any, and programs cover disjoint tokens.
+**Correction (section 41):** that ordering only holds within one warp. The
+in-place launch now uses one warp per program; with the default four warps
+the alphabet route showed a real race. The route then owns the tensor. The slot-order values are
 recovered by the restore step, bitwise.
 
 | Case | Peak with a copy | Peak in place | Resident B (used) |
@@ -7997,8 +8006,8 @@ Limits:
 - The caller must give up the slot-order probability tensor. A consumer that
   needs it between preparation and lookup has to keep a copy or run the
   restore step.
-- Only the bit-mask sets support it. The alphabet sets build their
-  probabilities in another kernel.
+- Only the bit-mask sets supported it here. Section 41 extends it to the
+  alphabet and ranked-mask sets.
 
 [Checks](prob-order-checks.csv) (columns `in_place_equal`, `in_place_prepare_peak_bytes`)
 
@@ -8634,4 +8643,102 @@ medians over the cases of a group and byte ranges cover them.
   either way (section 37).
 
 [Stage timing](prob-order-timing.csv) · [telemetry](prob-order-telemetry.csv)
+
+## 41. In-place probabilities for every route, and a race found on the way
+
+Section 40 leaves one column where the probability-order routes lose to the
+controls: the preparation peak (42–44 KB on Granite against 18,944 B for the
+Elias–Fano cutoffs). Three quarters of it is the copy of the probabilities
+in ascending expert order. Section 35 removed that copy for bit masks by
+reordering the caller's tensor in place. The fused alphabet preparation
+(section 38) and ranked masks (section 39) use the same one-pass tile
+structure, so `in_place_probs=True` now works for all three.
+
+### The race
+
+The extended check failed, but only for alphabet sets with top-2 (JetMoE):
+the reordered probabilities, rank words and direction bits were right, and
+the exception count was sometimes 5–22 instead of 0. Over 200 preparations
+of the same input, 56 (JetMoE 2,048) and 173 (4,096 tokens, 8 experts,
+top-2) were wrong.
+
+Cause: section 35 argued that a program loads all probabilities of its
+tokens before it stores any. That is true in program order, but a Triton
+program runs on several warps (four by default), and program order is only
+kept within a warp. One warp can store a token's reordered values while
+another warp, holding other slots of the same token, has not yet loaded
+them. The second warp then compares permuted values and reports a slot
+order that never existed. The stored probabilities stay right because each
+lane stores the value it loaded itself; only the order test reads other
+slots.
+
+The bit-mask and ranked kernels have the same structure. They never failed
+(0 of 4,800 stress preparations before the fix), probably because their
+tensors happen to keep a token's slots in one warp, but nothing guaranteed
+it.
+
+**Fix:** in-place preparations launch with one warp per program
+(`num_warps=1`). Within a warp every load instruction precedes every store
+instruction. Copying preparations keep the default.
+
+### Correctness
+
+- Stress: 38 groups (JetMoE, Granite float16 and bfloat16, ten synthetic
+  shapes including top-1, top-2, top-3, top-5 and ragged token counts; three
+  set codes) × 300 in-place preparations each = 11,400. Exception count,
+  reordered probabilities, direction bits and the restored slot-order
+  probabilities equal the copying preparation every time.
+- The 924 check rows now run the in-place comparison for every set code
+  (sets, probabilities, checkpoints, exceptions, direction bits, restore):
+  all equal. 612 graph replays pass.
+
+### Results
+
+Preparation peak with the direction bit (allocator peak of one call):
+
+| Case | Sets | Peak with a copy | Peak in place | Elias–Fano cutoffs |
+|---|---|---:|---:|---:|
+| Granite 2,048 | bit masks | 43,520 | 10,752 | 18,944 |
+| Granite 2,048 | ranked masks | 41,984 | 9,216 | 18,944 |
+| Granite 2,048 | alphabet | 43,008 | 10,240 | 18,944 |
+| JetMoE 2,048 | bit masks | 12,800 | 4,608 | 5,632 |
+| JetMoE 2,048 | ranked masks | 12,288 | 4,096 | 5,632 |
+| JetMoE 2,048 | alphabet | 13,312 | 5,120 | 5,632 |
+| 256 experts, 12,288 | alphabet | 313,856 | 117,248 | 198,656 |
+
+Cost of the single warp, as the paired ratio of (copy the probabilities,
+prepare in place) to (copy, prepare with a copy):
+
+| Case | bit masks | ranked masks | alphabet |
+|---|---:|---:|---:|
+| JetMoE 2,048 | 1.00 | 0.97 | 0.95 |
+| JetMoE 4,096 | 1.02 | 0.98 | 0.95 |
+| Granite 2,048, float16 | 1.06 | 1.05 | 1.15 |
+| Granite 2,048, bfloat16 | 1.06 | 1.04 | 1.16 |
+| 256 experts, 12,288 | — | — | 1.06 |
+
+### What this shows
+
+- **Every probability-order route now has a preparation peak below the
+  Elias–Fano cutoffs** on Granite (9–11 KB against 18.9 KB), JetMoE and the
+  256-expert input. Only the checkpoint route with borrowed UInt8 IDs has a
+  smaller peak.
+- **One warp costs 0–16% of the preparation** on the real cases (0.4–1.5 µs
+  on Granite) and nothing with top-2. Section 35's claim that the time is
+  unchanged was not measured and is wrong for Granite by 6%.
+- **Correctness checks must repeat.** The race passed a single run 13–72%
+  of the time. The stress script repeats each preparation 300 times.
+
+Limits:
+
+- The safety argument rests on single-warp execution order. It was stressed,
+  not proven for every Triton layout.
+- The route owns the caller's probability tensor, as in section 35.
+- Part of the timing run (synthetic shapes with top-3 to top-6) fell in a
+  slow GPU spell: absolute times there are 4× higher and the in-place ratios
+  1.2–1.4. They are in the CSV but not in the table above.
+- `fused_alphabet=False` (the old separate passes) has no in-place mode.
+
+[Stress and timing](in-place-probs.csv) · [checks](prob-order-checks.csv) ·
+[graph replays](prob-order-graph.csv)
 
