@@ -6981,23 +6981,47 @@ decode load (decoder 0%).
 - **The route is a small share of the layer.** Route work is 9–12% of the
   layer for mixed arrays and 5–7% for the checkpoint route. The grouped GEMMs
   take the rest.
-- **Break-even for reuse.** From the Granite stage times of section 26, mixed
-  arrays cost about 36 µs more to prepare and save about 1.2 µs per FC1 map
-  and 1.5 µs per combine. A route would have to serve roughly 13 FC1-plus-
-  combine pairs per preparation before mixed arrays win. This figure is
-  derived from the stage medians, not measured as a reuse run.
+- **Break-even for reuse.** See the reuse run below: the checkpoint route
+  stays ahead of mixed arrays up to about 16 FC1-plus-combine pairs per
+  preparation.
+
+### Reusing one prepared route
+
+A second run measures the case that favors fast lookups. One call prepares
+the route once, then builds the FC1 map and runs the combine N times. It uses
+six real Granite routes (layers 0, 11 and 23, both prefills, 2,048 tokens,
+hidden 1,024) without the GEMMs. Outputs were checked bitwise. The table gives
+the range of per-case median ratios to mixed arrays over 31 shuffled rounds.
+The control copy stayed within 0.994–1.010.
+
+| Lookup pairs per preparation | 1 | 4 | 16 | 64 |
+|---|---:|---:|---:|---:|
+| checkpoint 512, UInt8 IDs | 0.64–0.66 | 0.89–0.90 | 0.99–1.00 | 1.01–1.03 |
+| Elias–Fano cutoffs | 0.70–0.71 | 0.89–0.90 | 0.97–0.99 | 0.99–1.01 |
+| probability order, bit-mask sets | 0.85–0.86 | 1.03–1.04 | 1.11–1.13 | 1.13–1.15 |
+| probability order, alphabet sets | 1.03–1.04 | 1.18–1.20 | 1.25–1.27 | 1.27–1.29 |
+
+- The checkpoint route is 34–36% cheaper than mixed arrays for a single
+  forward pass, equal at 16 lookup pairs and 1–3% dearer at 64.
+- The Elias–Fano cutoffs follow the same curve and stay level with mixed
+  arrays at 64 pairs. They are the better choice above about 16 pairs.
+- The probability-order routes pay their decode on every lookup. The bit-mask
+  variant is ahead only for a single pass. Both are storage formats rather
+  than repeated-lookup formats.
 
 Limits:
 
 - Only Granite has real weights on this machine, so Qwen is not covered.
-- The call prepares the route inside every forward pass. A pipeline that
-  prepares once and reuses the route for many lookups would favor mixed
-  arrays' faster lookups instead.
+- The whole-layer call prepares the route inside every forward pass. The
+  reuse run covers the other case, but without the GEMMs.
 - These are forward passes only.
 
 [Whole-layer timing](full-layer-routes.csv) ·
-[telemetry](full-layer-routes-telemetry.csv)
+[telemetry](full-layer-routes-telemetry.csv) ·
+[reuse run](route-reuse.csv) ·
+[reuse telemetry](route-reuse-telemetry.csv)
 
 ```sh
 python -m experiments.compact_moe_route.bench_full_layer GRANITE_MODEL WIKITEXT_PARQUET   # under the GPU lock
+python -m experiments.compact_moe_route.bench_route_reuse GRANITE_ROUTE_PT                # under the GPU lock
 ```
