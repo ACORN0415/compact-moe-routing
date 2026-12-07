@@ -8846,3 +8846,69 @@ Limits:
   which is why the Qwen 2,048-token layers gain least.
 
 [Whole layers with ATen ops](aten-layer.csv)
+
+## 44. Checkpoints beyond 65,536 tokens: restart the counts per segment
+
+The checkpoint route stores running counts as uint16, so a batch is capped
+at 65,536 tokens; the review of the PyTorch fork lists that cap as a limit.
+`segmented_checkpoint_route.py` restarts every expert's running count each
+65,536 tokens and stores one int32 base per expert and segment (the count
+before the segment). The slot in front of a segment start holds zero, so a
+lookup needs no branch: start of the expert + segment base + checkpoint +
+recount, one extra load. Preparation is the same three launches; the scan
+writes the restarted counts and the bases together.
+
+Prior art: this is the two-level rank directory of succinct bit vectors
+(Jacobson's superblock and block counts), applied to per-expert token-window
+counts. Nothing about it is new beyond that application.
+
+Inputs: real routing decisions concatenated to large batches (the Qwen
+trace layer after layer, 256 experts; all 48 Granite layer captures, 32
+experts), top-8, window 512, hidden 256. 31 paired rounds of 4 calls, ratios
+to mixed arrays (int32 at these sizes):
+
+| Batch | Route | Bytes | Prepare peak | Prepare µs (ratio) | FC1 map | Rank map | Combine |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen 65,536 | mixed arrays | 3,146,752 | 16.96 MB | 154 (1) | 10 µs | 15 µs | 443 µs |
+| | plain checkpoints | 66,048 | 66,048 | 9.5 (0.061) | 28 (2.80) | 38 (2.55) | 1.013 |
+| | segmented, 1 segment | 66,048 | 66,048 | 10.0 (0.063) | 28 (2.80) | 37 (2.59) | 1.012 |
+| Qwen 131,072 | mixed arrays | 8,389,632 | 33.91 MB | 285 (1) | 23 µs | 15 µs | 869 µs |
+| | segmented, 2 segments | 132,608 | 132,608 | 13.3 (0.047) | 41 (1.81) | 45 (2.93) | 1.008 |
+| Qwen 262,144 | mixed arrays | 16,778,240 | 67.82 MB | 596 (1) | 46 µs | 28 µs | 1,742 µs |
+| | segmented, 4 segments | 265,728 | 265,728 | 25.6 (0.042) | 77 (1.66) | 82 (2.98) | 1.095 |
+| Granite 98,304 | mixed arrays | 6,291,584 | 26.49 MB | 199 (1) | 73 µs | 10 µs | 652 µs |
+| | segmented, 2 segments | 12,480 | 13,312 | 7.9 (0.040) | 31 (0.42) | 35 (3.46) | 1.007 |
+
+- Bytes are 48–504× fewer than mixed arrays and the preparation is 16–25×
+  faster (no sort), with a peak equal to the route itself instead of
+  17–68 MB.
+- Materializing a map by recount costs 1.7–3.5× a copy of the stored array
+  (18–54 µs more), except the Granite FC1 map, which is faster. The combine,
+  which never writes the map, is within 1.3% except the largest batch (1.095,
+  quartiles 0.91–1.14, with the same-code control at 0.91–1.10).
+- One segment stores exactly the plain route (compared bit for bit). With
+  the 65,536-token batch cut into eight segments the lookups time the same as
+  the plain route in the same rounds (67.3 against 67.3 µs, 72.4 against
+  72.4 µs), so the base load is not measurable.
+- Correctness: 22 route checks (offsets, both maps, bitwise combine), among
+  them segments of 512–2,048 tokens on standard inputs, one segment per
+  window, and 131,072 tokens that all pick the same eight experts (the
+  largest stored count, 65,024).
+
+Limits:
+
+- The other three controls (sampled bitmap, rounded cutoffs, Elias–Fano
+  cutoffs) reject these sizes already at 65,536 tokens, so mixed arrays are
+  the only control here.
+- The large batches are concatenations of real routes from different layers,
+  not one captured batch of that size.
+- Only the plain layout is segmented (not the packed, adaptive or anchored
+  ones, nor the probability-order routes), and only in the Triton code; the
+  ATen ops in the fork keep the 65,536-token cap.
+- The eight-segment run and parts of the others fell under external load
+  (GPU utilization 8–98% in the telemetry columns, and a PyTorch build using
+  the CPU); absolute times in that run are about 2.4× higher than in the
+  first row group, which is why only its same-round comparison is quoted.
+- Rows per batch are limited to 2^28 routes by the combine's packed key.
+
+[Segmented checkpoints](segmented-checkpoints.csv)
