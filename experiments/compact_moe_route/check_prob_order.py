@@ -93,8 +93,8 @@ def main():
                              window=window, set_code=set_code, descending_tokens=descending, tied_tokens=tied, exceptions=count,
                              default_capacity=default.exceptions.numel(),
                              fits_default_capacity=count <= default.exceptions.numel(),
-                             set_route_bytes=prob_order_route.resident_bytes(route) - 8 * min(count, route.exceptions.numel()) - 4,
-                             exception_bytes=8 * count,
+                             set_route_bytes=prob_order_route.resident_bytes(route) - 4 * min(count, route.exceptions.numel()) - 4,
+                             exception_bytes=4 * count,
                              resident_bytes=prob_order_route.resident_bytes(route),
                              uint8_ids_plus_checkpoints=ids.numel() + route.base.offsets.nbytes + route.base.checkpoints.nbytes,
                              **checks, all_equal=all(checks.values())))

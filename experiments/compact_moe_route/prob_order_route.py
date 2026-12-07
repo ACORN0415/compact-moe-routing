@@ -8,9 +8,9 @@ Routers emit slots in descending score order. This route therefore restores
 the slot order at lookup time by sorting each token's stored probabilities in
 descending order, with ties broken by ascending expert ID. Tokens whose real
 slot order differs from that rule (ties in the stored dtype, or any router
-that does not sort) are kept as exceptions: one int64 per token holding the
-token index and, for every slot, the position of its expert in ascending
-expert order (4 bits per slot). Lookups rebuild the exact (tokens, top_k) ID
+that does not sort) are kept as exceptions: one int32 per token holding the
+token index (16 bits) and the Lehmer code of its slot permutation (16 bits,
+enough for top_k <= 8). Lookups rebuild the exact (tokens, top_k) ID
 and probability tensors in slot order, then run the unchanged checkpoint
 lookups. Correctness never depends on the descending-order assumption; only
 the exception count does.
@@ -28,7 +28,7 @@ from experiments.compact_moe_route.checkpoint_route import CheckpointRoute, comb
 
 class ProbOrderRoute(NamedTuple):
     base: NamedTuple  # AlphabetRoute or MaskRoute: sets, with probabilities in ascending expert order
-    exceptions: torch.Tensor  # int64 (capacity,): token << 32 | 4-bit positions per slot, in arbitrary order
+    exceptions: torch.Tensor  # int32 (capacity,): token << 16 | Lehmer code of the slot permutation, any order
     count: torch.Tensor  # int32 (1,): exceptions found; lookups are valid only if count <= capacity
 
 
@@ -53,10 +53,20 @@ def _exceptions(ids, probs, exceptions, count, tokens, capacity, top_k: tl.const
     differs = (tl.sum((valid & (rank != slot[None, :])).to(tl.int32), axis=1) != 0).to(tl.int32)
     found = tl.sum(differs)
     if found != 0:
-        packed = tl.sum(tl.where(valid, position.to(tl.int64) << (4 * slot[None, :]).to(tl.int64), 0), axis=1)
+        # Lehmer digit of slot s: later slots whose expert sorts before it; weight (top_k - 1 - s)!
+        digit = tl.zeros((tile, k_block), tl.int32)
+        for t in tl.static_range(top_k):
+            later = tl.sum(tl.where(slot[None, :] == t, position, 0), axis=1)
+            digit += ((later[:, None] < position) & (slot[None, :] < t)).to(tl.int32)
+        weight = tl.zeros((k_block,), tl.int32)
+        factorial = 1
+        for s in tl.static_range(top_k - 1, -1, -1):
+            weight = tl.where(slot == s, factorial, weight)
+            factorial = factorial * (top_k - s)
+        lehmer = tl.sum(tl.where(valid, digit * weight[None, :], 0), axis=1)
         first = tl.atomic_add(count, found)  # arena order is arbitrary; every token appears once
         index = first + tl.cumsum(differs) - differs
-        tl.store(exceptions + index, (token.to(tl.int64) << 32) | packed, (differs != 0) & (index < capacity))
+        tl.store(exceptions + index, (token << 16) | lehmer, (differs != 0) & (index < capacity))
 
 
 @triton.jit
@@ -153,14 +163,27 @@ def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexp
     index = tl.program_id(0)
     if index < tl.minimum(tl.load(count), capacity):
         code = tl.load(exceptions + index)
-        token = (code >> 32).to(tl.int32)
+        token = (code >> 16) & 0xffff
+        lehmer = code & 0xffff
         slot = tl.arange(0, k_block)
         valid = slot < top_k
         e = tl.load(slot_ids + token * top_k + slot, valid, 0)
         p = tl.load(slot_probs + token * top_k + slot, valid, 0)
         wide = e.to(tl.int32)
         position = tl.sum((valid[None, :] & (wide[None, :] < wide[:, None])).to(tl.int32), axis=1)
-        wanted = ((code >> (4 * slot).to(tl.int64)) & 15).to(tl.int32)
+        wanted = tl.zeros((k_block,), tl.int32)
+        used = slot >= top_k
+        weight = 1
+        for s in tl.static_range(top_k - 1, -1, -1):  # weights (top_k - 1 - s)!, smallest first
+            weight = weight * (top_k - 1 - s) if s < top_k - 1 else 1
+        for s in tl.static_range(top_k):
+            digit = (lehmer // weight) % (top_k - s)
+            free = (~used).to(tl.int32)
+            order = tl.cumsum(free) - free
+            chosen = tl.sum(tl.where((free != 0) & (order == digit), slot, 0))
+            wanted = tl.where(slot == s, chosen, wanted)
+            used = used | (slot == chosen)
+            weight = weight // (top_k - 1 - s) if s < top_k - 1 else 1
         source = tl.sum(tl.where(valid[None, :] & (position[None, :] == wanted[:, None]), slot[None, :], 0), axis=1)
         tl.store(slot_ids + token * top_k + slot, tl.gather(e, source, 0), valid)
         tl.store(slot_probs + token * top_k + slot, tl.gather(p, source, 0), valid)
@@ -169,8 +192,8 @@ def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexp
 def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None, set_code="alphabet"):
     """set_code: "alphabet" (window-alphabet rank, section 16) or "mask" (one int32 bit mask per token, <= 32 experts)."""
     tokens, top_k = ids.shape
-    if top_k > 8:
-        raise ValueError("exception codes hold at most 8 slots")
+    if top_k > 8 or tokens > 65536:
+        raise ValueError("exception codes hold at most 8 slots and 65,536 tokens")
     if capacity is None:
         capacity = max(16, tokens // 16)
     ids, probs = ids.contiguous(), probs.contiguous()
@@ -178,7 +201,7 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
         base = mask_route.prepare_mask_route(ids, probs, experts, window_tokens=window_tokens)
     else:
         base = alphabet_route.prepare_alphabet_route(ids, probs, experts, window_tokens=window_tokens)
-    exceptions = torch.empty(capacity, dtype=torch.int64, device=ids.device)
+    exceptions = torch.empty(capacity, dtype=torch.int32, device=ids.device)
     count = torch.zeros(1, dtype=torch.int32, device=ids.device)
     _exceptions[(triton.cdiv(tokens, 64),)](ids, probs, exceptions, count, tokens, capacity, top_k,
                                             triton.next_power_of_2(top_k), 64)
@@ -203,7 +226,7 @@ def resident_bytes(route, *, allocated=False):
         set_bytes = base.masks.nbytes + base.offsets.nbytes + base.checkpoints.nbytes
     else:
         set_bytes = alphabet_route.resident_bytes(base)
-    return set_bytes + 8 * used + route.count.nbytes
+    return set_bytes + 4 * used + route.count.nbytes
 
 
 def workspaces(route, tokens):

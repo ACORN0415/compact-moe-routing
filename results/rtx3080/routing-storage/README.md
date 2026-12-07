@@ -53,9 +53,9 @@ ordered combine can reconstruct the ranks in place.
 - Smallest strictly lossless route (section 26): store each token's expert
   set and recover the slot order by sorting the stored probabilities, with an
   exception list for ties. It restores the router's exact ID and probability
-  tensors in all 238 checks. Resident bytes fall 55% (Granite) and 19% (Qwen)
-  below checkpoints plus UInt8 IDs, at 2.6–3.7× the map time. A bit-mask
-  variant for up to 32 experts saves 43% at about 2× the map time.
+  tensors in all 238 checks. Resident bytes fall 58% (Granite) and 20–22%
+  (Qwen) below checkpoints plus UInt8 IDs, at 2.6–3.8× the map time. A
+  bit-mask variant for up to 32 experts saves 46% at about 2× the map time.
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
   router's ID tensor dominates the resident route. Entropy-coding the IDs
   with the free per-window counts saves at most 18% for Qwen and 7% for
@@ -6688,8 +6688,9 @@ order. Only 1,640 tokens (1.67%) contain a tie.
 3. At lookup, sort each token's eight probabilities in descending order, with
    ties broken by ascending expert ID. This restores the slot order.
 4. Keep an exception for every token whose real order differs from that rule.
-   An exception is one int64: the token index plus a 4-bit position per slot.
-   A small kernel patches those tokens after the sort.
+   An exception is one int32: the token index (16 bits) plus the Lehmer code
+   of the token's slot permutation (16 bits, enough for eight slots). A small
+   kernel patches those tokens after the sort.
 
 The implementation uses three lookup kernels:
 
@@ -6743,7 +6744,9 @@ matched the reference maps and combine. The exception count ranged from 0 to
 `python -m experiments.compact_moe_route.check_prob_order_graph OUT.csv --granite GRANITE_ROUTE_PT`.
 
 The adversarial cases are still exact when the exception arena is large
-enough. They need 8 B per token there, which is more than UInt8 IDs.
+enough. They need 4 B per token there. That is twice the 2 B per token
+(`log2(8!)` ≈ 15.3 bits) that the order saves, so the route then loses to
+plain packed IDs.
 
 ### Bytes and time
 
@@ -6752,27 +6755,27 @@ entries. The arena must be fixed in advance for CUDA Graph capture. The
 checkpoint route is charged UInt8 IDs.
 
 Times are medians in µs at a 512-token window, from 31 shuffled rounds. The
-same-code control stayed within ±5% for every stage except the 12,288-token
-combine. External load was present (GPU utilization 37–100%, median 83%).
+same-code control stayed within ±6% for every stage. This run had no external
+video decode load (decoder 0%), so the 12,288-token combine is resolved too.
 
 | Case | Method | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Granite 2,048 | mixed arrays | 65,664 | 41.7 | 539,136 | 2.5 | 1.2 | 1.00 |
-| Granite 2,048 | Elias–Fano cutoffs | 17,024 | 11.4 | 18,944 | 3.3 | 3.2 | 1.03–1.04 |
-| Granite 2,048 | checkpoint 512 | 16,704 | 4.6 | 1,024 | 3.8 | 3.7 | 1.03–1.04 |
-| Granite 2,048 | order-free alphabet (section 16) | 6,484 | 24.6 | 43,008 | 12.6 | — | 1.19–1.20 |
-| Granite 2,048 | **probability order** | **7,512** | 28.3 | 43,008 | 10.0 | 11.6 | 1.20–1.21 |
-| Granite 2,048 | **probability order, bit-mask sets** | 9,540 | 17.9 | 43,520 | 6.0 | 7.6 | 1.12 |
-| Qwen 2,048 | mixed arrays | 66,560 | 43.5 | 539,136 | 2.1 | 1.2 | 1.00 |
-| Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.9 | 34,816 | 4.1 | 4.0 | 1.02–1.03 |
-| Qwen 2,048 | checkpoint 512 | 18,944 | 5.1 | 2,560 | 4.0 | 3.9 | 1.02–1.03 |
-| Qwen 2,048 | order-free alphabet (section 16) | 14,548 | 27.3 | 54,272 | 19.1 | — | 1.17–1.50 |
-| Qwen 2,048 | **probability order** | **15,576** | 30.8 | 54,272 | 11.2 | 12.7 | 1.12–1.13 |
-| Qwen 12,288 | mixed arrays | 590,848 | 51.7 | 3,187,200 | 3.7 | 1.7 | 1.00 |
-| Qwen 12,288 | Elias–Fano cutoffs | 148,480 | 21.2 | 198,656 | 7.2 | 6.7 | unresolved |
-| Qwen 12,288 | checkpoint 512 | 111,104 | 5.4 | 12,800 | 7.1 | 7.0 | unresolved |
-| Qwen 12,288 | order-free alphabet (section 16) | 83,556 | 27.8 | 311,808 | 20.6 | — | unresolved |
-| Qwen 12,288 | **probability order** | **89,704** | 32.4 | 311,808 | 24.2 | 25.7 | unresolved |
+| Granite 2,048 | mixed arrays | 65,664 | 41.3 | 539,136 | 2.5 | 1.2 | 1.00 |
+| Granite 2,048 | Elias–Fano cutoffs | 17,024 | 11.1 | 18,944 | 3.2 | 3.1 | 1.03–1.04 |
+| Granite 2,048 | checkpoint 512 | 16,704 | 4.6 | 1,024 | 3.7 | 3.7 | 1.02–1.04 |
+| Granite 2,048 | order-free alphabet (section 16) | 6,484 | 24.1 | 43,008 | 12.4 | — | 1.16–1.21 |
+| Granite 2,048 | **probability order** | **7,000** | 27.9 | 43,008 | 9.8 | 12.0 | 1.18–1.23 |
+| Granite 2,048 | **probability order, bit-mask sets** | 9,028 | 17.8 | 43,008 | 5.8 | 8.0 | 1.10–1.14 |
+| Qwen 2,048 | mixed arrays | 66,560 | 43.1 | 539,136 | 2.0 | 1.2 | 1.00 |
+| Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.8 | 34,816 | 4.1 | 4.0 | 1.02–1.03 |
+| Qwen 2,048 | checkpoint 512 | 18,944 | 5.0 | 2,560 | 4.1 | 4.0 | 1.02 |
+| Qwen 2,048 | order-free alphabet (section 16) | 14,548 | 26.7 | 54,272 | 18.8 | — | 1.16 |
+| Qwen 2,048 | **probability order** | **15,064** | 30.6 | 54,272 | 11.5 | 13.4 | 1.12 |
+| Qwen 12,288 | mixed arrays | 590,848 | 51.6 | 3,187,200 | 3.7 | 1.7 | 1.00 |
+| Qwen 12,288 | Elias–Fano cutoffs | 148,480 | 21.1 | 198,656 | 7.4 | 6.8 | 1.01–1.02 |
+| Qwen 12,288 | checkpoint 512 | 111,104 | 5.2 | 12,800 | 7.1 | 6.9 | 1.00 |
+| Qwen 12,288 | order-free alphabet (section 16) | 83,556 | 27.6 | 311,808 | 19.9 | — | 1.02 |
+| Qwen 12,288 | **probability order** | **86,632** | 31.9 | 311,808 | 24.1 | 26.2 | 1.02–1.03 |
 
 The order-free alphabet row does not keep slot order. It is listed only to
 show what restoring the order costs on top of it.
@@ -6783,32 +6786,32 @@ The order rule does not depend on how the sets are stored. For models with at
 most 32 experts, one int32 bit mask per token (section 11) replaces the
 window-alphabet rank. Decoding a mask needs no table search.
 
-On Granite this variant holds 9,540 B, which is 43% below the checkpoint
-route with UInt8 IDs. It prepares in 17.9 µs and builds the FC1 and rank maps
-in 6.0 and 7.6 µs, about 1.6–2.1× the checkpoint route. Its combine costs 12%
-more than mixed arrays. It does not apply to Qwen's 256 experts.
+On Granite this variant holds 9,028 B, which is 46% below the checkpoint
+route with UInt8 IDs. It prepares in 17.8 µs and builds the FC1 and rank maps
+in 5.8 and 8.0 µs, about 1.6–2.2× the checkpoint route. Its combine costs
+10–14% more than mixed arrays. It does not apply to Qwen's 256 experts.
 
 ### What this shows
 
 - **Bytes.** This is the smallest strictly lossless route measured so far. It
-  is 55% below the checkpoint route with UInt8 IDs on Granite and 18–19%
+  is 58% below the checkpoint route with UInt8 IDs on Granite and 20–22%
   below it on Qwen. The gain equals the slot order's `log2(k!)` bits per
   token (1.91 bits per assignment) plus the window-alphabet set saving, minus
   the exception arena.
 - **Time.** It is slower than the checkpoint route in every stage:
-  - FC1 and rank maps take 2.6–3.7× the checkpoint route's time.
-  - The combine costs 19–21% more than mixed arrays on Granite and 12–13%
-    more on 2,048 Qwen tokens.
+  - FC1 and rank maps take 2.6–3.8× the checkpoint route's time.
+  - The combine costs 18–23% more than mixed arrays on Granite, 12% more on
+    2,048 Qwen tokens and 2–3% more on 12,288 Qwen tokens.
   - Preparation takes 28–32 µs. That is 6× the checkpoint route, but below
-    mixed arrays (0.62–0.71×).
+    mixed arrays (0.59–0.72×).
 - **Where the time goes.** The cost is the set code, not the order. With the
   fused 16-way decode the route is as fast as or faster than the order-free
   alphabet route it is built on at 2,048 tokens, although it also restores
   the order. At 12,288 tokens the wider probes cost more than they save
-  (24.2 against 20.6 µs for FC1).
+  (24.1 against 19.9 µs for FC1).
 - **Trade-off.** The checkpoint route with UInt8 IDs remains the better
   default. For up to 32 experts, the bit-mask variant is the middle point:
-  43% fewer bytes for about twice the map time. The probability-order route fits when routing state is held for a
+  46% fewer bytes for about twice the map time. The probability-order route fits when routing state is held for a
   long time and read rarely, for example state saved across many layers for a
   later backward pass.
 
@@ -6833,8 +6836,8 @@ keeps 8 significand bits against float16's 11, so it ties more often.
 
 With bfloat16 probabilities the default arena (`tokens / 16`, 6.25%) is too
 small: the worst real Granite layer needs 8.1%. An arena of `tokens / 4`
-covers every row above. It costs 2 B per token, about a quarter of what the
-order saves. Flatter routers tie more often, so the arena must be sized from
+covers every row above. It costs 1 B per token, half of the 2 B per token
+that the order saves. The default arena costs 0.25 B per token. Flatter routers tie more often, so the arena must be sized from
 measured routes of the target model.
 
 **The tie-break direction matters little.** Breaking ties by descending
@@ -6856,7 +6859,7 @@ Limits:
   float16 probabilities in slot order), so the saving applies to state held
   between lookups, not to the lookup's own peak.
 - The two-level search covers at most 256 experts.
-- Exception codes hold at most eight slots.
+- Exception codes hold at most eight slots and 65,536 tokens.
 - The stored probabilities are in expert order. A consumer that needs
   slot-order probabilities must run the restore step.
 
