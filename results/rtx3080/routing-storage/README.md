@@ -8822,11 +8822,12 @@ What this shows:
   0.979 on Qwen 2,048 tokens, 0.902 on Granite).
 - The layer's peak allocation above inputs and weights falls 38–54%. That
   comes almost entirely from the reduction, which never materializes the
-  gathered (tokens, top-k, hidden) tensor; the route itself is 0.1% of the
-  baseline peak (0.07–0.14%), so the smaller route is not what lowers it.
+  gathered (tokens, top-k, hidden) tensor; the stored maps are 0.07–0.13% of
+  the baseline peak, so the smaller route is not what lowers it.
 - Only the checkpoint output equals the slot-order FP32 reference bitwise in
-  all 12 cases. The sum-based baselines match in 3–4 of 12 (difference up to
-  1.2e-4), because their accumulation order is not the slot order.
+  all 12 cases. Each sum-based baseline matches in 3 of 12 (difference up to
+  2.4e-4 for the gathered sum, 9.8e-4 for `index_add_`), because their
+  accumulation order is not the slot order.
 
 Limits:
 
