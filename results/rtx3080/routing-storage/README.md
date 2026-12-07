@@ -56,6 +56,25 @@ ordered combine can reconstruct the ranks in place.
   tensors in all 238 checks. Resident bytes fall 58% (Granite) and 20–22%
   (Qwen) below checkpoints plus UInt8 IDs, at 2.6–3.8× the map time. A
   bit-mask variant for up to 32 experts saves 46% at about 2× the map time.
+- Current frontier of strictly lossless (slot-order-preserving) routes, from
+  the section 26 run without external decode load. Bytes charge UInt8 router
+  IDs where a route reads them. Combine is the ratio to mixed arrays.
+
+  | Granite, 2,048 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
+  |---|---:|---:|---:|---:|---:|
+  | mixed arrays | 65,664 | 41.3 | 2.5 | 1.2 | 1.00 |
+  | Elias–Fano cutoffs | 17,024 | 11.1 | 3.2 | 3.1 | 1.03–1.04 |
+  | checkpoint 512 | 16,704 | 4.6 | 3.7 | 3.7 | 1.02–1.04 |
+  | probability order, bit-mask sets | 9,028 | 17.8 | 5.8 | 8.0 | 1.10–1.14 |
+  | probability order, alphabet sets | 7,000 | 27.9 | 9.8 | 12.0 | 1.18–1.23 |
+
+  | Qwen, 12,288 tokens | Resident B | Prep µs | FC1 µs | rank µs | Combine |
+  |---|---:|---:|---:|---:|---:|
+  | mixed arrays | 590,848 | 51.6 | 3.7 | 1.7 | 1.00 |
+  | Elias–Fano cutoffs | 148,480 | 21.1 | 7.4 | 6.8 | 1.01–1.02 |
+  | checkpoint 512 | 111,104 | 5.2 | 7.1 | 6.9 | 1.00 |
+  | probability order, alphabet sets | 86,632 | 31.9 | 24.1 | 26.2 | 1.02–1.03 |
+
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
   router's ID tensor dominates the resident route. Entropy-coding the IDs
   with the free per-window counts saves at most 18% for Qwen and 7% for
