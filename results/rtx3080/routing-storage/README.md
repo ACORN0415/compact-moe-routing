@@ -8673,7 +8673,7 @@ lane stores the value it loaded itself; only the order test reads other
 slots.
 
 The bit-mask and ranked kernels have the same structure. They never failed
-(0 of 4,800 stress preparations before the fix), probably because their
+(0 of 3,200 stress preparations before the fix), probably because their
 tensors happen to keep a token's slots in one warp, but nothing guaranteed
 it.
 
