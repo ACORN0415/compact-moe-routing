@@ -1052,14 +1052,26 @@ def prepare_checkpoints(ids, experts, *, window_tokens, packed=False, adaptive=F
                            anchor_sample_groups, shifted_anchors, anchor_unit_bytes, grouped_anchors, inline_anchor_groups)
 
 
-def expand_checkpoints(ids, route, destination, *, expert_order):
-    """Recount the original token-by-slot IDs to materialize either stable map."""
+def expand_checkpoints(ids, route, destination, *, expert_order, tile_tokens=None):
+    """Recount the original token-by-slot IDs to materialize either stable map.
+
+    tile_tokens defaults to min(window, 1024 // top_k rounded down to a power of two).
+    "auto" targets about four programs per SM: the largest power of two not above
+    tokens / (4 * SMs), clamped to [window / 16, min(window, 128)] and at least 1.
+    """
     _, top_k = ids.shape
     experts = route.offsets.numel()
     window_routes = route.window_tokens * top_k
     scan_routes = window_routes // 8 if route.packed or route.anchors is not None else window_routes
     promotion_limit = 31 if route.patch_offsets is not None else (0 if route.patches is None else route.patches.shape[1])
-    tile_tokens = min(route.window_tokens, 1 << ((1024 // top_k).bit_length() - 1))
+    if tile_tokens == "auto":
+        tokens = ids.shape[0]
+        sms = torch.cuda.get_device_properties(ids.device).multi_processor_count
+        target = max(1, tokens // (4 * sms))
+        tile_tokens = 1 << (target.bit_length() - 1)
+        tile_tokens = max(1, min(max(tile_tokens, route.window_tokens // 16), route.window_tokens, 128))
+    elif tile_tokens is None:
+        tile_tokens = min(route.window_tokens, 1 << ((1024 // top_k).bit_length() - 1))
     tile_routes = tile_tokens * top_k
     capacity = 0 if route.anchor_directory is None else route.anchors.nbytes // route.anchor_unit_bytes
     with torch.cuda.device(ids.device):

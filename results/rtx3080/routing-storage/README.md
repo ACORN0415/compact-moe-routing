@@ -6432,3 +6432,114 @@ python -m experiments.compact_moe_route.bench_checkpoint_route QWEN_JSONL \
 # all under: flock -x /tmp/rtx3080-research.lock, with
 # nvidia-smi --query-gpu=timestamp,utilization.gpu,utilization.decoder,clocks.sm,memory.used -l 2
 ```
+
+## 24. Size the checkpoint recount tile to the GPU
+
+Section 23 found one weakness in the checkpoint route: its FC1 and rank maps
+cost 1.2–2.0× the cutoffs. The cause is the lookup grid, not the recount
+length.
+
+Each lookup program does two things:
+
+1. It recounts the window prefix before its tile.
+2. It sorts the tile's routes to rank them stably.
+
+The default tile was `min(window, 128)` tokens at top-8, i.e. 1,024 routes.
+A 12,288-token layer then has only 96 programs for 68 SMs, and each one runs
+a 1,024-element bitonic sort. A 2,048-token Granite layer has 16 programs.
+
+The sweep below keeps the checkpoints fixed and changes only the lookup tile.
+The new `"auto"` tile targets about four programs per SM:
+
+- Start from the largest power of two not above `tokens / (4 · SMs)`.
+- Clamp it to the range `window/16` to `min(window, 128)`.
+- The lower clamp keeps the recounted prefix at or below 16 tiles.
+
+This option is for the plain checkpoint route. Packed and anchored routes keep
+their default tile.
+
+Every map at every tile matched the stable-sort reference. Each case times
+the controls in the same process with the same shuffled CUDA Graph replays as
+section 23.
+
+The cases are:
+
+- Qwen layers 0, 19 and 39 at 12,288 tokens.
+- Granite development and validation layers 0, 11 and 23.
+- The uniform 16–256-expert and clustered 256-expert density cases.
+
+**Load and control.** External load was present: GPU utilization had a median
+of 39–40% and a maximum of 60–73%. Run b repeated run a with the same code and
+added `auto`. Between the runs the shared rows drifted 1.8% at the median,
+7.1% at p90 and 10.4% at the maximum.
+
+Results are medians over cases in run b, in µs.
+
+| Case | Map | checkpoint-128 default | checkpoint-128 auto | checkpoint-512 default | checkpoint-512 auto | EF cutoffs | rounded cutoffs | mixed arrays |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen | select | 7.5 | 6.0 | 8.7 | 7.2 | 7.3 | 8.3 | 3.8 |
+| Qwen | rank | 7.9 | 5.9 | 9.2 | 7.0 | 6.6 | 6.7 | 1.7 |
+| Granite | select | 4.8 | 3.0 | 5.7 | 3.8 | 3.3 | 4.1 | 2.5 |
+| Granite | rank | 5.3 | 2.9 | 6.1 | 3.7 | 3.2 | 4.0 | 1.2 |
+| Synthetic | select | 7.3 | 5.6 | 8.4 | 7.0 | 6.6 | 8.2 | 2.4 |
+| Synthetic | rank | 8.1 | 5.5 | 9.2 | 6.6 | 5.1 | 6.4 | 1.7 |
+
+Per case, the `auto` tile compares as follows:
+
+- **Against the old default:** it cuts lookup time by 16–28% on Qwen and
+  33–46% on Granite.
+- **Checkpoint-128 against the Elias–Fano cutoffs:**
+  - Qwen: 0.75–0.88× for `select` and 0.77–1.10× for `rank`.
+  - Granite: 0.88–0.97× for both.
+  - Synthetic: 0.84–1.20×.
+- **Checkpoint-512 against the Elias–Fano cutoffs:**
+  - Qwen: 0.90–1.29×.
+  - Granite: 1.11–1.25×.
+  - Synthetic: 1.00–1.46×.
+
+The fixed tile sizes show that a single size cannot serve both models:
+
+- The best fixed tile is 32–64 tokens for Qwen and 8–16 tokens for Granite at
+  a 128-token window.
+- An 8-token tile at a 512-token window is the slowest choice (12–13 µs on
+  Qwen), because each program then recounts up to 504 tokens.
+
+### What changes in the trade-off
+
+With the right grid, the checkpoint route's lookup cost is no longer a
+structural penalty. Checkpoint-128 matches or beats the Elias–Fano cutoffs
+on every real case. Its bytes then also match the cutoffs, counting the
+router IDs as UInt8:
+
+- Qwen: 147,968 B against 148,480 B.
+- Granite: 17,472 B against 17,024 B.
+
+Checkpoint-512 trades lookup time for bytes:
+
+| Window | Bytes vs EF cutoffs (UInt8 IDs) | Lookup vs EF cutoffs |
+|---|---|---|
+| 128 | about equal (−0.3% Qwen, +2.6% Granite) | 0.75–1.10× |
+| 512 | −25% Qwen, −2% Granite | 0.90–1.29× |
+
+When the IDs are borrowed from the router, the checkpoint metadata is 3×
+(checkpoint-128, Qwen) to 53× (checkpoint-512, Granite) smaller. Preparation
+stays 2–4× faster than the cutoffs (section 23). Mixed arrays still give the
+fastest lookups, at about 4× the bytes (counting UInt8 IDs) and a 0.5–3.2 MB
+preparation peak.
+
+Limits:
+
+- Only the plain checkpoint route was swept. The fused combine already uses
+  8-token tiles.
+- The rule uses the SM count of the RTX 3080. It has not been checked on
+  other GPUs.
+- These are timings under load. The same-code control bounds the run-to-run
+  drift at about 10%.
+
+[Sweep run a](checkpoint-tile-sweep-a.csv) ·
+[run b with auto](checkpoint-tile-sweep-b.csv) ·
+[telemetry](checkpoint-tile-sweep-telemetry.csv)
+
+```sh
+python -m experiments.compact_moe_route.checkpoint_tile_sweep QWEN_JSONL GRANITE_ROUTE_PT   # run a and b under the GPU lock
+```
