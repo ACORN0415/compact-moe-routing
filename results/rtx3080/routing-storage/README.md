@@ -5790,3 +5790,54 @@ flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.chec
 flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_order_free OUT.csv \
   --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
 ```
+
+## 14. Rank token sets within each window's expert alphabet
+
+Checkpoints already give every window's per-expert counts. So the decoder
+knows, without extra bytes, which experts occur in a window. A token's
+sorted expert set can be ranked among the `C(a_w, k)` subsets of the
+window's `a_w` active experts instead of `C(E, k)`. The rank width is
+fixed within a window, so random access only needs one uint32 bit offset
+per window (or a prefix sum over the count-derived widths). Decoding is
+the section 13 combinadic decode followed by one lookup into the
+window's compacted active-expert list. This is plain enumerative coding
+(Cover, 1973) over a block-local alphabet. The only new element is that
+the alphabet comes free from checkpoints the route keeps anyway.
+
+`window_alphabet.py` measures sizes on all 40 Qwen layers (4,096-token
+parts) and all 24 Granite layers (both 2,048-token parts). It compares
+the following:
+
+- the fixed combinadic rank (section 12)
+- a global per-layer hot/cold split with a variable-length code (size-only)
+- the window alphabet
+- a per-window Bernoulli code (size-only, needs sequential decoding)
+- the section 10 set bound
+
+Values are bits per assignment. "+ckpt" adds checkpoints, int32 ends
+and, for the alphabet, the window offsets.
+
+| Model | W | Combinadic | Best hot/cold | Alphabet | Bernoulli | Set bound | Combinadic +ckpt | Alphabet +ckpt |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Qwen | 128 | 6.125 | 5.504 (h=32) | 5.121 | 4.379 | 4.077 | 10.250 | 9.277 |
+| Qwen | 256 | 6.125 | 5.504 | 5.435 | 4.593 | 4.386 | 8.250 | 7.576 |
+| Qwen | 512 | 6.125 | 5.504 | 5.679 | 4.797 | 4.660 | 7.250 | 6.812 |
+| Granite | 128 | 3.000 | 2.944 (h=12) | 2.945 | 2.762 | 2.658 | 3.531 | 3.507 |
+| Granite | 512 | 3.000 | 2.944 | 2.980 | 2.803 | 2.769 | 3.156 | 3.144 |
+
+The gain is modest and depends on the model. For Qwen, the alphabet cuts
+the best total (W512) from 7.25 to 6.81 bits per assignment, about 6%.
+At W256 the cut is 8%. Small windows shrink the ranks a lot (4.27 bits
+at W32), but their checkpoints cost far more than that saves. Granite
+uses almost all 32 experts in every window, so the alphabet saves under
+1%. The fixed per-window width still leaves 0.9 bits per assignment for
+Qwen above the Bernoulli reference. Only a sequential entropy coder
+could recover that, which would give up independent per-token decoding.
+No GPU kernel exists for this variant yet. Its size is computed on CPU
+from the same routes, and its timing is not measured.
+[Window alphabet sizes](window-alphabet.csv)
+
+```sh
+python -m experiments.compact_moe_route.window_alphabet results/rtx3080/routing-storage/window-alphabet.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+```
