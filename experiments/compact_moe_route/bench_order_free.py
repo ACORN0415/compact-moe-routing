@@ -8,6 +8,7 @@ Formats, all on the same real routes:
   staged      combinadic ranks decoded once per lookup into a UInt8/Int16 ID
               workspace, then the slot-ordered checkpoint kernels
   alphabet    staged combinadic ranks over each window's active experts
+  delta       staged route coding each token against the previous one
 
 Stages are timed separately inside CUDA Graphs: preparation, the FC1 gather
 map, and the weighted combine of BF16 expert rows. Each round runs every
@@ -27,7 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
-from experiments.compact_moe_route import alphabet_route
+from experiments.compact_moe_route import alphabet_route, delta_route
 from experiments.compact_moe_route.checkpoint_route import combine_checkpoints, expand_checkpoints, prepare_checkpoints
 from experiments.compact_moe_route.combinadic_route import (
     combine_combinadic_route, combine_staged, expand_combinadic_route, expand_staged, prepare_combinadic_route,
@@ -186,6 +187,22 @@ class Alphabet:
         return alphabet_route.resident_bytes(route)
 
 
+class Delta(Alphabet):
+    def prepare(self):
+        return delta_route.prepare_delta_route(self.ids, self.probs, self.experts, window_tokens=self.window)
+
+    def gather(self, route):
+        return delta_route.expand_delta(route, self.ids.shape[0], expert_order=True, workspace=self.workspace,
+                                        destination=self.gather_out, alphabet=self.alphabet, sizes=self.sizes)
+
+    def combine(self, route, source):
+        return delta_route.combine_delta(source, route, self.ids.shape[0], workspace=self.workspace,
+                                         alphabet=self.alphabet, sizes=self.sizes)
+
+    def resident_bytes(self, route):
+        return delta_route.resident_bytes(route)
+
+
 def graph_us(fn, reps, replays):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -259,6 +276,7 @@ def main():
             formats[f"combinadic{w}"] = Combinadic(ids, probs, experts, w)
             formats[f"staged{w}"] = Staged(ids, probs, experts, w)
             formats[f"alphabet{w}"] = Alphabet(ids, probs, experts, w)
+            formats[f"delta{w}"] = Delta(ids, probs, experts, w)
         if args.formats:
             formats = {k: v for k, v in formats.items() if k == "explicit" or k in args.formats}
         labels = list(formats)

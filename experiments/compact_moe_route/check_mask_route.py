@@ -6,7 +6,7 @@ from pathlib import Path
 
 import torch
 
-from experiments.compact_moe_route import alphabet_route
+from experiments.compact_moe_route import alphabet_route, delta_route
 from experiments.compact_moe_route.combinadic_route import (
     combine_combinadic_route, combine_staged, decode_ranks, expand_combinadic_route, expand_staged,
     prepare_combinadic_route,
@@ -116,8 +116,30 @@ class AlphabetFormat(CombinadicFormat):
         return alphabet_route.resident_bytes(route) - route.offsets.nbytes - route.checkpoints.nbytes
 
 
+class DeltaFormat(CombinadicFormat):
+    name = "delta"
+    prepare = staticmethod(delta_route.prepare_delta_route)
+
+    @staticmethod
+    def codes_equal(route, ids, masks):
+        decoded = delta_route.decode_to_workspace(route, ids.shape[0])
+        return torch.equal(decoded.cpu().long(), ids.cpu().long().sort(1).values)
+
+    @staticmethod
+    def expand(route, tokens, expert_order):
+        return delta_route.expand_delta(route, tokens, expert_order=expert_order)
+
+    @staticmethod
+    def combine(source, route, tokens):
+        return delta_route.combine_delta(source, route, tokens)
+
+    @staticmethod
+    def nbytes(route):
+        return delta_route.resident_bytes(route) - route.offsets.nbytes - route.checkpoints.nbytes
+
+
 FORMATS = {"mask": MaskFormat, "combinadic": CombinadicFormat, "combinadic-staged": StagedCombinadicFormat,
-           "alphabet": AlphabetFormat}
+           "alphabet": AlphabetFormat, "delta": DeltaFormat}
 
 
 def check(fmt, ids, probs, experts, window_tokens, hidden, generator):

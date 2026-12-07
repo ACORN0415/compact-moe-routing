@@ -6203,3 +6203,85 @@ g++ -O3 -march=native -std=c++17 -pthread experiments/compact_moe_route/native/r
 python -m experiments.compact_moe_route.segmented_decoder_bench results/rtx3080/routing-storage/segmented-decoder-throughput.csv \
   --decoder ./route_decoder --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
 ```
+
+## 22. Random-access route coded against the previous token
+
+Section 18 showed that tokens share experts with their predecessors. Qwen
+decode tokens share 2.80 of 8 experts with the previous token on average,
+and Granite tokens 3.89. `delta_route.py` uses that inside a lookup route.
+Tokens form groups of R = 32 inside W = 512 checkpoint windows. Each token
+stores j, the number of experts it shares with the previous token, in a
+fixed-width array of `ceil(log2(k+1))` bits. A variable-length stream
+holds two combinadic ranks per token: one for which positions of the
+previous sorted set are kept, and one for which of the window's other
+active experts are new. The first token of a group instead stores its
+window-alphabet rank (section 14). Every field width follows from j and
+the window's active count, so lookups rebuild stream positions with a
+prefix sum and nothing else is stored.
+
+`delta_route_sizes.py` gives the sizes on all 40 Qwen layers (full trace)
+and 24 Granite layers, sweeping W and R. With checkpoints included, W512
+and R32 come to 6.23 bits per assignment for Qwen, against 6.76 for the
+window alphabet and 7.17 for the combinadic rank. For Granite they come
+to 3.05, against 3.15 and 3.16. That model counted a uint32 offset per
+group. The implementation stores none, and instead stores j for group-first
+tokens too (+0.016 bits).
+[Delta route sizes](delta-route-sizes.csv)
+
+A lookup decodes in four kernels plus a prefix sum:
+
+1. Rebuild each window's active list from the checkpoints (section 16).
+2. Compute per-token lengths from j.
+3. Prefix-sum the lengths into stream positions.
+4. Unrank both combinadic fields for every token in parallel. These
+   binary searches do not depend on the previous token.
+5. Run one short serial pass per group. In R register steps it maps kept
+   positions and new indices through the previous set, sorts them and
+   writes the UInt8/Int16 workspace for the checkpoint kernels.
+
+A first version that ran everything in the serial pass needed 1.1-1.5 ms
+per lookup. Splitting out the parallel unranking brought that to about
+60-80 µs. Running one group per program with one warp in the serial pass
+brought the serial stage from 33 to 16 µs on a Qwen layer.
+
+All 159 checks passed bitwise, using the cases of sections 12-16 plus CUDA
+Graph replays.
+[Delta route checks](delta-route-checks.csv)
+
+Paired timing with 6 rounds, under external GPU load (39-100% utilization
+before rounds; same-code control drift median 0.4%, max 11.7%):
+
+| Model | Format (W512) | Resident B | Prepare µs | Gather map µs | Combine µs | Prepare peak B |
+|---|---|---:|---:|---:|---:|---:|
+| Qwen 4096 | checkpoint (borrowed int32 IDs) | 135,680 | 4.7 | 6.5 | 231.6 | 4,608 |
+| Qwen 4096 | staged combinadic | 29,696 | 22.4 | 17.8 | 245.5 | 95,744 |
+| Qwen 4096 | window alphabet | 27,940 | 28.8 | 20.0 | 247.7 | 105,984 |
+| Qwen 4096 | delta | 24,395 | 31.7 | 56.5 | 285.4 | 214,528 |
+| Granite 2048 | checkpoint | 65,856 | 4.2 | 5.8 | 58.4 | 1,024 |
+| Granite 2048 | staged combinadic | 6,464 | 20.2 | 11.0 | 65.1 | 40,448 |
+| Granite 2048 | window alphabet | 6,484 | 24.3 | 12.9 | 66.9 | 43,008 |
+| Granite 2048 | delta | 6,187 | 27.5 | 41.8 | 94.4 | 103,936 |
+
+For Qwen, the delta route is the smallest random-access route so far:
+12.7% below the window alphabet, 17.9% below staged combinadic, and 5.6×
+below checkpoints over borrowed int32 IDs. Its lookups cost more. Per-round
+median ratios against the window alphabet are 2.8× for the gather map and
+1.15× for combine. Prepare is 1.10× slower and needs twice the transient
+peak, because it holds an int64 value and an int32 position per token. For
+Granite the gain is only 4.3% over staged combinadic, and the lookup costs
+3.8× (gather) and 1.45× (combine), so it is not worth it there. The
+remaining lookup overhead is the per-token unranking (about 20 µs on a
+Qwen layer, two binary searches of up to 9 steps per element) and the
+serial group pass (about 16 µs). Shorter groups would trade size for both.
+The routes still drop the router's slot order (section 10).
+[Delta route timing](delta-timing.csv)
+
+```sh
+python -m experiments.compact_moe_route.delta_route_sizes results/rtx3080/routing-storage/delta-route-sizes.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.check_mask_route \
+  results/rtx3080/routing-storage/delta-route-checks.csv --format delta --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_order_free OUT.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL --force --rounds 6 \
+  --formats checkpoint512 staged512 alphabet512 delta512
+```
