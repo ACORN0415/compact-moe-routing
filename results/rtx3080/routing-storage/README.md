@@ -8438,3 +8438,200 @@ Limits:
 [stage timing](prob-order-timing.csv) · [whole layers](full-layer-routes.csv) ·
 [reuse](route-reuse.csv) · [backward lookups](backward-lookups.csv)
 
+## 40. All routes in one run after sections 36–39
+
+Section 34's table predates the window-aligned packed words (36), the fused
+alphabet route (38) and ranked masks (39). This section repeats it from one
+run of `bench_prob_order.py` with the current code, so every number below
+was measured under the same condition.
+
+Protocol as in section 34: all four controls and all strictly lossless
+routes, prepared and looked up on the same inputs, every output checked
+against the stable-sort reference before timing; CUDA-graph batched calls,
+31 shuffled rounds, combine as the per-round ratio to mixed arrays. No
+external decode load during the run (mean GPU utilization 68% from this
+process, decoder 0%); the same-code control was within ±1%. Times are
+medians over the cases of a group and byte ranges cover them.
+
+- Resident bytes charge UInt8 router IDs to the routes that read them and
+  the whole exception arena to the probability-order routes (direction bit
+  on, default arena of tokens / 32 entries).
+- The preparation peak of the UInt8 checkpoint route excludes the UInt8 copy
+  of the router IDs, which the benchmark makes once outside the timed call.
+- Ranked masks also use the shared 131 KB decode table (section 39).
+- Bit masks and ranked masks exist for up to 32 experts.
+
+**JetMoE, 2,048 tokens, 8 experts** (4 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 16,416 | 28.3 | 81,920 | 2.0 | 1.1 | 1.00 |
+| sampled bidirectional bitmap (control) | 6,304 | 2.9 | 3,072 | 8.7 | 1.4 | 1.00–1.01 |
+| rounded cutoffs (control) | 3,744 | 7.9 | 5,632 | 3.4 | 3.4 | 1.42–1.43 |
+| Elias–Fano cutoffs (control) | 3,232 | 10.4 | 5,632 | 2.5 | 2.5 | 1.34–1.35 |
+| checkpoints, UInt8 IDs | 4,176 | 2.7 | 1,024 | 2.4 | 2.4 | 1.03–1.04 |
+| checkpoints, bit-packed IDs | 1,728 | 3.1 | 3,072 | 2.6 | 2.6 | 1.04–1.05 |
+| probability order, bit masks | 2,644 | 5.0 | 12,800 | 2.0 | 2.4 | 1.04–1.05 |
+| probability order, ranked masks | 1,876 | 6.1 | 12,288 | 2.2 | 2.6 | 1.05–1.06 |
+| probability order, alphabet sets | 1,896 | 5.8 | 13,312 | 4.3 | 4.5 | 1.09–1.10 |
+
+**JetMoE, 4,096 tokens, 8 experts** (4 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 32,800 | 86.1 | 273,920 | 2.6 | 1.2 | 1.00 |
+| sampled bidirectional bitmap (control) | 12,576 | 3.2 | 5,120 | 16.6 | 1.6 | 1.01–1.02 |
+| rounded cutoffs (control) | 7,712 | 7.9 | 9,216 | 3.7 | 3.7 | 1.58 |
+| Elias–Fano cutoffs (control) | 6,432 | 10.4 | 8,192 | 2.8 | 2.8 | 1.36–1.37 |
+| checkpoints, UInt8 IDs | 8,336 | 2.8 | 1,024 | 2.6 | 2.5 | 1.03–1.04 |
+| checkpoints, bit-packed IDs | 3,440 | 3.1 | 4,608 | 2.8 | 2.8 | 1.04 |
+| probability order, bit masks | 5,268 | 5.1 | 23,040 | 2.1 | 2.5 | 1.04 |
+| probability order, ranked masks | 3,732 | 6.3 | 22,016 | 2.3 | 2.7 | 1.04 |
+| probability order, alphabet sets | 3,768 | 6.0 | 23,040 | 4.8 | 5.1 | 1.06–1.07 |
+
+**Granite, 2,048 tokens, 32 experts** (6 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 65,664 | 41.3 | 539,136 | 2.4 | 1.2 | 1.00 |
+| sampled bidirectional bitmap (control) | 25,216 | 3.5 | 9,216 | 14.2 | 2.0 | 1.04 |
+| rounded cutoffs (control) | 19,072 | 8.6 | 20,992 | 4.0 | 3.9 | 1.06–1.08 |
+| Elias–Fano cutoffs (control) | 17,024 | 11.3 | 18,944 | 3.2 | 3.1 | 1.03–1.04 |
+| checkpoints, UInt8 IDs | 16,704 | 3.3 | 1,024 | 3.7 | 3.7 | 1.03–1.04 |
+| checkpoints, bit-packed IDs | 11,248 | 4.1 | 12,288 | 4.2 | 4.2 | 1.03–1.04 |
+| probability order, bit masks | 9,028 | 6.2 | 43,520 | 3.0 | 5.1 | 1.03–1.04 |
+| probability order, ranked masks | 6,980 | 7.2 | 41,984 | 4.0 | 6.0 | 1.05–1.06 |
+| probability order, alphabet sets | 6,936–7,000 | 7.2 | 43,008 | 8.8 | 9.3 | 1.13–1.16 |
+
+**Qwen, 2,048 tokens, 256 experts** (3 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 66,560 | 43.0 | 539,136 | 2.0 | 1.2 | 1.00 |
+| sampled bidirectional bitmap (control) | 87,040 | 8.9 | 70,656 | 9.1 | 2.1 | 1.03–1.04 |
+| rounded cutoffs (control) | 26,112 | 9.2 | 35,328 | 4.1 | 3.9 | 1.02–1.03 |
+| Elias–Fano cutoffs (control) | 25,600 | 11.6 | 34,816 | 4.0 | 3.9 | 1.02 |
+| checkpoints, UInt8 IDs | 18,944 | 3.8 | 2,560 | 4.0 | 3.9 | 1.02–1.03 |
+| checkpoints, bit-packed IDs | 18,944 | 4.4 | 18,944 | 4.4 | 4.2 | 1.02–1.03 |
+| probability order, alphabet sets | 14,552–15,576 | 8.8 | 54,272 | 10.8 | 11.1 | 1.09–1.11 |
+
+**Qwen, 12,288 tokens, 256 experts** (3 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 590,848 | 51.1 | 3,187,200 | 3.7 | 1.6 | 1.00 |
+| sampled bidirectional bitmap (control) | 541,696 | 9.4 | 444,416 | 37.7 | 5.8 | 1.02–1.03 |
+| rounded cutoffs (control) | 160,768 | 15.1 | 210,944 | 7.8 | 6.4 | 1.01–1.04 |
+| Elias–Fano cutoffs (control) | 148,480 | 21.0 | 198,656 | 7.1 | 6.2 | 1.00–1.01 |
+| checkpoints, UInt8 IDs | 111,104 | 5.2 | 12,800 | 7.0 | 6.7 | 0.99–1.00 |
+| checkpoints, bit-packed IDs | 111,104 | 5.9 | 111,104 | 6.8 | 6.7 | 1.00 |
+| probability order, alphabet sets | 83,816–90,472 | 11.8 | 313,856 | 15.8 | 17.1 | 1.01–1.02 |
+
+**density input, 12,288 tokens, 16 experts** (2 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 589,888 | 48.4 | 3,187,200 | 8.9 | 1.6 | 1.00 |
+| sampled bidirectional bitmap (control) | 126,016 | 6.7 | 28,160 | 95.6 | 3.7 | 1.00–1.02 |
+| rounded cutoffs (control) | 110,656 | 12.7 | 114,688 | 6.8 | 6.7 | 1.09–1.17 |
+| Elias–Fano cutoffs (control) | 86,080 | 18.6 | 90,112 | 4.4 | 4.4 | 1.01–1.02 |
+| checkpoints, UInt8 IDs | 99,104 | 3.8 | 1,536 | 6.4 | 6.4 | 0.99–1.00 |
+| checkpoints, bit-packed IDs | 49,952 | 4.2 | 50,688 | 6.8 | 6.9 | 0.99–1.00 |
+| probability order, bit masks | 28,452 | 8.1 | 226,304 | 3.9 | 8.3 | 0.98–1.00 |
+| probability order, ranked masks | 25,380 | 8.7 | 223,744 | 4.7 | 9.1 | 0.98–1.00 |
+| probability order, alphabet sets | 25,480 | 9.3 | 225,792 | 11.3 | 12.6 | 1.00–1.01 |
+
+**density input, 12,288 tokens, 32 experts** (2 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 589,952 | 48.4 | 3,187,200 | 5.2 | 1.6 | 1.00 |
+| sampled bidirectional bitmap (control) | 153,728 | 13.8 | 55,808 | 52.2 | 4.6 | 1.00–1.01 |
+| rounded cutoffs (control) | 123,008 | 12.9 | 130,048 | 7.1 | 6.5 | 1.05–1.06 |
+| Elias–Fano cutoffs (control) | 101,504 | 18.8 | 108,544 | 5.4 | 5.1 | 1.01 |
+| checkpoints, UInt8 IDs | 99,904 | 4.0 | 2,048 | 6.4 | 6.4 | 0.99–1.00 |
+| checkpoints, bit-packed IDs | 67,168 | 4.7 | 68,096 | 6.6 | 6.6 | 0.99–1.00 |
+| probability order, bit masks | 53,828 | 8.3 | 251,392 | 5.2 | 8.3 | 0.98–1.00 |
+| probability order, ranked masks | 41,540 | 9.3 | 239,616 | 7.2 | 10.2 | 0.99–1.00 |
+| probability order, alphabet sets | 40,424–41,640 | 9.5 | 243,200 | 12.4 | 13.6 | 1.00–1.01 |
+
+**density input, 12,288 tokens, 64 experts** (2 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 590,080 | 51.1 | 3,187,200 | 3.4 | 1.6 | 1.00 |
+| sampled bidirectional bitmap (control) | 209,152 | 5.7 | 111,616 | 29.2 | 5.4 | 1.01–1.02 |
+| rounded cutoffs (control) | 135,424 | 13.2 | 148,480 | 7.4 | 6.3 | 1.02–1.03 |
+| Elias–Fano cutoffs (control) | 116,992 | 19.1 | 130,048 | 5.6 | 4.9 | 1.00–1.01 |
+| checkpoints, UInt8 IDs | 101,504 | 4.4 | 3,584 | 6.6 | 6.6 | 1.00 |
+| checkpoints, bit-packed IDs | 81,920 | 6.3 | 82,432 | 7.0 | 7.0 | 1.00 |
+| probability order, alphabet sets | 53,800–57,064 | 9.9 | 261,632 | 13.5 | 14.6 | 1.01 |
+
+**density input, 12,288 tokens, 128 experts** (2 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 590,336 | 50.7 | 3,187,200 | 2.5 | 1.6 | 1.00 |
+| sampled bidirectional bitmap (control) | 320,000 | 7.0 | 222,208 | 18.1 | 5.9 | 1.01–1.03 |
+| rounded cutoffs (control) | 147,968 | 13.7 | 173,056 | 7.6 | 6.1 | 1.01 |
+| Elias–Fano cutoffs (control) | 132,608 | 19.6 | 157,696 | 6.0 | 4.9 | 1.00–1.01 |
+| checkpoints, UInt8 IDs | 104,704 | 4.7 | 6,656 | 6.8 | 6.5 | 0.99–1.00 |
+| checkpoints, bit-packed IDs | 104,704 | 5.2 | 104,960 | 6.9 | 6.6 | 0.99–1.00 |
+| probability order, alphabet sets | 66,792–72,552 | 11.3 | 283,136 | 14.8 | 16.4 | 1.01–1.02 |
+
+**density input, 12,288 tokens, 224 experts** (2 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 590,720 | 52.8 | 3,187,200 | 2.1 | 1.6 | 1.00 |
+| sampled bidirectional bitmap (control) | 486,272 | 8.8 | 389,120 | 13.2 | 6.2 | 1.01–1.04 |
+| rounded cutoffs (control) | 160,640 | 15.1 | 204,800 | 7.8 | 6.1 | 1.01 |
+| Elias–Fano cutoffs (control) | 149,888 | 24.1 | 194,560 | 6.2 | 5.0 | 1.00–1.01 |
+| checkpoints, UInt8 IDs | 109,504 | 5.2 | 11,776 | 7.2 | 6.9 | 1.00 |
+| checkpoints, bit-packed IDs | 109,504 | 5.8 | 110,080 | 7.0 | 6.6 | 1.00–1.01 |
+| probability order, alphabet sets | 78,696–86,568 | 12.0 | 306,688 | 16.1 | 16.8 | 1.02 |
+
+**density input, 12,288 tokens, 256 experts** (2 cases)
+
+| Route | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
+|---|---:|---:|---:|---:|---:|---:|
+| mixed arrays (control) | 590,848 | 52.0 | 3,187,200 | 2.0 | 1.7 | 1.00 |
+| sampled bidirectional bitmap (control) | 541,696 | 9.5 | 444,416 | 13.1 | 6.3 | 1.01–1.04 |
+| rounded cutoffs (control) | 160,768 | 15.4 | 210,944 | 7.7 | 6.0 | 1.00–1.01 |
+| Elias–Fano cutoffs (control) | 148,480 | 21.1 | 198,656 | 6.5 | 5.3 | 1.00–1.01 |
+| checkpoints, UInt8 IDs | 111,104 | 5.2 | 12,800 | 7.2 | 6.8 | 0.99–1.00 |
+| checkpoints, bit-packed IDs | 111,104 | 5.9 | 111,104 | 7.1 | 6.7 | 0.99–1.00 |
+| probability order, alphabet sets | 81,960–91,240 | 11.9 | 313,856 | 16.6 | 17.6 | 1.01–1.02 |
+
+### Reading the tables
+
+- **Smallest route per case.** Granite: ranked masks (6,980 B), 59% below
+  the best control (Elias–Fano cutoffs, 17,024 B). JetMoE: bit-packed IDs
+  with checkpoints (1,728 B), 47% below. Qwen: alphabet sets
+  (83,816–90,472 B at 12,288 tokens), 39–44% below. Density inputs: ranked
+  masks at 16 and 32 experts (71% and 59% below), alphabet sets from 64
+  experts up.
+- **Preparation.** Every new route prepares faster than both cutoff
+  controls on every case: 2.7–6.3 µs for checkpoint routes, 5.0–9.3 µs for
+  bit and ranked masks, 5.8–12.0 µs for alphabet sets, against 7.9–15.4 µs
+  (rounded) and 10.4–24.1 µs (Elias–Fano). The sampled bitmap prepares in
+  2.9–13.8 µs, but its FC1 map is 2–20× slower than the other compact
+  routes'.
+- **Lookups.** Mixed arrays have the fastest maps (they store them). Among
+  compact routes the bit-mask route has the fastest FC1 map up to 32
+  experts and the checkpoint routes and Elias–Fano cutoffs are within 1 µs
+  of each other elsewhere. Ranked masks add 0.2–2 µs to the bit-mask maps.
+  Alphabet sets remain the slowest maps (4.3–18 µs).
+- **Combine.** At 12,288 tokens every compact route is within 2% of mixed
+  arrays except the sampled bitmap (up to 4%) and the rounded cutoffs with
+  few experts (up to 17%). At 2,048 tokens the
+  checkpoint, bit-mask and ranked-mask routes cost 2–6%, alphabet sets
+  6–16%, and the cutoffs on JetMoE 34–58%.
+- **Which route.** Up to 32 experts with top_k ≥ 4: ranked masks when bytes
+  matter most, bit masks when lookups repeat (section 39). Top-2: bit-packed
+  IDs with checkpoints. More than 32 experts: checkpoints with UInt8 IDs for
+  speed, alphabet sets for bytes; whole Qwen layers differ by less than 1%
+  either way (section 37).
+
+[Stage timing](prob-order-timing.csv) · [telemetry](prob-order-telemetry.csv)
+
