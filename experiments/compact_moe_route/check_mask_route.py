@@ -6,6 +6,7 @@ from pathlib import Path
 
 import torch
 
+from experiments.compact_moe_route import alphabet_route
 from experiments.compact_moe_route.combinadic_route import (
     combine_combinadic_route, combine_staged, decode_ranks, expand_combinadic_route, expand_staged,
     prepare_combinadic_route,
@@ -93,7 +94,30 @@ class StagedCombinadicFormat(CombinadicFormat):
         return combine_staged(source, route, tokens)
 
 
-FORMATS = {"mask": MaskFormat, "combinadic": CombinadicFormat, "combinadic-staged": StagedCombinadicFormat}
+class AlphabetFormat(CombinadicFormat):
+    name = "alphabet"
+    prepare = staticmethod(alphabet_route.prepare_alphabet_route)
+
+    @staticmethod
+    def codes_equal(route, ids, masks):
+        decoded = alphabet_route.decode_to_workspace(route, ids.shape[0])
+        return torch.equal(decoded.cpu().long(), ids.cpu().long().sort(1).values)
+
+    @staticmethod
+    def expand(route, tokens, expert_order):
+        return alphabet_route.expand_alphabet(route, tokens, expert_order=expert_order)
+
+    @staticmethod
+    def combine(source, route, tokens):
+        return alphabet_route.combine_alphabet(source, route, tokens)
+
+    @staticmethod
+    def nbytes(route):
+        return alphabet_route.resident_bytes(route) - route.offsets.nbytes - route.checkpoints.nbytes
+
+
+FORMATS = {"mask": MaskFormat, "combinadic": CombinadicFormat, "combinadic-staged": StagedCombinadicFormat,
+           "alphabet": AlphabetFormat}
 
 
 def check(fmt, ids, probs, experts, window_tokens, hidden, generator):

@@ -5841,3 +5841,104 @@ from the same routes, and its timing is not measured.
 python -m experiments.compact_moe_route.window_alphabet results/rtx3080/routing-storage/window-alphabet.csv \
   --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
 ```
+
+## 15. Timing of the order-free routes (under external load)
+
+`bench_order_free.py` ran with `--force` while another process kept the
+GPU busy. Telemetry before and after each round showed 31-100%
+utilization and SM clocks between 210 and 1,950 MHz. The run kept every
+other guard: CUDA Graph timing, rotated order every round, and a repeated
+same-code control. Control drift had a median of a few percent but
+reached 55% in single rounds, so only medians over the 4 rounds × 3
+layers (× 2 parts for Granite) are reported below. Differences below
+about 20% are not resolved by this run. Hidden width is 1,024 for Granite
+and 2,048 for Qwen. Qwen probabilities are synthetic, because the trace
+has none.
+
+| Model | Format | Prepare µs | Gather map µs | Combine µs | Total µs | Resident B | Prepare peak B |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Granite 2048 | explicit | 62.1 | 0.2 | 55.7 | 118.0 | 131,200 | 539,136 |
+| Granite 2048 | checkpoint128 | 5.3 | 5.1 | 57.9 | 68.3 | 66,624 | 1,536 |
+| Granite 2048 | mask128 | 5.4 | 2.6 | 64.1 | 72.1 | 9,280 | 42,496 |
+| Granite 2048 | combinadic128 | 8.4 | 31.7 | 403.0 | 443.1 | 7,232 | 40,960 |
+| Granite 2048 | staged128 | 8.0 | 9.8 | 65.5 | 83.3 | 7,232 | 40,960 |
+| Granite 2048 | staged512 | 19.9 | 10.8 | 66.6 | 97.2 | 6,464 | 40,448 |
+| Qwen 4096 | explicit | 72.5 | 0.2 | 236.7 | 309.4 | 263,168 | 1,068,544 |
+| Qwen 4096 | checkpoint128 | 4.5 | 5.1 | 239.3 | 248.9 | 147,968 | 16,896 |
+| Qwen 4096 | combinadic128 | 9.3 | 90.0 | 1,810.8 | 1,910.1 | 41,984 | 108,032 |
+| Qwen 4096 | staged128 | 9.3 | 16.3 | 252.8 | 278.4 | 41,984 | 108,032 |
+| Qwen 4096 | staged512 | 21.3 | 17.4 | 253.0 | 291.7 | 29,696 | 95,744 |
+
+The "explicit" gather map is the stored int32 array, so its gather time
+is only the empty graph. Resident bytes for checkpoint routes include
+the borrowed int32 router IDs.
+
+Three results are large enough to survive the noise:
+
+- Decoding inside every lookup tile does not work. The unstaged
+  combinadic combine is 7× (Granite) and 7.6× (Qwen) slower than the
+  checkpoint combine, and W512 makes it worse (940 and 5,097 µs).
+- Staging fixes that. With one decode per lookup, combine is within 6-13%
+  of the checkpoint route. The gather map costs 10-17 µs instead of 5-6,
+  and prepare costs 8-21 µs instead of 5. This keeps 9-22× fewer resident
+  bytes than checkpoints over borrowed IDs and 18-20× fewer than the
+  explicit maps.
+- Prepare scales with the window. One program per window does the
+  sorting and packing, so W512 launches 4× fewer programs than W128 and
+  prepare takes 2.3-2.5× longer.
+
+The Granite expert mask (W128) stays close to the checkpoint route at
+72 vs 68 µs total, with 9,280 resident bytes. At W512 its combine
+slows down (112 µs), because each tile walks a longer window prefix.
+[Order-free timing](order-free-timing.csv)
+
+## 16. Window-alphabet route on CUDA
+
+`alphabet_route.py` implements section 14 as a staged route. Prepare
+runs three kernels. The first takes per-window histograms, which give
+the raw checkpoint counts, each expert's local index and each window's
+bit count. A `cumsum` turns the bit counts into window bit offsets. The
+second packs the local ranks and canonical probabilities. The third
+runs the usual checkpoint scans. A lookup first rebuilds each window's
+ascending active-expert list from the scanned checkpoints and ends, with
+one program per window. It then decodes ranks with a binary search
+bounded by `a_w` instead of `E`, maps local indices through that list
+into the ID workspace, and runs the slot-ordered checkpoint kernels.
+
+All 159 checks passed bitwise, using the cases from sections 12-13:
+96 Granite cases, 20 Qwen cases, the synthetic edge cases (including
+`a_w = k`, where ranks take zero bits) and three CUDA Graph replays with
+changing router outputs.
+[Alphabet route checks](alphabet-route-checks.csv)
+
+Paired timing ran under the same external load as section 15, with 6
+rounds. The ratios below are per-round medians of the alphabet route
+over the staged combinadic route at the same window.
+
+| Model | W | Resident B (staged → alphabet) | Prepare | Gather map | Combine |
+|---|---:|---:|---:|---:|---:|
+| Granite 2048 | 128 | 7,232 → 7,292 | 1.51× | 1.17× | 1.03× |
+| Granite 2048 | 512 | 6,464 → 6,484 | 1.20× | 1.16× | 1.02× |
+| Qwen 4096 | 128 | 41,984 → 37,764 (−10.1%) | 1.49× | 1.08× | 1.01× |
+| Qwen 4096 | 512 | 29,696 → 27,940 (−5.9%) | 1.24× | 1.12× | 1.01× |
+
+Resident bytes match section 14's CPU sizes. For Qwen the alphabet saves
+6-10% of resident bytes. Combine is unchanged within noise, while the
+gather map gets 8-12% slower and prepare 24-49% slower, because prepare
+adds a kernel and a scan. For Granite the window bit offsets cost more
+than the alphabet saves, so the route is slightly larger and slower.
+The window alphabet is therefore worth using only for many-expert
+models whose windows leave experts unused, and only where resident
+bytes matter more than prepare time.
+[Alphabet route timing](alphabet-timing.csv)
+
+```sh
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_order_free OUT.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL --force
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.check_mask_route \
+  results/rtx3080/routing-storage/alphabet-route-checks.csv --format alphabet \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL
+flock -x /tmp/rtx3080-research.lock python -m experiments.compact_moe_route.bench_order_free OUT.csv \
+  --granite GRANITE_ROUTE_PT --qwen QWEN_JSONL --force --rounds 6 \
+  --formats checkpoint128 checkpoint512 staged128 staged512 alphabet128 alphabet512
+```

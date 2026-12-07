@@ -7,6 +7,7 @@ Formats, all on the same real routes:
   combinadic  bit-packed combinadic ranks + checkpoints
   staged      combinadic ranks decoded once per lookup into a UInt8/Int16 ID
               workspace, then the slot-ordered checkpoint kernels
+  alphabet    staged combinadic ranks over each window's active experts
 
 Stages are timed separately inside CUDA Graphs: preparation, the FC1 gather
 map, and the weighted combine of BF16 expert rows. Each round runs every
@@ -26,6 +27,7 @@ import torch
 import triton
 import triton.language as tl
 
+from experiments.compact_moe_route import alphabet_route
 from experiments.compact_moe_route.checkpoint_route import combine_checkpoints, expand_checkpoints, prepare_checkpoints
 from experiments.compact_moe_route.combinadic_route import (
     combine_combinadic_route, combine_staged, expand_combinadic_route, expand_staged, prepare_combinadic_route,
@@ -160,6 +162,30 @@ class Staged(Combinadic):
         return combine_staged(source, route, self.ids.shape[0], workspace=self.workspace)
 
 
+class Alphabet:
+    def __init__(self, ids, probs, experts, window):
+        self.ids, self.probs, self.experts, self.window = ids, probs, experts, window
+        windows = -(-ids.shape[0] // window)
+        self.workspace = torch.empty(ids.shape, dtype=workspace_dtype(experts), device=ids.device)
+        self.gather_out = torch.empty(ids.numel(), dtype=torch.int32, device=ids.device)
+        self.alphabet = torch.empty((windows, experts), dtype=torch.int32, device=ids.device)
+        self.sizes = torch.empty(windows + 1, dtype=torch.int32, device=ids.device)
+
+    def prepare(self):
+        return alphabet_route.prepare_alphabet_route(self.ids, self.probs, self.experts, window_tokens=self.window)
+
+    def gather(self, route):
+        return alphabet_route.expand_alphabet(route, self.ids.shape[0], expert_order=True, workspace=self.workspace,
+                                              destination=self.gather_out, alphabet=self.alphabet, sizes=self.sizes)
+
+    def combine(self, route, source):
+        return alphabet_route.combine_alphabet(source, route, self.ids.shape[0], workspace=self.workspace,
+                                               alphabet=self.alphabet, sizes=self.sizes)
+
+    def resident_bytes(self, route):
+        return alphabet_route.resident_bytes(route)
+
+
 def graph_us(fn, reps, replays):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
@@ -205,7 +231,8 @@ def main():
     parser.add_argument("--replays", type=int, default=15)
     parser.add_argument("--max-util", type=int, default=5)
     parser.add_argument("--idle-samples", type=int, default=30)
-    parser.add_argument("--force", action="store_true", help="time even if the GPU is not idle (not for results)")
+    parser.add_argument("--formats", nargs="+", help="only these format labels (explicit is always kept)")
+    parser.add_argument("--force", action="store_true", help="time even if the GPU is not idle")
     args = parser.parse_args()
     ok, readings = idle(args.idle_samples, args.max_util)
     if not ok and not args.force:
@@ -231,6 +258,9 @@ def main():
                 formats[f"mask{w}"] = Mask(ids, probs, experts, w)
             formats[f"combinadic{w}"] = Combinadic(ids, probs, experts, w)
             formats[f"staged{w}"] = Staged(ids, probs, experts, w)
+            formats[f"alphabet{w}"] = Alphabet(ids, probs, experts, w)
+        if args.formats:
+            formats = {k: v for k, v in formats.items() if k == "explicit" or k in args.formats}
         labels = list(formats)
         for r in range(args.rounds):
             order = labels[r % len(labels):] + labels[:r % len(labels)]
