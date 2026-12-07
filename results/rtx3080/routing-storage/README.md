@@ -40,6 +40,17 @@ ordered combine can reconstruct the ranks in place.
   is unmeasured. Every timing attempt since the checkpoint subsections stopped
   at the baseline check. Windows desktop GPU load (3–42% utilization, video
   decode) was present, and WSL cannot see or stop that load.
+- Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
+  router's ID tensor dominates the resident route. Entropy-coding the IDs
+  with the free per-window counts saves at most 18% for Qwen and 7% for
+  Granite (section 9). Dropping the score order of each token's slots
+  saves much more. The FC1 map is unchanged, and only the combine's
+  summation order changes (section 10). The order-free mask (section 11)
+  and bit-packed combinadic routes (sections 12–13) replace the ID
+  tensor. Their resident bytes for a 2,048-token Granite layer are 8,512
+  and 6,464, compared with 65,856 for int32 IDs plus checkpoints. Every
+  route matched the expert-sorted reference bitwise on all real Qwen and
+  Granite cases. Their timing is pending under the same load condition.
 
 ## 1. Sampled prefixes for the bidirectional bitmap
 
