@@ -28,12 +28,14 @@ from experiments.compact_moe_route.checkpoint_route import combine_checkpoints, 
 
 class ProbOrderRoute(NamedTuple):
     base: alphabet_route.AlphabetRoute  # sets as window-alphabet ranks, probabilities in ascending expert order
-    exceptions: torch.Tensor  # int64 (capacity + 1,): token << 32 | 4-bit positions per slot
+    exceptions: torch.Tensor  # int64 (capacity,): token << 32 | 4-bit positions per slot, in arbitrary order
     count: torch.Tensor  # int32 (1,): exceptions found; lookups are valid only if count <= capacity
 
 
 @triton.jit
-def _exception_codes(ids, probs, codes, tokens, top_k: tl.constexpr, k_block: tl.constexpr, tile: tl.constexpr):
+def _exceptions(ids, probs, exceptions, count, tokens, capacity, top_k: tl.constexpr, k_block: tl.constexpr,
+                tile: tl.constexpr):
+    """Find the tokens whose slot order breaks the rule and append their codes to the arena."""
     token = tl.program_id(0) * tile + tl.arange(0, tile)
     slot = tl.arange(0, k_block)
     valid = (token[:, None] < tokens) & (slot[None, :] < top_k)
@@ -41,55 +43,99 @@ def _exception_codes(ids, probs, codes, tokens, top_k: tl.constexpr, k_block: tl
     e = tl.load(ids + address, valid, 0).to(tl.int32)
     p = tl.load(probs + address, valid, 0).to(tl.float32)
     position = tl.zeros((tile, k_block), tl.int32)
-    for i in tl.static_range(top_k):
-        other = tl.load(ids + token * top_k + i, token < tokens, 0).to(tl.int32)
-        position += (other[:, None] < e).to(tl.int32)
     rank = tl.zeros((tile, k_block), tl.int32)
     for i in tl.static_range(top_k):
         other_p = tl.load(probs + token * top_k + i, token < tokens, 0).to(tl.float32)
         other = tl.load(ids + token * top_k + i, token < tokens, 0).to(tl.int32)
+        position += (other[:, None] < e).to(tl.int32)
         before = (other_p[:, None] > p) | ((other_p[:, None] == p) & (other[:, None] < e))
         rank += before.to(tl.int32)
-    differs = tl.sum((valid & (rank != slot[None, :])).to(tl.int32), axis=1) != 0
-    packed = tl.sum(tl.where(valid, position.to(tl.int64) << (4 * slot[None, :]).to(tl.int64), 0), axis=1)
-    code = tl.where(differs, (token.to(tl.int64) << 32) | packed, -1)
-    tl.store(codes + token, code, token < tokens)
+    differs = (tl.sum((valid & (rank != slot[None, :])).to(tl.int32), axis=1) != 0).to(tl.int32)
+    found = tl.sum(differs)
+    if found != 0:
+        packed = tl.sum(tl.where(valid, position.to(tl.int64) << (4 * slot[None, :]).to(tl.int64), 0), axis=1)
+        first = tl.atomic_add(count, found)  # arena order is arbitrary; every token appears once
+        index = first + tl.cumsum(differs) - differs
+        tl.store(exceptions + index, (token.to(tl.int64) << 32) | packed, (differs != 0) & (index < capacity))
 
 
 @triton.jit
-def _restore(sorted_ids, sorted_probs, slot_ids, slot_probs, tokens, top_k: tl.constexpr, k_block: tl.constexpr,
-             tile: tl.constexpr):
-    token = tl.program_id(0) * tile + tl.arange(0, tile)
+def _radix_search(table, remaining, lo, hi, valid, column: tl.constexpr, row_stride: tl.constexpr,
+                  stride: tl.constexpr):
+    """Advance lo towards the largest m in [lo, hi] with table[m, column] <= remaining, in steps of `stride`."""
+    probe = tl.arange(0, 16)
+    mid = lo[:, None] + probe[None, :] * stride
+    inside = valid[:, None] & (probe[None, :] > 0) & (mid <= hi[:, None])
+    value = tl.load(table + mid.to(tl.int64) * row_stride + column, inside, 0)
+    taken = tl.sum((inside & (value <= remaining[:, None])).to(tl.int32), axis=1)
+    lo = lo + taken * stride
+    return lo, tl.minimum(hi, lo + stride - 1)
+
+
+@triton.jit
+def _decode_restore(words, bit_offsets, table, alphabet, sizes, sorted_probs, slot_ids, slot_probs, tokens,
+                    experts: tl.constexpr, top_k: tl.constexpr, k_block: tl.constexpr, wide: tl.constexpr,
+                    window_tokens: tl.constexpr, block: tl.constexpr):
+    """Unrank each token's expert set and write IDs and probabilities in descending-probability order."""
+    token = tl.program_id(0) * block + tl.arange(0, block)
+    valid = token < tokens
+    window = token // window_tokens
+    start = tl.load(bit_offsets + window, valid, 0)
+    n = tl.minimum(tokens - window * window_tokens, window_tokens)
+    width = (tl.load(bit_offsets + window + 1, valid, 0) - start) // n
+    bit = start.to(tl.int64) + (token - window * window_tokens).to(tl.int64) * width
+    index = bit >> 5
+    shift = (bit & 31).to(tl.int64)
+    w0 = tl.load(words + index, valid, 0).to(tl.uint32).to(tl.int64)
+    w1 = tl.load(words + index + 1, valid & (width + shift > 32), 0).to(tl.uint32).to(tl.int64)
+    w2 = tl.load(words + index + 2, valid & (width + shift > 64), 0).to(tl.uint32).to(tl.int64)
+    low = (w0 | (w1 << 32)).to(tl.uint64) >> shift.to(tl.uint64)
+    high = tl.where(shift > 0, (w2.to(tl.uint64) << (64 - shift).to(tl.uint64)), 0)
+    remaining = (low | high).to(tl.int64) & ((tl.full((), 1, tl.int64) << width.to(tl.int64)) - 1)
     column = tl.arange(0, k_block)
-    valid = (token[:, None] < tokens) & (column[None, :] < top_k)
+    local = tl.zeros((block, k_block), tl.int32)
+    upper = tl.load(sizes + window + 1, valid, top_k)
+    for i in tl.static_range(top_k, 0, -1):
+        lo = tl.full(token.shape, i - 1, tl.int32)
+        hi = upper - 1
+        if wide:
+            lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 16)
+        lo, hi = _radix_search(table, remaining, lo, hi, valid, i, top_k + 1, 1)
+        remaining -= tl.load(table + lo.to(tl.int64) * (top_k + 1) + i, valid, 0)
+        local = tl.where(column[None, :] == i - 1, lo[:, None], local)
+        upper = lo
+    present = valid[:, None] & (column[None, :] < top_k)
+    e = tl.load(alphabet + window[:, None] * experts + local, present, 0)
     address = token[:, None] * top_k + column[None, :]
-    e = tl.load(sorted_ids + address, valid, 0)
-    raw = tl.load(sorted_probs + address, valid, 0)
+    raw = tl.load(sorted_probs + address, present, 0)
     p = raw.to(tl.float32)
-    rank = tl.zeros((tile, k_block), tl.int32)
+    rank = tl.zeros((block, k_block), tl.int32)
     for i in tl.static_range(top_k):
-        other = tl.load(sorted_probs + token * top_k + i, token < tokens, 0).to(tl.float32)
+        other = tl.load(sorted_probs + token * top_k + i, valid, 0).to(tl.float32)
         before = (other[:, None] > p) | ((other[:, None] == p) & (i < column[None, :]))
         rank += before.to(tl.int32)
     target = token[:, None] * top_k + rank
-    tl.store(slot_ids + target, e, valid)
-    tl.store(slot_probs + target, raw, valid)
+    tl.store(slot_ids + target, e, present)
+    tl.store(slot_probs + target, raw, present)
 
 
 @triton.jit
-def _patch(sorted_ids, sorted_probs, slot_ids, slot_probs, exceptions, count, top_k: tl.constexpr,
-           k_block: tl.constexpr):
+def _patch(slot_ids, slot_probs, exceptions, count, capacity, top_k: tl.constexpr, k_block: tl.constexpr):
+    """Rewrite one exception token from the default order to its stored slot order."""
     index = tl.program_id(0)
-    if index < tl.load(count):
+    if index < tl.minimum(tl.load(count), capacity):
         code = tl.load(exceptions + index)
         token = (code >> 32).to(tl.int32)
         slot = tl.arange(0, k_block)
-        position = ((code >> (4 * slot).to(tl.int64)) & 15).to(tl.int32)
         valid = slot < top_k
-        e = tl.load(sorted_ids + token * top_k + position, valid, 0)
-        p = tl.load(sorted_probs + token * top_k + position, valid, 0)
-        tl.store(slot_ids + token * top_k + slot, e, valid)
-        tl.store(slot_probs + token * top_k + slot, p, valid)
+        e = tl.load(slot_ids + token * top_k + slot, valid, 0)
+        p = tl.load(slot_probs + token * top_k + slot, valid, 0)
+        wide = e.to(tl.int32)
+        position = tl.sum((valid[None, :] & (wide[None, :] < wide[:, None])).to(tl.int32), axis=1)
+        wanted = ((code >> (4 * slot).to(tl.int64)) & 15).to(tl.int32)
+        source = tl.sum(tl.where(valid[None, :] & (position[None, :] == wanted[:, None]), slot[None, :], 0), axis=1)
+        tl.store(slot_ids + token * top_k + slot, tl.gather(e, source, 0), valid)
+        tl.store(slot_probs + token * top_k + slot, tl.gather(p, source, 0), valid)
 
 
 def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity=None):
@@ -100,18 +146,16 @@ def prepare_prob_order_route(ids, probs, experts, *, window_tokens=512, capacity
         capacity = max(16, tokens // 16)
     ids, probs = ids.contiguous(), probs.contiguous()
     base = alphabet_route.prepare_alphabet_route(ids, probs, experts, window_tokens=window_tokens)
-    codes = torch.empty(tokens, dtype=torch.int64, device=ids.device)
-    _exception_codes[(triton.cdiv(tokens, 64),)](ids, probs, codes, tokens, top_k, triton.next_power_of_2(top_k), 64)
-    flagged = codes >= 0
-    index = flagged.cumsum(0) - 1
-    target = torch.where(flagged & (index < capacity), index, capacity)
-    exceptions = torch.zeros(capacity + 1, dtype=torch.int64, device=ids.device).scatter_(0, target, codes)
-    return ProbOrderRoute(base, exceptions, flagged.sum(dtype=torch.int32).reshape(1))
+    exceptions = torch.empty(capacity, dtype=torch.int64, device=ids.device)
+    count = torch.zeros(1, dtype=torch.int32, device=ids.device)
+    _exceptions[(triton.cdiv(tokens, 64),)](ids, probs, exceptions, count, tokens, capacity, top_k,
+                                            triton.next_power_of_2(top_k), 64)
+    return ProbOrderRoute(base, exceptions, count)
 
 
 def resident_bytes(route, *, allocated=False):
     """Base route plus the exceptions in use (or the whole arena with allocated=True)."""
-    capacity = route.exceptions.numel() - 1
+    capacity = route.exceptions.numel()
     used = capacity if allocated else min(int(route.count), capacity)
     return alphabet_route.resident_bytes(route.base) + 8 * used + route.count.nbytes
 
@@ -122,35 +166,43 @@ def workspaces(route, tokens):
     experts = base.offsets.numel()
     windows = base.bit_offsets.numel() - 1
     device = base.words.device
-    dtype = alphabet_route.workspace_dtype(experts)
-    return dict(sorted_ids=torch.empty(tokens, base.top_k, dtype=dtype, device=device),
-                slot_ids=torch.empty(tokens, base.top_k, dtype=dtype, device=device),
+    return dict(slot_ids=torch.empty(tokens, base.top_k, dtype=alphabet_route.workspace_dtype(experts), device=device),
                 slot_probs=torch.empty_like(base.probs),
                 alphabet=torch.empty((windows, experts), dtype=torch.int32, device=device),
                 sizes=torch.empty(windows + 1, dtype=torch.int32, device=device))
 
 
-def restore(route, tokens, space):
-    """Rebuild the router's ID and probability tensors in slot order."""
+def restore(route, tokens, space, *, patch=True, block=None):
+    """Rebuild the router's ID and probability tensors in slot order.
+
+    With patch=False the exception tokens stay in the default order, which is
+    enough for the FC1 map because it does not depend on slot order.
+    """
     base = route.base
     top_k = base.top_k
+    experts = base.offsets.numel()
+    windows = base.bit_offsets.numel() - 1
     k_block = triton.next_power_of_2(top_k)
-    alphabet_route.decode_to_workspace(base, tokens, space["sorted_ids"], space["alphabet"], space["sizes"])
-    _restore[(triton.cdiv(tokens, 64),)](space["sorted_ids"], base.probs, space["slot_ids"], space["slot_probs"],
-                                         tokens, top_k, k_block, 64)
-    _patch[(route.exceptions.numel() - 1,)](space["sorted_ids"], base.probs, space["slot_ids"], space["slot_probs"],
-                                            route.exceptions, route.count, top_k, k_block)
+    if experts > 256:
+        raise ValueError("the two-level search covers at most 256 experts")
+    if block is None:
+        block = 16
+    alphabet_route._active_lists[(windows,)](base.checkpoints, base.offsets, space["alphabet"], space["sizes"], experts,
+                                             triton.next_power_of_2(experts), windows)
+    _decode_restore[(triton.cdiv(tokens, block),)](
+        base.words, base.bit_offsets, base.table, space["alphabet"], space["sizes"], base.probs,
+        space["slot_ids"], space["slot_probs"], tokens, experts, top_k, k_block, experts > 16,
+        base.window_tokens, block)
+    if patch:
+        capacity = route.exceptions.numel()
+        _patch[(capacity,)](space["slot_ids"], space["slot_probs"], route.exceptions, route.count, capacity, top_k, k_block)
     return space["slot_ids"], space["slot_probs"]
 
 
 def expand_prob_order(route, tokens, space, destination, *, expert_order):
     """FC1 map (expert_order=True) or the slot-order rank map."""
-    base = route.base
-    if expert_order:  # the stable expert-major map does not depend on slot order
-        ids = alphabet_route.decode_to_workspace(base, tokens, space["sorted_ids"], space["alphabet"], space["sizes"])
-    else:
-        ids, _ = restore(route, tokens, space)
-    return expand_checkpoints(ids, alphabet_route.checkpoint_view(base), destination, expert_order=expert_order,
+    ids, _ = restore(route, tokens, space, patch=not expert_order)
+    return expand_checkpoints(ids, alphabet_route.checkpoint_view(route.base), destination, expert_order=expert_order,
                               tile_tokens="auto")
 
 

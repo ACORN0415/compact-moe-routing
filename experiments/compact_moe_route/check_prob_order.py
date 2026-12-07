@@ -85,8 +85,8 @@ def main():
             count = int(route.count)
             rows.append(dict(model=model, sample=sample, probabilities=kind, tokens=tokens, experts=experts, top_k=top_k,
                              window=window, descending_tokens=descending, tied_tokens=tied, exceptions=count,
-                             default_capacity=default.exceptions.numel() - 1,
-                             fits_default_capacity=count <= default.exceptions.numel() - 1,
+                             default_capacity=default.exceptions.numel(),
+                             fits_default_capacity=count <= default.exceptions.numel(),
                              set_route_bytes=alphabet_route.resident_bytes(route.base), exception_bytes=8 * count,
                              resident_bytes=prob_order_route.resident_bytes(route),
                              uint8_ids_plus_checkpoints=ids.numel() + route.base.offsets.nbytes + route.base.checkpoints.nbytes,

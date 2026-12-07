@@ -6618,6 +6618,18 @@ order. Only 1,640 tokens (1.67%) contain a tie.
    An exception is one int64: the token index plus a 4-bit position per slot.
    A small kernel patches those tokens after the sort.
 
+The implementation uses three lookup kernels:
+
+- One rebuilds each window's active-expert list from the checkpoints.
+- One unranks every token's set and writes IDs and probabilities directly in
+  descending-probability order. Its search over the binomial table uses two
+  16-way steps per slot instead of a 9-step binary search.
+- One patches the exception tokens. The FC1 map skips this kernel, because it
+  does not depend on slot order.
+
+Preparation finds the exceptions in one kernel that appends to the arena with
+an atomic counter.
+
 Lookups rebuild the router's exact `(tokens, top_k)` ID and probability
 tensors and then run the unchanged checkpoint lookups. Correctness does not
 depend on the descending-order assumption. A router that does not sort simply
@@ -6656,23 +6668,29 @@ entries. The arena must be fixed in advance for CUDA Graph capture. The
 checkpoint route is charged UInt8 IDs.
 
 Times are medians in µs at a 512-token window, from 31 shuffled rounds. The
-same-code control stayed within ±4% for every stage except the 12,288-token
-combine. External load was present (median 46% GPU utilization).
+same-code control stayed within ±5% for every stage except the 12,288-token
+combine. External load was present (GPU utilization 38–100%, median 85%).
 
 | Case | Method | Resident B | Prep µs | Prep peak B | FC1 µs | rank µs | Combine vs mixed |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Granite 2,048 | mixed arrays | 65,664 | 41.5 | 539,136 | 2.5 | 1.2 | 1.00 |
+| Granite 2,048 | mixed arrays | 65,664 | 41.7 | 539,136 | 2.5 | 1.2 | 1.00 |
 | Granite 2,048 | Elias–Fano cutoffs | 17,024 | 11.4 | 18,944 | 3.3 | 3.2 | 1.03–1.04 |
-| Granite 2,048 | checkpoint 512 | 16,704 | 4.6 | 1,024 | 3.7 | 3.7 | 1.03–1.04 |
-| Granite 2,048 | **probability order** | **7,512** | 50.3 | 102,400 | 11.0 | 13.9 | 1.24–1.27 |
-| Qwen 2,048 | mixed arrays | 66,560 | 43.8 | 539,136 | 2.0 | 1.2 | 1.00 |
-| Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.9 | 34,816 | 3.9 | 3.8 | 1.02–1.03 |
-| Qwen 2,048 | checkpoint 512 | 18,944 | 5.0 | 2,560 | 4.1 | 4.0 | 1.02–1.03 |
-| Qwen 2,048 | **probability order** | **15,576** | 53.0 | 110,080 | 17.6 | 20.2 | 1.60–1.69 |
-| Qwen 12,288 | mixed arrays | 590,848 | 51.8 | 3,187,200 | 3.7 | 1.7 | 1.00 |
-| Qwen 12,288 | Elias–Fano cutoffs | 148,480 | 21.4 | 198,656 | 6.8 | 6.3 | unresolved |
-| Qwen 12,288 | checkpoint 512 | 111,104 | 5.4 | 12,800 | 7.2 | 7.0 | unresolved |
-| Qwen 12,288 | **probability order** | **89,704** | 55.7 | 649,216 | 19.6 | 23.2 | unresolved |
+| Granite 2,048 | checkpoint 512 | 16,704 | 4.6 | 1,024 | 3.8 | 3.7 | 1.03–1.04 |
+| Granite 2,048 | order-free alphabet (section 16) | 6,484 | 24.6 | 43,008 | 12.6 | — | 1.19–1.20 |
+| Granite 2,048 | **probability order** | **7,512** | 28.3 | 43,008 | 10.0 | 11.6 | 1.19–1.21 |
+| Qwen 2,048 | mixed arrays | 66,560 | 43.5 | 539,136 | 2.1 | 1.2 | 1.00 |
+| Qwen 2,048 | Elias–Fano cutoffs | 25,600 | 11.9 | 34,816 | 4.1 | 4.0 | 1.02–1.03 |
+| Qwen 2,048 | checkpoint 512 | 18,944 | 5.1 | 2,560 | 4.0 | 3.9 | 1.02–1.03 |
+| Qwen 2,048 | order-free alphabet (section 16) | 14,548 | 27.3 | 54,272 | 19.1 | — | 1.17–1.50 |
+| Qwen 2,048 | **probability order** | **15,576** | 30.8 | 54,272 | 11.2 | 12.7 | 1.12–1.13 |
+| Qwen 12,288 | mixed arrays | 590,848 | 51.7 | 3,187,200 | 3.7 | 1.7 | 1.00 |
+| Qwen 12,288 | Elias–Fano cutoffs | 148,480 | 21.2 | 198,656 | 7.2 | 6.7 | unresolved |
+| Qwen 12,288 | checkpoint 512 | 111,104 | 5.4 | 12,800 | 7.1 | 7.0 | unresolved |
+| Qwen 12,288 | order-free alphabet (section 16) | 83,556 | 27.8 | 311,808 | 20.6 | — | unresolved |
+| Qwen 12,288 | **probability order** | **89,704** | 32.4 | 311,808 | 24.2 | 25.7 | unresolved |
+
+The order-free alphabet row does not keep slot order. It is listed only to
+show what restoring the order costs on top of it.
 
 ### What this shows
 
@@ -6681,17 +6699,17 @@ combine. External load was present (median 46% GPU utilization).
   below it on Qwen. The gain equals the slot order's `log2(k!)` bits per
   token (1.91 bits per assignment) plus the window-alphabet set saving, minus
   the exception arena.
-- **Time.** It is the slowest route in every stage:
-  - FC1 and rank maps take 3–5× the checkpoint route's time.
-  - The combine costs 24–27% more than mixed arrays on Granite and 60–69%
+- **Time.** It is slower than the checkpoint route in every stage:
+  - FC1 and rank maps take 2.6–3.7× the checkpoint route's time.
+  - The combine costs 19–21% more than mixed arrays on Granite and 12–13%
     more on 2,048 Qwen tokens.
-  - Preparation takes 50–56 µs, 10× the checkpoint route and slower than
-    mixed arrays.
-- **Where the time goes.** Most of the cost is inherited from the set code,
-  not from restoring the order. The order-free alphabet route alone already
-  takes 12.6–20.4 µs for FC1, and its combine costs 16–53% more at 2,048
-  tokens. Restoring the order adds about 1.4–3 µs to the rank map and 4–13%
-  to the combine.
+  - Preparation takes 28–32 µs. That is 6× the checkpoint route, but below
+    mixed arrays (0.62–0.71×).
+- **Where the time goes.** The cost is the set code, not the order. With the
+  fused 16-way decode the route is as fast as or faster than the order-free
+  alphabet route it is built on at 2,048 tokens, although it also restores
+  the order. At 12,288 tokens the wider probes cost more than they save
+  (24.2 against 20.6 µs for FC1).
 - **Trade-off.** The checkpoint route with UInt8 IDs remains the better
   default. The probability-order route fits when routing state is held for a
   long time and read rarely, for example state saved across many layers for a
@@ -6705,9 +6723,10 @@ Limits:
 - The exception arena has a fixed capacity. A layer with more exceptions than
   the arena holds needs a fallback to stored IDs, which is not built.
   `count` reports the overflow.
-- Lookups use transient workspaces of 4 B per assignment (two UInt8 ID
-  tensors and float16 probabilities), so the saving applies to state held
+- Lookups use transient workspaces of 3 B per assignment (UInt8 IDs and
+  float16 probabilities in slot order), so the saving applies to state held
   between lookups, not to the lookup's own peak.
+- The two-level search covers at most 256 experts.
 - Exception codes hold at most eight slots.
 - The stored probabilities are in expert order. A consumer that needs
   slot-order probabilities must run the restore step.

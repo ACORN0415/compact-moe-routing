@@ -186,7 +186,7 @@ def resident_bytes(route):
     return used + route.bit_offsets.nbytes + route.offsets.nbytes + route.checkpoints.nbytes
 
 
-def decode_to_workspace(route, tokens, workspace=None, alphabet=None, sizes=None):
+def decode_to_workspace(route, tokens, workspace=None, alphabet=None, sizes=None, *, block=64):
     experts = route.offsets.numel()
     windows = route.bit_offsets.numel() - 1
     device = route.words.device
@@ -198,9 +198,9 @@ def decode_to_workspace(route, tokens, workspace=None, alphabet=None, sizes=None
         sizes = torch.empty(windows + 1, dtype=torch.int32, device=device)
     _active_lists[(windows,)](route.checkpoints, route.offsets, alphabet, sizes, experts,
                               triton.next_power_of_2(experts), windows)
-    _decode[(triton.cdiv(tokens, 64),)](route.words, route.bit_offsets, route.table, alphabet, sizes, workspace,
-                                        tokens, experts, route.top_k, triton.next_power_of_2(route.top_k),
-                                        max(1, experts.bit_length()), route.window_tokens, 64)
+    _decode[(triton.cdiv(tokens, block),)](route.words, route.bit_offsets, route.table, alphabet, sizes, workspace,
+                                           tokens, experts, route.top_k, triton.next_power_of_2(route.top_k),
+                                           max(1, experts.bit_length()), route.window_tokens, block)
     return workspace
 
 

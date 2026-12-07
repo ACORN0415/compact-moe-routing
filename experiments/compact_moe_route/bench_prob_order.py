@@ -98,6 +98,7 @@ def main():
         ranks["prob_order"] = partial(prob_order_route.expand_prob_order, route, tokens, space, out, expert_order=False)
         combines["prob_order"] = partial(prob_order_route.combine_prob_order, source, route, tokens, space)
         free = routes["alphabet_order_free"]
+        space = dict(space, sorted_ids=torch.empty_like(space["slot_ids"]))
         selects["alphabet_order_free"] = partial(alphabet_route.expand_alphabet, free, tokens, expert_order=True,
                                                  workspace=space["sorted_ids"], destination=out,
                                                  alphabet=space["alphabet"], sizes=space["sizes"])
