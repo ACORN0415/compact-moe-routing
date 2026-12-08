@@ -9,7 +9,7 @@ GitHub의 `pytorch/pytorch`에는 아무것도 올리지 않았다. 이슈와 PR
 | 저장소 | 브랜치 | 내용 |
 | --- | --- | --- |
 | `ACORN0415/pytorch` | `csr-bf16-sddmm` | 커밋 `f320ed8`(BF16 `sampled_addmm` 직접 커널), `3e589ae`(행 우선 `mat2`를 열 우선으로 복사) |
-| `ACORN0415/pytorch` | `grouped-mm-sm8x` | 커밋 `f8821ae`(SM8x에서 BF16 `grouped_mm`을 CUTLASS 커널 한 번으로 실행) |
+| `ACORN0415/pytorch` | `grouped-mm-sm8x` | 커밋 `d809035`(SM8x에서 BF16 `grouped_mm`을 CUTLASS 커널 한 번으로 실행) |
 | `ACORN0415/compact-moe-routing` | `main` | 이 문서, 벤치마크·검사 스크립트와 3080 CSV(`experiments/pytorch_upstream/`) |
 
 두 PyTorch 브랜치 모두 기준 커밋은 `pytorch/pytorch`의 `186c856b7a68774f495510be1cf2e55344c17009`이고 서로 독립이다.
@@ -22,8 +22,6 @@ GitHub의 `pytorch/pytorch`에는 아무것도 올리지 않았다. 이슈와 PR
 | 같은 커널 | FP16 cuSPARSE | 시간 0.72~1.35배 |
 | `mat2` 열 우선 복사 | 열 우선 `mat2` | 임계값 위 입력에서 1.0~16배가 0.87~1.48배로. 임시 메모리는 `mat2` 크기만큼 증가 |
 | SM8x `grouped_mm` | 그룹별 `mm` 루프 | 40그룹 0.07~0.83배, 128그룹 0.02~0.21배, 8그룹 균등 0.25~0.94배, 8그룹 쏠림 0.43~1.32배 |
-
-커밋 `f8821ae`의 메시지에는 틀린 수치가 세 군데 있다(40그룹 "0.06x", 8그룹 균등 "0.25x to 1.03x", 128그룹 "4 to 5 ms"). 위 표가 CSV와 맞는 값이다. 메시지를 고치려면 amend 후 강제 푸시가 필요하다.
 
 ## 4090에서 진행하는 방법
 
