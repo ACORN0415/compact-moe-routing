@@ -1,14 +1,20 @@
-aten-layer-nosync rc=0
-aten-layer-real-nosync rc=0
-aten-layer-split rc=0
-aten-layer-map-combine rc=0
-aten-layer-map-combine-large rc=0
-aten-layer-partition-nosync rc=0
-aten-layer-decode-nosync rc=0
-aten-layer-vs-transformers rc=0
-aten-layer-vs-transformers-decode rc=0
-aten-layer-backward rc=0
-aten-layer-backward-12288 rc=0
-aten-segments-stress rc=0
-aten-model rc=0
-aten-model-batched rc=0
+skip aten-layer-nosync (exists)
+skip aten-layer-real-nosync (exists)
+skip aten-layer-split (exists)
+skip aten-layer-map-combine (exists)
+skip aten-layer-map-combine-large (exists)
+skip aten-layer-partition-nosync (exists)
+skip aten-layer-decode-nosync (exists)
+skip aten-layer-vs-transformers (exists)
+skip aten-layer-vs-transformers-decode (exists)
+skip aten-layer-backward (exists)
+skip aten-layer-backward-12288 (exists)
+skip aten-segments-stress (exists)
+skip aten-model (exists)
+skip aten-model-batched (exists)
+skip aten-model-split (exists)
+aten-model-train rc=0
+aten-model-generate rc=0
+aten-train-capacity rc=0
+aten-fp32-reference rc=0
+aten-layer-large-h1024-98304 rc=0

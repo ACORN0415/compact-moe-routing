@@ -1,0 +1,15 @@
+aten-layer-nosync rc=0
+aten-layer-real-nosync rc=0
+aten-layer-split rc=0
+aten-layer-map-combine rc=0
+aten-layer-map-combine-large rc=0
+aten-layer-partition-nosync rc=0
+aten-layer-decode-nosync rc=0
+aten-layer-vs-transformers rc=0
+aten-layer-vs-transformers-decode rc=0
+aten-layer-backward rc=0
+aten-layer-backward-12288 rc=0
+aten-segments-stress rc=0
+aten-model rc=0
+aten-model-batched rc=0
+aten-model-split rc=0

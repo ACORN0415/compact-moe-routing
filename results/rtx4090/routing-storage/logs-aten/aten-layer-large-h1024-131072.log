@@ -1,0 +1,2 @@
+CMD: /home/devel/Projects/pytorch-aten/.venv/bin/python -m experiments.compact_moe_route.bench_aten_layer results/rtx4090/routing-storage/aten-layer-large-h1024-131072.csv --granite results/local/rtx4090-inputs/granite-route.pt --qwen results/local/rtx4090-inputs/qwen-trace-download/qwen36.jsonl --only-large --large-tokens 131072 --large-shape 1024 256
+[before 2026-12-09 01:49:45] loadavg: 2.58 1.93 1.73 | gpu util,mem: 4 %, 2842 MiB | compute apps: 
