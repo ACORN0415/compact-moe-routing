@@ -4,8 +4,11 @@ Runs with the source-built PyTorch fork and transformers. The model is the
 unmodified GraniteMoeForCausalLM; only `config._experts_implementation`
 changes between runs:
 
-  eager            transformers' default loop over the experts that were hit
-  grouped_mm       transformers' sort + grouped_mm + inverse gather + sum
+  eager            the model's own loop over the experts that were hit
+  grouped_mm       transformers' default: sort + grouped_mm + inverse gather + sum
+  batched_mm       transformers' decode path: per-route expert weights and bmm,
+                   no sort; generate() switches grouped_mm to this while decoding
+  checkpoint_or_batched  (generation only) checkpoint ops, batched_mm below 64 tokens
   moe_checkpoint   registered here: _moe_checkpoint_route / _permute, the same
                    grouped linears, _moe_checkpoint_combine
 
@@ -74,10 +77,19 @@ def checkpoint_maps_experts_forward(self, hidden_states, top_k_index, top_k_weig
     return torch._moe_map_combine(out, inverse, top_k_weights)
 
 
+def checkpoint_or_batched_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """Checkpoint ops for grouped work, transformers' batched_mm below 64 tokens (what generate() does to grouped_mm)."""
+    if hidden_states.size(0) < 64:
+        return hf_moe.batched_mm_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+    return checkpoint_experts_forward(self, hidden_states, top_k_index, top_k_weights)
+
+
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("moe_checkpoint", checkpoint_experts_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("checkpoint_or_batched", checkpoint_or_batched_experts_forward)
+GENERATE_NAMES = ("eager", "grouped_mm", "moe_checkpoint", "checkpoint_or_batched")
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("sort_map_combine", sort_map_combine_experts_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("checkpoint_maps", checkpoint_maps_experts_forward)
-NAMES = ("eager", "grouped_mm", "moe_checkpoint")
+NAMES = ("eager", "grouped_mm", "batched_mm", "moe_checkpoint")
 SPLIT_NAMES = ("eager", "grouped_mm", "sort_map_combine", "checkpoint_maps", "moe_checkpoint")
 
 
@@ -139,6 +151,49 @@ def train_main(args, model, stream, use):
     return rows
 
 
+@torch.inference_mode()
+def generate_main(args, model, stream, use):
+    """Greedy generation of new tokens from a 512-token prompt."""
+    rows = []
+    NAMES = GENERATE_NAMES
+    for batch in (1, 8):
+        ids = stream[: batch * 512].view(batch, 512)
+
+        def run():
+            return model.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=args.generate,
+                                  min_new_tokens=args.generate, do_sample=False, pad_token_id=0)[:, 512:]
+
+        tokens = {}
+        for name in NAMES:
+            use(name)
+            run()
+            tokens[name] = run()
+        samples = {name: [] for name in NAMES}
+        order = list(NAMES)
+        rng = random.Random(11)
+        start = telemetry()
+        for _ in range(args.rounds):
+            rng.shuffle(order)
+            for name in order:
+                use(name)
+                samples[name].append(timed(run, 1))
+        end = telemetry()
+        for name in NAMES:
+            ratios = [a / b for a, b in zip(samples[name], samples["grouped_mm"])]
+            same = (tokens[name] == tokens["eager"])
+            rows.append(dict(
+                batch=batch, prompt_tokens=512, new_tokens=args.generate, implementation=name,
+                generate_us=statistics.median(samples[name]),
+                tokens_per_second=batch * args.generate / statistics.median(samples[name]) * 1e6,
+                ratio_to_grouped_mm=statistics.median(ratios), grouped_q1=statistics.quantiles(ratios, n=4)[0],
+                grouped_q3=statistics.quantiles(ratios, n=4)[2],
+                sequences_equal_to_eager=int(same.all(1).sum()),
+                first_difference=int((~same).float().argmax(1).min()) if not same.all() else -1,
+                gpu_start=start, gpu_end=end))
+            print(rows[-1], flush=True)
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -150,6 +205,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=31)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--train", action="store_true", help="time forward, loss and backward instead")
+    parser.add_argument("--generate", type=int, default=0, help="time greedy generation of this many tokens instead")
     parser.add_argument("--split", action="store_true",
                         help="add two hybrids (needs the fork's moe-map-combine-experiment branch)")
     args = parser.parse_args()
@@ -167,8 +223,8 @@ def main():
             if getattr(module, "config", None) is not None and hasattr(module.config, "_experts_implementation"):
                 module.config._experts_implementation = name
 
-    if args.train:
-        rows = train_main(args, model, stream, use)
+    if args.train or args.generate:
+        rows = train_main(args, model, stream, use) if args.train else generate_main(args, model, stream, use)
         with args.output.open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()
@@ -192,10 +248,15 @@ def main():
         outputs = {}
         for name in NAMES:
             use(name)
-            run()
-            outputs[name] = run().float()
-        samples = {name: [] for name in NAMES}
-        order = list(NAMES)
+            try:
+                run()
+                outputs[name] = run().float()
+            except (torch.OutOfMemoryError, torch.AcceleratorError):
+                print(f"{name} does not fit at {kind} {batch} x {length}", flush=True)
+                torch.cuda.empty_cache()
+        names = tuple(outputs)
+        samples = {name: [] for name in names}
+        order = list(names)
         rng = random.Random(11)
         start = telemetry()
         for _ in range(args.rounds):
@@ -204,7 +265,7 @@ def main():
                 use(name)
                 samples[name].append(timed(run, args.repeats))
         end = telemetry()
-        for name in NAMES:
+        for name in names:
             use(name)
             torch.cuda.synchronize()
             before = torch.cuda.memory_allocated()

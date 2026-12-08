@@ -65,6 +65,8 @@ and Transformers 5.22.2.
 - [51. Correction: the stock baseline of sections 43 and 46–50 paid a host sync](#51-correction-the-stock-baseline-of-sections-43-and-4650-paid-a-host-sync)
 - [52. Forward plus backward: stock sort maps against the checkpoint ops](#52-forward-plus-backward-stock-sort-maps-against-the-checkpoint-ops)
 - [53. The whole Granite model against transformers' own experts implementations](#53-the-whole-granite-model-against-transformers-own-experts-implementations)
+- [54. The layer again, against transformers' own grouped path](#54-the-layer-again-against-transformers-own-grouped-path)
+- [55. Does the lower layer peak buy training capacity? No](#55-does-the-lower-layer-peak-buy-training-capacity-no)
 
 <!-- contents:end -->
 
@@ -200,29 +202,29 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- What the formats are worth in practice (sections 37, 43, 46–53): with tuned
+- What the formats are worth in practice (sections 37, 43, 46–55): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
   because the GEMMs take 95–98% of it, and the route is about 0.1% of a
   layer's peak. So the formats are a storage result at equal latency, not a
-  speed-up over tuned stored maps. Against routing written with stock
-  PyTorch ops (stable sort, gather and inverse maps, gathered sum; figures
-  from section 51, which removes a host sync the earlier baseline paid) the
-  native checkpoint ops in the PyTorch fork are about 4.4× faster on
-  routing, 11–24% faster on whole layers with real Granite and Qwen weights
-  and 38–54% lower in layer peak, and only they equal the slot-order
-  reference bitwise. Taking that gain apart: the peak drop and the exact
-  output need only a fused slot-order combine; a sort-free stable partition
-  adds 5–7% of a 2,048-token Granite layer and 1–2% of a Qwen layer; and
-  maps built without a sort and kept are as fast as the checkpoint ops
-  (0.988–1.001 of the layer), so the format itself adds only the kept bytes
-  (320 B against 131–262 KB). Stock ops cannot express that partition
-  cheaply: the stable sort is the best of them. At 1–128 tokens stock
-  routing costs 307–342 µs of launch overhead against 76–105 µs for the
-  native ops, and the layer is 3–30% faster. A forward plus backward
-  step of the layer (section 52) is 10–24% faster and its peak 46–58%
-  lower. In the whole Granite model, against transformers' own `grouped_mm`
-  experts path (section 53), the native ops make a forward 4–9% faster at
-  the same peak.
+  speed-up over tuned stored maps. Against transformers' own grouped
+  experts path (unstable sort, `grouped_mm`, bfloat16 weighted sum;
+  section 54) the native checkpoint ops in the PyTorch fork make routing
+  2.3–2.6× faster, a whole layer 5–13% faster and its forward peak 9–33%
+  lower, and only the fused paths equal the slot-order FP32 reference
+  bitwise. Taking that gain apart: a fused slot-order combine on
+  transformers' own sort gives 4–10%; a sort-free stable partition adds
+  6–7% of a 2,048-token Granite layer and 1–2% of a Qwen layer; and maps
+  built without a sort and kept are as fast as the checkpoint ops, so the
+  format itself adds only the kept bytes (320 B against 131–262 KB).
+  Sections 43 and 46–52 quote larger gains (11–24% of a layer, 38–54% of
+  its peak, 46–58% of a training step's peak) against this study's own
+  stock baseline, which is 6–16% slower than transformers' path and keeps
+  45% more memory; read them as relative to that baseline only. In the
+  whole Granite model (section 53) a forward is 4–9% and a training step
+  5–8% faster than with `grouped_mm` at the same peak; the lower layer peak
+  buys no training capacity (step peak ratio 0.999, section 55); and
+  `generate()` gains nothing, because transformers decodes with
+  `batched_mm`, which beats every grouped path at one token per sequence.
 
 - Beyond 65,536 tokens (section 44): running counts restart every 65,536
   tokens with one int32 base per expert and segment. Exact up to 262,144
@@ -9499,6 +9501,8 @@ the only sort-free stock formulation tried.
 
 > Correction (section 51): the stock baseline in this section used `torch.bincount`, which costs a host sync of about 170 µs per call. The ratios to the stock baseline below are too favourable to the native ops; section 51 has the corrected figures.
 
+> Scope (section 53, "Generation"): transformers' `generate()` decodes with `batched_mm`, not a grouped path, and that is faster than every method here at these sizes. This section compares grouped paths only.
+
 Sections 46–49 start at 2,048 tokens. Here every real-weight case is cut to
 its first 1, 16 and 128 tokens (6 Granite layers, 4 Qwen layer-19 batches;
 fork 8406130, 31 paired rounds of 20 calls, ratios to `sorted_maps_gather`).
@@ -9724,6 +9728,11 @@ Limits:
   model.
 - The 12,288-token rows have 11 rounds, not 31.
 - No kept-map variant: `_moe_map_combine` has no backward.
+- The baseline casts the gathered rows to FP32 before the weighted sum.
+  transformers' `grouped_mm` path multiplies and sums in bfloat16 and
+  keeps less; against it the forward peak falls 9–33%, not 38–54%
+  (section 54), and the step peak of the whole model does not fall at all
+  (section 55). The 46–58% here is against this study's baseline only.
 - External load throughout (GPU utilization 11–99% in the telemetry
   columns).
 
@@ -9739,9 +9748,11 @@ inverse gather and a reshape-and-sum. `bench_aten_model.py` runs the
 unmodified `GraniteMoeForCausalLM` (24 layers, 32 experts, top-8, bfloat16)
 on WikiText tokens and changes only `config._experts_implementation`:
 
-- `eager`: transformers' default, a Python loop over the experts that were
-  hit.
-- `grouped_mm`: the path above.
+- `eager`: the model's own Python loop over the experts that were hit.
+- `grouped_mm`: the path above. It is transformers' default for a forward
+  call. `generate()` replaces it with `batched_mm` while decoding (see
+  "Generation" below), so the decode rows of this table compare against a
+  path that `generate()` does not use.
 - `moe_checkpoint`: registered by the benchmark; `_moe_checkpoint_route`
   and `_permute`, the same two grouped linears, `_moe_checkpoint_combine`.
 
@@ -9769,8 +9780,7 @@ model forwards; decode rows are one new token on a 512-token cached prefix.
   for the checkpoint path where the largest logit is 18–27, which is what
   24 layers of bfloat16 with a different accumulation order give; the next
   token agrees in every shape for both.
-- transformers' default `eager` loop is 2.9–6.4 times slower than its own
-  `grouped_mm` here.
+- The `eager` loop is 2.9–6.4 times slower than `grouped_mm` here.
 
 Limits:
 
@@ -9840,8 +9850,171 @@ peak is activations). 31 paired rounds of 3 steps:
   accuracy.
 - A 4 × 512 batch did not fit in the card's memory with other processes
   present, so only single-sequence shapes were measured.
+- Correction (section 55): a control added later shows two `grouped_mm`
+  steps give the same gradient (relative L2 0.0), so the 10–16% is not
+  run-to-run noise. Which path is closer to an FP32 reference is not
+  measured yet.
 
 [Whole model, training step](aten-model-train.csv)
 
+### Generation: what `generate()` actually runs
+
+`generate()` calls `_optimize_model_for_decode`, which switches
+`grouped_mm` to `batched_mm` (a per-route weight gather and one `bmm`, no
+sort) for the decode steps. A third forward run adds `batched_mm` as its
+own column; ratios to `grouped_mm`:
+
+| Shape | `grouped_mm` | `batched_mm` | `moe_checkpoint` |
+| --- | --- | --- | --- |
+| Prefill, 1 × 128 tokens | 98.2 ms | 3.243 (3.142–3.398) | 0.935 (0.913–0.959) |
+| Prefill, 1 × 512 | 91.3 ms | 423.007 (416.029–435.868) | 0.932 (0.901–0.973) |
+| Decode, 1 sequence | 60.5 ms | 0.720 (0.706–0.739) | 0.893 (0.882–0.904) |
+| Decode, 16 sequences | 85.3 ms | 0.674 (0.660–0.866) | 0.932 (0.921–0.966) |
+
+- For one new token per sequence `batched_mm` is 28–33% faster than
+  `grouped_mm` and 19–28% faster than the checkpoint ops: with 8 or 128
+  routes, gathering whole weight matrices beats any grouped path, and no
+  routing format can help.
+- `batched_mm` does not scale: it gathers one weight matrix per route, so
+  a 512-token prefill peaks at 12.9 GB, runs 423 times slower than
+  `grouped_mm` on this 10 GB card (the allocation spills into shared
+  memory) and 2,048 tokens do not fit.
+
+`--generate 64` then times `generate()` itself, greedy, 512-token prompt,
+64 new tokens, 11 paired rounds:
+
+| Batch | transformers default | `moe_checkpoint` everywhere | Checkpoint prefill, `batched_mm` below 64 tokens |
+| --- | --- | --- | --- |
+| 1 | 2,606.7 ms | 1.317 (1.292–1.365) | 0.997 (0.975–1.003) |
+| 8 | 2,869.8 ms | 1.749 (1.718–1.791) | 1.002 (0.954–1.031) |
+
+- Forcing the checkpoint ops into every decode step makes generation
+  32–75% slower than transformers' default, because the default decodes
+  with `batched_mm`.
+- With the same switch (`checkpoint_or_batched`) generation is at parity:
+  one 512-token prefill is 3% of a 64-token generation, so the 6–7%
+  prefill gain is not resolved.
+- So in transformers the checkpoint ops only matter for prefill-heavy or
+  training workloads, and section 50's decode conclusions hold only
+  against a grouped path that generation does not use.
+- Sequences: at batch 1 all four implementations generate the same 64
+  tokens. At batch 8 `grouped_mm`, the checkpoint path and the switched
+  path each differ from `eager` in 4–5 of 8 sequences (bfloat16 with a
+  different accumulation order, greedy decoding).
+
+[Forward with `batched_mm`](aten-model-batched.csv) ·
+[Generation](aten-model-generate.csv)
+
 
 [Whole model](aten-model.csv)
+
+## 54. The layer again, against transformers' own grouped path
+
+The stock baseline of sections 43–52 (`sorted_maps_gather`) is this
+study's: a stable sort, both maps, and a weighted sum in FP32.
+transformers' `grouped_mm_experts_forward` differs in three ways: the sort
+is unstable, the weights are multiplied into the expert rows before the
+inverse gather, and the product and the sum stay in bfloat16.
+`--split transformers` adds a step-for-step copy of that path
+(`transformers_grouped_mm`) and makes it the ratio baseline (fork 8406130,
+real weights, 31 paired rounds; 6 Granite layers, 2 Qwen batches).
+
+| Case | Method | Route-only ratio | Layer ratio | Layer peak |
+| --- | --- | --- | --- | --- |
+| Granite, 2,048 tokens | transformers' path | 1 | 1 | 132.3 MB |
+| | this study's stock baseline | 1.684–1.712 | 1.139–1.154 | 192.4 MB |
+| | transformers' sort, fused combine | 0.692–0.708 | 0.937–0.952 | 120.4 MB |
+| | checkpoint-built maps, fused combine | 0.392–0.405 | 0.873–0.893 | 120.3 MB |
+| | checkpoint ops | 0.383–0.386 | 0.869–0.883 | 120.1 MB |
+| Qwen, 2,048 tokens | transformers' path | 1 | 1 | 264.3 MB |
+| | this study's stock baseline | 1.796–1.801 | 1.061–1.061 | 384.4 MB |
+| | transformers' sort, fused combine | 0.577–0.578 | 0.963–0.965 | 184.4 MB |
+| | checkpoint-built maps, fused combine | 0.426–0.426 | 0.953–0.957 | 184.3 MB |
+| | checkpoint ops | 0.405–0.406 | 0.946–0.950 | 184.1 MB |
+| Qwen, 12,288 tokens | transformers' path | 1 | 1 | 1,586.1 MB |
+| | this study's stock baseline | 1.846–1.851 | 1.160–1.162 | 2,306.6 MB |
+| | transformers' sort, fused combine | 0.467–0.468 | 0.897–0.899 | 1,065.6 MB |
+| | checkpoint-built maps, fused combine | 0.439–0.442 | 0.891–0.893 | 1,064.9 MB |
+| | checkpoint ops | 0.431–0.432 | 0.890–0.891 | 1,064.1 MB |
+
+- This study's baseline was 6–16% slower than transformers' path and kept
+  45% more memory. Every layer-level gain quoted against it in sections
+  46–52 was too large.
+- Against transformers' path the checkpoint ops make a layer 12–13%
+  faster on Granite, 5% on Qwen at 2,048 tokens and 11% at 12,288
+  (11–24% against the old baseline), and the forward peak is 9%, 30% and
+  33% lower (38–54% before).
+- The fused combine alone, on transformers' own sort, gives 5–6%, 4% and
+  10%; removing the sort adds 6–7% on Granite and 1–2% on Qwen. So on
+  Qwen nearly all of the gain is the fused reduction, which is the part
+  with the most prior art.
+- Kept maps against reconstruction from checkpoints: 0.873–0.893 and
+  0.869–0.883 on Granite, within 0.007 on Qwen. Still not resolved, as in
+  section 48.
+- Accuracy is where the paths differ in kind. The fused paths reproduce
+  the slot-order FP32 reference bit for bit in all 10 cases. transformers'
+  bfloat16 sum is up to 2.0 away from it on Granite and 4.9e-4 on Qwen.
+  Whether that matters at model level is not measured here.
+
+Decode-sized batches, same baseline (31 rounds of 20 calls):
+
+| Case | Checkpoint-built maps, fused combine | Checkpoint ops |
+| --- | --- | --- |
+| Granite, 1 token | 0.743–0.774 | 0.740–0.758 |
+| Granite, 16 tokens | 0.894–0.923 | 0.876–0.904 |
+| Granite, 128 tokens | 0.894–0.908 | 0.884–0.906 |
+| Qwen, 1 token | 0.861–0.872 | 0.842–0.859 |
+| Qwen, 16 tokens | 0.920–0.939 | 0.920–0.941 |
+| Qwen, 128 tokens | 0.947–0.973 | 0.963–0.973 |
+
+These are ratios to a grouped path; `generate()` uses `batched_mm` at
+these sizes (section 53).
+
+Limits: forward only; the copy of transformers' path is checked against
+the library only by reading its source, not by output comparison; external
+load throughout.
+
+[2,048 and 12,288 tokens](aten-layer-vs-transformers.csv) ·
+[Decode sizes](aten-layer-vs-transformers-decode.csv)
+
+## 55. Does the lower layer peak buy training capacity? No
+
+Section 52 found a 46–58% lower step peak for one layer. If that carried
+to the model, more tokens would fit in a training step on a 10 GB card.
+`bench_aten_train_capacity.py` runs a full training step of Granite
+(forward, loss, backward; parameter gradients stay allocated) for
+`grouped_mm` and `moe_checkpoint` and records the step peak above the
+model and its gradients, the bytes autograd retains per block type
+(forward hooks), the loss, and the gradient of one probe weight. The
+decision rule was fixed before the run: a peak at least 10% lower keeps
+the claim, less than 5% drops it. Budgets are computed from the peak
+(model and gradients are 5,092 MB), not from a real out-of-memory.
+
+| Shape | Step peak, `grouped_mm` | Step peak, checkpoint (ratio) | Retained by MoE blocks | Retained by attention | Step time ratio | Fits 8 GiB | Fits 10 GiB |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 × 128 tokens | 473 MB | 473 MB (0.999) | 199 / 198 MB | 72 MB | 0.933 | yes | yes |
+| 1 × 256 | 827 MB | 826 MB (0.999) | 398 / 397 MB | 192 MB | 0.888 | yes | yes |
+| 1 × 512 | 1,808 MB | 1,806 MB (0.999) | 796 / 794 MB | 576 MB | 0.944 | yes | yes |
+| 2 × 512 | 3,615 MB | 3,612 MB (0.999) | 1,591 / 1,587 MB | 1,152 MB | 0.934 | no | yes |
+
+- The claim is dropped: the step peak ratio is 0.999 in every shape, far
+  from the 10% that would keep it. Both paths fit the same shapes under
+  both budgets; 1 × 1,024 did not fit for either.
+- The MoE blocks retain the same bytes with either path (within 1%).
+  What autograd keeps there is the gathered input, the two grouped
+  linears' activations and the expert output, which both paths need;
+  transformers' bfloat16 weighted rows are small next to them. The layer
+  result of section 52 came from this study's FP32 baseline.
+- Time is unaffected by this: a step is 6–11% faster.
+- Gradient control: two `grouped_mm` steps give the same probe gradient
+  (relative L2 0.0), while the checkpoint path is 10–16% away from it
+  with losses equal to the third decimal. So the distance is systematic,
+  not noise. It is consistent with bfloat16 against FP32 accumulation in
+  the reduction, but which of the two is closer to an FP32 model is not
+  measured here.
+
+Limits: one model, eager attention (the fork build has no flash
+attention, which inflates the attention share), one prompt stream, no
+optimizer step.
+
+[Training capacity](aten-train-capacity.csv)

@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 to 53 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 55 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -141,6 +141,39 @@ def main():
         if r["implementation"] == "moe_checkpoint":
             quoted.append((f"53 train {r['tokens']} ratio",
                            f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
+    for r in rows("aten-model-batched.csv"):
+        if r["implementation"] in ("batched_mm", "moe_checkpoint") and (r["kind"] == "decode" or r["tokens"] in ("128", "512") and r["batch"] == "1"):
+            quoted.append((f"53 batched {r['kind']} {r['batch']}x{r['tokens']} {r['implementation']}",
+                           f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
+    for r in rows("aten-model-generate.csv"):
+        if r["implementation"] == "grouped_mm":
+            quoted.append((f"53 generate {r['batch']} default", f"{float(r['generate_us']) / 1e3:,.1f} ms"))
+        elif r["implementation"] != "eager":
+            quoted.append((f"53 generate {r['batch']} {r['implementation']}",
+                           f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
+    versus = rows("aten-layer-vs-transformers.csv")
+    for model, tokens in (("granite", "2048"), ("qwen36", "2048"), ("qwen36", "12288")):
+        for method in ("transformers_grouped_mm", "sorted_maps_gather", "sorted_maps_map_combine", "aten_maps_map_combine", "aten_checkpoint"):
+            mine = [r for r in versus if r["model"] == model and r["tokens"] == tokens and r["method"] == method]
+            label = f"54 {model} {tokens} {method}"
+            quoted.append((f"{label} peak", f"{int(mine[0]['layer_peak_bytes']) / 2**20:,.1f} MB"))
+            if method != "transformers_grouped_mm":
+                quoted.append((f"{label} layer ratio", span([float(r["layer_ratio"]) for r in mine])))
+                quoted.append((f"{label} route ratio", span([float(r["route_ratio"]) for r in mine])))
+    versus = rows("aten-layer-vs-transformers-decode.csv")
+    for model in ("granite", "qwen36"):
+        for tokens in ("1", "16", "128"):
+            for method in ("aten_maps_map_combine", "aten_checkpoint"):
+                mine = [r for r in versus if r["model"] == model and r["tokens"] == tokens and r["method"] == method]
+                quoted.append((f"54 decode {model} {tokens} {method}", span([float(r["layer_ratio"]) for r in mine])))
+    for r in rows("aten-train-capacity.csv"):
+        label = f"55 {r['batch']}x{r['length']} {r['implementation']}"
+        quoted.append((f"{label} peak", f"{int(r['step_peak_bytes']) / 2**20:,.0f} MB"))
+        quoted.append((f"{label} attention", f"{int(r['attention_retained_bytes']) / 2**20:,.0f} MB"))
+        if r["implementation"] == "moe_checkpoint":
+            quoted.append((f"{label} peak ratio", f"({float(r['peak_ratio_to_grouped_mm']):.3f})"))
+            quoted.append((f"{label} time ratio", f"{float(r['time_ratio_to_grouped_mm']):.3f}"))
+            quoted.append((f"{label} moe", f"/ {int(r['moe_retained_bytes']) / 2**20:,.0f} MB"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))

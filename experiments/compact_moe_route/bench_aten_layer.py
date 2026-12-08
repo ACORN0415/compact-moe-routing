@@ -23,7 +23,9 @@ moe-map-combine-experiment branch (which adds torch._moe_map_combine, the
 same fused combine reading a stored int32 inverse map) --split instead
 compares stored maps + fused combine with the checkpoint ops. --split partition
 keeps the fused map combine fixed and varies how the maps are built: stable
-sort, unstable sort of a unique key, one-hot running counts, checkpoint ops. Expert weights are random with
+sort, unstable sort of a unique key, one-hot running counts, checkpoint ops.
+--split transformers takes transformers' own grouped_mm experts path (bfloat16
+weights and sum, no FP32 cast) as the baseline of every ratio. Expert weights are random with
 the model's shapes; routes and probabilities are the real ones (Qwen has no
 probabilities in its trace and gets softmax values).
 """
@@ -173,6 +175,30 @@ def methods(x, ids, probs, gate_up, down, experts, window, split=False):
         y = experts_out(x.index_select(0, gather), offsets, gemm)
         return torch._moe_map_combine(y, inverse.view(tokens, top_k), probs), kept
 
+    def transformers_grouped(gemm=True):
+        """transformers 5.22.2 grouped_mm_experts_forward, step for step: unstable sort, histc offsets,
+        weights multiplied into the expert rows, inverse gather, reshape and sum, all in the input dtype."""
+        flat = ids.reshape(-1)
+        sorted_ids, perm = torch.sort(flat)
+        rows = x[perm // top_k]
+        weights = probs.reshape(-1)[perm]
+        offsets = torch.cumsum(torch.histc(sorted_ids.int(), bins=experts, min=0, max=experts - 1), dim=0,
+                               dtype=torch.int32)
+        kept = offsets.nbytes + perm.nbytes + weights.nbytes
+        y = experts_out(rows, offsets, gemm)
+        weighted = y * weights.unsqueeze(-1)
+        inverse = torch.empty_like(perm)
+        inverse[perm] = torch.arange(perm.size(0), device=perm.device)
+        return weighted[inverse].view(tokens, top_k, hidden).sum(dim=1).to(x.dtype), kept
+
+    if split == "transformers":
+        return {
+            "sorted_maps_gather": sorted_gather,
+            "transformers_grouped_mm": transformers_grouped,
+            "sorted_maps_map_combine": sorted_maps_map_combine,
+            "aten_maps_map_combine": aten_maps_map_combine,
+            "aten_checkpoint": checkpoint,
+        }
     if split == "partition":
         return {
             "sorted_maps_gather": sorted_gather,
@@ -296,7 +322,7 @@ def main():
     parser.add_argument("--real-qwen", type=Path, help="dump of real Qwen layer-19 weights and batches")
     parser.add_argument("--large-tokens", type=int, nargs="*", default=[],
                         help="extra batches above 65,536 tokens (needs the segmented ops)")
-    parser.add_argument("--split", nargs="?", const=True, default=False, choices=("partition",),
+    parser.add_argument("--split", nargs="?", const=True, default=False, choices=("partition", "transformers"),
                         help="replace the int32 and index_add_ baselines with hybrids that swap one half each; "
                              "'partition' compares stock ways to build the maps under the fused map combine")
     parser.add_argument("--truncate", type=int, nargs="*", default=[],
@@ -328,8 +354,9 @@ def main():
             for name, gemm in order:
                 samples[name, gemm].append(timed(lambda: calls[name](gemm=gemm), args.repeats))
         end = telemetry()
-        base = samples["sorted_maps_gather", True]
-        base_route = samples["sorted_maps_gather", False]
+        base_name = "transformers_grouped_mm" if args.split == "transformers" else "sorted_maps_gather"
+        base = samples[base_name, True]
+        base_route = samples[base_name, False]
         weights = gate_up.nbytes + down.nbytes
         for name in names:
             layer_peak, kept = peak(calls[name])
