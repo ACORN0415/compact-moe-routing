@@ -62,6 +62,7 @@ and Transformers 5.22.2.
 - [48. Stored maps with a fused combine, in ATen: what is left for the format?](#48-stored-maps-with-a-fused-combine-in-aten-what-is-left-for-the-format)
 - [49. Can stock ops build the maps without the stable sort?](#49-can-stock-ops-build-the-maps-without-the-stable-sort)
 - [50. Decode-sized batches: 1, 16 and 128 tokens](#50-decode-sized-batches-1-16-and-128-tokens)
+- [51. Correction: the stock baseline of sections 43 and 46–50 paid a host sync](#51-correction-the-stock-baseline-of-sections-43-and-4650-paid-a-host-sync)
 
 <!-- contents:end -->
 
@@ -197,27 +198,25 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- What the formats are worth in practice (sections 37, 43, 46–50): with tuned
+- What the formats are worth in practice (sections 37, 43, 46–51): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
   because the GEMMs take 95–98% of it, and the route is about 0.1% of a
   layer's peak. So the formats are a storage result at equal latency, not a
   speed-up over tuned stored maps. Against routing written with stock
-  PyTorch ops (sort, gather and inverse maps, gathered sum) the native
-  checkpoint ops in the PyTorch fork are about 5× faster on routing, 7–32%
-  faster on whole layers and 38–54% lower in layer peak, and only they equal
-  the slot-order reference bitwise; that gain comes from the fused kernels,
-  and only the stored bytes (320 B against 131–262 KB) are specific to the
-  format. Swapping the halves separately (section 47) shows the fused
-  reduction alone gives most of it; the sort-free route adds 11–13% of a
-  2,048-token Granite layer and 1–3% of a Qwen layer. With an experimental
-  ATen fused combine over stored maps (section 48), keeping maps built
-  without a sort is as fast as the checkpoint ops (0.988–1.009), so a
-  PyTorch change needs a fused combine and a sort-free partition; the
-  format itself adds only the kept bytes. Stock ops cannot express that
-  partition cheaply (section 49): the stable sort is the best of them. At
-  1–128 tokens (section 50) stock routing costs 450–500 µs of launch
-  overhead against 76–104 µs for the native ops, and there the sort-free
-  partition, not the fused combine, is nearly all of the gain.
+  PyTorch ops (stable sort, gather and inverse maps, gathered sum; figures
+  from section 51, which removes a host sync the earlier baseline paid) the
+  native checkpoint ops in the PyTorch fork are about 4.4× faster on
+  routing, 11–24% faster on whole layers with real Granite and Qwen weights
+  and 38–54% lower in layer peak, and only they equal the slot-order
+  reference bitwise. Taking that gain apart: the peak drop and the exact
+  output need only a fused slot-order combine; a sort-free stable partition
+  adds 5–7% of a 2,048-token Granite layer and 1–2% of a Qwen layer; and
+  maps built without a sort and kept are as fast as the checkpoint ops
+  (0.988–1.001 of the layer), so the format itself adds only the kept bytes
+  (320 B against 131–262 KB). Stock ops cannot express that partition
+  cheaply: the stable sort is the best of them. At 1–128 tokens stock
+  routing costs 307–342 µs of launch overhead against 76–105 µs for the
+  native ops, and the layer is 3–30% faster.
 
 - Beyond 65,536 tokens (section 44): running counts restart every 65,536
   tokens with one int32 base per expert and segment. Exact up to 262,144
@@ -8872,6 +8871,8 @@ Limits:
 
 ## 43. The ATen ops against stored sort maps, whole layer, stock PyTorch only
 
+> Correction (section 51): the stock baseline in this section used `torch.bincount`, which costs a host sync of about 170 µs per call. The ratios to the stock baseline below are too favourable to the native ops; section 51 has the corrected figures.
+
 A review of the PyTorch fork (`moe-checkpoint-routing-aten`) pointed out that
 its commits compare the ATen kernels only with the Triton kernels (where
 ATen is 3–34% slower) and never with the usual way of routing in PyTorch:
@@ -9208,6 +9209,8 @@ Limits:
 
 ## 46. Section 43 again with real expert weights, and above 65,536 tokens
 
+> Correction (section 51): the stock baseline in this section used `torch.bincount`, which costs a host sync of about 170 µs per call. The ratios to the stock baseline below are too favourable to the native ops; section 51 has the corrected figures.
+
 Section 43 used random expert weights with reduced shapes, and the fork
 rejected more than 65,536 tokens. Both limits are lifted here. The fork is
 at 82dff93 (`moe-checkpoint-routing-aten-segments-wip`: section 43's ops
@@ -9278,6 +9281,8 @@ Limits:
 
 ## 47. Which half gives the gain over stock ops: the routing or the reduction?
 
+> Correction (section 51): the stock baseline in this section used `torch.bincount`, which costs a host sync of about 170 µs per call. The ratios to the stock baseline below are too favourable to the native ops; section 51 has the corrected figures.
+
 Sections 43 and 46 say that most of the gain over sort maps is "fused
 kernels, not the format", without measuring it. Two hybrids swap one half
 each, on the real-weight cases of section 46 (fork 82dff93, 31 paired
@@ -9333,6 +9338,8 @@ Limits:
 [Routing and reduction swapped separately](aten-layer-split.csv)
 
 ## 48. Stored maps with a fused combine, in ATen: what is left for the format?
+
+> Correction (section 51): the stock baseline in this section used `torch.bincount`, which costs a host sync of about 170 µs per call. The ratios to the stock baseline below are too favourable to the native ops; section 51 has the corrected figures.
 
 The second review asked whether a PyTorch change needs the checkpoint
 format at all, or only a fused combine over stored maps. Section 47 could
@@ -9396,6 +9403,8 @@ Limits:
 
 ## 49. Can stock ops build the maps without the stable sort?
 
+> Correction (section 51): the stock baseline in this section used `torch.bincount`, which costs a host sync of about 170 µs per call. The ratios to the stock baseline below are too favourable to the native ops; section 51 has the corrected figures.
+
 Section 48 left one gap: "sort-free partition" was measured only through
 the checkpoint ops. Here the fused map combine of section 48 is fixed and
 only the way the two int32 maps are built changes (fork 8406130, real-weight
@@ -9444,6 +9453,8 @@ the only sort-free stock formulation tried.
 [Ways to build the maps](aten-layer-partition.csv)
 
 ## 50. Decode-sized batches: 1, 16 and 128 tokens
+
+> Correction (section 51): the stock baseline in this section used `torch.bincount`, which costs a host sync of about 170 µs per call. The ratios to the stock baseline below are too favourable to the native ops; section 51 has the corrected figures.
 
 Sections 46–49 start at 2,048 tokens. Here every real-weight case is cut to
 its first 1, 16 and 128 tokens (6 Granite layers, 4 Qwen layer-19 batches;
@@ -9497,3 +9508,106 @@ Limits:
   columns).
 
 [Decode-sized batches](aten-layer-decode.csv)
+
+## 51. Correction: the stock baseline of sections 43 and 46–50 paid a host sync
+
+Timing the native ops one by one at decode sizes showed that
+`torch.bincount`, which the stock baselines used for the expert end
+offsets, takes about 170 µs at any size on this machine: it reads the
+maximum back to the host to size its output. The same offsets from the
+sorted IDs with `torch.searchsorted` take about 24 µs and no sync. A user
+who cares about routing time would not write the bincount, so the stock
+baselines of sections 43 and 46–50 were slower than they had to be, and
+every ratio to them was too favourable to the native ops. Comparisons
+among the native ops (checkpoint ops against kept maps in section 48, and
+sections 44–45) are not affected.
+
+`bench_aten_layer.py` now uses `searchsorted` in every sort-based method
+(and the one-hot sums in the running-count method). The real-weight runs
+of sections 46, 49 and 50 were repeated with it, same fork (8406130), same
+protocol. Ratios are to `sorted_maps_gather`.
+
+### Sections 46 and 49 again (2,048 tokens and above)
+
+| Case | Maps built by, reduction | Kept bytes | Layer peak | Layer time (ratio) | Route-only time (ratio) |
+| --- | --- | --- | --- | --- | --- |
+| Granite, 2,048 tokens, 6 layers | stable sort, gathered sum | 262,272 | 192.4 MB | 2.77–2.95 ms (1) | 852–862 µs (1) |
+| | stable sort, map combine | 131,200 | 120.4 MB | 0.818–0.832 | 354–362 µs (0.413–0.426) |
+| | unique-key sort, map combine | 131,200 | 120.4 MB | 0.865–0.879 | 492–509 µs (0.569–0.588) |
+| | one-hot running counts, map combine | 131,200 | 120.3 MB | 1.543–1.584 | 2,440–2,467 µs (2.839–2.897) |
+| | checkpoint ops, map combine | 131,200 | 120.3 MB | 0.760–0.775 | 202–207 µs (0.236–0.244) |
+| | ATen checkpoint | 320 | 120.1 MB | 0.751–0.772 | 190–195 µs (0.222–0.228) |
+| Qwen layer 19, 2,048 tokens, 2 offsets | stable sort, gathered sum | 263,168 | 384.4 MB | 11.06–11.60 ms (1) | 1,512–1,520 µs (1) |
+| | stable sort, map combine | 132,096 | 184.4 MB | 0.902–0.918 | 503–506 µs (0.327–0.331) |
+| | checkpoint ops, map combine | 132,096 | 184.3 MB | 0.894–0.894 | 365–367 µs (0.241–0.243) |
+| | ATen checkpoint | 2,560 | 184.1 MB | 0.887–0.906 | 344–347 µs (0.227–0.230) |
+| Qwen layer 19, 12,288 tokens, 2 offsets | stable sort, gathered sum | 1,573,888 | 2,306.6 MB | 27.00–27.19 ms (1) | 8,273–8,279 µs (1) |
+| | stable sort, map combine | 787,456 | 1,065.6 MB | 0.771–0.772 | 2,115–2,118 µs (0.255–0.255) |
+| | checkpoint ops, map combine | 787,456 | 1,064.9 MB | 0.764–0.766 | 1,975–1,976 µs (0.237–0.238) |
+| | ATen checkpoint | 12,800 | 1,064.1 MB | 0.764–0.764 | 1,885–1,899 µs (0.229–0.229) |
+
+The plain rerun of section 46's four methods gives the same checkpoint
+rows (layer 0.760–0.776 on Granite, 0.889–0.891 and 0.765–0.768 on Qwen;
+routing 0.224–0.232).
+
+### Section 50 again (1, 16 and 128 tokens)
+
+| Case | Maps built by, reduction | Route-only time | Route-only ratio | Layer time (ratio) |
+| --- | --- | --- | --- | --- |
+| Granite, 1 token | stable sort, gathered sum | 312–325 µs | 1 | 0.88–0.90 ms (1) |
+| | stable sort, map combine | 266–278 µs | 0.852–0.859 | 0.927–0.947 |
+| | one-hot running counts, map combine | 345–364 µs | 1.116–1.125 | 1.035–1.044 |
+| | checkpoint ops, map combine | 91–96 µs | 0.290–0.298 | 0.716–0.737 |
+| | ATen checkpoint | 80–82 µs | 0.246–0.265 | 0.702–0.724 |
+| Granite, 128 tokens | stable sort, gathered sum | 332–339 µs | 1 | 2.03–2.13 ms (1) |
+| | stable sort, map combine | 279–286 µs | 0.836–0.860 | 0.964–0.980 |
+| | checkpoint ops, map combine | 103–105 µs | 0.307–0.314 | 0.872–0.895 |
+| | ATen checkpoint | 90–97 µs | 0.268–0.278 | 0.870–0.882 |
+| Qwen layer 19, 1 token | stable sort, gathered sum | 307–313 µs | 1 | 1.57–1.60 ms (1) |
+| | stable sort, map combine | 261–270 µs | 0.847–0.857 | 0.961–0.971 |
+| | checkpoint ops, map combine | 89–91 µs | 0.288–0.293 | 0.846–0.858 |
+| | ATen checkpoint | 76–78 µs | 0.244–0.252 | 0.840–0.847 |
+| Qwen layer 19, 128 tokens | stable sort, gathered sum | 320–326 µs | 1 | 5.25–6.68 ms (1) |
+| | stable sort, map combine | 272–276 µs | 0.838–0.848 | 0.980–0.995 |
+| | checkpoint ops, map combine | 99–102 µs | 0.307–0.312 | 0.953–0.965 |
+| | ATen checkpoint | 88–89 µs | 0.271–0.277 | 0.948–0.968 |
+
+### What changes and what does not
+
+| Claim | Before (with bincount) | Corrected |
+| --- | --- | --- |
+| Routing, native against stock, 2,048 tokens and above | about 5× faster (0.183–0.222) | about 4.4× faster (0.224–0.232) |
+| Whole layer, real weights, 2,048 tokens and above | 10–29% faster | 11–24% faster |
+| Layer peak | 38–54% lower | unchanged |
+| Bitwise equality with the slot-order reference | checkpoint only | unchanged |
+| Stock routing at 1–128 tokens | 450–500 µs | 307–342 µs |
+| Native routing at 1–128 tokens | 76–104 µs | 76–105 µs |
+| Whole layer at 1–128 tokens | 7–39% faster | 3–30% faster |
+| Sort-free partition, share of a 2,048-token Granite layer | 11–13% | 5–7% |
+| Sort-free partition, share of a Qwen layer | 1–3% | 1–2% at 2,048 tokens, 0.7% at 12,288 |
+| Checkpoint ops against kept maps built without a sort | 0.988–1.009 of the layer | 0.988–1.001 (0.968–1.007 at 1–128 tokens) |
+
+- The direction of every conclusion in sections 46–50 holds: the fused
+  combine gives the peak drop and the exact output, a sort-free partition
+  adds latency on top, no stock formulation beats the stable sort
+  (unique-key sort 0.865–0.879 against 0.818–0.832 on Granite; running
+  counts are near the baseline at 1–128 tokens and 2.8–3.6 times slower at
+  2,048 and above), and keeping maps or reconstructing rows from
+  checkpoints makes no resolved difference to a layer.
+- The sizes shrink. In particular the sort-free partition is worth about
+  half of what section 49 said on Granite, and at decode sizes the
+  whole-layer gain of the native ops over stock ops is 3–30%, with the
+  upper quartile of one Qwen 128-token ratio at 0.999.
+- Section 43 (random weights, `aten-layer.csv`) and the large-batch table
+  of section 46 were not rerun; their stock baseline carries the same
+  170 µs, which is 16% of the baseline routing time at 2,048 Granite tokens
+  and under 2% at 98,304 tokens and above.
+- The earlier CSVs are kept as measured; the tables in sections 46–50 are
+  left as they were and each section now points here.
+
+Limits: external load throughout (GPU utilization 1–100% in the telemetry
+columns). `searchsorted` is the fastest sync-free formulation of the
+offsets found among three tried (`scatter_add_` and `histc` take 63–69 µs
+at one token).
+
+[2,048 tokens and above](aten-layer-partition-nosync.csv) · [1–128 tokens](aten-layer-decode-nosync.csv) · [Section 46's methods](aten-layer-real-nosync.csv)

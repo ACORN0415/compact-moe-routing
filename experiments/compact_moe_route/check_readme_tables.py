@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 to 50 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 51 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -85,6 +85,20 @@ def main():
                 quoted.append((f"{label} route ratio", span([float(r["route_ratio"]) for r in mine])))
                 times = [float(r["route_us"]) for r in mine]
                 quoted.append((f"{label} route us", f"{min(times):.0f}–{max(times):.0f} µs"))
+    for name, groups, methods in (
+            ("aten-layer-partition-nosync.csv", (("granite", "2048"), ("qwen36", "2048"), ("qwen36", "12288")),
+             ("sorted_maps_map_combine", "aten_maps_map_combine", "aten_checkpoint")),
+            ("aten-layer-decode-nosync.csv", (("granite", "1"), ("granite", "128"), ("qwen36", "1"), ("qwen36", "128")),
+             ("sorted_maps_map_combine", "aten_maps_map_combine", "aten_checkpoint"))):
+        data = rows(name)
+        for model, tokens in groups:
+            for method in methods:
+                mine = [r for r in data if r["model"] == model and r["tokens"] == tokens and r["method"] == method]
+                label = f"51 {name[11:20]} {model} {tokens} {method}"
+                quoted.append((f"{label} layer ratio", span([float(r["layer_ratio"]) for r in mine])))
+                quoted.append((f"{label} route ratio", span([float(r["route_ratio"]) for r in mine])))
+                times = [float(r["route_us"]) for r in mine]
+                quoted.append((f"{label} route us", f"{min(times):,.0f}–{max(times):,.0f} µs"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))

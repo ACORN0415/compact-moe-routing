@@ -50,14 +50,20 @@ def telemetry():
 
 def sort_maps(ids, experts, narrow):
     flat = ids.reshape(-1)
-    order = torch.sort(flat, stable=True).indices
+    values, order = torch.sort(flat, stable=True)
     gather = order // ids.shape[1]
     inverse = torch.empty_like(order)
     inverse[order] = torch.arange(order.numel(), device=order.device)
-    offsets = torch.bincount(flat, minlength=experts).cumsum(0).to(torch.int32)
+    offsets = expert_ends(values, experts)
     if narrow:
         gather, inverse = gather.int(), inverse.int()
     return offsets, gather, inverse, order
+
+
+def expert_ends(sorted_ids, experts):
+    """Expert end offsets from sorted IDs. torch.bincount would cost a host sync (about 170 us) per call."""
+    bounds = torch.arange(1, experts + 1, device=sorted_ids.device, dtype=sorted_ids.dtype)
+    return torch.searchsorted(sorted_ids, bounds).to(torch.int32)
 
 
 def methods(x, ids, probs, gate_up, down, experts, window, split=False):
@@ -139,9 +145,9 @@ def methods(x, ids, probs, gate_up, down, experts, window, split=False):
         flat = ids.reshape(-1).long()
         onehot = F.one_hot(flat, experts).to(torch.int32 if not narrow_counts else torch.int16)
         rank = onehot.cumsum(0, dtype=torch.int32).gather(1, flat.unsqueeze(1)).squeeze(1) - 1
-        del onehot
-        offsets = torch.bincount(flat, minlength=experts).cumsum(0).to(torch.int32)
-        inverse = (offsets - torch.bincount(flat, minlength=experts).int())[flat] + rank
+        counts = onehot.sum(0, dtype=torch.int32)
+        offsets = counts.cumsum(0, dtype=torch.int32)
+        inverse = (offsets - counts)[flat] + rank
         gather = torch.empty_like(inverse)
         gather[inverse.long()] = torch.arange(flat.numel(), device=flat.device, dtype=torch.int32) // top_k
         return offsets, gather, inverse
@@ -156,12 +162,13 @@ def methods(x, ids, probs, gate_up, down, experts, window, split=False):
         """Unstable sort of the unique key id * routes + position, which is stable by construction."""
         flat = ids.reshape(-1).long()
         routes = flat.numel()
-        order = torch.sort(flat * routes + torch.arange(routes, device=flat.device)).values % routes
+        keys = torch.sort(flat * routes + torch.arange(routes, device=flat.device)).values
+        order = keys % routes
+        offsets = expert_ends(keys // routes, experts)
         gather = (order // top_k).int()
         inverse = torch.empty(routes, dtype=torch.int32, device=flat.device)
         inverse[order] = torch.arange(routes, device=flat.device, dtype=torch.int32)
-        del order
-        offsets = torch.bincount(flat, minlength=experts).cumsum(0).to(torch.int32)
+        del order, keys
         kept = offsets.nbytes + gather.nbytes + inverse.nbytes
         y = experts_out(x.index_select(0, gather), offsets, gemm)
         return torch._moe_map_combine(y, inverse.view(tokens, top_k), probs), kept
