@@ -18,9 +18,10 @@ import torch
 from transformers import AutoModelForCausalLM
 from transformers.integrations import moe as hf_moe
 
-from experiments.compact_moe_route.triton_train_layer import triton_train_experts_forward
+from experiments.compact_moe_route import triton_train_layer
 
-hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train", triton_train_experts_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train", triton_train_layer.triton_train_experts_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train_none", triton_train_layer.triton_train_none_experts_forward)
 RUNS = (("grouped_mm", "grouped_mm"), ("grouped_mm_again", "grouped_mm"), ("triton_train", "triton_train"))
 
 
@@ -36,6 +37,8 @@ def main():
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--eval-every", type=int, default=50)
     parser.add_argument("--eval-batches", type=int, default=16)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--triton", default="triton_train", help="registered name of the Triton layer to run")
     args = parser.parse_args()
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).cuda().train()
     stream = torch.load(args.tokens).cuda()
@@ -58,14 +61,15 @@ def main():
         return loss
 
     rows = []
-    for label, name in RUNS:
+    for label, name in RUNS[:2] + ((args.triton, args.triton),):
         with torch.no_grad():
             for parameter, start in zip(trainable, initial):
                 parameter.copy_(start)
         model.set_experts_implementation(name)
-        torch.manual_seed(0)
+        torch.manual_seed(args.seed)
         optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0)
-        order = torch.randperm(available, generator=torch.Generator().manual_seed(0))[: args.steps].tolist()
+        generator = torch.Generator().manual_seed(args.seed)  # more steps than batches: further shuffled passes
+        order = torch.cat([torch.randperm(available, generator=generator) for _ in range(-(-args.steps // available))])[: args.steps].tolist()
         held = evaluate()
         begin = time.perf_counter()
         for step, index in enumerate(order):
@@ -80,7 +84,7 @@ def main():
                 elapsed = time.perf_counter() - begin
                 held = evaluate()
                 begin = time.perf_counter() - elapsed
-            rows.append(dict(run=label, step=step, train_loss=float(loss), held_out_loss=held if evaluated or step == 0 else "",
+            rows.append(dict(seed=args.seed, run=label, step=step, train_loss=float(loss), held_out_loss=held if evaluated or step == 0 else "",
                              seconds=time.perf_counter() - begin if evaluated else ""))
             if evaluated:
                 print(rows[-1], flush=True)

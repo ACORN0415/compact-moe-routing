@@ -241,6 +241,14 @@ def main():
     for key in sorted({(r["model"], r["tokens"], r["method"]) for r in projected if r["method"] != "grouped_mm"}):
         mine = [r for r in projected if (r["model"], r["tokens"], r["method"]) == key]
         quoted.append((f"63 projected {key} ratio", span([float(r["step_ratio"]) for r in mine])))
+    for seed in (0, 1):
+        long_rows = rows(f"triton-finetune-long-seed{seed}.csv")
+        for run in ("grouped_mm", "grouped_mm_again", "triton_train_none"):
+            mine = [r for r in long_rows if r["run"] == run]
+            losses = [float(r["train_loss"]) for r in mine]
+            held = [float(mine[i]["held_out_loss"]) for i in (249, 749, 1499)]
+            quoted.append((f"59 long {seed} {run} train", f"| {statistics.mean(losses[:250]):.3f} | {statistics.mean(losses[500:750]):.3f} | {statistics.mean(losses[1250:]):.3f} |"))
+            quoted.append((f"59 long {seed} {run} held out", f"{held[0]:.4f} / {held[1]:.4f} / {held[2]:.4f}"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))

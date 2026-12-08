@@ -10308,6 +10308,34 @@ for its repeat and 2.2680 for the Triton layer, in 40.0 s, 39.1 s and
 [Learning rate 1e-4](triton-finetune-lr1e-4.csv) ·
 [Learning rate 3e-4](triton-finetune-lr3e-4.csv)
 
+### A longer run, two seeds, the layer that keeps nothing
+
+1,500 steps (about 4.5 passes over the 330 training batches, so the run
+goes from fitting into memorising), learning rate 3e-5, seeds 0 and 1
+for the batch order, the current layer with `keep="none"`:
+
+| Seed | Run | Train loss, steps 1–250 | 501–750 | 1,251–1,500 | Held-out loss after 250 / 750 / 1,500 steps | Time |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0 | `grouped_mm` | 2.176 | 1.703 | 0.955 | 2.2744 / 2.4081 / 2.7843 | 196.0 s |
+| 0 | `grouped_mm` again | 2.176 | 1.703 | 0.955 | 2.2743 / 2.4073 / 2.7842 | 195.8 s |
+| 0 | Triton, keeps nothing | 2.176 | 1.704 | 0.956 | 2.2747 / 2.4083 / 2.7883 | 122.4 s |
+| 1 | `grouped_mm` | 2.162 | 1.695 | 0.941 | 2.2769 / 2.3991 / 2.7572 | 195.3 s |
+| 1 | `grouped_mm` again | 2.162 | 1.695 | 0.941 | 2.2764 / 2.3992 / 2.7617 | 195.1 s |
+| 1 | Triton, keeps nothing | 2.162 | 1.695 | 0.942 | 2.2769 / 2.3984 / 2.7651 | 121.4 s |
+
+- The windowed training loss agrees to within 0.001 between all
+  three runs of a seed, from 2.18 down to 0.94–0.96.
+- Held-out loss follows the same path, first down to 2.27 and then up as
+  the model memorises: the Triton run is within 0.01 of `grouped_mm` at
+  every evaluation where the two `grouped_mm` runs are within 0.005 of
+  each other.
+- 1,500 steps take 121–122 s against 195–196 s (0.62).
+
+This extends the agreement to a regime where the weights move far from
+the start. It is still one model, 6 trained layers and one corpus.
+
+[Seed 0](triton-finetune-long-seed0.csv) · [Seed 1](triton-finetune-long-seed1.csv)
+
 ## 60. Store less, recompute more: the step peak falls to 42% for 2–4% of the time
 
 Section 58's layer keeps two activations per layer for backward. The
