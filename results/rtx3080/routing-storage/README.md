@@ -9399,6 +9399,29 @@ Limits:
 - External load throughout (GPU utilization 6–98% in the telemetry
   columns).
 
+### Kept maps against checkpoints above 65,536 tokens
+
+Measured after the correction of section 51 (sync-free stock baseline).
+Qwen layers concatenated, top-8, 256 experts, random weights with hidden
+256, 31 paired rounds, ratios to `sorted_maps_gather`:
+
+| Tokens | Method | Kept bytes | Layer peak | Layer time (ratio) | Route-only time (ratio) |
+| --- | --- | --- | --- | --- | --- |
+| 98,304 | sort maps, map combine | 6,292,480 | 1,365.1 MB | 12.87 ms (0.675) | 2.24 ms (0.267) |
+| | checkpoint-built maps, map combine | 6,292,480 | 1,358.2 MB | 12.64 ms (0.665) | 2.00 ms (0.237) |
+| | ATen checkpoint | 99,840 | 1,352.2 MB | 12.47 ms (0.660) | 1.97 ms (0.233) |
+| 131,072 | sort maps, map combine | 8,389,632 | 1,816.1 MB | 14.61 ms (0.635) | 2.96 ms (0.264) |
+| | checkpoint-built maps, map combine | 8,389,632 | 1,808.3 MB | 14.29 ms (0.621) | 2.63 ms (0.234) |
+| | ATen checkpoint | 132,608 | 1,800.3 MB | 14.12 ms (0.615) | 2.61 ms (0.231) |
+
+All three are bitwise equal to the reference. The same holds as at 2,048
+and 12,288 tokens: the checkpoint ops are at 0.987–0.988 of the kept-map
+variant's layer time, inside the quartiles of both ratios, and the kept
+maps cost 6–8 MB where the checkpoints cost 0.1 MB, which is 0.4% of the
+layer peak. The stock sort costs 3% of these small layers.
+
+[Above 65,536 tokens](aten-layer-map-combine-large.csv)
+
 [Stored maps with a fused combine](aten-layer-map-combine.csv)
 
 ## 49. Can stock ops build the maps without the stable sort?

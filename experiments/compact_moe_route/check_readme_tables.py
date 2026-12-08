@@ -110,6 +110,13 @@ def main():
         if r["tokens"] in ("98304", "131072"):
             quoted.append((f"51 random {r['tokens']} ratios",
                            f"({float(r['route_ratio']):.3f}) | {float(r['layer_ratio']):.3f}"))
+    for r in rows("aten-layer-map-combine-large.csv"):
+        if r["tokens"] in ("98304", "131072") and r["method"] in ("sorted_maps_map_combine", "aten_maps_map_combine",
+                                                                   "aten_checkpoint"):
+            quoted.append((f"48 large {r['tokens']} {r['method']}",
+                           f"{int(r['kept_bytes']):,} | {int(r['layer_peak_bytes']) / 2**20:,.1f} MB | "
+                           f"{float(r['layer_us']) / 1e3:.2f} ms ({float(r['layer_ratio']):.3f}) | "
+                           f"{float(r['route_us']) / 1e3:.2f} ms ({float(r['route_ratio']):.3f})"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))
