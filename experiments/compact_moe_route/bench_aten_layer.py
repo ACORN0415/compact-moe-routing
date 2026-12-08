@@ -128,7 +128,30 @@ def peak(call):
     return value, kept
 
 
+def real_cases(args):
+    """Real layer inputs, routes, probabilities and expert weights dumped from the models (float16 -> bfloat16)."""
+    for item in torch.load(args.real_granite, map_location="cpu"):
+        yield (item["model"], item["sample"], item["ids"], item["probs"], item["gate_up"].shape[0],
+               item["a"], item["gate_up"], item["down"])
+    qwen = torch.load(args.real_qwen, map_location="cpu")
+    for item in qwen["batches"]:
+        yield (item["model"], f"{item['sample']}_{item['ids'].shape[0]}", item["ids"], item["probs"],
+               qwen["gate_up"].shape[0], item["a"], qwen["gate_up"], qwen["down"])
+
+
 def cases(args):
+    if args.real_granite:
+        yield from real_cases(args)
+        return
+    for model, sample, ids, probs, experts, hidden, inner in synthetic_cases(args):
+        g = torch.Generator(device="cuda").manual_seed(3)
+        x = torch.randn(ids.shape[0], hidden, device="cuda", dtype=torch.bfloat16, generator=g)
+        gate_up = torch.randn(experts, hidden, 2 * inner, device="cuda", dtype=torch.bfloat16, generator=g) / hidden ** 0.5
+        down = torch.randn(experts, inner, hidden, device="cuda", dtype=torch.bfloat16, generator=g) / inner ** 0.5
+        yield model, sample, ids, probs, experts, x, gate_up, down
+
+
+def synthetic_cases(args):
     data = torch.load(args.granite, map_location="cpu")
     for split in ("development", "validation"):
         for layer in (0, 11, 23):
@@ -160,17 +183,17 @@ def main():
     parser.add_argument("--rounds", type=int, default=31)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--window", type=int, default=512)
+    parser.add_argument("--real-granite", type=Path, help="dump of real Granite layers (with --real-qwen)")
+    parser.add_argument("--real-qwen", type=Path, help="dump of real Qwen layer-19 weights and batches")
     parser.add_argument("--large-tokens", type=int, nargs="*", default=[],
                         help="extra batches above 65,536 tokens (needs the segmented ops)")
     args = parser.parse_args()
     rows = []
-    for model, sample, ids, probs, experts, hidden, inner in cases(args):
-        g = torch.Generator(device="cuda").manual_seed(3)
+    for model, sample, ids, probs, experts, x, gate_up, down in cases(args):
         ids, probs = ids.cuda().contiguous(), probs.cuda().to(torch.bfloat16).contiguous()
         tokens, top_k = ids.shape
-        x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16, generator=g)
-        gate_up = torch.randn(experts, hidden, 2 * inner, device="cuda", dtype=torch.bfloat16, generator=g) / hidden ** 0.5
-        down = torch.randn(experts, inner, hidden, device="cuda", dtype=torch.bfloat16, generator=g) / inner ** 0.5
+        x, gate_up, down = (t.cuda().to(torch.bfloat16).contiguous() for t in (x, gate_up, down))
+        hidden, inner = x.shape[1], down.shape[1]
         calls = methods(x, ids, probs, gate_up, down, experts, args.window)
         expected = reference(x, ids, probs, gate_up, down, experts)
         names = list(calls)
@@ -197,7 +220,7 @@ def main():
             route = samples[name, False]
             rows.append(dict(
                 model=model, sample=sample, tokens=tokens, experts=experts, top_k=top_k, hidden=hidden, inner=inner,
-                window=args.window, method=name,
+                window=args.window, weights="real" if args.real_granite else "random", method=name,
                 bitwise_reference=torch.equal(out.view(torch.int16), expected.view(torch.int16)),
                 max_abs_diff=float((out.float() - expected.float()).abs().max()),
                 kept_bytes=kept, layer_peak_bytes=layer_peak, route_only_peak_bytes=route_peak,
