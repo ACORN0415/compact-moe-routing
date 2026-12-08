@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 to 62 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 63 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -230,6 +230,13 @@ def main():
         if r["implementation"] in ("padded_bmm", "triton_gemm_only", "triton_checkpoint"):
             quoted.append((f"62 {r['batch']}x{r['length']} {r['implementation']}",
                            f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
+    layer_rows = rows("triton-layer-train.csv") + rows("triton-layer-train-qwen.csv")
+    for key in sorted({(r["model"], r["tokens"], r["method"]) for r in layer_rows}):
+        mine = [r for r in layer_rows if (r["model"], r["tokens"], r["method"]) == key]
+        quoted.append((f"63 {key} time", span([float(r["step_ms"]) for r in mine], 2) + " ms"))
+        if key[2] != "grouped_mm":
+            quoted.append((f"63 {key} ratio", span([float(r["step_ratio"]) for r in mine])))
+            quoted.append((f"63 {key} peak ratio", "(" + span([float(r["peak_ratio"]) for r in mine]) + ")"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))
