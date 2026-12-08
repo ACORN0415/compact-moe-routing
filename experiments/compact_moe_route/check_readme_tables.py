@@ -132,6 +132,10 @@ def main():
         if r["implementation"] == "moe_checkpoint":
             quoted.append((f"53 {r['kind']} {r['batch']}x{r['tokens']} ratio",
                            f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
+    for r in rows("aten-model-split.csv"):
+        if r["implementation"] in ("sort_map_combine", "checkpoint_maps", "moe_checkpoint"):
+            quoted.append((f"53 split {r['kind']} {r['batch']}x{r['tokens']} {r['implementation']}",
+                           f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))

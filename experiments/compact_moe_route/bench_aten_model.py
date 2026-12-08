@@ -9,6 +9,10 @@ changes between runs:
   moe_checkpoint   registered here: _moe_checkpoint_route / _permute, the same
                    grouped linears, _moe_checkpoint_combine
 
+With --split two hybrids are added: transformers' sort with the experimental
+fused combine over a stored inverse map, and checkpoint-built maps with the
+same combine.
+
 Reported per batch shape: paired forward times of the whole model, the peak
 allocation of one forward, and the logits against the eager implementation
 (largest absolute difference and next-token agreement). Decode rows time one
@@ -44,8 +48,35 @@ def checkpoint_experts_forward(self, hidden_states, top_k_index, top_k_weights):
     return moe.checkpoint_combine(out, top_k_index, top_k_weights, route)
 
 
+def sort_map_combine_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """transformers' sort and offsets, then the fused combine over the stored inverse map."""
+    top_k = top_k_index.size(-1)
+    ids, perm = torch.sort(top_k_index.reshape(-1))
+    offsets = torch.cumsum(torch.histc(ids.int(), bins=self.num_experts, min=0, max=self.num_experts - 1), dim=0,
+                           dtype=torch.int32)
+    out = hf_moe._grouped_linear(hidden_states[perm // top_k], self.gate_up_proj, offsets,
+                                 is_transposed=self.is_transposed)
+    out = hf_moe._grouped_linear(self._apply_gate(out), self.down_proj, offsets, is_transposed=self.is_transposed)
+    inverse = torch.empty(perm.numel(), dtype=torch.int32, device=perm.device)
+    inverse[perm] = torch.arange(perm.numel(), dtype=torch.int32, device=perm.device)
+    return torch._moe_map_combine(out, inverse.view_as(top_k_index), top_k_weights)
+
+
+def checkpoint_maps_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """Both maps from the checkpoint ops and kept, fused combine over the inverse map."""
+    route = moe.checkpoint_route(top_k_index, self.num_experts)
+    rows = hidden_states.index_select(0, moe.checkpoint_permute(top_k_index, route, expert_order=True))
+    inverse = moe.checkpoint_permute(top_k_index, route, expert_order=False).view_as(top_k_index)
+    out = hf_moe._grouped_linear(rows, self.gate_up_proj, route.offsets, is_transposed=self.is_transposed)
+    out = hf_moe._grouped_linear(self._apply_gate(out), self.down_proj, route.offsets, is_transposed=self.is_transposed)
+    return torch._moe_map_combine(out, inverse, top_k_weights)
+
+
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("moe_checkpoint", checkpoint_experts_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("sort_map_combine", sort_map_combine_experts_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("checkpoint_maps", checkpoint_maps_experts_forward)
 NAMES = ("eager", "grouped_mm", "moe_checkpoint")
+SPLIT_NAMES = ("eager", "grouped_mm", "sort_map_combine", "checkpoint_maps", "moe_checkpoint")
 
 
 def timed(run, repeats):
@@ -68,7 +99,12 @@ def main():
     parser.add_argument("--decode-batch", type=int, nargs="*", default=[1, 16])
     parser.add_argument("--rounds", type=int, default=31)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--split", action="store_true",
+                        help="add two hybrids (needs the fork's moe-map-combine-experiment branch)")
     args = parser.parse_args()
+    global NAMES
+    if args.split:
+        NAMES = SPLIT_NAMES
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).cuda().eval()
     stream = torch.load(args.tokens).cuda()
 

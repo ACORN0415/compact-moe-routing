@@ -9784,4 +9784,35 @@ Limits:
 - External load throughout (GPU utilization 18–97% in the telemetry
   columns).
 
+### The same split at model level
+
+A second run adds two hybrids as experts implementations:
+`sort_map_combine` (transformers' sort and `histc` offsets, then the
+experimental `_moe_map_combine` over the stored inverse map) and
+`checkpoint_maps` (both maps from the checkpoint ops, kept, same combine).
+Ratios to `grouped_mm`, quartiles in brackets:
+
+| Shape | `grouped_mm` | Sort, fused combine | Checkpoint-built maps, fused combine | `moe_checkpoint` |
+| --- | --- | --- | --- | --- |
+| Prefill, 1 × 128 tokens | 93.4 ms | 0.980 (0.964–0.997) | 0.950 (0.921–0.971) | 0.921 (0.906–0.950) |
+| Prefill, 1 × 512 | 93.6 ms | 0.957 (0.906–0.993) | 0.922 (0.873–0.955) | 0.915 (0.870–0.936) |
+| Prefill, 1 × 2,048 | 238.1 ms | 0.992 (0.986–0.999) | 0.964 (0.959–0.969) | 0.962 (0.957–0.971) |
+| Prefill, 8 × 512 | 229.6 ms | 0.956 (0.955–0.962) | 0.935 (0.932–0.938) | 0.936 (0.931–0.939) |
+| Decode, 1 sequence | 63.0 ms | 0.972 (0.922–0.986) | 0.900 (0.858–0.919) | 0.888 (0.860–0.904) |
+| Decode, 16 sequences | 88.8 ms | 0.976 (0.937–1.004) | 0.928 (0.890–0.951) | 0.918 (0.886–0.950) |
+
+- The second run reproduces the first: `moe_checkpoint` at 0.888–0.962 of
+  `grouped_mm` (0.907–0.961 before).
+- At model level the fused combine alone is worth 1–4% and removing the
+  sort another 2–8%; in decode the sort removal is most of the gain, as in
+  section 50.
+- Keeping the maps or reconstructing rows from checkpoints is again not
+  resolved: the two columns differ by at most 0.029 and their quartile
+  ranges overlap in every shape.
+- The three fused variants give identical maximum logit differences to
+  `eager` in every shape, as expected from the same combine kernel on the
+  same rows.
+
+[Whole model, split](aten-model-split.csv)
+
 [Whole model](aten-model.csv)
