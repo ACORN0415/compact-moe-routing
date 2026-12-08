@@ -28,6 +28,7 @@ def main():
     parser.add_argument("--top-k", type=int, default=32)
     parser.add_argument("--hidden", type=int, default=256)
     parser.add_argument("--rounds", type=int, default=41)
+    parser.add_argument("--windows", type=int, nargs="+", default=[32, 64, 128, 256, 512])
     args = parser.parse_args()
     g = torch.Generator().manual_seed(args.experts * 100 + args.top_k)
     ids = torch.rand(args.tokens, args.experts, generator=g).topk(args.top_k, 1).indices.int().contiguous().cuda()
@@ -40,7 +41,7 @@ def main():
     calls = {name: partial(combine, source, mixed.inverse, probs, token_tiles=True)
              for name in ("mixed_arrays", "mixed_arrays#control")}
     info = {name: (0, 0, mixed_bytes, True) for name in calls}
-    for window in (32, 64, 128, 256, 512):
+    for window in args.windows:
         route = seg.prepare(ids, args.experts, window_tokens=window)
         for tile in (4, 8, 16):
             name = f"segmented_w{window}_t{tile}"

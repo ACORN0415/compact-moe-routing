@@ -8955,6 +8955,23 @@ or fewer; top-8 is already there at 512. The top-32 quartiles are wide in
 this run (control 0.90–1.09), so differences of a few percent between the
 windows below 512 are not resolved.
 
+The same rule lets top-2 routing use larger windows. At 131,072 tokens
+with uniform top-2 draws (combine tile 8; map times are the FC1 and rank
+map, about equal):
+
+| Window | Bytes, 8 / 64 experts | Combine ratio | Map lookup |
+| --- | --- | --- | --- |
+| 512 | 4,144 / 33,152 | 1.028 / 1.033 | 14–15 µs |
+| 1,024 | 2,096 / 16,768 | 1.031 / 1.024 | 14–16 µs |
+| 2,048 | 1,072 / 8,576 | 1.023 / 1.022 | 16–17 µs |
+| 4,096 | 560 / 4,480 | 1.019 / 1.021 | 24–26 µs |
+| 8,192 | 304 / 2,432 | 1.564 / 1.581 (1.05–1.06 with tile 16) | not measured |
+
+A 2,048-token window stores a quarter of the bytes of the 512-token one at
+the same combine cost and 2 µs more per map; at 4,096 tokens (8,192 routes)
+the maps cost 10 µs more, and beyond that the combine pays. Mixed arrays
+hold 2,097,184 B here.
+
 ### Backward at large batches
 
 Batches above 65,536 tokens are mostly a training case, so the backward of
@@ -8980,4 +8997,6 @@ at 12,288 tokens and is inside the control's spread from 65,536 tokens up.
 [backward](segmented-backward.csv) ·
 [density inputs](segmented-checkpoints-density.csv) ·
 [top-32 repeat](segmented-checkpoints-top32.csv) ·
-window sweep [top-32](segmented-window-sweep-top32.csv), [top-8](segmented-window-sweep-top8.csv)
+window sweep [top-32](segmented-window-sweep-top32.csv), [top-8](segmented-window-sweep-top8.csv),
+top-2 [8 experts](segmented-window-sweep-top2-e8.csv), [64 experts](segmented-window-sweep-top2-e64.csv),
+[top-2 maps](segmented-window-maps-top2.csv)
