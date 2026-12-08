@@ -202,10 +202,11 @@ def main():
         if r["implementation"] == "triton_train":
             quoted.append((f"{label} ratio", f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
             quoted.append((f"{label} peak ratio", f"({float(r['peak_ratio_to_grouped_mm']):.3f})"))
-    for r in rows("triton-train-alone.csv"):
-        label = f"58 alone {r['batch']}x{r['length']}"
-        quoted.append((f"{label} step", f"{float(r['step_ms']):,.1f} ms"))
-        quoted.append((f"{label} total", f"{(int(r['step_peak_bytes']) + int(r['model_and_gradient_bytes'])) / 2**30:.2f} GiB"))
+    for name in ("triton-train-alone.csv", "triton-train-keep-alone.csv"):
+        for r in rows(name):
+            label = f"58/60 {name} {r['batch']}x{r['length']}"
+            quoted.append((f"{label} step", f"{float(r['step_ms']):,.1f} ms"))
+            quoted.append((f"{label} total", f"{(int(r['step_peak_bytes']) + int(r['model_and_gradient_bytes'])) / 2**30:.2f} GiB"))
     tuned = rows("triton-finetune.csv")
     for run in ("grouped_mm", "grouped_mm_again", "triton_train"):
         mine = [r for r in tuned if r["run"] == run]

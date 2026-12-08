@@ -10351,12 +10351,30 @@ Capacity computed from the 2 × 512 peaks (model and gradients are
 | Triton, keeps the expert output | 751 MB | 4 | 6 |
 | Triton, keeps nothing | 559 MB | 5 | 9 |
 
+The keep-nothing layer run alone at those sizes (5 rounds; `grouped_mm`
+ran out of memory at 3 × 512 on this card in section 58):
+
+| Shape | Step | Step peak | Model, gradients and peak |
+| --- | --- | --- | --- |
+| 4 × 512 | 256.4 ms | 2,234 MB | 7.17 GiB |
+| 5 × 512 | 342.5 ms | 2,793 MB | 7.72 GiB |
+| 6 × 512 | 427.6 ms | 3,351 MB | 8.26 GiB |
+| 7 × 512 | 569.5 ms | 3,911 MB | 8.81 GiB |
+| 8 × 512 | 697.1 ms | 4,469 MB | 9.35 GiB |
+| 9 × 512 | 985.5 ms | 5,027 MB | 9.90 GiB |
+
+- The measured peaks follow the arithmetic (559 MB per sequence), and all
+  nine sequences complete on a 10 GB card that other processes share
+  (about 0.9 GB in use).
+- Time per sequence is 64–71 ms up to 6 sequences and rises to 81–110 ms
+  from 7 to 9, where the card is full; the last rows show that the step
+  fits, not a clean speed.
+
 Limits: as in section 58 (one model, no long training run, SM86 only,
-`grouped_mm` as the only baseline that runs here). The capacity rows are
-arithmetic on measured peaks, not runs at those batch sizes; section 58
-ran the default layer up to 4 × 512 at the expected time on this card.
+`grouped_mm` as the only baseline that runs here). The budget table is
+arithmetic on measured peaks.
 Recomputation in backward is a known trade (checkpointing, and SonicMoE
 describes a related one); the contribution is the measurement on a GPU
 class without a shipped fused path.
 
-[Storage modes](triton-train-keep.csv)
+[Storage modes](triton-train-keep.csv) · [Keep nothing, alone](triton-train-keep-alone.csv)
