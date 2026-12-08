@@ -75,7 +75,7 @@ python test/nn/test_moe_routing.py
 | Granite 모델과 WikiText | `python granite_prepare.py results/local/granite-input` | `/home/python-gpu-audit-vllm/granite-3080/model`, `…/wikitext-2-test.parquet` |
 | Granite 라우팅 (`granite-route.pt`) | `python -m experiments.compact_moe_route.capture MODEL CORPUS OUT.pt` | `/home/torch-gpu-optimization/results/local/granite-route.pt` |
 | JetMoE 라우팅 | `python -m experiments.compact_moe_route.capture_jetmoe_routes JETMOE_PREFIX CORPUS OUT.pt` (README 7582행 부근) | 스크래치에만 있었음 |
-| Qwen 19층 전문가 가중치 | `bench_qwen_tree_layer.py`의 `--tensor-cache`가 Hugging Face에서 받아 캐시 (리비전 345d467b) | `/tmp/moe-qwen36-layer19` |
+| Qwen 19층 전문가 가중치 | `bench_qwen_tree_layer.py`가 위치 인자 `tensor_cache` 디렉터리에 Hugging Face에서 받아 캐시 (리비전 345d467b) | `/tmp/moe-qwen36-layer19` |
 
 Qwen 트레이스에는 확률이 없어서 Qwen의 확률은 어디서나 소프트맥스로 만든 값입니다.
 
