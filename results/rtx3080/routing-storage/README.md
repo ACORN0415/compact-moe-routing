@@ -216,17 +216,17 @@ ordered combine can reconstruct the ranks in place.
   model is fusion and sort-free routing and the rest is PyTorch's grouped
   GEMM on pre-Hopper GPUs. With a backward added (weight-gradient kernel,
   pre-activations recomputed instead of stored) a training step takes
-  0.53–0.68 of the time and 36% less step memory at 512-token sequences;
+  0.51–0.64 of the time and 36% less step memory at 512-token sequences;
   storing nothing for backward and repeating both GEMMs lowers the step
-  peak to 42% of `grouped_mm`'s for 2–4% more time, so an 8 GiB budget
+  peak to 42% of `grouped_mm`'s for 3% more time, so an 8 GiB budget
   holds 5 sequences instead of 2 (sections 58–60). Stock gradient
   checkpointing around `grouped_mm` reaches the same peak, at 1.26–1.29
   of the default step's time where the Triton layer takes 0.55–0.71, so
   the result is time at equal memory, not memory itself. A control that
-  swaps only the GEMM (with its own backward) is within 3–7% of the fused
-  layer's time but keeps `grouped_mm`'s full peak: the training speed is
-  PyTorch's grouped GEMM on pre-Hopper GPUs, and fusion's part is the
-  memory at that speed. A 300-step fine-tuning
+  swaps only the GEMM (with its own backward) takes 0.57–0.70 and keeps
+  `grouped_mm`'s full peak: most of the training speed is PyTorch's
+  grouped GEMM on pre-Hopper GPUs (section 61), and fusion adds 9–12% of
+  a step and the lower memory at that speed. A 300-step fine-tuning
   run ends at the same held-out loss with either layer (section 59). Route formats are
   again interchangeable, and no bfloat16 path is measurably closer to the
   FP32 model (section 57).
@@ -10540,3 +10540,50 @@ the whole model. Triton's and padded `bmm`'s outputs differ from the loop
 by at most 0.03 (bfloat16, different accumulation order).
 
 [Grouped GEMM call](grouped-mm-kernel.csv)
+
+### Fusing the rest of the backward
+
+The backward measured so far used stock ops for three steps: the SwiGLU
+derivative (several elementwise passes and a `cat`), the expert-output
+gradient (a broadcast product and an indexed store) and the probability
+gradient (a gather and a `bmm`). A stage profile put them at 30–40% of a
+layer's backward. Three kernels replace them: `combine_backward` (one
+program per token: writes the weighted gradient rows and the dot products
+for the probability gradient), `swiglu_backward` (one elementwise pass on
+the recomputed pre-activations) and `swiglu_from_projected` (the SwiGLU
+output when it was not kept). Intermediates are FP32 inside the kernels.
+The FP64 check still holds, slightly tighter (0.5–0.6% on all five
+quantities for every mode). Same benchmark as above, 21 paired rounds:
+
+| Shape | Layer | Step time (ratio, quartiles) | Step peak (ratio) | Retained by MoE blocks |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | `grouped_mm` | 219.3 ms, 1.000 (1.000–1.000) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton GEMM only | 126.7 ms, 0.579 (0.567–0.594) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton fused, keeps both | 111.6 ms, 0.509 (0.502–0.518) | 335 MB (0.804) | 78 MB |
+| 1 × 128 | Triton fused, keeps nothing | 115.0 ms, 0.523 (0.510–0.529) | 288 MB (0.690) | 6 MB |
+| 1 × 512 | `grouped_mm` | 221.9 ms, 1.000 (1.000–1.000) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton GEMM only | 126.2 ms, 0.570 (0.561–0.584) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton fused, keeps both | 111.7 ms, 0.505 (0.496–0.508) | 847 MB (0.637) | 314 MB |
+| 1 × 512 | Triton fused, keeps nothing | 114.7 ms, 0.520 (0.512–0.527) | 559 MB (0.421) | 26 MB |
+| 2 × 512 | `grouped_mm` | 239.7 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | Triton GEMM only | 165.3 ms, 0.690 (0.684–0.699) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | Triton fused, keeps both | 149.6 ms, 0.624 (0.617–0.632) | 1,693 MB (0.637) | 627 MB |
+| 2 × 512 | Triton fused, keeps nothing | 154.5 ms, 0.645 (0.640–0.651) | 1,117 MB (0.420) | 51 MB |
+| 1 × 1,024 | `grouped_mm` | 238.3 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 1 × 1,024 | Triton GEMM only | 167.1 ms, 0.704 (0.693–0.708) | 2,657 MB (1.000) | 1,591 MB |
+| 1 × 1,024 | Triton fused, keeps both | 151.8 ms, 0.638 (0.628–0.642) | 1,693 MB (0.637) | 627 MB |
+| 1 × 1,024 | Triton fused, keeps nothing | 157.2 ms, 0.659 (0.649–0.663) | 1,117 MB (0.421) | 51 MB |
+
+- A step is now 0.505–0.638 of `grouped_mm`'s with both activations kept
+  (0.525–0.682 before) and 0.520–0.659 with nothing kept (0.546–0.704).
+- Against the GEMM-only control the fused layer is 0.88–0.91 of the
+  time (0.93–0.97 before), and keeping nothing still beats the control:
+  0.91–0.94 of its time at 0.42 of its peak from 512 tokens up. So
+  with the backward fused, fusion is worth 9–12% of a training step on
+  top of the GEMM kernels, close to its share of a forward (section 56).
+- Peaks, retained bytes, losses and probe gradients are unchanged to the
+  digits shown: the new kernels only replace transient work.
+- The tables of section 58 and of the earlier parts of this section were
+  measured with the stock-op backward; this table supersedes their times.
+
+[Training step, fused backward](triton-train-fused-backward.csv)

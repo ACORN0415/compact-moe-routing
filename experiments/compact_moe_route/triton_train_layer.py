@@ -12,6 +12,8 @@ the pre-activations with one more grouped GEMM and uses
   grouped_gemm_direct   dY W for the input gradients; with weights stored as
                         (experts, out, in) this reads them without a transpose
   combine               with unit weights, the scatter back to tokens
+  combine_backward      the expert-output and probability gradients, one launch
+  swiglu_backward       the SwiGLU derivative on the recomputed pre-activations
 
 Weights are in transformers' layout, (experts, out, in). The forward GEMMs
 read them through a transposed view; nothing is copied.
@@ -69,6 +71,83 @@ def grouped_weight_grad(dy, x, offsets, token_ids=None, block_m=32, block_n=64, 
     return out
 
 
+@triton.jit
+def _combine_backward_kernel(grad_output, expert_output, inverse, probabilities, grad_expert, grad_probabilities,
+                             grad_stride, expert_stride, hidden,
+                             TOP_K: tl.constexpr, BLOCK: tl.constexpr, PROBABILITY_GRADIENT: tl.constexpr):
+    """One token: grad_expert[row] = p * grad_output[token], grad_p = <expert_output[row], grad_output[token]>."""
+    token = tl.program_id(0)
+    for slot in tl.static_range(TOP_K):
+        row = tl.load(inverse + token * TOP_K + slot).to(tl.int64)
+        weight = tl.load(probabilities + token * TOP_K + slot).to(tl.float32)
+        dot = tl.zeros((BLOCK,), dtype=tl.float32)
+        for first in range(0, hidden, BLOCK):
+            columns = first + tl.arange(0, BLOCK)
+            live = columns < hidden
+            grad = tl.load(grad_output + token.to(tl.int64) * grad_stride + columns, mask=live, other=0.0).to(tl.float32)
+            tl.store(grad_expert + row * expert_stride + columns, (grad * weight).to(grad_expert.dtype.element_ty), mask=live)
+            if PROBABILITY_GRADIENT:
+                dot += grad * tl.load(expert_output + row * expert_stride + columns, mask=live, other=0.0).to(tl.float32)
+        if PROBABILITY_GRADIENT:
+            tl.store(grad_probabilities + token * TOP_K + slot, tl.sum(dot, axis=0).to(grad_probabilities.dtype.element_ty))
+
+
+def combine_backward(grad_output, expert_output, inverse, probabilities, probability_gradient=True):
+    """Gradients of the weighted combine: (rows, hidden) for the expert output and (tokens, top_k) for the weights."""
+    tokens, top_k = probabilities.shape
+    grad_expert = torch.empty_like(expert_output)
+    grad_probabilities = torch.empty_like(probabilities) if probability_gradient else None
+    if grad_expert.numel():
+        with torch.cuda.device(grad_output.device):
+            _combine_backward_kernel[(tokens,)](
+                grad_output, expert_output, inverse, probabilities, grad_expert, grad_probabilities,
+                grad_output.stride(0), expert_output.stride(0), expert_output.shape[1],
+                TOP_K=top_k, BLOCK=256, PROBABILITY_GRADIENT=probability_gradient)
+    return grad_expert, grad_probabilities
+
+
+@triton.jit
+def _swiglu_backward_kernel(projected, grad_activated, grad_projected, activated, total,
+                            WIDTH: tl.constexpr, BLOCK: tl.constexpr, STORE_ACTIVATED: tl.constexpr):
+    index = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    live = index < total
+    row, column = (index // WIDTH).to(tl.int64), index % WIDTH
+    gate = tl.load(projected + row * (2 * WIDTH) + column, mask=live, other=0.0).to(tl.float32)
+    up = tl.load(projected + row * (2 * WIDTH) + WIDTH + column, mask=live, other=0.0).to(tl.float32)
+    sigmoid = 1.0 / (1.0 + tl.exp(-gate))
+    silu = (gate * sigmoid).to(projected.dtype.element_ty).to(tl.float32)
+    if STORE_ACTIVATED:
+        tl.store(activated + index, (silu * up).to(activated.dtype.element_ty), mask=live)
+    else:
+        grad = tl.load(grad_activated + index, mask=live, other=0.0).to(tl.float32)
+        out_type = grad_projected.dtype.element_ty
+        tl.store(grad_projected + row * (2 * WIDTH) + column,
+                 (grad * up * sigmoid * (1.0 + gate * (1.0 - sigmoid))).to(out_type), mask=live)
+        tl.store(grad_projected + row * (2 * WIDTH) + WIDTH + column, (grad * silu).to(out_type), mask=live)
+
+
+def swiglu_from_projected(projected):
+    """silu(gate) * up from the (rows, 2 * width) pre-activations, rounded as the fused forward GEMM rounds."""
+    rows, doubled = projected.shape
+    activated = torch.empty((rows, doubled // 2), device=projected.device, dtype=projected.dtype)
+    if activated.numel():
+        with torch.cuda.device(projected.device):
+            _swiglu_backward_kernel[(triton.cdiv(activated.numel(), 1024),)](
+                projected, None, None, activated, activated.numel(), WIDTH=doubled // 2, BLOCK=1024, STORE_ACTIVATED=True)
+    return activated
+
+
+def swiglu_backward(projected, grad_activated):
+    """Gradient of silu(gate) * up with respect to the (rows, 2 * width) pre-activations."""
+    grad_projected = torch.empty_like(projected)
+    if grad_projected.numel():
+        with torch.cuda.device(projected.device):
+            _swiglu_backward_kernel[(triton.cdiv(grad_activated.numel(), 1024),)](
+                projected, grad_activated, grad_projected, None, grad_activated.numel(),
+                WIDTH=grad_activated.shape[1], BLOCK=1024, STORE_ACTIVATED=False)
+    return grad_projected
+
+
 class FusedExperts(torch.autograd.Function):
     """keep selects what the forward stores for backward besides the layer input:
 
@@ -93,32 +172,21 @@ class FusedExperts(torch.autograd.Function):
     def backward(ctx, grad_output):
         hidden, gate_up, down, probabilities, *kept = ctx.saved_tensors
         route = ctx.route
-        tokens, top_k = probabilities.shape
-        positions = route.inverse.view(-1).long()
-        gate, up = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens).chunk(2, dim=-1)
-        sigmoid = torch.sigmoid(gate)
-        activated = kept[0] if ctx.keep == "both" else gate * sigmoid * up
+        projected = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens)
+        activated = kept[0] if ctx.keep == "both" else swiglu_from_projected(projected)
         expert_output = kept[-1] if kept else grouped_gemm_direct(activated, down.transpose(1, 2), route.offsets)
-        grad_probabilities = None
-        if ctx.needs_input_grad[4]:
-            picked = expert_output[positions].view(tokens, top_k, -1)
-            grad_probabilities = torch.bmm(picked, grad_output.unsqueeze(-1)).squeeze(-1).to(probabilities.dtype)
-            del picked
-        grad_expert = torch.empty_like(expert_output)
+        grad_expert, grad_probabilities = combine_backward(
+            grad_output.contiguous(), expert_output, route.inverse, probabilities, ctx.needs_input_grad[4])
         del expert_output
-        grad_expert[positions] = (grad_output.unsqueeze(1) * probabilities.unsqueeze(-1).to(grad_output.dtype)).view(tokens * top_k, -1)
         grad_down = grouped_weight_grad(grad_expert, activated, route.offsets) if ctx.needs_input_grad[2] else None
-        grad_activated = grouped_gemm_direct(grad_expert, down, route.offsets)
-        del grad_expert, activated
-        grad_gate = grad_activated * up * sigmoid * (1 + gate * (1 - sigmoid))
-        grad_projected = torch.cat((grad_gate, grad_activated * gate * sigmoid), dim=-1)
-        del gate, up, sigmoid, grad_gate, grad_activated
+        grad_projected = swiglu_backward(projected, grouped_gemm_direct(grad_expert, down, route.offsets))
+        del grad_expert, activated, projected
         grad_gate_up = None
         if ctx.needs_input_grad[1]:
             grad_gate_up = grouped_weight_grad(grad_projected, hidden, route.offsets, token_ids=route.tokens)
         grad_hidden = None
         if ctx.needs_input_grad[0]:
-            ones = torch.ones((tokens, top_k), device=hidden.device, dtype=torch.float32)
+            ones = torch.ones_like(probabilities)
             grad_hidden = combine(grouped_gemm_direct(grad_projected, gate_up, route.offsets), route.inverse, ones, token_tiles=True)
         return grad_hidden, grad_gate_up, grad_down, None, grad_probabilities, None
 
