@@ -218,7 +218,7 @@ ordered combine can reconstruct the ranks in place.
   model is fusion and sort-free routing and the rest is PyTorch's grouped
   GEMM on pre-Hopper GPUs. With a backward added (weight-gradient kernel,
   pre-activations recomputed instead of stored) a training step takes
-  0.49–0.61 of the time and 36% less step memory at 512-token sequences;
+  0.48–0.60 of the time and 36% less step memory at 512-token sequences;
   storing nothing for backward and repeating both GEMMs lowers the step
   peak to 42% of `grouped_mm`'s for 3% more time, so an 8 GiB budget
   holds 5 sequences instead of 2 (sections 58–60). Stock gradient
@@ -10509,6 +10509,52 @@ state of the code, 21 paired rounds:
 
 [Training step, current kernels](triton-train-tiles128.csv)
 
+### The whole time–memory frontier of the layer
+
+Section 63 adds a fourth mode, `projected`: store the gate/up
+pre-activations and the expert output, so backward repeats no GEMM. All
+four modes and both controls in one run, current kernels, 21 paired
+rounds:
+
+| Shape | Layer | Step time (ratio, quartiles) | Step peak (ratio) | Retained by MoE blocks |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | `grouped_mm` | 224.4 ms, 1.000 (1.000–1.000) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton GEMM only | 127.0 ms, 0.576 (0.550–0.588) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton fused, keeps pre-activations and output | 112.3 ms, 0.499 (0.489–0.511) | 359 MB (0.861) | 102 MB |
+| 1 × 128 | Triton fused, keeps SwiGLU output and output | 114.1 ms, 0.511 (0.495–0.529) | 335 MB (0.804) | 78 MB |
+| 1 × 128 | Triton fused, keeps output | 114.4 ms, 0.511 (0.494–0.525) | 311 MB (0.746) | 54 MB |
+| 1 × 128 | Triton fused, keeps nothing | 115.0 ms, 0.517 (0.502–0.529) | 288 MB (0.690) | 6 MB |
+| 1 × 512 | `grouped_mm` | 227.3 ms, 1.000 (1.000–1.000) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton GEMM only | 127.2 ms, 0.562 (0.553–0.576) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton fused, keeps pre-activations and output | 110.2 ms, 0.486 (0.481–0.495) | 943 MB (0.710) | 410 MB |
+| 1 × 512 | Triton fused, keeps SwiGLU output and output | 109.5 ms, 0.484 (0.477–0.491) | 847 MB (0.637) | 314 MB |
+| 1 × 512 | Triton fused, keeps output | 110.6 ms, 0.491 (0.483–0.497) | 751 MB (0.565) | 218 MB |
+| 1 × 512 | Triton fused, keeps nothing | 112.9 ms, 0.499 (0.492–0.506) | 559 MB (0.421) | 26 MB |
+| 2 × 512 | `grouped_mm` | 244.7 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | Triton GEMM only | 165.2 ms, 0.668 (0.656–0.681) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | Triton fused, keeps pre-activations and output | 140.2 ms, 0.573 (0.559–0.582) | 1,885 MB (0.710) | 819 MB |
+| 2 × 512 | Triton fused, keeps SwiGLU output and output | 149.5 ms, 0.601 (0.586–0.611) | 1,693 MB (0.637) | 627 MB |
+| 2 × 512 | Triton fused, keeps output | 151.4 ms, 0.607 (0.583–0.622) | 1,501 MB (0.565) | 435 MB |
+| 2 × 512 | Triton fused, keeps nothing | 155.1 ms, 0.616 (0.597–0.636) | 1,117 MB (0.420) | 51 MB |
+| 1 × 1,024 | `grouped_mm` | 260.4 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 1 × 1,024 | Triton GEMM only | 169.5 ms, 0.655 (0.643–0.661) | 2,657 MB (1.000) | 1,591 MB |
+| 1 × 1,024 | Triton fused, keeps pre-activations and output | 145.9 ms, 0.563 (0.552–0.568) | 1,885 MB (0.710) | 819 MB |
+| 1 × 1,024 | Triton fused, keeps SwiGLU output and output | 152.2 ms, 0.584 (0.580–0.593) | 1,693 MB (0.637) | 627 MB |
+| 1 × 1,024 | Triton fused, keeps output | 154.1 ms, 0.593 (0.583–0.597) | 1,501 MB (0.565) | 435 MB |
+| 1 × 1,024 | Triton fused, keeps nothing | 158.1 ms, 0.607 (0.599–0.613) | 1,117 MB (0.421) | 51 MB |
+
+- On Granite the four modes span 0.42 to 0.71 of `grouped_mm`'s step peak
+  (from 512 tokens up) within 2–11% of each other's time: 0.486–0.573 of
+  `grouped_mm`'s step when the pre-activations are stored, 0.499–0.616
+  when nothing is. Recomputation costs 2–3% up to 512 tokens and 8–11%
+  at 1,024, so keeping nothing is a reasonable default for this geometry.
+- Every mode is faster than the GEMM-only control (0.562–0.668) and below
+  its peak.
+- Loss and peaks repeat the earlier tables to the digit; this run
+  supersedes their times.
+
+[Training step, all modes](triton-train-frontier.csv)
+
 ## 61. One grouped GEMM call on SM86: where the speed of sections 56–60 comes from
 
 Sections 56 and 60 found that most of the speed-up over transformers is
@@ -10751,3 +10797,33 @@ whole-model tables of sections 58–62 were measured with the 64 × 64
 tiles and are not rerun.
 
 [Granite layers](triton-layer-train.csv) · [Qwen layer 19](triton-layer-train-qwen.csv)
+
+### Storing the pre-activations instead of recomputing them
+
+The Qwen result above says the recomputed first GEMM is what holds the
+fused layer back there. `keep="projected"` stores the gate/up
+pre-activations (rows × 2 × intermediate) and the expert output; the
+forward then runs the first GEMM unfused and one SwiGLU kernel, and
+backward repeats no GEMM. It passes the FP64 check like the other modes.
+Same layer benchmark, ratios to `grouped_mm`:
+
+| Case | Triton GEMM only | Fused, recomputes pre-activations | Fused, stores pre-activations (step time; peak ratio) |
+| --- | --- | --- | --- |
+| Granite, 512 tokens | 0.363–0.376 | 0.254–0.261 | 0.235–0.242 (1.37–1.43 ms; 1.432–1.432) |
+| Granite, 2,048 tokens | 0.703–0.743 | 0.565–0.593 | 0.500–0.529 (4.00–4.14 ms; 1.063–1.063) |
+| Qwen, 512 tokens | 0.312–0.348 | 0.352–0.389 | 0.271–0.301 (7.04–7.24 ms; 1.314–1.314) |
+| Qwen, 2,048 tokens | 0.467–0.482 | 0.467–0.486 | 0.375–0.388 (12.08–12.18 ms; 1.314–1.314) |
+
+- With the pre-activations stored the fused layer is the fastest path on
+  both geometries: 13–19% below the GEMM-only control on Qwen (where the
+  recomputing mode was level or 13% behind) and 29–34% below it on
+  Granite.
+- The price is the layer peak, 1.06–1.43 of `grouped_mm`'s in isolation.
+  At model level it is still 0.71 of `grouped_mm`'s step peak (section
+  60), because `grouped_mm` also keeps the gathered input.
+- So which activations to keep is a per-geometry choice: recompute
+  everything where the first GEMM is cheap relative to the rest
+  (Granite), keep the pre-activations where it is not and memory allows
+  (Qwen's 256 wide experts).
+
+[Granite](triton-layer-train-projected-granite.csv) · [Qwen](triton-layer-train-projected-qwen36.csv)

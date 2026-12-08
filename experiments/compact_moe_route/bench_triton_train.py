@@ -41,6 +41,7 @@ hf_moe.ALL_EXPERTS_FUNCTIONS.register("grouped_mm_checkpointed", grouped_mm_chec
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train", triton_train_layer.triton_train_experts_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_gemm_only", triton_train_layer.triton_gemm_only_train_experts_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("padded_bmm", triton_train_layer.padded_bmm_experts_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train_projected", triton_train_layer.triton_train_projected_experts_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train_output", triton_train_layer.triton_train_output_experts_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train_none", triton_train_layer.triton_train_none_experts_forward)
 NAMES = ("grouped_mm", "triton_train")

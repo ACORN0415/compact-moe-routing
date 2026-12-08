@@ -155,16 +155,24 @@ class FusedExperts(torch.autograd.Function):
     "output"  only the expert output; the SwiGLU output comes from the
               pre-activations that backward recomputes anyway
     "none"    nothing; backward also repeats the second GEMM
+    "projected"  the gate/up pre-activations and the expert output, so that
+              backward repeats no GEMM (the most memory, for shapes where the
+              first GEMM is expensive)
     """
 
     @staticmethod
     def forward(ctx, hidden, gate_up, down, expert_ids, probabilities, keep="both"):
         route = prepare_route(expert_ids, gate_up.shape[0], kernel_sort=True, index_layout="mixed")
-        activated = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens, swiglu=True)
+        if keep == "projected":
+            projected = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens)
+            activated = swiglu_from_projected(projected)
+        else:
+            activated = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens, swiglu=True)
         expert_output = grouped_gemm_direct(activated, down.transpose(1, 2), route.offsets)
         ctx.route = route
         ctx.keep = keep
-        kept = {"both": (activated, expert_output), "output": (expert_output,), "none": ()}[keep]
+        kept = {"both": (activated, expert_output), "output": (expert_output,), "none": (),
+                "projected": (projected, expert_output) if keep == "projected" else ()}[keep]
         ctx.save_for_backward(hidden, gate_up, down, probabilities, *kept)
         return combine(expert_output, route.inverse, probabilities, token_tiles=True)
 
@@ -172,7 +180,10 @@ class FusedExperts(torch.autograd.Function):
     def backward(ctx, grad_output):
         hidden, gate_up, down, probabilities, *kept = ctx.saved_tensors
         route = ctx.route
-        projected = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens)
+        if ctx.keep == "projected":
+            projected = kept[0]
+        else:
+            projected = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens)
         activated = kept[0] if ctx.keep == "both" else swiglu_from_projected(projected)
         expert_output = kept[-1] if kept else grouped_gemm_direct(activated, down.transpose(1, 2), route.offsets)
         grad_expert, grad_probabilities = combine_backward(
@@ -252,3 +263,7 @@ def padded_bmm_experts_forward(self, hidden_states, top_k_index, top_k_weights):
     inverse = torch.empty_like(perm)
     inverse[perm] = torch.arange(perm.numel(), device=perm.device)
     return weighted[inverse].view(tokens, top_k, -1).sum(dim=1).to(hidden_states.dtype)
+
+
+def triton_train_projected_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    return FusedExperts.apply(hidden_states, self.gate_up_proj, self.down_proj, top_k_index, top_k_weights, "projected")

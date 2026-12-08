@@ -43,6 +43,7 @@ METHODS = {
     "triton_gemm_only": layer.triton_gemm_only_train_experts_forward,
     "triton_fused": layer.triton_train_experts_forward,
     "triton_fused_keep_none": layer.triton_train_none_experts_forward,
+    "triton_fused_keep_projected": layer.triton_train_projected_experts_forward,
 }
 
 
