@@ -231,3 +231,24 @@ def triton_gemm_only_train_experts_forward(self, hidden_states, top_k_index, top
     inverse = torch.empty_like(perm)
     inverse[perm] = torch.arange(perm.numel(), device=perm.device)
     return weighted[inverse].view(tokens, top_k, -1).sum(dim=1).to(hidden_states.dtype)
+
+
+def padded_bmm_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """Stock control without grouped_mm: pad every expert to the largest group and use torch.bmm twice.
+
+    Sort, weighting, inverse gather and sum are transformers' own; reading the
+    largest group size is one host sync per call.
+    """
+    tokens, top_k = top_k_index.shape
+    expert_ids, perm = torch.sort(top_k_index.reshape(-1))
+    counts = torch.histc(expert_ids.int(), bins=self.num_experts, min=0, max=self.num_experts - 1).long()
+    starts = torch.cumsum(counts, dim=0) - counts
+    rank = torch.arange(perm.numel(), device=perm.device) - starts[expert_ids]
+    padded = hidden_states.new_zeros(self.num_experts, int(counts.max()), hidden_states.shape[1])
+    padded[expert_ids, rank] = hidden_states[perm // top_k]
+    projected = self._apply_gate(torch.bmm(padded, self.gate_up_proj.transpose(1, 2)))
+    rows = torch.bmm(projected, self.down_proj.transpose(1, 2))[expert_ids, rank]
+    weighted = rows * top_k_weights.reshape(-1)[perm].unsqueeze(-1)
+    inverse = torch.empty_like(perm)
+    inverse[perm] = torch.arange(perm.numel(), device=perm.device)
+    return weighted[inverse].view(tokens, top_k, -1).sum(dim=1).to(hidden_states.dtype)

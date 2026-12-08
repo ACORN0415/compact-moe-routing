@@ -33,6 +33,7 @@ from transformers.integrations import moe as hf_moe
 
 from experiments.claude_grouped_gemm.grouped_gemm import grouped_gemm_direct
 from experiments.compact_moe_route.checkpoint_route import combine_checkpoints, expand_checkpoints, prepare_checkpoints
+from experiments.compact_moe_route.triton_train_layer import padded_bmm_experts_forward
 from moe_forward import combine, prepare_route
 
 
@@ -81,6 +82,7 @@ def triton_gemm_only_forward(self, hidden_states, top_k_index, top_k_weights):
 
 
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_gemm_only", triton_gemm_only_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("padded_bmm", padded_bmm_experts_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_checkpoint", triton_checkpoint_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_mixed", triton_mixed_forward)
 NAMES = ("eager", "grouped_mm", "triton_checkpoint", "triton_mixed")
@@ -106,10 +108,13 @@ def main():
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--split", action="store_true",
                         help="replace triton_mixed by triton_gemm_only: transformers' path with only the GEMM swapped")
+    parser.add_argument("--names", nargs="*", help="implementations to time besides eager and grouped_mm")
     args = parser.parse_args()
     global NAMES
     if args.split:
         NAMES = ("eager", "grouped_mm", "triton_gemm_only", "triton_checkpoint")
+    if args.names:
+        NAMES = ("eager", "grouped_mm", *args.names)
     model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).cuda().eval()
     stream = torch.load(args.tokens).cuda()
     rows = []

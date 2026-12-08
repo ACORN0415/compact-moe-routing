@@ -73,6 +73,7 @@ and Transformers 5.22.2.
 - [59. A short fine-tuning run: the same loss curve within the run-to-run spread](#59-a-short-fine-tuning-run-the-same-loss-curve-within-the-run-to-run-spread)
 - [60. Store less, recompute more: the step peak falls to 42% for 2–4% of the time](#60-store-less-recompute-more-the-step-peak-falls-to-42-for-24-of-the-time)
 - [61. One grouped GEMM call on SM86: where the speed of sections 56–60 comes from](#61-one-grouped-gemm-call-on-sm86-where-the-speed-of-sections-5660-comes-from)
+- [62. The best stock alternative at model level: padded `bmm`](#62-the-best-stock-alternative-at-model-level-padded-bmm)
 
 <!-- contents:end -->
 
@@ -10593,3 +10594,58 @@ quantities for every mode). Same benchmark as above, 21 paired rounds:
   measured with the stock-op backward; this table supersedes their times.
 
 [Training step, fused backward](triton-train-fused-backward.csv)
+
+## 62. The best stock alternative at model level: padded `bmm`
+
+Section 61 showed that padding every expert to the largest group and
+calling `torch.bmm` beats `grouped_mm` on SM86 for small batches with no
+new kernel. Here it runs as an experts implementation in the whole model
+(`padded_bmm_experts_forward`: transformers' sort, weighting, inverse
+gather and sum; two `bmm` calls on the padded tensor; one host sync for
+the largest group size). If it were as fast as the Triton layer, the
+kernels of sections 56–60 would not be needed on this GPU.
+
+Forward, release PyTorch 2.14.0+cu132, 31 paired rounds, ratios to
+`grouped_mm`:
+
+| Shape | `grouped_mm` | Padded `bmm` | Triton GEMM only | Triton fused layer |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | 69.8 ms | 0.593 (0.587–0.602) | 0.538 (0.530–0.545) | 0.490 (0.481–0.494) |
+| 1 × 512 | 67.5 ms | 0.671 (0.655–0.678) | 0.582 (0.567–0.592) | 0.526 (0.505–0.532) |
+| 1 × 2,048 | 92.9 ms | 1.406 (1.395–1.409) | 0.825 (0.815–0.827) | 0.679 (0.673–0.683) |
+| 8 × 512 | 149.8 ms | 1.546 (1.541–1.549) | 0.894 (0.890–0.896) | 0.742 (0.739–0.744) |
+| 4 × 2,048 | 278.1 ms | 1.649 (1.647–1.650) | 0.964 (0.962–0.965) | 0.820 (0.819–0.821) |
+
+Training step, 21 paired rounds (the fused backward of section 60):
+
+| Shape | Layer | Step time (ratio, quartiles) | Step peak (ratio) | Retained by MoE blocks |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | `grouped_mm` | 213.4 ms, 1.000 (1.000–1.000) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Padded `bmm` | 128.3 ms, 0.601 (0.587–0.607) | 702 MB (1.681) | 484 MB |
+| 1 × 128 | Triton GEMM only | 125.5 ms, 0.586 (0.571–0.591) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton fused, keeps nothing | 114.5 ms, 0.536 (0.521–0.539) | 288 MB (0.690) | 6 MB |
+| 1 × 512 | `grouped_mm` | 220.6 ms, 1.000 (1.000–1.000) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Padded `bmm` | 164.8 ms, 0.747 (0.730–0.760) | 2,466 MB (1.856) | 1,926 MB |
+| 1 × 512 | Triton GEMM only | 127.8 ms, 0.579 (0.570–0.590) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton fused, keeps nothing | 113.7 ms, 0.517 (0.504–0.521) | 559 MB (0.421) | 26 MB |
+
+- Up to 512 tokens padded `bmm` closes most of the gap in a forward:
+  0.593–0.671 of `grouped_mm` against 0.538–0.582 for the Triton GEMM
+  alone and 0.490–0.526 for the fused layer. So 70–80% of the forward
+  gain at these sizes is available in stock PyTorch today.
+- It does not scale. From 2,048 tokens it is 1.41–1.65 times slower than
+  `grouped_mm` (the route skews, so the padded tensor holds 2–3 times the
+  real rows) while the Triton paths stay ahead.
+- In training it is 0.601–0.747 of `grouped_mm`'s time but needs 1.68–1.86
+  times its step peak, because autograd keeps the padded activations; it
+  ran out of memory at 2 × 512, where `grouped_mm` still fits. The fused
+  layer is 0.517–0.536 of the time at 0.42–0.69 of the peak.
+- This narrows what the Triton kernels are for: on SM86 they are needed
+  for prefill beyond about a thousand tokens and for training; for short
+  prefill a stock padded path gets within 10–15% of the GEMM-only kernel.
+
+Limits: one model and route distribution (padding cost depends on skew);
+the padded path was written for this comparison and not tuned (for
+example, it could cap the padded width and loop over the overflow).
+
+[Forward](triton-model-padded.csv) · [Training step](triton-train-padded.csv)
