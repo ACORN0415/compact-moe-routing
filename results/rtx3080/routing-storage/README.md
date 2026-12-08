@@ -69,6 +69,7 @@ and Transformers 5.22.2.
 - [55. Does the lower layer peak buy training capacity? No](#55-does-the-lower-layer-peak-buy-training-capacity-no)
 - [56. A fused layer for GPUs the shipped fused paths do not support](#56-a-fused-layer-for-gpus-the-shipped-fused-paths-do-not-support)
 - [57. Is the FP32-accumulating combine closer to the FP32 model? Not measurably](#57-is-the-fp32-accumulating-combine-closer-to-the-fp32-model-not-measurably)
+- [58. A training step with the Triton layer: half the time, 36% less step memory](#58-a-training-step-with-the-triton-layer-half-the-time-36-less-step-memory)
 
 <!-- contents:end -->
 
@@ -203,6 +204,19 @@ ordered combine can reconstruct the ranks in place.
   | checkpoint 512 | 111,104 | 5.2 | 7.0 | 6.8 | 0.99–1.00 |
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
+
+- A fused layer where the shipped fused paths do not run (sections 56–58):
+  transformers' `sonicmoe` and `deepgemm` need SM90 or newer. Registered
+  in transformers on release PyTorch 2.14, this repository's Triton layer
+  makes a whole Granite forward on an RTX 3080 18–51% faster than
+  `grouped_mm`; a control that swaps only the GEMM shows 9–18% of the
+  model is fusion and sort-free routing and the rest is PyTorch's grouped
+  GEMM on pre-Hopper GPUs. With a backward added (weight-gradient kernel,
+  pre-activations recomputed instead of stored) a training step takes
+  0.53–0.68 of the time and 36% less step memory at 512-token sequences,
+  so an 8 GiB budget holds 3 sequences instead of 2. Route formats are
+  again interchangeable, and no bfloat16 path is measurably closer to the
+  FP32 model (section 57).
 
 - What the formats are worth in practice (sections 37, 43, 46–55): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
@@ -10131,3 +10145,98 @@ Limits: one model, 16 prompts, one loss; no training run, so nothing here
 says whether either path trains better.
 
 [FP32 reference](aten-fp32-reference.csv)
+
+## 58. A training step with the Triton layer: half the time, 36% less step memory
+
+Section 56 was forward only. `triton_train_layer.py` adds a backward to the
+stored-map Triton layer as one `autograd.Function`:
+
+- Forward keeps two activations per layer, the SwiGLU output
+  (rows × intermediate) and the expert output (rows × hidden). The
+  gathered input and the gate/up pre-activations are never stored.
+- Backward recomputes the pre-activations with one grouped GEMM, takes
+  the weight gradients with a new kernel (`grouped_weight_grad`,
+  per-expert dYᵀX, FP32 accumulation, gather fused in), the input
+  gradients with the forward GEMM kernel reading the weights in
+  transformers' own (experts, out, in) layout, and scatters back to
+  tokens with the fused combine at unit weights.
+- Weights are read through a transposed view in the forward, so nothing
+  is copied and the layer trains transformers' own parameters.
+
+On four random layers (up to 2,048 tokens, 32 experts, hidden 1,024) the
+output and all four gradients (input, both weights, probabilities) are
+0.5–0.7% in relative L2 from an FP64 loop reference, the same as a
+bfloat16 loop reference (0.5–0.7%).
+
+`bench_triton_train.py` then runs a training step of the whole Granite
+model (forward, loss, backward; no optimizer step; parameter gradients
+stay allocated; release PyTorch 2.14.0+cu132, which has flash attention)
+against transformers' `grouped_mm`. 21 paired shuffled rounds of 2 steps.
+Model and gradients are 5,108 MB; the step peak is what a step adds.
+
+| Shape | Step, `grouped_mm` | Step, Triton layer (ratio, quartiles) | Step peak, `grouped_mm` | Step peak, Triton layer (ratio) | Retained by MoE blocks | Retained by attention |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 × 128 | 217.3 ms | 115.9 ms, 0.541 (0.532–0.548) | 417 MB | 335 MB (0.804) | 199 MB / 78 MB | 24 MB |
+| 1 × 256 | 219.3 ms | 115.7 ms, 0.531 (0.521–0.550) | 675 MB | 479 MB (0.710) | 398 MB / 157 MB | 48 MB |
+| 1 × 512 | 221.6 ms | 115.7 ms, 0.525 (0.516–0.533) | 1,329 MB | 847 MB (0.637) | 796 MB / 314 MB | 97 MB |
+| 2 × 512 | 237.4 ms | 159.0 ms, 0.674 (0.658–0.681) | 2,657 MB | 1,693 MB (0.637) | 1,591 MB / 627 MB | 194 MB |
+| 1 × 1,024 | 235.4 ms | 160.6 ms, 0.682 (0.668–0.689) | 2,657 MB | 1,693 MB (0.637) | 1,591 MB / 627 MB | 194 MB |
+
+- A step takes 0.525–0.541 of `grouped_mm`'s time up to 512 tokens and
+  0.674–0.682 at 1,024 tokens in total, resolved in every shape.
+- The step peak is 20% lower at 128 tokens and 36% lower from 512 tokens
+  up. By the rule set in section 55 (at least 10% at the largest
+  512-token batch both fit) the memory claim holds for this layer. The
+  MoE blocks retain 61% less (627 against 1,591 MB at 1,024 tokens),
+  because the gathered input and the pre-activations are recomputed
+  instead of kept.
+- This is not the result section 55 rejected. There the checkpoint ops
+  only replaced the routing and the reduction around PyTorch's
+  `grouped_mm`, which keeps those tensors either way; and that build had
+  no flash attention, so attention held 576 MB at 512 tokens where it
+  holds 97 MB here.
+- Losses agree to the second decimal (2.0732 and 2.0691 at 512 tokens).
+  The three probe gradients are 5–15% from `grouped_mm`'s in relative
+  L2, the distance any two bfloat16 paths show in section 57.
+
+Capacity. `grouped_mm` ran out of memory at 3 × 512 on this card (about
+0.9 GB was in use by other processes). The Triton layer alone, 5 rounds:
+
+| Shape | Step | Step peak | Model, gradients and peak |
+| --- | --- | --- | --- |
+| 3 × 512 | 198.1 ms | 2,563 MB | 7.49 GiB |
+| 4 × 512 | 248.2 ms | 3,386 MB | 8.30 GiB |
+| 2 × 1,024 | 254.9 ms | 3,386 MB | 8.30 GiB |
+| 5 × 512 | 400.1 ms | 4,233 MB | 9.12 GiB |
+| 6 × 512 | 843.4 ms | 5,079 MB | 9.95 GiB |
+| 7 × 512 | 3,467.0 ms | 5,927 MB | 10.78 GiB |
+| 8 × 512 | 5,399.2 ms | 6,773 MB | 11.60 GiB |
+
+- Computed from the peaks, an 8 GiB budget holds 2 sequences of 512
+  tokens with `grouped_mm` (7.58 GiB) and 3 with the Triton layer; a
+  10 GiB budget holds 3 (extrapolating `grouped_mm` at 1,329 MB per
+  sequence) and 6.
+- On the card as it was, 3 and 4 sequences ran at the expected time. From
+  5 sequences the step time grows faster than the batch and from 7 the
+  allocation exceeds 10 GiB and spills into shared memory (3.5 s and
+  more), so the rows from 5 up show that the step completes, not a usable
+  speed.
+
+Limits:
+
+- One model, one prompt stream, no optimizer step and no training run:
+  nothing here shows that training converges the same way.
+- The backward's SwiGLU derivative, the probability gradient and the
+  weighted expert gradient use stock ops with full-size temporaries; they
+  are not fused, so the peak and the time can still fall.
+- The recompute costs one extra grouped GEMM per layer in backward; the
+  time above includes it.
+- The memory comparison is against `grouped_mm`, the only shipped grouped
+  path that runs on SM86. SonicMoE reports a similar activation-memory
+  saving on SM90+ by a related idea and cannot be run here; this section
+  does not claim the idea is new, only that it is measured on a GPU
+  where no shipped fused path runs.
+- External load throughout (GPU utilization 6–100% in the telemetry
+  columns).
+
+[Training step](triton-train.csv) · [Triton layer alone](triton-train-alone.csv)

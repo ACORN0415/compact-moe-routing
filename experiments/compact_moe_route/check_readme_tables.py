@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 to 57 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 58 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -192,6 +192,20 @@ def main():
                 values = [float(r[column]) for r in mine]
                 quoted.append((f"57 {length} {name} {column}",
                                f"{statistics.median(values):.{digits}f} ({min(values):.{digits}f}–{max(values):.{digits}f})"))
+    for r in rows("triton-train.csv"):
+        if r["grouped_mm_ran"] != "True":
+            continue
+        label = f"58 {r['batch']}x{r['length']} {r['implementation']}"
+        quoted.append((f"{label} step", f"{float(r['step_ms']):.1f} ms"))
+        quoted.append((f"{label} peak", f"{int(r['step_peak_bytes']) / 2**20:,.0f} MB"))
+        quoted.append((f"{label} moe", f"{int(r['moe_retained_bytes']) / 2**20:,.0f} MB"))
+        if r["implementation"] == "triton_train":
+            quoted.append((f"{label} ratio", f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
+            quoted.append((f"{label} peak ratio", f"({float(r['peak_ratio_to_grouped_mm']):.3f})"))
+    for r in rows("triton-train-alone.csv"):
+        label = f"58 alone {r['batch']}x{r['length']}"
+        quoted.append((f"{label} step", f"{float(r['step_ms']):,.1f} ms"))
+        quoted.append((f"{label} total", f"{(int(r['step_peak_bytes']) + int(r['model_and_gradient_bytes'])) / 2**30:.2f} GiB"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))
