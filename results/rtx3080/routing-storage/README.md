@@ -9019,6 +9019,15 @@ shortens: 512 tokens, cut to hold at most 4,096 routes (512 up to top-8,
 128 for top-32). Longer windows stay an explicit choice for large top-2
 batches.
 
+### Repeat stress
+
+The scan kernel loads and stores the same checkpoint memory in one program,
+the pattern behind the race of section 41, so the route was prepared 300
+times on each of eight inputs (two to four segments, windows 32–512, one
+segment per window, all tokens on the same experts, top-2 and top-32):
+2,400 preparations, each identical to the first bit for bit, with both maps
+equal to the stable sort every time.
+
 ### Backward at large batches
 
 Batches above 65,536 tokens are mostly a training case, so the backward of
@@ -9041,6 +9050,7 @@ the 12,288-token case the stored-map result equals torch autograd
 at 12,288 tokens and is inside the control's spread from 65,536 tokens up.
 
 [Segmented checkpoints](segmented-checkpoints.csv) ·
+[repeat stress](segmented-repeat.csv) ·
 [backward](segmented-backward.csv) ·
 [density inputs](segmented-checkpoints-density.csv) ·
 [top-32 repeat](segmented-checkpoints-top32.csv) ·
