@@ -292,9 +292,16 @@ def main():
     parser.add_argument("--split", nargs="?", const=True, default=False, choices=("partition",),
                         help="replace the int32 and index_add_ baselines with hybrids that swap one half each; "
                              "'partition' compares stock ways to build the maps under the fused map combine")
+    parser.add_argument("--truncate", type=int, nargs="*", default=[],
+                        help="run each case on its first N tokens only (decode-sized batches)")
     args = parser.parse_args()
     rows = []
-    for model, sample, ids, probs, experts, x, gate_up, down in cases(args):
+    selected = [case for case in cases(args) for _ in [0]]
+    if args.truncate:
+        selected = [(model, f"{sample}_first{n}", ids[:n], probs[:n], experts, x[:n], gate_up, down)
+                    for model, sample, ids, probs, experts, x, gate_up, down in selected for n in args.truncate
+                    if n <= ids.shape[0]]
+    for model, sample, ids, probs, experts, x, gate_up, down in selected:
         ids, probs = ids.cuda().contiguous(), probs.cuda().to(torch.bfloat16).contiguous()
         tokens, top_k = ids.shape
         x, gate_up, down = (t.cuda().to(torch.bfloat16).contiguous() for t in (x, gate_up, down))

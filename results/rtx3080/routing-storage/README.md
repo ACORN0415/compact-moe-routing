@@ -61,6 +61,7 @@ and Transformers 5.22.2.
 - [47. Which half gives the gain over stock ops: the routing or the reduction?](#47-which-half-gives-the-gain-over-stock-ops-the-routing-or-the-reduction)
 - [48. Stored maps with a fused combine, in ATen: what is left for the format?](#48-stored-maps-with-a-fused-combine-in-aten-what-is-left-for-the-format)
 - [49. Can stock ops build the maps without the stable sort?](#49-can-stock-ops-build-the-maps-without-the-stable-sort)
+- [50. Decode-sized batches: 1, 16 and 128 tokens](#50-decode-sized-batches-1-16-and-128-tokens)
 
 <!-- contents:end -->
 
@@ -196,7 +197,7 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- What the formats are worth in practice (sections 37, 43, 46–49): with tuned
+- What the formats are worth in practice (sections 37, 43, 46–50): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
   because the GEMMs take 95–98% of it, and the route is about 0.1% of a
   layer's peak. So the formats are a storage result at equal latency, not a
@@ -213,7 +214,10 @@ ordered combine can reconstruct the ranks in place.
   without a sort is as fast as the checkpoint ops (0.988–1.009), so a
   PyTorch change needs a fused combine and a sort-free partition; the
   format itself adds only the kept bytes. Stock ops cannot express that
-  partition cheaply (section 49): the stable sort is the best of them.
+  partition cheaply (section 49): the stable sort is the best of them. At
+  1–128 tokens (section 50) stock routing costs 450–500 µs of launch
+  overhead against 76–104 µs for the native ops, and there the sort-free
+  partition, not the fused combine, is nearly all of the gain.
 
 - Beyond 65,536 tokens (section 44): running counts restart every 65,536
   tokens with one int32 base per expert and segment. Exact up to 262,144
@@ -9438,3 +9442,58 @@ utilization 8–97% in the telemetry columns); `one_hot` running counts are
 the only sort-free stock formulation tried.
 
 [Ways to build the maps](aten-layer-partition.csv)
+
+## 50. Decode-sized batches: 1, 16 and 128 tokens
+
+Sections 46–49 start at 2,048 tokens. Here every real-weight case is cut to
+its first 1, 16 and 128 tokens (6 Granite layers, 4 Qwen layer-19 batches;
+fork 8406130, 31 paired rounds of 20 calls, ratios to `sorted_maps_gather`).
+Route-only times are absolute because at these sizes they are launch
+overhead, not work.
+
+| Case | Maps built by, reduction | Route-only time | Route-only ratio | Layer time (ratio) |
+| --- | --- | --- | --- | --- |
+| Granite, 1 token | stable sort, gathered sum | 449–482 µs | 1 | 1.01–1.09 ms (1) |
+| | stable sort, map combine | 396–439 µs | 0.880–0.929 | 0.935–0.970 |
+| | one-hot running counts, map combine | 648–710 µs | 1.428–1.493 | 1.181–1.215 |
+| | checkpoint ops, map combine | 89–96 µs | 0.187–0.217 | 0.623–0.652 |
+| | ATen checkpoint | 76–83 µs | 0.160–0.183 | 0.615–0.637 |
+| Granite, 128 tokens | stable sort, gathered sum | 466–491 µs | 1 | 2.15–2.26 ms (1) |
+| | stable sort, map combine | 407–444 µs | 0.873–0.908 | 0.951–0.975 |
+| | checkpoint ops, map combine | 98–104 µs | 0.202–0.225 | 0.811–0.820 |
+| | ATen checkpoint | 87–96 µs | 0.179–0.196 | 0.800–0.813 |
+| Qwen layer 19, 1 token | stable sort, gathered sum | 482–486 µs | 1 | 1.72–1.76 ms (1) |
+| | stable sort, map combine | 433–441 µs | 0.896–0.912 | 0.962–0.974 |
+| | checkpoint ops, map combine | 88–91 µs | 0.184–0.189 | 0.768–0.788 |
+| | ATen checkpoint | 76–78 µs | 0.159–0.160 | 0.762–0.773 |
+| Qwen layer 19, 128 tokens | stable sort, gathered sum | 486–496 µs | 1 | 5.26–6.73 ms (1) |
+| | stable sort, map combine | 439–447 µs | 0.903–0.910 | 0.987–0.995 |
+| | checkpoint ops, map combine | 99–104 µs | 0.203–0.210 | 0.919–0.940 |
+| | ATen checkpoint | 87–89 µs | 0.178–0.183 | 0.914–0.933 |
+
+- At decode sizes the picture of section 48 reverses: the fused combine
+  alone saves only 7–13% of the routing time, and almost all of the gain
+  comes from replacing the sort. Routing with stock ops costs 450–500 µs
+  whether there is 1 token or 128, because it is a chain of small ops
+  (sort, scatter, two bincounts, cumsum, casts) whose cost is launches,
+  not work; the native ops take 76–104 µs.
+- The whole layer is 7–39% faster with the native ops (upper quartile of
+  every checkpoint layer ratio at most 0.948).
+- Reconstructing rows from checkpoints is 3–16 µs faster than keeping
+  both maps (76–96 against 88–104 µs): one `_permute` launch fewer. That is
+  1–2% of these layers and inside the quartiles of the layer ratios.
+- All methods, the stock gathered sum included, are bitwise equal to the
+  reference in all 30 cases.
+- The 16-token rows are in the CSV and lie between the two sizes shown.
+
+Limits:
+
+- The layers here are slow for their size (a 1-token Granite layer takes
+  0.6–1.1 ms) because `grouped_mm` runs every expert group, empty ones
+  included; a decode path that calls only the selected experts would make
+  the routing share larger, not smaller. This section compares routing
+  implementations, not decode-optimized layers.
+- External load throughout (GPU utilization 1–83% in the telemetry
+  columns).
+
+[Decode-sized batches](aten-layer-decode.csv)
