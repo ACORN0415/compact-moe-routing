@@ -208,7 +208,8 @@ ordered combine can reconstruct the ranks in place.
   tokens with one int32 base per expert and segment. Exact up to 262,144
   tokens, 48–504× fewer bytes and 16–25× faster preparation than int32
   mixed arrays, combine and backward within noise at top-8. The other three
-  controls reject these sizes. The window should hold at most 4,096 routes:
+  controls reject these sizes. Plain int32 counts are just as fast at twice
+  the checkpoint bytes, so segmenting matters only if those bytes do. The window should hold at most 4,096 routes:
   512 tokens up to top-8, 128 for top-32 (combine 1.12–1.14 → 1.01–1.02).
 
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
