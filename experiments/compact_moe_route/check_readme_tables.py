@@ -1,0 +1,61 @@
+"""Recompute the figures quoted in README sections 43 and 44 from their CSVs.
+
+Prints one line per quoted range and whether the README contains the
+formatted value, so tables are checked against the data instead of by eye.
+"""
+
+import csv
+import sys
+from pathlib import Path
+
+ROOT = Path("results/rtx3080/routing-storage")
+
+
+def rows(name):
+    return list(csv.DictReader((ROOT / name).open()))
+
+
+def span(values, digits=3):
+    return f"{min(values):.{digits}f}–{max(values):.{digits}f}"
+
+
+def main():
+    readme = (ROOT / "README.md").read_text()
+    quoted = []
+    aten = rows("aten-layer.csv")
+    for label, pick in (("Granite", lambda r: r["model"] == "granite"),
+                        ("Qwen 2,048", lambda r: r["model"] == "qwen36" and r["tokens"] == "2048"),
+                        ("Qwen 12,288", lambda r: r["model"] == "qwen36" and r["tokens"] == "12288")):
+        mine = [r for r in aten if pick(r) and r["method"] == "aten_checkpoint"]
+        quoted.append((f"43 {label} layer ratio", span([float(r["layer_ratio"]) for r in mine])))
+        quoted.append((f"43 {label} route ratio", span([float(r["route_ratio"]) for r in mine])))
+        quoted.append((f"43 {label} peak MB", f"{int(mine[0]['layer_peak_bytes']) / 2**20:.1f} MB"))
+        quoted.append((f"43 {label} kept bytes", f"{int(mine[0]['kept_bytes']):,}"))
+    for r in rows("segmented-checkpoints.csv"):
+        if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
+            quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))
+            quoted.append((f"44 {r['sample']} prepare ratio", f"({float(r['prepare_ratio']):.3f})"))
+            quoted.append((f"44 {r['sample']} combine ratio", f"{float(r['combine_ratio']):.3f}"))
+    for r in rows("segmented-backward.csv"):
+        if r["method"] == "segmented":
+            quoted.append((f"44 backward {r['sample']}",
+                           f"{float(r['backward_ratio']):.3f} ({float(r['q1']):.3f}–{float(r['q3']):.3f})"))
+    for r in rows("segmented-checkpoints-density.csv"):
+        if r["method"] == "segmented" and r["prepare_us"] and r["model"] == "synthetic":
+            for stage, digits in (("prepare", 3), ("select", 2), ("rank", 2), ("combine", 3)):
+                quoted.append((f"44 density {r['sample']} {stage}", f"{float(r[stage + '_ratio']):.{digits}f}"))
+    for top in (32, 8):
+        for r in rows(f"segmented-window-sweep-top{top}.csv"):
+            if r["tile_tokens"] == "8":
+                quoted.append((f"44 sweep top-{top} w{r['window']}", f"{float(r['combine_ratio']):.3f}"))
+    missing = 0
+    for label, value in quoted:
+        found = value in readme
+        missing += not found
+        print("ok  " if found else "MISS", label, value)
+    print(len(quoted), "figures;", missing, "not found in the README")
+    sys.exit(1 if missing else 0)
+
+
+if __name__ == "__main__":
+    main()
