@@ -53,7 +53,7 @@ def _weight_grad_kernel(dy, x, tokens, offsets, out, rows, experts, columns_n, c
     tl.store(target, acc.to(out.dtype.element_ty), mask=(n[:, None] < columns_n) & (k[None, :] < columns_k))
 
 
-def grouped_weight_grad(dy, x, offsets, token_ids=None, block_m=32, block_n=64, block_k=64):
+def grouped_weight_grad(dy, x, offsets, token_ids=None, block_m=32, block_n=128, block_k=128):
     """Return G[e] = dy[rows of e]^T @ x[rows of e] as (experts, dy columns, x columns).
 
     With token_ids, row r of x is x[token_ids[r]].

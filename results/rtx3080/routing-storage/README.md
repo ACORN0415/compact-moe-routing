@@ -10662,50 +10662,58 @@ output times a fixed random tensor; the input, both weights and the
 probabilities get gradients. `grouped_mm` is transformers' own function
 called on a shim module. Release PyTorch 2.14.0+cu132, 21 paired rounds of
 5 steps; the step peak is above inputs, weights, gradients and output.
+The weight-gradient kernel uses 128 × 128 output tiles from here on (a
+sweep found them 10–25% faster than 64 × 64 on Granite shapes and up to
+35% on Qwen's).
 
 | Case | Method | Step time | Ratio to `grouped_mm` | Step peak (ratio) |
 | --- | --- | --- | --- | --- |
-| Granite, 512 tokens | `grouped_mm` | 5.76–6.02 ms | 1 | 23 MB (1) |
-|  | padded `bmm` | 4.23–5.01 ms | 0.709–0.858 | 83–92 MB (3.603–3.969) |
-|  | Triton GEMM only | 2.15–2.18 ms | 0.359–0.377 | 23 MB (0.999–0.999) |
-|  | Triton fused, keeps both | 1.62–1.66 ms | 0.270–0.284 | 29 MB (1.258–1.258) |
-|  | Triton fused, keeps nothing | 1.74–1.78 ms | 0.291–0.304 | 17 MB (0.738–0.738) |
-| Granite, 2,048 tokens | `grouped_mm` | 7.80–8.12 ms | 1 | 124 MB (1) |
-|  | padded `bmm` | 11.31–14.63 ms | 1.396–1.857 | 274–432 MB (2.205–3.479) |
-|  | Triton GEMM only | 6.14–6.23 ms | 0.756–0.786 | 124 MB (1.000–1.000) |
-|  | Triton fused, keeps both | 4.90–5.03 ms | 0.604–0.633 | 116 MB (0.934–0.934) |
-|  | Triton fused, keeps nothing | 5.33–5.50 ms | 0.656–0.697 | 68 MB (0.548–0.548) |
-| Qwen, 512 tokens | `grouped_mm` | 24.73–29.80 ms | 1 | 38 MB (1) |
-|  | Triton GEMM only | 8.59–8.81 ms | 0.295–0.354 | 38 MB (0.999–0.999) |
-|  | Triton fused, keeps both | 9.70–10.08 ms | 0.342–0.406 | 46 MB (1.209–1.209) |
-|  | Triton fused, keeps nothing | 10.33–10.73 ms | 0.362–0.431 | 26 MB (0.684–0.684) |
-| Qwen, 2,048 tokens | `grouped_mm` | 29.74–32.71 ms | 1 | 152 MB (1) |
-|  | Triton GEMM only | 17.63–17.78 ms | 0.541–0.591 | 152 MB (0.999–0.999) |
-|  | Triton fused, keeps both | 16.94–17.16 ms | 0.523–0.567 | 184 MB (1.209–1.209) |
-|  | Triton fused, keeps nothing | 18.14–18.31 ms | 0.556–0.607 | 104 MB (0.684–0.684) |
+| Granite, 512 tokens | `grouped_mm` | 5.75–8.15 ms | 1 | 23 MB (1) |
+|  | padded `bmm` | 4.25–5.27 ms | 0.657–0.824 | 83–92 MB (3.603–3.969) |
+|  | Triton GEMM only | 2.13–2.99 ms | 0.351–0.371 | 23 MB (0.999–0.999) |
+|  | Triton fused, keeps both | 1.50–1.83 ms | 0.227–0.265 | 29 MB (1.258–1.258) |
+|  | Triton fused, keeps nothing | 1.61–1.95 ms | 0.246–0.281 | 17 MB (0.738–0.738) |
+| Granite, 2,048 tokens | `grouped_mm` | 7.73–8.05 ms | 1 | 124 MB (1) |
+|  | padded `bmm` | 11.31–14.49 ms | 1.402–1.870 | 274–432 MB (2.205–3.479) |
+|  | Triton GEMM only | 5.64–5.74 ms | 0.697–0.734 | 124 MB (1.000–1.000) |
+|  | Triton fused, keeps both | 4.51–4.64 ms | 0.560–0.591 | 116 MB (0.934–0.934) |
+|  | Triton fused, keeps nothing | 4.94–5.10 ms | 0.616–0.651 | 68 MB (0.548–0.548) |
+| Qwen, 512 tokens | `grouped_mm` | 22.46–26.79 ms | 1 | 38 MB (1) |
+|  | Triton GEMM only | 8.06–8.34 ms | 0.312–0.355 | 38 MB (0.999–0.999) |
+|  | Triton fused, keeps both | 9.08–9.47 ms | 0.356–0.404 | 46 MB (1.209–1.209) |
+|  | Triton fused, keeps nothing | 9.70–10.12 ms | 0.380–0.430 | 26 MB (0.684–0.684) |
+| Qwen, 2,048 tokens | `grouped_mm` | 30.05–33.31 ms | 1 | 152 MB (1) |
+|  | Triton GEMM only | 15.05–15.08 ms | 0.453–0.505 | 152 MB (0.999–0.999) |
+|  | Triton fused, keeps both | 15.09–15.25 ms | 0.460–0.499 | 184 MB (1.209–1.209) |
+|  | Triton fused, keeps nothing | 16.24–16.42 ms | 0.493–0.543 | 104 MB (0.684–0.684) |
 
 - The direction holds on a second geometry. On Qwen, where 256 experts
   make `grouped_mm`'s per-expert loop most expensive, the GEMM-only swap
-  takes 0.295–0.354 of the step at 512 tokens and 0.541–0.591 at 2,048;
-  on Granite 0.359–0.377 and 0.756–0.786.
+  takes 0.312–0.355 of the step at 512 tokens and 0.453–0.505 at 2,048;
+  on Granite 0.351–0.371 and 0.697–0.734.
 - Fusion on top of the GEMM is not uniform. On Granite the fused layer is
-  20–25% faster than the GEMM-only control. On Qwen it is 3–4% faster at
-  2,048 tokens and 12–15% slower at 512 tokens: with 256 experts and
-  about 16 rows per expert the fused kernels' per-expert tiles are mostly
-  padding, and nothing was tuned for that shape.
+  20–30% faster than the GEMM-only control. On Qwen it is level at 2,048
+  tokens and 13% slower at 512. The fused layer recomputes the
+  pre-activations in backward with one more first-projection GEMM, and on
+  Qwen that GEMM costs about 1.3 ms at 4,096 rows (256 experts, 2,048
+  inputs), more than the stock ops it lets the layer drop. A mode that
+  stores the pre-activations would avoid it at the memory cost the
+  GEMM-only control pays.
 - At the level of one layer, keeping both activations does not lower the
   peak (0.934 on Granite at 2,048 tokens, 1.21–1.26 elsewhere): the
   backward's transients are as large as what `grouped_mm` retains. The
   model-level saving of section 58 comes from what stays allocated across
   24 layers. Keeping nothing lowers the layer peak to 0.548–0.738.
-- Padded `bmm` on Granite: 0.709–0.858 at 512 tokens, 1.40–1.86 at 2,048,
+- Padded `bmm` on Granite: 0.657–0.824 at 512 tokens, 1.40–1.87 at 2,048,
   at 2.2–4.0 times the peak. It was not run on Qwen (256 padded groups of
   2,048-wide rows with gradients did not fit beside the weights).
 - Outputs and all four gradients agree with `grouped_mm`'s to 0.04–1.1%
   relative L2 in every case.
 
-Limits: one layer in isolation, so no whole-model figure for Qwen; an
-earlier run of this benchmark kept every method's gradients on the GPU
-and paged, and was discarded.
+Limits: one layer in isolation, so no whole-model figure for Qwen. Two
+earlier runs were discarded: one kept every method's gradients on the GPU
+and paged; the other used the 64 × 64 weight-gradient tiles. The
+whole-model tables of sections 58–62 were measured with the 64 × 64
+tiles and are not rerun.
 
 [Granite layers](triton-layer-train.csv) · [Qwen layer 19](triton-layer-train-qwen.csv)
