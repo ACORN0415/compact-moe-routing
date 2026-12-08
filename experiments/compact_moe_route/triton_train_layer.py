@@ -2,10 +2,11 @@
 
 Forward is the layer of section 56 with stored maps: the FC1 gather and SwiGLU
 fused into the first grouped GEMM, a second grouped GEMM and the fused
-slot-order combine. It keeps two activations for backward, the SwiGLU output
-(rows, intermediate) and the expert output (rows, hidden); the gathered input
-and the gate/up pre-activations are not stored. Backward recomputes the
-pre-activations with one more grouped GEMM and uses
+slot-order combine. By default it keeps two activations for backward, the
+SwiGLU output (rows, intermediate) and the expert output (rows, hidden); the
+gathered input and the gate/up pre-activations are never stored, and
+FusedExperts' keep argument drops the other two as well. Backward recomputes
+the pre-activations with one more grouped GEMM and uses
 
   grouped_weight_grad   per-expert dY^T X, a new kernel (FP32 accumulation)
   grouped_gemm_direct   dY W for the input gradients; with weights stored as
@@ -69,33 +70,46 @@ def grouped_weight_grad(dy, x, offsets, token_ids=None, block_m=32, block_n=64, 
 
 
 class FusedExperts(torch.autograd.Function):
+    """keep selects what the forward stores for backward besides the layer input:
+
+    "both"    the SwiGLU output and the expert output (no recomputation of them)
+    "output"  only the expert output; the SwiGLU output comes from the
+              pre-activations that backward recomputes anyway
+    "none"    nothing; backward also repeats the second GEMM
+    """
+
     @staticmethod
-    def forward(ctx, hidden, gate_up, down, expert_ids, probabilities):
+    def forward(ctx, hidden, gate_up, down, expert_ids, probabilities, keep="both"):
         route = prepare_route(expert_ids, gate_up.shape[0], kernel_sort=True, index_layout="mixed")
         activated = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens, swiglu=True)
         expert_output = grouped_gemm_direct(activated, down.transpose(1, 2), route.offsets)
         ctx.route = route
-        ctx.save_for_backward(hidden, gate_up, down, probabilities, activated, expert_output)
+        ctx.keep = keep
+        kept = {"both": (activated, expert_output), "output": (expert_output,), "none": ()}[keep]
+        ctx.save_for_backward(hidden, gate_up, down, probabilities, *kept)
         return combine(expert_output, route.inverse, probabilities, token_tiles=True)
 
     @staticmethod
     def backward(ctx, grad_output):
-        hidden, gate_up, down, probabilities, activated, expert_output = ctx.saved_tensors
+        hidden, gate_up, down, probabilities, *kept = ctx.saved_tensors
         route = ctx.route
         tokens, top_k = probabilities.shape
         positions = route.inverse.view(-1).long()
+        gate, up = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens).chunk(2, dim=-1)
+        sigmoid = torch.sigmoid(gate)
+        activated = kept[0] if ctx.keep == "both" else gate * sigmoid * up
+        expert_output = kept[-1] if kept else grouped_gemm_direct(activated, down.transpose(1, 2), route.offsets)
         grad_probabilities = None
         if ctx.needs_input_grad[4]:
             picked = expert_output[positions].view(tokens, top_k, -1)
             grad_probabilities = torch.bmm(picked, grad_output.unsqueeze(-1)).squeeze(-1).to(probabilities.dtype)
             del picked
         grad_expert = torch.empty_like(expert_output)
+        del expert_output
         grad_expert[positions] = (grad_output.unsqueeze(1) * probabilities.unsqueeze(-1).to(grad_output.dtype)).view(tokens * top_k, -1)
         grad_down = grouped_weight_grad(grad_expert, activated, route.offsets) if ctx.needs_input_grad[2] else None
         grad_activated = grouped_gemm_direct(grad_expert, down, route.offsets)
-        del grad_expert
-        gate, up = grouped_gemm_direct(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens).chunk(2, dim=-1)
-        sigmoid = torch.sigmoid(gate)
+        del grad_expert, activated
         grad_gate = grad_activated * up * sigmoid * (1 + gate * (1 - sigmoid))
         grad_projected = torch.cat((grad_gate, grad_activated * gate * sigmoid), dim=-1)
         del gate, up, sigmoid, grad_gate, grad_activated
@@ -106,8 +120,16 @@ class FusedExperts(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             ones = torch.ones((tokens, top_k), device=hidden.device, dtype=torch.float32)
             grad_hidden = combine(grouped_gemm_direct(grad_projected, gate_up, route.offsets), route.inverse, ones, token_tiles=True)
-        return grad_hidden, grad_gate_up, grad_down, None, grad_probabilities
+        return grad_hidden, grad_gate_up, grad_down, None, grad_probabilities, None
 
 
 def triton_train_experts_forward(self, hidden_states, top_k_index, top_k_weights):
     return FusedExperts.apply(hidden_states, self.gate_up_proj, self.down_proj, top_k_index, top_k_weights)
+
+
+def triton_train_output_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    return FusedExperts.apply(hidden_states, self.gate_up_proj, self.down_proj, top_k_index, top_k_weights, "output")
+
+
+def triton_train_none_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    return FusedExperts.apply(hidden_states, self.gate_up_proj, self.down_proj, top_k_index, top_k_weights, "none")

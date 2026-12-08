@@ -27,9 +27,11 @@ import torch
 from transformers import AutoModelForCausalLM
 from transformers.integrations import moe as hf_moe
 
-from experiments.compact_moe_route.triton_train_layer import triton_train_experts_forward
+from experiments.compact_moe_route import triton_train_layer
 
-hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train", triton_train_experts_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train", triton_train_layer.triton_train_experts_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train_output", triton_train_layer.triton_train_output_experts_forward)
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train_none", triton_train_layer.triton_train_none_experts_forward)
 NAMES = ("grouped_mm", "triton_train")
 
 
@@ -88,7 +90,7 @@ def main():
         ids = stream[: batch * length].view(batch, length)
         facts = {}
         failed = None
-        for name in reversed(NAMES):  # the Triton layer first: when grouped_mm does not fit, its row is still recorded
+        for name in sorted(NAMES, key=lambda name: name == "grouped_mm"):  # the Triton layers first: when grouped_mm does not fit, its row is still recorded
             try:
                 model.set_experts_implementation(name)
                 step(ids)

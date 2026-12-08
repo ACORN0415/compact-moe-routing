@@ -71,6 +71,7 @@ and Transformers 5.22.2.
 - [57. Is the FP32-accumulating combine closer to the FP32 model? Not measurably](#57-is-the-fp32-accumulating-combine-closer-to-the-fp32-model-not-measurably)
 - [58. A training step with the Triton layer: half the time, 36% less step memory](#58-a-training-step-with-the-triton-layer-half-the-time-36-less-step-memory)
 - [59. A short fine-tuning run: the same loss curve within the run-to-run spread](#59-a-short-fine-tuning-run-the-same-loss-curve-within-the-run-to-run-spread)
+- [60. Store less, recompute more: the step peak falls to 42% for 2–4% of the time](#60-store-less-recompute-more-the-step-peak-falls-to-42-for-24-of-the-time)
 
 <!-- contents:end -->
 
@@ -206,7 +207,7 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- A fused layer where the shipped fused paths do not run (sections 56–58):
+- A fused layer where the shipped fused paths do not run (sections 56–60):
   transformers' `sonicmoe` and `deepgemm` need SM90 or newer. Registered
   in transformers on release PyTorch 2.14, this repository's Triton layer
   makes a whole Granite forward on an RTX 3080 18–51% faster than
@@ -214,8 +215,11 @@ ordered combine can reconstruct the ranks in place.
   model is fusion and sort-free routing and the rest is PyTorch's grouped
   GEMM on pre-Hopper GPUs. With a backward added (weight-gradient kernel,
   pre-activations recomputed instead of stored) a training step takes
-  0.53–0.68 of the time and 36% less step memory at 512-token sequences,
-  so an 8 GiB budget holds 3 sequences instead of 2. Route formats are
+  0.53–0.68 of the time and 36% less step memory at 512-token sequences;
+  storing nothing for backward and repeating both GEMMs lowers the step
+  peak to 42% of `grouped_mm`'s for 2–4% more time, so an 8 GiB budget
+  holds 5 sequences instead of 2 (sections 58–60). A 300-step fine-tuning
+  run ends at the same held-out loss with either layer (section 59). Route formats are
   again interchangeable, and no bfloat16 path is measurably closer to the
   FP32 model (section 57).
 
@@ -10287,3 +10291,72 @@ and held-out text. The run shows that the two layers train alike over
 
 [Fine-tuning](triton-finetune.csv) · [Learning rate 1e-4](triton-finetune-lr1e-4.csv) ·
 [Learning rate 3e-4](triton-finetune-lr3e-4.csv)
+
+## 60. Store less, recompute more: the step peak falls to 42% for 2–4% of the time
+
+Section 58's layer keeps two activations per layer for backward. The
+pre-activations are recomputed in backward anyway, so the SwiGLU output
+is free to rebuild from them, and the expert output costs one more
+grouped GEMM (the smaller one). `FusedExperts` takes a `keep` argument:
+
+- `both`: section 58's layer.
+- `output`: keep only the expert output; no extra GEMM.
+- `none`: keep nothing but the layer input, which the model holds anyway;
+  backward repeats both forward GEMMs.
+
+All three match the FP64 loop reference as in section 58 (0.5–0.7%
+relative L2 on the output and four gradients). Whole Granite training
+step, release PyTorch 2.14.0+cu132, 21 paired rounds of 2 steps, ratios
+to `grouped_mm`:
+
+| Shape | Layer | Step time (ratio, quartiles) | Step peak (ratio) | Retained by MoE blocks |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | `grouped_mm` | 216.9 ms, 1.000 (1.000–1.000) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton, keeps both | 116.4 ms, 0.540 (0.529–0.548) | 335 MB (0.804) | 78 MB |
+| 1 × 128 | Triton, keeps the expert output | 117.1 ms, 0.541 (0.529–0.554) | 311 MB (0.746) | 54 MB |
+| 1 × 128 | Triton, keeps nothing | 120.4 ms, 0.561 (0.538–0.581) | 288 MB (0.690) | 6 MB |
+| 1 × 512 | `grouped_mm` | 218.7 ms, 1.000 (1.000–1.000) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton, keeps both | 116.2 ms, 0.536 (0.524–0.539) | 847 MB (0.637) | 314 MB |
+| 1 × 512 | Triton, keeps the expert output | 117.4 ms, 0.536 (0.526–0.546) | 751 MB (0.565) | 218 MB |
+| 1 × 512 | Triton, keeps nothing | 119.6 ms, 0.549 (0.539–0.556) | 559 MB (0.421) | 26 MB |
+| 2 × 512 | `grouped_mm` | 236.0 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | Triton, keeps both | 158.6 ms, 0.673 (0.665–0.684) | 1,693 MB (0.637) | 627 MB |
+| 2 × 512 | Triton, keeps the expert output | 160.9 ms, 0.685 (0.672–0.695) | 1,501 MB (0.565) | 435 MB |
+| 2 × 512 | Triton, keeps nothing | 164.8 ms, 0.701 (0.691–0.713) | 1,117 MB (0.420) | 51 MB |
+| 1 × 1,024 | `grouped_mm` | 238.1 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 1 × 1,024 | Triton, keeps both | 161.8 ms, 0.681 (0.670–0.687) | 1,693 MB (0.637) | 627 MB |
+| 1 × 1,024 | Triton, keeps the expert output | 163.5 ms, 0.689 (0.679–0.696) | 1,501 MB (0.565) | 435 MB |
+| 1 × 1,024 | Triton, keeps nothing | 167.4 ms, 0.704 (0.697–0.711) | 1,117 MB (0.421) | 51 MB |
+
+- Keeping nothing lowers the step peak to 0.420–0.421 of `grouped_mm`'s
+  at 512 tokens and above (0.637 with both kept) and costs 2–4% of the
+  step: 0.549–0.704 of `grouped_mm`'s time against 0.536–0.681.
+- Keeping only the expert output is in between at no measurable cost in
+  time (0.565 of the peak, time within 0.012 of the default).
+- With nothing kept the MoE blocks retain 51 MB at 1,024 tokens against
+  1,591 MB: what is left of a step's memory is attention, the residual
+  stream and the logits.
+- Loss and probe gradients are the same for the three modes to the
+  digits shown in the CSV (gradient distances to `grouped_mm` within
+  0.008 of each other), as they should be: the recomputed values are the
+  same kernel on the same inputs.
+
+Capacity computed from the 2 × 512 peaks (model and gradients are
+5,108 MB; the peak is linear in the batch in every measured row):
+
+| Layer | Step peak per 512-token sequence | Sequences in 8 GiB | Sequences in 10 GiB |
+| --- | --- | --- | --- |
+| `grouped_mm` | 1,329 MB | 2 | 3 |
+| Triton, keeps both | 847 MB | 3 | 6 |
+| Triton, keeps the expert output | 751 MB | 4 | 6 |
+| Triton, keeps nothing | 559 MB | 5 | 9 |
+
+Limits: as in section 58 (one model, no long training run, SM86 only,
+`grouped_mm` as the only baseline that runs here). The capacity rows are
+arithmetic on measured peaks, not runs at those batch sizes; section 58
+ran the default layer up to 4 × 512 at the expected time on this card.
+Recomputation in backward is a known trade (checkpointing, and SonicMoE
+describes a related one); the contribution is the measurement on a GPU
+class without a shipped fused path.
+
+[Storage modes](triton-train-keep.csv)
