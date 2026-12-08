@@ -4,8 +4,10 @@ Runs with the source-built PyTorch fork. Every case draws a shape (tokens up
 to several 65,536-token segments, top-k, experts, window), a route with a
 random skew (uniform, a few hot experts, or one expert taking every token)
 and compares, bitwise, the CUDA and CPU results of _moe_checkpoint_route,
-both _moe_checkpoint_permute maps and _moe_checkpoint_combine. The CPU maps
-are also checked against a stable sort. Writes one CSV row per case.
+both _moe_checkpoint_permute maps, _moe_checkpoint_combine and the expert
+gradient of its backward (the probability gradient, a bfloat16 dot product
+whose summation order differs by device, is compared with a tolerance). The
+CPU maps are also checked against a stable sort. Writes one CSV row per case.
 """
 
 import argparse
@@ -62,6 +64,13 @@ def main():
             combine=torch.equal(moe.checkpoint_combine(y, ids, probs, cpu).view(torch.int16),
                                 moe.checkpoint_combine(y.cuda(), ids.cuda(), probs.cuda(), gpu).cpu().view(torch.int16)),
         )
+        grad = torch.randn(tokens, args.hidden, generator=generator).to(torch.bfloat16)
+        backward = torch.ops.aten._moe_checkpoint_combine_backward
+        cpu_dy, cpu_dp = backward(grad, y, ids, probs, cpu.offsets, cpu.checkpoints, window, [True, True])
+        gpu_dy, gpu_dp = backward(grad.cuda(), y.cuda(), ids.cuda(), probs.cuda(), gpu.offsets, gpu.checkpoints,
+                                  window, [True, True])
+        checks["backward_expert_output"] = torch.equal(cpu_dy.view(torch.int16), gpu_dy.cpu().view(torch.int16))
+        checks["backward_probs_close"] = torch.allclose(cpu_dp.float(), gpu_dp.cpu().float(), rtol=2e-2, atol=2e-2)
         rows.append(dict(case=case, tokens=tokens, top_k=top_k, experts=experts, window=window, skew=skew,
                          segments=(tokens + 65535) // 65536, checkpoint_rows=cpu.checkpoints.shape[0], **checks,
                          passed=all(checks.values())))

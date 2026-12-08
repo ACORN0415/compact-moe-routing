@@ -9284,7 +9284,9 @@ of them exactly at or next to a segment boundary; one, two or three
 segments), top-k 1 to 32, 2 to 256 experts, all five window lengths, and
 three skews including one expert that takes every token. For each it
 compares the CUDA and CPU results of `_moe_checkpoint_route`, both
-`_permute` maps and `_combine` bitwise, and the CPU maps against a stable
+`_permute` maps, `_combine` and the expert gradient of
+`_combine_backward` bitwise, the probability gradient within a tolerance
+(its summation order differs by device), and the CPU maps against a stable
 sort. All 60 cases pass every check.
 
 [Segment stress](aten-segments-stress.csv)
