@@ -9572,6 +9572,25 @@ routing 0.224–0.232).
 | | checkpoint ops, map combine | 99–102 µs | 0.307–0.312 | 0.953–0.965 |
 | | ATen checkpoint | 88–89 µs | 0.271–0.277 | 0.948–0.968 |
 
+### Section 43 and the large batches of section 46 again (random weights)
+
+| Case | Stock routing | ATen checkpoint, route-only (ratio) | ATen checkpoint, layer (ratio) | Layer peak, stock / checkpoint |
+| --- | --- | --- | --- | --- |
+| Granite, 2,048 tokens, 6 layers | 0.85–0.86 ms | 0.19–0.20 ms (0.223–0.228) | 0.754–0.766 | 192.4 / 120.1 MB |
+| Qwen, 2,048 tokens, 3 layers | 0.85–0.86 ms | 0.19–0.20 ms (0.228–0.231) | 0.932–0.938 | 192.4 / 96.1 MB |
+| Qwen, 12,288 tokens, 3 layers | 4.23–4.24 ms | 0.97–0.98 ms (0.228–0.231) | 0.772–0.779 | 1,154.6 / 536.1 MB |
+| Qwen layers concatenated, 98,304 tokens | 8.47 ms | 1.96 ms (0.231) | 0.655 | 2,325.0 / 1,352.2 MB |
+| Qwen layers concatenated, 131,072 tokens | 11.23 ms | 2.61 ms (0.231) | 0.620 | 3,100.0 / 1,800.3 MB |
+
+The checkpoint output is bitwise equal to the reference in all 14 cases.
+Section 43's ranges become 0.754–0.938 for the layer (was 0.679–0.933) and
+0.223–0.231 for routing (was 0.181–0.216). The 262,144-token case is in
+the CSV but not in the table: with 9.9 GB of the card's 10 GB in use the
+stock baseline took 485 ms per layer in this run against 40 ms in section
+46 (all three sort-based methods alike), most likely the driver paging
+GPU memory rather than routing cost; this was not investigated further.
+The checkpoint ops took 22.1–22.2 ms in both runs.
+
 ### What changes and what does not
 
 | Claim | Before (with bincount) | Corrected |
@@ -9598,10 +9617,9 @@ routing 0.224–0.232).
   half of what section 49 said on Granite, and at decode sizes the
   whole-layer gain of the native ops over stock ops is 3–30%, with the
   upper quartile of one Qwen 128-token ratio at 0.999.
-- Section 43 (random weights, `aten-layer.csv`) and the large-batch table
-  of section 46 were not rerun; their stock baseline carries the same
-  170 µs, which is 16% of the baseline routing time at 2,048 Granite tokens
-  and under 2% at 98,304 tokens and above.
+- The 170 µs is 16% of the old baseline routing time at 2,048 Granite
+  tokens and about 2% at 98,304 tokens, so the large-batch ratios barely
+  move (0.645 to 0.655 for the layer at 98,304 tokens).
 - The earlier CSVs are kept as measured; the tables in sections 46–50 are
   left as they were and each section now points here.
 
@@ -9610,4 +9628,4 @@ columns). `searchsorted` is the fastest sync-free formulation of the
 offsets found among three tried (`scatter_add_` and `histc` take 63–69 µs
 at one token).
 
-[2,048 tokens and above](aten-layer-partition-nosync.csv) · [1–128 tokens](aten-layer-decode-nosync.csv) · [Section 46's methods](aten-layer-real-nosync.csv)
+[2,048 tokens and above](aten-layer-partition-nosync.csv) · [1–128 tokens](aten-layer-decode-nosync.csv) · [Section 46's methods](aten-layer-real-nosync.csv) · [Section 43 and large batches](aten-layer-nosync.csv)

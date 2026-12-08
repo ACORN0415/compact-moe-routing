@@ -99,6 +99,17 @@ def main():
                 quoted.append((f"{label} route ratio", span([float(r["route_ratio"]) for r in mine])))
                 times = [float(r["route_us"]) for r in mine]
                 quoted.append((f"{label} route us", f"{min(times):,.0f}–{max(times):,.0f} µs"))
+    again = [r for r in rows("aten-layer-nosync.csv") if r["method"] == "aten_checkpoint"]
+    for label, pick in (("granite", lambda r: r["model"] == "granite"),
+                        ("qwen 2048", lambda r: r["model"] == "qwen36" and r["tokens"] == "2048"),
+                        ("qwen 12288", lambda r: r["tokens"] == "12288")):
+        mine = [r for r in again if pick(r)]
+        quoted.append((f"51 random {label} layer ratio", span([float(r["layer_ratio"]) for r in mine])))
+        quoted.append((f"51 random {label} route ratio", span([float(r["route_ratio"]) for r in mine])))
+    for r in again:
+        if r["tokens"] in ("98304", "131072"):
+            quoted.append((f"51 random {r['tokens']} ratios",
+                           f"({float(r['route_ratio']):.3f}) | {float(r['layer_ratio']):.3f}"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))
