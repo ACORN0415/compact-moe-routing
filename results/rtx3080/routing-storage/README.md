@@ -70,6 +70,7 @@ and Transformers 5.22.2.
 - [56. A fused layer for GPUs the shipped fused paths do not support](#56-a-fused-layer-for-gpus-the-shipped-fused-paths-do-not-support)
 - [57. Is the FP32-accumulating combine closer to the FP32 model? Not measurably](#57-is-the-fp32-accumulating-combine-closer-to-the-fp32-model-not-measurably)
 - [58. A training step with the Triton layer: half the time, 36% less step memory](#58-a-training-step-with-the-triton-layer-half-the-time-36-less-step-memory)
+- [59. A short fine-tuning run: the same loss curve within the run-to-run spread](#59-a-short-fine-tuning-run-the-same-loss-curve-within-the-run-to-run-spread)
 
 <!-- contents:end -->
 
@@ -10240,3 +10241,49 @@ Limits:
   columns).
 
 [Training step](triton-train.csv) · [Triton layer alone](triton-train-alone.csv)
+
+## 59. A short fine-tuning run: the same loss curve within the run-to-run spread
+
+Section 58 timed single steps. `bench_triton_finetune.py` trains: 300
+AdamW steps (learning rate 3e-5, no weight decay) on WikiText-2 test
+tokens, batches of 2 × 512, once per implementation from the same weights
+with the same batches in the same order. Only the expert weights and
+routers of the last 6 layers train, because the optimizer state of the
+whole model does not fit 10 GB. Held-out loss is the mean over 16 batches
+from the end of the stream. A second `grouped_mm` run with the same seed
+gives the run-to-run spread.
+
+| Run | Held-out loss before | Train loss, steps 1–50 | 101–150 | 251–300 | Held-out loss after 150 / 300 steps | Mean distance of train loss to the first run, steps 1–50 / 251–300 | Time for 300 steps |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `grouped_mm` | 2.501 | 2.296 | 2.120 | 2.131 | 2.2911 / 2.2670 | – | 42.5 s |
+| `grouped_mm`, same seed again | 2.501 | 2.296 | 2.120 | 2.131 | 2.2907 / 2.2670 | 0.0009 / 0.0015 | 42.3 s |
+| Triton layer | 2.502 | 2.296 | 2.120 | 2.131 | 2.2910 / 2.2674 | 0.0025 / 0.0019 | 26.6 s |
+
+- Held-out loss falls from 2.501 to 2.267 with either layer; the three
+  runs end within 0.0005 of each other.
+- `grouped_mm` does not repeat itself exactly: its second run differs
+  from the first from step 2 on, by 0.0015 per step on average at the
+  end. The Triton run is 0.0019 from the first run there (largest single
+  step 0.009 against 0.005): the same order as that spread.
+- The 300 steps take 0.62 of the time. Backward stops at the first
+  trained layer here, so this is not the full-model ratio of section 58.
+
+The same run at higher learning rates, where fine-tuning helps less or
+hurts (the held-out loss starts at 2.501):
+
+| Learning rate | Held-out loss after 300 steps: `grouped_mm` / again / Triton layer |
+| --- | --- |
+| 3e-5 | 2.267 / 2.267 / 2.267 |
+| 1e-4 | 2.459 / 2.460 / 2.458 |
+| 3e-4 | 3.013 / 3.005 / 3.012 |
+
+The two layers also agree when the run goes badly.
+
+Limits: 300 steps, one seed, 6 trained layers, bfloat16 parameters (an
+update below half a unit in the last place of a weight is lost, for both
+layers alike), one small corpus whose test split serves as both training
+and held-out text. The run shows that the two layers train alike over
+300 steps, not long-run convergence.
+
+[Fine-tuning](triton-finetune.csv) · [Learning rate 1e-4](triton-finetune-lr1e-4.csv) ·
+[Learning rate 3e-4](triton-finetune-lr3e-4.csv)

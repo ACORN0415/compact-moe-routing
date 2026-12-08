@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 to 58 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 59 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -206,6 +206,13 @@ def main():
         label = f"58 alone {r['batch']}x{r['length']}"
         quoted.append((f"{label} step", f"{float(r['step_ms']):,.1f} ms"))
         quoted.append((f"{label} total", f"{(int(r['step_peak_bytes']) + int(r['model_and_gradient_bytes'])) / 2**30:.2f} GiB"))
+    tuned = rows("triton-finetune.csv")
+    for run in ("grouped_mm", "grouped_mm_again", "triton_train"):
+        mine = [r for r in tuned if r["run"] == run]
+        losses = [float(r["train_loss"]) for r in mine]
+        quoted.append((f"59 {run} train", f"| {statistics.mean(losses[:50]):.3f} | {statistics.mean(losses[100:150]):.3f} | {statistics.mean(losses[250:]):.3f} |"))
+        quoted.append((f"59 {run} held out", f"{float(mine[149]['held_out_loss']):.4f} / {float(mine[299]['held_out_loss']):.4f}"))
+        quoted.append((f"59 {run} seconds", f"{float(mine[299]['seconds']):.1f} s"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))
