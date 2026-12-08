@@ -9277,6 +9277,18 @@ Limits:
   columns); the 262,144-token case ran with 9.9 GB of the card's 10 GB in
   use.
 
+### Random stress across segment boundaries
+
+`check_aten_segments.py` draws 60 routes of 65,535 to 196,608 tokens (41
+of them exactly at or next to a segment boundary; one, two or three
+segments), top-k 1 to 32, 2 to 256 experts, all five window lengths, and
+three skews including one expert that takes every token. For each it
+compares the CUDA and CPU results of `_moe_checkpoint_route`, both
+`_permute` maps and `_combine` bitwise, and the CPU maps against a stable
+sort. All 60 cases pass every check.
+
+[Segment stress](aten-segments-stress.csv)
+
 [Real weights](aten-layer-real.csv) · [Above 65,536 tokens](aten-layer-large.csv)
 
 ## 47. Which half gives the gain over stock ops: the routing or the reduction?
