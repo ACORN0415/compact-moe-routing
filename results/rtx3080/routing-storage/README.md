@@ -10297,7 +10297,13 @@ layers alike), one small corpus whose test split serves as both training
 and held-out text. The run shows that the two layers train alike over
 300 steps, not long-run convergence.
 
-[Fine-tuning](triton-finetune.csv) · [Learning rate 1e-4](triton-finetune-lr1e-4.csv) ·
+Rerun with the fused backward of section 60 (same settings, learning
+rate 3e-5): held-out loss after 300 steps 2.2675 for `grouped_mm`, 2.2674
+for its repeat and 2.2680 for the Triton layer, in 40.0 s, 39.1 s and
+24.7 s. The result stands for the current code.
+
+[Fine-tuning](triton-finetune.csv) · [Rerun with the fused backward](triton-finetune-fused-backward.csv) ·
+[Learning rate 1e-4](triton-finetune-lr1e-4.csv) ·
 [Learning rate 3e-4](triton-finetune-lr3e-4.csv)
 
 ## 60. Store less, recompute more: the step peak falls to 42% for 2–4% of the time
