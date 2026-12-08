@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 and 44 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 45 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -48,6 +48,17 @@ def main():
         for r in rows(f"segmented-window-sweep-top{top}.csv"):
             if r["tile_tokens"] == "8":
                 quoted.append((f"44 sweep top-{top} w{r['window']}", f"{float(r['combine_ratio']):.3f}"))
+    for r in rows("segmented-checkpoints-alternatives.csv"):
+        if r["sample"] in ("layers_concat_98304", "layers_concat_131072", "layers_concat_262144") \
+                and r["method"] in ("segmented", "checkpoint_int32", "packed_ids_int32"):
+            quoted.append((f"44 alternatives {r['sample']} {r['method']} bytes", f"{int(r['resident_bytes']):,}"))
+            quoted.append((f"44 alternatives {r['sample']} {r['method']} prepare", f"{float(r['prepare_ratio']):.3f}"))
+            quoted.append((f"44 alternatives {r['sample']} {r['method']} maps",
+                           f"{float(r['select_ratio']):.2f} / {float(r['rank_ratio']):.2f}"))
+            quoted.append((f"44 alternatives {r['sample']} {r['method']} combine", f"{float(r['combine_ratio']):.3f}"))
+    for r in rows("segmented-full-layer.csv"):
+        if r["method"] == "segmented":
+            quoted.append((f"45 {r['sample']} {r['tokens']} layer ratio", f"{float(r['layer_ratio']):.3f}"))
     missing = 0
     for label, value in quoted:
         found = value in readme
