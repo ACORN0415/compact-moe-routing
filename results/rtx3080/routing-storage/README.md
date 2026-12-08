@@ -10491,8 +10491,12 @@ gradient GEMM and `grouped_weight_grad` for Triton). Release PyTorch
   independent of the work, and its output equals the loop of `torch.mm`
   bit for bit in every case. The loop itself takes 0.87–1.37 of its time.
   Both facts say that on this GPU `grouped_mm` runs as one matrix product
-  per expert. (The source was not read; this is inferred from timing and
-  output.)
+  per expert, and PyTorch's source confirms it (checked in the fork's
+  tree, `aten/src/ATen/native/cuda/GroupedBlas.cpp` at be6edbd):
+  `select_grouped_mm_kernel` takes the CUTLASS kernel only on SM90 and
+  SM100 (and cuBLASLt on its own supported architectures); everything
+  else goes to `_grouped_mm_fallback`, which copies the offsets to the
+  host (a sync) and calls `mm_out` per group.
 - The Triton kernel is one launch: 2.8–5.6 times faster up to 4,096
   rows and 1.5 times at 16,384 rows, where the arithmetic starts to
   dominate. Forward plus backward shows the same picture (4.1–5.8 times
