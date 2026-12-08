@@ -72,6 +72,7 @@ and Transformers 5.22.2.
 - [58. A training step with the Triton layer: half the time, 36% less step memory](#58-a-training-step-with-the-triton-layer-half-the-time-36-less-step-memory)
 - [59. A short fine-tuning run: the same loss curve within the run-to-run spread](#59-a-short-fine-tuning-run-the-same-loss-curve-within-the-run-to-run-spread)
 - [60. Store less, recompute more: the step peak falls to 42% for 2–4% of the time](#60-store-less-recompute-more-the-step-peak-falls-to-42-for-24-of-the-time)
+- [61. One grouped GEMM call on SM86: where the speed of sections 56–60 comes from](#61-one-grouped-gemm-call-on-sm86-where-the-speed-of-sections-5660-comes-from)
 
 <!-- contents:end -->
 
@@ -10465,3 +10466,49 @@ for the weight gradient). 21 paired rounds:
   512 tokens and above.
 
 [Training step, GEMM-only split](triton-train-split.csv)
+
+## 61. One grouped GEMM call on SM86: where the speed of sections 56–60 comes from
+
+Sections 56 and 60 found that most of the speed-up over transformers is
+the grouped GEMM itself. `bench_grouped_mm_kernel.py` times one call with
+Granite's first projection shape (32 experts, 1,024 → 1,024, bfloat16) on
+a real Granite route cut to 1–2,048 tokens: `torch.nn.functional.grouped_mm`,
+a Python loop of `torch.mm` over the experts (transformers' fallback), and
+the Triton kernel; then forward plus the backward that yields the input
+and the weight gradient (autograd for `grouped_mm`; forward GEMM, input-
+gradient GEMM and `grouped_weight_grad` for Triton). Release PyTorch
+2.14.0+cu132, 31 paired rounds of 20 calls, ratios to `grouped_mm`:
+
+| Tokens (rows) | `grouped_mm` forward | Loop of `torch.mm` | Triton forward | `grouped_mm` forward + backward | Triton forward + backward |
+| --- | --- | --- | --- | --- | --- |
+| 1 (8) | 240 µs | 207 µs, 0.873 (0.840–0.921) | 85 µs, 0.355 (0.332–0.371) | 1,136 µs | 278 µs, 0.245 (0.233–0.254) |
+| 16 (128) | 742 µs | 1,003 µs, 1.348 (1.307–1.424) | 135 µs, 0.183 (0.171–0.190) | 2,260 µs | 394 µs, 0.173 (0.160–0.180) |
+| 128 (1,024) | 796 µs | 1,099 µs, 1.372 (1.349–1.414) | 143 µs, 0.179 (0.171–0.183) | 2,472 µs | 450 µs, 0.183 (0.175–0.192) |
+| 512 (4,096) | 747 µs | 969 µs, 1.285 (1.257–1.320) | 245 µs, 0.330 (0.321–0.334) | 2,269 µs | 830 µs, 0.367 (0.349–0.378) |
+| 2,048 (16,384) | 1,161 µs | 1,053 µs, 0.920 (0.892–0.940) | 746 µs, 0.646 (0.635–0.666) | 3,381 µs | 2,753 µs, 0.814 (0.798–0.833) |
+
+- `grouped_mm` costs 0.74–0.80 ms per call from 128 to 4,096 rows,
+  independent of the work, and its output equals the loop of `torch.mm`
+  bit for bit in every case. The loop itself takes 0.87–1.37 of its time.
+  Both facts say that on this GPU `grouped_mm` runs as one matrix product
+  per expert. (The source was not read; this is inferred from timing and
+  output.)
+- The Triton kernel is one launch: 2.8–5.6 times faster up to 4,096
+  rows and 1.5 times at 16,384 rows, where the arithmetic starts to
+  dominate. Forward plus backward shows the same picture (4.1–5.8 times
+  up to 1,024 rows, 2.7 times at 4,096, 1.2 times at 16,384).
+- A Granite forward makes 48 such calls and a training step 48 forward
+  and 96 backward products: at 512 tokens that is about 36 ms of the
+  69 ms forward of section 56. This is the gap the GEMM-only controls
+  measured.
+- So the large numbers of sections 56–60 are specific to GPUs where
+  `grouped_mm` has no fused kernel and to batches of a few thousand rows
+  or fewer. They say nothing about SM90+, and they shrink as the batch
+  grows (0.65 of a call at 16,384 rows).
+
+Limits: one shape, one route, synthetic weights and activations; the
+autograd loop of `torch.mm` (6–7 times slower than `grouped_mm`) is listed
+in the CSV only. Triton's output differs from the loop by at most 0.03
+(bfloat16, different accumulation order).
+
+[Grouped GEMM call](grouped-mm-kernel.csv)

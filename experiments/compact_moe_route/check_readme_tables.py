@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 to 60 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 61 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -219,6 +219,13 @@ def main():
         quoted.append((f"{label} step", f"{float(r['step_ms']):.1f} ms, {float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
         quoted.append((f"{label} peak", f"{int(r['step_peak_bytes']) / 2**20:,.0f} MB ({float(r['peak_ratio_to_grouped_mm']):.3f})"))
         quoted.append((f"{label} moe", f"{int(r['moe_retained_bytes']) / 2**20:,.0f} MB |"))
+    for r in rows("grouped-mm-kernel.csv"):
+        if r["method"] == "loop_mm" and r["kind"] != "forward":
+            continue
+        label = f"61 {r['tokens']} {r['method']} {r['kind']}"
+        quoted.append((f"{label} time", f"{float(r['call_us']):,.0f} µs"))
+        if r["method"] != "torch_grouped_mm":
+            quoted.append((f"{label} ratio", f"{float(r['ratio_to_torch']):.3f} ({float(r['q1']):.3f}–{float(r['q3']):.3f})"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))
