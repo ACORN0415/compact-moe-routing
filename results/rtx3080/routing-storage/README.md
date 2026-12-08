@@ -64,6 +64,7 @@ and Transformers 5.22.2.
 - [50. Decode-sized batches: 1, 16 and 128 tokens](#50-decode-sized-batches-1-16-and-128-tokens)
 - [51. Correction: the stock baseline of sections 43 and 46–50 paid a host sync](#51-correction-the-stock-baseline-of-sections-43-and-4650-paid-a-host-sync)
 - [52. Forward plus backward: stock sort maps against the checkpoint ops](#52-forward-plus-backward-stock-sort-maps-against-the-checkpoint-ops)
+- [53. The whole Granite model against transformers' own experts implementations](#53-the-whole-granite-model-against-transformers-own-experts-implementations)
 
 <!-- contents:end -->
 
@@ -199,7 +200,7 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- What the formats are worth in practice (sections 37, 43, 46–52): with tuned
+- What the formats are worth in practice (sections 37, 43, 46–53): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
   because the GEMMs take 95–98% of it, and the route is about 0.1% of a
   layer's peak. So the formats are a storage result at equal latency, not a
@@ -219,7 +220,9 @@ ordered combine can reconstruct the ranks in place.
   routing costs 307–342 µs of launch overhead against 76–105 µs for the
   native ops, and the layer is 3–30% faster. A forward plus backward
   step of the layer (section 52) is 10–24% faster and its peak 46–58%
-  lower.
+  lower. In the whole Granite model, against transformers' own `grouped_mm`
+  experts path (section 53), the native ops make a forward 4–9% faster at
+  the same peak.
 
 - Beyond 65,536 tokens (section 44): running counts restart every 65,536
   tokens with one int32 base per expert and segment. Exact up to 262,144
@@ -9725,3 +9728,60 @@ Limits:
   columns).
 
 [2,048 tokens](aten-layer-backward.csv) · [With 12,288 tokens](aten-layer-backward-12288.csv)
+
+## 53. The whole Granite model against transformers' own experts implementations
+
+Every baseline so far was written for this study. transformers 5.22.2
+ships its own grouped path for MoE experts, `grouped_mm_experts_forward`:
+an unstable `torch.sort` of the expert IDs, `histc` for the offsets, two
+`grouped_mm` calls, the routing weights multiplied into the expert rows, an
+inverse gather and a reshape-and-sum. `bench_aten_model.py` runs the
+unmodified `GraniteMoeForCausalLM` (24 layers, 32 experts, top-8, bfloat16)
+on WikiText tokens and changes only `config._experts_implementation`:
+
+- `eager`: transformers' default, a Python loop over the experts that were
+  hit.
+- `grouped_mm`: the path above.
+- `moe_checkpoint`: registered by the benchmark; `_moe_checkpoint_route`
+  and `_permute`, the same two grouped linears, `_moe_checkpoint_combine`.
+
+Fork 8406130, 31 paired shuffled rounds of 3 forwards. Times are whole
+model forwards; decode rows are one new token on a 512-token cached prefix.
+
+| Shape | `eager` | `grouped_mm` | `moe_checkpoint` | Checkpoint / `grouped_mm` (quartiles) |
+| --- | --- | --- | --- | --- |
+| Prefill, 1 × 128 tokens | 547.3 ms | 87.2 ms | 82.4 ms | 0.934 (0.920–0.965) |
+| Prefill, 1 × 512 | 533.7 ms | 83.1 ms | 78.5 ms | 0.940 (0.925–0.965) |
+| Prefill, 1 × 2,048 | 682.2 ms | 226.6 ms | 217.4 ms | 0.961 (0.955–0.967) |
+| Prefill, 8 × 512 | 654.1 ms | 220.1 ms | 206.4 ms | 0.937 (0.934–0.940) |
+| Decode, 1 sequence | 181.5 ms | 62.7 ms | 57.3 ms | 0.907 (0.881–0.941) |
+| Decode, 16 sequences | 517.2 ms | 86.9 ms | 81.0 ms | 0.929 (0.913–0.957) |
+
+- Against the implementation people actually run, the checkpoint ops make
+  the whole model 4–9% faster, resolved in every shape (upper quartile at
+  most 0.967). That is the layer-level gain of section 51 (11–24% at 2,048
+  tokens) diluted by attention and everything else.
+- The peak allocation of a forward is the same for all three
+  implementations to the byte (24.3 MB to 776.0 MB by shape): at these
+  sizes it is set outside the MoE block, so the 38–54% lower layer peak of
+  section 46 does not show at model level here.
+- Logits differ from `eager` by 0.25–1.67 for `grouped_mm` and 0.27–1.06
+  for the checkpoint path where the largest logit is 18–27, which is what
+  24 layers of bfloat16 with a different accumulation order give; the next
+  token agrees in every shape for both.
+- transformers' default `eager` loop is 2.9–6.4 times slower than its own
+  `grouped_mm` here.
+
+Limits:
+
+- The fork was built without flash or memory-efficient attention and
+  without cuDNN, and `grouped_mm` has a fixed cost per call in this build
+  (about 0.35 ms for 8 rows and 32 groups, so 48 calls are 17 ms of a
+  57 ms one-token decode step). Both lower the routing share, so the 4–9%
+  is specific to this build; a release build could show more or less.
+- One model, one prompt stream, eager execution (no `torch.compile`, no
+  CUDA Graph).
+- External load throughout (GPU utilization 18–97% in the telemetry
+  columns).
+
+[Whole model](aten-model.csv)

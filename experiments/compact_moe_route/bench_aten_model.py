@@ -1,0 +1,142 @@
+"""Whole Granite model: transformers' experts implementations against the fork's checkpoint ops.
+
+Runs with the source-built PyTorch fork and transformers. The model is the
+unmodified GraniteMoeForCausalLM; only `config._experts_implementation`
+changes between runs:
+
+  eager            transformers' default loop over the experts that were hit
+  grouped_mm       transformers' sort + grouped_mm + inverse gather + sum
+  moe_checkpoint   registered here: _moe_checkpoint_route / _permute, the same
+                   grouped linears, _moe_checkpoint_combine
+
+Reported per batch shape: paired forward times of the whole model, the peak
+allocation of one forward, and the logits against the eager implementation
+(largest absolute difference and next-token agreement). Decode rows time one
+new token on a cached prefix.
+"""
+
+import argparse
+import copy
+import csv
+import random
+import statistics
+import subprocess
+import time
+from pathlib import Path
+
+import torch
+from torch.nn import _moe_routing as moe
+from transformers import AutoModelForCausalLM
+from transformers.integrations import moe as hf_moe
+
+
+def telemetry():
+    out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,temperature.gpu",
+                          "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout.strip()
+    return out.replace(", ", "/")
+
+
+def checkpoint_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    route = moe.checkpoint_route(top_k_index, self.num_experts)
+    rows = hidden_states.index_select(0, moe.checkpoint_permute(top_k_index, route, expert_order=True))
+    out = hf_moe._grouped_linear(rows, self.gate_up_proj, route.offsets, is_transposed=self.is_transposed)
+    out = hf_moe._grouped_linear(self._apply_gate(out), self.down_proj, route.offsets, is_transposed=self.is_transposed)
+    return moe.checkpoint_combine(out, top_k_index, top_k_weights, route)
+
+
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("moe_checkpoint", checkpoint_experts_forward)
+NAMES = ("eager", "grouped_mm", "moe_checkpoint")
+
+
+def timed(run, repeats):
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    for _ in range(repeats):
+        run()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - start) / repeats * 1e6
+
+
+@torch.inference_mode()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--tokens", type=Path, required=True, help="1D tensor of token IDs")
+    parser.add_argument("--prefill", type=int, nargs="*", default=[128, 512, 2048])
+    parser.add_argument("--batch-prefill", type=int, nargs="*", default=[8], help="batches of 512 tokens")
+    parser.add_argument("--decode-batch", type=int, nargs="*", default=[1, 16])
+    parser.add_argument("--rounds", type=int, default=31)
+    parser.add_argument("--repeats", type=int, default=3)
+    args = parser.parse_args()
+    model = AutoModelForCausalLM.from_pretrained(args.model, dtype=torch.bfloat16).cuda().eval()
+    stream = torch.load(args.tokens).cuda()
+
+    def use(name):
+        model.config._experts_implementation = name
+        for module in model.modules():
+            if hasattr(module, "_experts_implementation"):
+                module._experts_implementation = name
+            if getattr(module, "config", None) is not None and hasattr(module.config, "_experts_implementation"):
+                module.config._experts_implementation = name
+
+    shapes = [("prefill", 1, n) for n in args.prefill] + [("prefill", b, 512) for b in args.batch_prefill]
+    shapes += [("decode", b, 512) for b in args.decode_batch]
+    rows = []
+    for kind, batch, length in shapes:
+        ids = stream[: batch * (length + 1)].view(batch, length + 1)
+        if kind == "prefill":
+            def run(ids=ids[:, :length]):
+                return model(ids, use_cache=False).logits[:, -1]
+        else:
+            use("eager")
+            cache = model(ids[:, :length], use_cache=True).past_key_values
+
+            def run(ids=ids, cache=cache):
+                return model(ids[:, length:], past_key_values=copy.deepcopy(cache), use_cache=True).logits[:, -1]
+        outputs = {}
+        for name in NAMES:
+            use(name)
+            run()
+            outputs[name] = run().float()
+        samples = {name: [] for name in NAMES}
+        order = list(NAMES)
+        rng = random.Random(11)
+        start = telemetry()
+        for _ in range(args.rounds):
+            rng.shuffle(order)
+            for name in order:
+                use(name)
+                samples[name].append(timed(run, args.repeats))
+        end = telemetry()
+        for name in NAMES:
+            use(name)
+            torch.cuda.synchronize()
+            before = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            run()
+            torch.cuda.synchronize()
+            peak = torch.cuda.max_memory_allocated() - before
+            ratios = {base: [a / b for a, b in zip(samples[name], samples[base])] for base in ("eager", "grouped_mm")}
+            rows.append(dict(
+                kind=kind, batch=batch, tokens=length if kind == "prefill" else 1, context=length,
+                moe_tokens=batch * (length if kind == "prefill" else 1), implementation=name,
+                forward_us=statistics.median(samples[name]),
+                ratio_to_eager=statistics.median(ratios["eager"]),
+                ratio_to_grouped_mm=statistics.median(ratios["grouped_mm"]),
+                grouped_q1=statistics.quantiles(ratios["grouped_mm"], n=4)[0],
+                grouped_q3=statistics.quantiles(ratios["grouped_mm"], n=4)[2],
+                forward_peak_bytes=peak,
+                logits_max_abs_diff_to_eager=float((outputs[name] - outputs["eager"]).abs().max()),
+                logits_max_abs=float(outputs["eager"].abs().max()),
+                next_token_agrees=bool((outputs[name].argmax(-1) == outputs["eager"].argmax(-1)).all()),
+                gpu_start=start, gpu_end=end))
+            print(rows[-1], flush=True)
+    with args.output.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+if __name__ == "__main__":
+    main()

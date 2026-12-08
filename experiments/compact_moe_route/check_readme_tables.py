@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 to 52 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 53 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -126,6 +126,12 @@ def main():
                 label = f"52 {model} {tokens} {method}"
                 quoted.append((f"{label} step ratio", span([float(r["step_ratio"]) for r in mine])))
                 quoted.append((f"{label} peak", f"{int(mine[0]['step_peak_bytes']) / 2**20:,.1f} MB"))
+    for r in rows("aten-model.csv"):
+        quoted.append((f"53 {r['kind']} {r['batch']}x{r['tokens']} {r['implementation']}",
+                       f"{float(r['forward_us']) / 1e3:.1f} ms"))
+        if r["implementation"] == "moe_checkpoint":
+            quoted.append((f"53 {r['kind']} {r['batch']}x{r['tokens']} ratio",
+                           f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))
