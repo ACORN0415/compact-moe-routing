@@ -438,9 +438,36 @@
 | offset9216 | 4096 | mixed_arrays#control | 32800 | 0.989 / 1.002 | 1.000 / 1.000 | 1.000 / 1.000 | 0.997 / 1.000 |
 
 ### segmented-full-layer.csv (45절)
-행 수 3080 27 / 4090 0; 4090 불리언 열의 False 수: 
+행 수 3080 27 / 4090 27; 4090 불리언 열의 False 수: bitwise_equal=0
 | sample | tokens | method | layer_us 3080 / 4090 | layer_ratio 3080 / 4090 | route_ratio 3080 / 4090 | route_share_of_layer 3080 / 4090 |
 |---|---|---|---|---|---|---|
+| development0 | 16384 | mixed_arrays | 10551.296 / 3763.200 | 1.000 / 1.000 | 1.000 / 1.000 | 0.048 / 0.096 |
+| development0 | 16384 | mixed_arrays#control | 9839.616 / 3762.688 | 0.990 / 1.000 | 1.001 / 1.000 | 0.051 / 0.096 |
+| development0 | 16384 | segmented | 9976.832 / 3731.968 | 0.980 / 0.991 | 0.908 / 0.912 | 0.046 / 0.088 |
+| development0 | 65536 | mixed_arrays | 41772.034 / 14919.168 | 1.000 / 1.000 | 1.000 / 1.000 | 0.046 / 0.091 |
+| development0 | 65536 | mixed_arrays#control | 41893.887 / 14878.720 | 1.001 / 1.000 | 1.000 / 0.999 | 0.046 / 0.091 |
+| development0 | 65536 | segmented | 41815.041 / 14900.160 | 1.001 / 0.996 | 0.935 / 0.953 | 0.043 / 0.087 |
+| development0 | 98304 | mixed_arrays | 96089.569 / 22433.792 | 1.000 / 1.000 | 1.000 / 1.000 | 0.269 / 0.090 |
+| development0 | 98304 | mixed_arrays#control | 101283.836 / 22429.184 | 1.021 / 0.998 | 0.855 / 1.000 | 0.231 / 0.090 |
+| development0 | 98304 | segmented | 92904.449 / 22322.687 | 0.971 / 0.996 | 0.462 / 0.960 | 0.078 / 0.087 |
+| development12 | 16384 | mixed_arrays | 11291.136 / 3780.032 | 1.000 / 1.000 | 1.000 / 1.000 | 0.044 / 0.096 |
+| development12 | 16384 | mixed_arrays#control | 11299.328 / 3779.584 | 0.994 / 1.000 | 1.009 / 1.000 | 0.045 / 0.096 |
+| development12 | 16384 | segmented | 11261.440 / 3747.840 | 0.980 / 0.991 | 0.915 / 0.912 | 0.041 / 0.088 |
+| development12 | 65536 | mixed_arrays | 42390.495 / 14916.096 | 1.000 / 1.000 | 1.000 / 1.000 | 0.045 / 0.091 |
+| development12 | 65536 | mixed_arrays#control | 42266.113 / 14914.048 | 0.998 / 1.000 | 1.001 / 1.000 | 0.045 / 0.091 |
+| development12 | 65536 | segmented | 42230.270 / 14909.952 | 0.999 / 0.997 | 0.935 / 0.953 | 0.042 / 0.087 |
+| development12 | 98304 | mixed_arrays | 67389.442 / 22489.088 | 1.000 / 1.000 | 1.000 / 1.000 | 0.042 / 0.089 |
+| development12 | 98304 | mixed_arrays#control | 67740.158 / 22510.592 | 1.007 / 0.999 | 1.003 / 1.000 | 0.042 / 0.089 |
+| development12 | 98304 | segmented | 67248.642 / 22480.385 | 1.000 / 0.997 | 0.943 / 0.960 | 0.040 / 0.086 |
+| development23 | 16384 | mixed_arrays | 12018.176 / 3769.344 | 1.000 / 1.000 | 1.000 / 1.000 | 0.042 / 0.096 |
+| development23 | 16384 | mixed_arrays#control | 12547.072 / 3769.856 | 1.004 / 1.000 | 0.998 / 0.999 | 0.040 / 0.096 |
+| development23 | 16384 | segmented | 12740.096 / 3737.600 | 1.060 / 0.992 | 0.913 / 0.911 | 0.036 / 0.088 |
+| development23 | 65536 | mixed_arrays | 42822.639 / 14926.336 | 1.000 / 1.000 | 1.000 / 1.000 | 0.044 / 0.091 |
+| development23 | 65536 | mixed_arrays#control | 42778.111 / 15001.088 | 0.998 / 1.001 | 0.994 / 1.000 | 0.045 / 0.090 |
+| development23 | 65536 | segmented | 42607.616 / 14969.856 | 0.996 / 0.997 | 0.936 / 0.953 | 0.042 / 0.086 |
+| development23 | 98304 | mixed_arrays | 75386.879 / 22606.848 | 1.000 / 1.000 | 1.000 / 1.000 | 0.038 / 0.089 |
+| development23 | 98304 | mixed_arrays#control | 75350.525 / 22676.479 | 1.001 / 1.000 | 1.001 / 1.000 | 0.038 / 0.089 |
+| development23 | 98304 | segmented | 74625.534 / 22451.153 | 0.973 / 0.995 | 0.940 / 0.960 | 0.036 / 0.086 |
 
 ### segmented-repeat.csv 
 행 수 3080 8 / 4090 8; 4090 불리언 열의 False 수: offsets_equal=0
@@ -456,4 +483,217 @@
 | uniform_256x32 | 70000 | 300 | 0.000 / 0.000 | 0.000 / 0.000 | 0.000 / 0.000 |
 
 ### prob-order-timing.csv (40절; 그룹별 중앙값, 병합은 mixed_arrays 대비 비율의 최소–최대)
-4090 없음
+행 수 3080 406 / 4090 406; 4090 outputs_equal False 수 0
+
+**jetmoe (real), 2048토큰, 전문가 8** (4개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 16,416 | 28.2 / 22.0 | 1.9 / 1.6 | 1.1 / 0.9 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 6,304 | 3.0 / 2.4 | 8.7 / 6.9 | 1.4 / 1.2 | 1.00–1.01 | 1.34–1.34 |
+| cutoff_rounded | 3,744 | 7.8 / 6.3 | 3.4 / 2.8 | 3.3 / 2.8 | 1.41–1.43 | 2.43–2.45 |
+| cutoff_ef16 | 3,232 | 10.4 / 8.3 | 2.6 / 2.1 | 2.5 / 2.1 | 1.35–1.35 | 2.30–2.33 |
+| checkpoint_512 | 4,176 | 2.7 / 2.3 | 2.4 / 1.9 | 2.4 / 1.9 | 1.03–1.04 | 0.78–0.78 |
+| mixed_arrays#control | 16,416 | 28.1 / 22.0 | 1.9 / 1.6 | 1.1 / 0.9 | 0.99–1.01 | 1.00–1.00 |
+| alphabet_order_free | 1,380 | 12.4 / 10.2 | 7.5 / 5.9 | – / – | 1.13–1.13 | 1.07–1.08 |
+| prob_order | 1,896 | 6.1 / 5.0 | 4.3 / 3.5 | 5.3 / 4.3 | 1.11–1.12 | 1.03–1.04 |
+| checkpoint_packed_ids | 1,720 | 4.2 / 3.3 | 3.5 / 2.8 | 3.4 / 2.8 | 1.06–1.06 | 0.87–0.87 |
+| checkpoint_packed_direct | 1,728 | 3.1 / 2.4 | 2.6 / 2.1 | 2.5 / 2.1 | 1.04–1.05 | 0.80–0.81 |
+| prob_order_mask | 2,644 | 4.7 / 3.7 | 2.0 / 1.6 | 5.3 / 4.4 | 1.05–1.06 | 0.80–0.81 |
+| prob_order_ties | 1,896 | 5.8 / 4.6 | 4.3 / 3.6 | 4.5 / 3.7 | 1.08–1.10 | 0.97–0.98 |
+| prob_order_mask_ties | 2,644 | 4.2 / 3.3 | 2.0 / 1.6 | 2.4 / 2.0 | 1.04–1.05 | 0.78–0.79 |
+| prob_order_ranked_ties | 1,876 | 5.3 / 4.2 | 2.2 / 1.8 | 2.7 / 2.1 | 1.05–1.06 | 0.79–0.80 |
+- prepare_us 빠른 순 3080: checkpoint_512 < sampled_bidir < checkpoint_packed_direct < checkpoint_packed_ids … | 4090: checkpoint_512 < sampled_bidir < checkpoint_packed_direct < checkpoint_packed_ids … (1위 같음)
+- select_us 빠른 순 3080: mixed_arrays#control < mixed_arrays < prob_order_mask < prob_order_mask_ties … | 4090: prob_order_mask_ties < mixed_arrays < mixed_arrays#control < prob_order_mask … (1위 다름)
+- rank_us 빠른 순 3080: mixed_arrays#control < mixed_arrays < sampled_bidir < checkpoint_512 … | 4090: mixed_arrays < mixed_arrays#control < sampled_bidir < checkpoint_512 … (1위 다름)
+
+**jetmoe (real), 4096토큰, 전문가 8** (4개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 32,800 | 85.6 / 34.3 | 2.7 / 2.3 | 1.2 / 1.0 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 12,576 | 3.2 / 2.6 | 17.2 / 13.1 | 1.6 / 1.2 | 1.00–1.02 | 1.35–1.35 |
+| cutoff_rounded | 7,712 | 7.9 / 6.3 | 3.7 / 3.0 | 3.6 / 3.0 | 1.57–1.58 | 2.73–2.74 |
+| cutoff_ef16 | 6,432 | 10.6 / 8.3 | 2.8 / 2.2 | 2.7 / 2.2 | 1.35–1.36 | 2.37–2.37 |
+| checkpoint_512 | 8,336 | 2.8 / 2.3 | 2.6 / 2.0 | 2.6 / 2.0 | 1.02–1.03 | 0.74–0.74 |
+| mixed_arrays#control | 32,800 | 86.1 / 34.5 | 2.7 / 2.3 | 1.2 / 1.0 | 0.99–1.01 | 1.00–1.00 |
+| alphabet_order_free | 2,740 | 12.7 / 10.2 | 7.6 / 6.0 | – / – | 1.07–1.09 | 0.89–0.89 |
+| prob_order | 3,768 | 6.5 / 5.1 | 4.8 / 3.7 | 5.8 / 4.4 | 1.06–1.08 | 0.86–0.87 |
+| checkpoint_packed_ids | 3,424 | 4.4 / 3.4 | 3.7 / 2.9 | 3.6 / 2.9 | 1.04–1.05 | 0.78–0.78 |
+| checkpoint_packed_direct | 3,440 | 3.2 / 2.5 | 2.8 / 2.2 | 2.8 / 2.2 | 1.03–1.04 | 0.74–0.74 |
+| prob_order_mask | 5,268 | 4.9 / 3.8 | 2.1 / 1.7 | 5.7 / 4.6 | 1.03–1.04 | 0.76–0.77 |
+| prob_order_ties | 3,768 | 6.0 / 4.7 | 4.8 / 3.7 | 5.1 / 3.9 | 1.05–1.07 | 0.84–0.84 |
+| prob_order_mask_ties | 5,268 | 4.4 / 3.5 | 2.1 / 1.7 | 2.5 / 2.0 | 1.03–1.04 | 0.75–0.75 |
+| prob_order_ranked_ties | 3,732 | 5.5 / 4.3 | 2.3 / 1.9 | 2.7 / 2.2 | 1.03–1.05 | 0.76–0.76 |
+- prepare_us 빠른 순 3080: checkpoint_512 < sampled_bidir < checkpoint_packed_direct < prob_order_mask_ties … | 4090: checkpoint_512 < checkpoint_packed_direct < sampled_bidir < checkpoint_packed_ids … (1위 같음)
+- select_us 빠른 순 3080: prob_order_mask < prob_order_mask_ties < prob_order_ranked_ties < checkpoint_512 … | 4090: prob_order_mask_ties < prob_order_mask < prob_order_ranked_ties < checkpoint_512 … (1위 다름)
+- rank_us 빠른 순 3080: mixed_arrays#control < mixed_arrays < sampled_bidir < prob_order_mask_ties … | 4090: mixed_arrays#control < mixed_arrays < sampled_bidir < prob_order_mask_ties … (1위 같음)
+
+**granite (real), 2048토큰, 전문가 32** (6개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 65,664 | 41.8 / 31.5 | 2.7 / 2.2 | 1.3 / 1.0 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 25,216 | 3.8 / 2.8 | 15.3 / 11.3 | 2.1 / 1.5 | 1.03–1.04 | 2.61–2.62 |
+| cutoff_rounded | 19,072 | 8.9 / 6.5 | 4.1 / 3.2 | 4.0 / 3.2 | 1.06–1.08 | 2.13–2.24 |
+| cutoff_ef16 | 17,024 | 11.5 / 8.7 | 3.3 / 2.5 | 3.0 / 2.5 | 1.02–1.03 | 1.81–1.83 |
+| checkpoint_512 | 16,704 | 3.7 / 2.6 | 3.9 / 2.9 | 3.8 / 2.9 | 1.02–1.05 | 1.26–1.29 |
+| mixed_arrays#control | 65,664 | 41.7 / 31.6 | 2.6 / 2.2 | 1.3 / 1.0 | 1.00–1.00 | 1.00–1.00 |
+| alphabet_order_free | 6,420–6,484 | 24.3 / 19.2 | 12.6 / 10.1 | – / – | 1.16–1.21 | 1.94–1.97 |
+| prob_order | 6,936–7,000 | 7.7 / 5.8 | 8.9 / 7.0 | 10.3 / 8.0 | 1.15–1.19 | 1.84–1.86 |
+| checkpoint_packed_ids | 11,244 | 5.2 / 3.8 | 4.9 / 3.8 | 4.9 / 3.8 | 1.04–1.07 | 1.36–1.38 |
+| checkpoint_packed_direct | 11,248 | 4.4 / 3.2 | 4.3 / 3.3 | 4.2 / 3.2 | 1.02–1.06 | 1.26–1.28 |
+| prob_order_mask | 9,028 | 6.1 / 4.5 | 3.2 / 2.4 | 8.2 / 6.3 | 1.02–1.06 | 1.32–1.33 |
+| prob_order_ties | 6,936–7,000 | 7.5 / 5.7 | 8.9 / 6.9 | 9.3 / 7.5 | 1.13–1.17 | 1.76–1.85 |
+| prob_order_mask_ties | 9,028 | 5.7 / 4.3 | 3.2 / 2.4 | 5.1 / 4.3 | 1.02–1.06 | 1.29–1.35 |
+| prob_order_ranked_ties | 6,980 | 6.7 / 5.2 | 4.2 / 3.2 | 6.1 / 4.8 | 1.04–1.07 | 1.38–1.44 |
+- prepare_us 빠른 순 3080: checkpoint_512 < sampled_bidir < checkpoint_packed_direct < checkpoint_packed_ids … | 4090: checkpoint_512 < sampled_bidir < checkpoint_packed_direct < checkpoint_packed_ids … (1위 같음)
+- select_us 빠른 순 3080: mixed_arrays#control < mixed_arrays < prob_order_mask < prob_order_mask_ties … | 4090: mixed_arrays#control < mixed_arrays < prob_order_mask < prob_order_mask_ties … (1위 같음)
+- rank_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < sampled_bidir < cutoff_ef16 … | 4090: mixed_arrays < mixed_arrays#control < sampled_bidir < cutoff_ef16 … (1위 같음)
+
+**qwen36 (softmax), 2048토큰, 전문가 256** (3개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 66,560 | 43.3 / 33.5 | 2.0 / 1.8 | 1.2 / 1.0 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 87,040 | 9.0 / 6.9 | 9.1 / 7.3 | 2.2 / 1.8 | 1.03–1.04 | 1.99–2.35 |
+| cutoff_rounded | 26,112 | 9.2 / 7.2 | 4.2 / 3.4 | 4.0 / 3.2 | 1.01–1.03 | 1.38–1.84 |
+| cutoff_ef16 | 25,600 | 11.9 / 9.2 | 4.1 / 3.2 | 4.0 / 3.1 | 1.02–1.03 | 1.71–2.11 |
+| checkpoint_512 | 18,944 | 3.8 / 2.9 | 4.1 / 3.1 | 4.0 / 3.0 | 1.02–1.03 | 1.07–1.14 |
+| mixed_arrays#control | 66,560 | 43.4 / 33.4 | 2.0 / 1.8 | 1.2 / 1.0 | 1.00–1.00 | 0.96–1.41 |
+| alphabet_order_free | 14,036–15,060 | 26.8 / 21.6 | 18.8 / 15.3 | – / – | 1.16–1.17 | 1.79–2.08 |
+| prob_order | 14,552–15,576 | 9.2 / 7.4 | 11.0 / 8.4 | 11.8 / 9.1 | 1.10–1.11 | 1.50–1.54 |
+| checkpoint_packed_ids | 18,944 | 5.2 / 4.0 | 5.4 / 4.0 | 5.2 / 4.0 | 1.04–1.05 | 1.18–1.36 |
+| checkpoint_packed_direct | 18,944 | 4.5 / 3.4 | 4.4 / 3.3 | 4.2 / 3.2 | 1.03–1.03 | 1.11–1.36 |
+| prob_order_ties | 14,552–15,576 | 9.0 / 7.0 | 10.9 / 8.4 | 11.2 / 8.7 | 1.10–1.10 | 1.39–1.53 |
+- prepare_us 빠른 순 3080: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … | 4090: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … (1위 같음)
+- select_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < cutoff_ef16 < checkpoint_512 … | 4090: mixed_arrays < mixed_arrays#control < checkpoint_512 < cutoff_ef16 … (1위 같음)
+- rank_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < sampled_bidir < cutoff_rounded … | 4090: mixed_arrays#control < mixed_arrays < sampled_bidir < checkpoint_512 … (1위 다름)
+
+**qwen36 (softmax), 12288토큰, 전문가 256** (3개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 590,848 | 50.8 / 39.2 | 3.7 / 3.5 | 1.7 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 541,696 | 9.5 / 6.8 | 37.7 / 29.9 | 5.8 / 3.4 | 1.02–1.03 | 1.00–1.00 |
+| cutoff_rounded | 160,768 | 15.2 / 10.4 | 7.8 / 6.0 | 6.4 / 5.0 | 1.01–1.02 | 1.00–1.00 |
+| cutoff_ef16 | 148,480 | 21.1 / 14.7 | 7.8 / 5.2 | 6.2 / 4.3 | 1.00–1.02 | 1.00–1.00 |
+| checkpoint_512 | 111,104 | 5.5 / 4.1 | 7.1 / 4.4 | 6.8 / 4.1 | 0.99–1.00 | 1.01–1.01 |
+| mixed_arrays#control | 590,848 | 51.2 / 39.0 | 3.8 / 3.5 | 1.7 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| alphabet_order_free | 80,740–87,396 | 27.6 / 21.9 | 20.1 / 15.9 | – / – | 1.01–1.02 | 1.03–1.03 |
+| prob_order | 83,816–90,472 | 11.9 / 9.3 | 16.3 / 10.9 | 19.4 / 13.1 | 1.01–1.01 | 1.03–1.03 |
+| checkpoint_packed_ids | 111,104 | 6.9 / 5.4 | 8.3 / 5.2 | 8.1 / 5.1 | 0.99–1.00 | 1.01–1.01 |
+| checkpoint_packed_direct | 111,104 | 5.9 / 4.5 | 6.9 / 4.2 | 6.7 / 4.1 | 0.99–0.99 | 1.01–1.01 |
+| prob_order_ties | 83,816–90,472 | 11.8 / 9.0 | 15.9 / 10.6 | 17.2 / 11.3 | 1.01–1.02 | 1.03–1.03 |
+- prepare_us 빠른 순 3080: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … | 4090: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … (1위 같음)
+- select_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < checkpoint_packed_direct < checkpoint_512 … | 4090: mixed_arrays < mixed_arrays#control < checkpoint_packed_direct < checkpoint_512 … (1위 같음)
+- rank_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < sampled_bidir < cutoff_ef16 … | 4090: mixed_arrays#control < mixed_arrays < sampled_bidir < checkpoint_packed_direct … (1위 다름)
+
+**synthetic (softmax), 12288토큰, 전문가 16** (2개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 589,888 | 51.3 / 36.9 | 9.5 / 7.7 | 1.7 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 126,016 | 7.1 / 5.4 | 101.2 / 75.4 | 3.7 / 2.3 | 1.01–1.01 | 1.00–1.00 |
+| cutoff_rounded | 110,656 | 13.5 / 7.9 | 7.3 / 4.3 | 6.7 / 4.3 | 1.10–1.15 | 1.01–1.01 |
+| cutoff_ef16 | 86,080 | 19.8 / 13.2 | 4.8 / 3.3 | 4.5 / 3.1 | 1.01–1.07 | 1.00–1.00 |
+| checkpoint_512 | 99,104 | 3.8 / 2.8 | 6.8 / 3.9 | 6.4 / 3.9 | 0.99–1.00 | 1.01–1.01 |
+| mixed_arrays#control | 589,888 | 51.3 / 36.8 | 9.5 / 7.7 | 1.7 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| alphabet_order_free | 22,404 | 26.0 / 19.3 | 14.6 / 9.2 | – / – | 1.00–1.01 | 1.02–1.02 |
+| prob_order | 25,480 | 9.5 / 6.6 | 12.1 / 7.2 | 14.6 / 9.5 | 1.01–1.01 | 1.02–1.02 |
+| checkpoint_packed_ids | 49,952 | 5.8 / 4.0 | 8.7 / 4.8 | 8.2 / 4.8 | 0.99–1.00 | 1.01–1.01 |
+| checkpoint_packed_direct | 49,952 | 4.4 / 3.1 | 7.3 / 4.2 | 6.9 / 4.2 | 1.00–1.00 | 1.01–1.01 |
+| prob_order_mask | 28,452 | 7.7 / 5.2 | 4.2 / 2.6 | 15.9 / 9.0 | 1.02–1.03 | 1.03–1.03 |
+| prob_order_ties | 25,480 | 9.7 / 6.3 | 12.0 / 7.2 | 12.6 / 7.9 | 1.00–1.01 | 1.02–1.02 |
+| prob_order_mask_ties | 28,452 | 7.7 / 4.9 | 4.2 / 2.6 | 8.3 / 5.0 | 0.99–0.99 | 1.01–1.01 |
+| prob_order_ranked_ties | 25,380 | 8.3 / 5.6 | 5.0 / 3.2 | 9.1 / 5.7 | 0.99–1.00 | 1.01–1.01 |
+- prepare_us 빠른 순 3080: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … | 4090: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < prob_order_mask_ties … (1위 같음)
+- select_us 빠른 순 3080: prob_order_mask < prob_order_mask_ties < cutoff_ef16 < prob_order_ranked_ties … | 4090: prob_order_mask < prob_order_mask_ties < prob_order_ranked_ties < cutoff_ef16 … (1위 같음)
+- rank_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < sampled_bidir < cutoff_ef16 … | 4090: mixed_arrays#control < mixed_arrays < sampled_bidir < cutoff_ef16 … (1위 다름)
+
+**synthetic (softmax), 12288토큰, 전문가 32** (2개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 589,952 | 89.0 / 36.7 | 5.5 / 4.3 | 1.7 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 153,728 | 25.1 / 11.1 | 55.3 / 41.2 | 4.6 / 2.7 | 1.01–1.01 | 1.00–1.00 |
+| cutoff_rounded | 123,008 | 23.5 / 8.1 | 7.6 / 4.8 | 6.5 / 4.4 | 1.05–1.12 | 1.01–1.01 |
+| cutoff_ef16 | 101,504 | 34.2 / 12.8 | 5.8 / 4.1 | 5.2 / 3.7 | 1.01–1.01 | 1.00–1.00 |
+| checkpoint_512 | 99,904 | 7.0 / 3.1 | 6.9 / 3.9 | 6.4 / 3.9 | 1.00–1.00 | 1.01–1.01 |
+| mixed_arrays#control | 589,952 | 89.1 / 36.7 | 5.5 / 4.4 | 1.6 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| alphabet_order_free | 37,348–38,564 | 54.7 / 19.5 | 15.5 / 10.3 | – / – | 1.00–1.01 | 1.02–1.02 |
+| prob_order | 40,424–41,640 | 16.8 / 6.8 | 13.4 / 8.1 | 15.8 / 10.4 | 1.02–1.07 | 1.02–1.02 |
+| checkpoint_packed_ids | 67,136 | 10.9 / 4.5 | 8.8 / 4.8 | 8.2 / 4.8 | 0.99–1.00 | 1.01–1.01 |
+| checkpoint_packed_direct | 67,168 | 8.3 / 3.6 | 7.0 / 4.0 | 6.6 / 3.9 | 0.99–1.01 | 1.01–1.01 |
+| prob_order_mask | 53,828 | 13.8 / 5.4 | 5.6 / 3.4 | 14.5 / 8.6 | 1.03–1.04 | 1.04–1.05 |
+| prob_order_ties | 40,424–41,640 | 17.3 / 6.6 | 13.3 / 8.1 | 13.7 / 8.8 | 1.01–1.01 | 1.02–1.02 |
+| prob_order_mask_ties | 53,828 | 13.3 / 5.1 | 5.6 / 3.4 | 8.4 / 5.0 | 1.00–1.03 | 1.01–1.02 |
+| prob_order_ranked_ties | 41,540 | 15.4 / 6.2 | 7.7 / 4.8 | 10.2 / 6.4 | 0.99–1.00 | 1.01–1.02 |
+- prepare_us 빠른 순 3080: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < prob_order_mask_ties … | 4090: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < prob_order_mask_ties … (1위 같음)
+- select_us 빠른 순 3080: mixed_arrays#control < mixed_arrays < prob_order_mask < prob_order_mask_ties … | 4090: prob_order_mask < prob_order_mask_ties < checkpoint_512 < checkpoint_packed_direct … (1위 다름)
+- rank_us 빠른 순 3080: mixed_arrays#control < mixed_arrays < sampled_bidir < cutoff_ef16 … | 4090: mixed_arrays#control < mixed_arrays < sampled_bidir < cutoff_ef16 … (1위 같음)
+
+**synthetic (softmax), 12288토큰, 전문가 64** (2개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 590,080 | 116.4 / 36.5 | 3.5 / 2.8 | 1.7 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 209,152 | 12.2 / 4.4 | 30.9 / 23.1 | 5.4 / 3.1 | 1.01–1.01 | 1.00–1.00 |
+| cutoff_rounded | 135,424 | 31.2 / 8.2 | 7.9 / 5.2 | 6.3 / 4.4 | 1.02–1.03 | 1.00–1.00 |
+| cutoff_ef16 | 116,992 | 45.1 / 12.7 | 5.9 / 4.4 | 4.9 / 3.7 | 1.01–1.08 | 1.00–1.00 |
+| checkpoint_512 | 101,504 | 9.7 / 3.2 | 7.1 / 4.1 | 6.5 / 4.0 | 1.00–1.00 | 1.01–1.01 |
+| mixed_arrays#control | 590,080 | 115.3 / 36.4 | 3.6 / 2.8 | 1.7 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| alphabet_order_free | 50,724–53,988 | 62.5 / 18.9 | 18.0 / 12.6 | – / – | 1.01–1.01 | 1.02–1.03 |
+| prob_order | 53,800–57,064 | 22.5 / 7.0 | 14.4 / 8.9 | 16.8 / 11.3 | 1.01–1.01 | 1.02–1.02 |
+| checkpoint_packed_ids | 81,844 | 14.1 / 4.7 | 9.0 / 5.0 | 8.4 / 4.9 | 1.00–1.00 | 1.01–1.01 |
+| checkpoint_packed_direct | 81,920 | 14.6 / 4.5 | 7.5 / 4.2 | 7.0 / 4.2 | 1.00–1.00 | 1.01–1.01 |
+| prob_order_ties | 53,800–57,064 | 22.9 / 6.7 | 14.4 / 8.9 | 14.6 / 9.6 | 1.01–1.01 | 1.02–1.02 |
+- prepare_us 빠른 순 3080: checkpoint_512 < sampled_bidir < checkpoint_packed_ids < checkpoint_packed_direct … | 4090: checkpoint_512 < sampled_bidir < checkpoint_packed_direct < checkpoint_packed_ids … (1위 같음)
+- select_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < cutoff_ef16 < checkpoint_512 … | 4090: mixed_arrays < mixed_arrays#control < checkpoint_512 < checkpoint_packed_direct … (1위 같음)
+- rank_us 빠른 순 3080: mixed_arrays#control < mixed_arrays < cutoff_ef16 < sampled_bidir … | 4090: mixed_arrays < mixed_arrays#control < sampled_bidir < cutoff_ef16 … (1위 다름)
+
+**synthetic (softmax), 12288토큰, 전문가 128** (2개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 590,336 | 94.6 / 38.5 | 3.1 / 2.1 | 1.7 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 320,000 | 12.7 / 5.4 | 22.3 / 13.9 | 5.9 / 3.3 | 1.01–1.02 | 1.00–1.00 |
+| cutoff_rounded | 147,968 | 25.2 / 9.3 | 9.8 / 5.6 | 6.2 / 4.4 | 1.01–1.01 | 1.00–1.00 |
+| cutoff_ef16 | 132,608 | 35.8 / 13.8 | 7.9 / 4.8 | 5.2 / 3.7 | 1.00–1.01 | 1.00–1.00 |
+| checkpoint_512 | 104,704 | 8.4 / 3.6 | 8.6 / 4.1 | 6.5 / 4.0 | 0.99–1.00 | 1.01–1.01 |
+| mixed_arrays#control | 590,336 | 95.1 / 38.6 | 3.1 / 2.1 | 1.6 / 1.5 | 1.00–1.07 | 1.00–1.00 |
+| alphabet_order_free | 63,716–69,476 | 58.2 / 21.1 | 23.1 / 14.1 | – / – | 1.01–1.01 | 1.03–1.03 |
+| prob_order | 66,792–72,552 | 20.0 / 8.2 | 18.7 / 10.0 | 18.0 / 12.2 | 1.01–1.01 | 1.03–1.03 |
+| checkpoint_packed_ids | 104,704 | 11.8 / 4.9 | 10.7 / 5.0 | 8.3 / 4.9 | 0.99–0.99 | 1.01–1.01 |
+| checkpoint_packed_direct | 104,704 | 9.5 / 4.1 | 8.7 / 4.2 | 6.6 / 4.0 | 0.99–1.00 | 1.01–1.01 |
+| prob_order_ties | 66,792–72,552 | 20.7 / 8.1 | 18.7 / 10.0 | 16.4 / 11.0 | 1.01–1.01 | 1.02–1.03 |
+- prepare_us 빠른 순 3080: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … | 4090: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … (1위 같음)
+- select_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < cutoff_ef16 < checkpoint_512 … | 4090: mixed_arrays#control < mixed_arrays < checkpoint_512 < checkpoint_packed_direct … (1위 다름)
+- rank_us 빠른 순 3080: mixed_arrays#control < mixed_arrays < cutoff_ef16 < sampled_bidir … | 4090: mixed_arrays#control < mixed_arrays < sampled_bidir < cutoff_ef16 … (1위 같음)
+
+**synthetic (softmax), 12288토큰, 전문가 224** (2개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 590,720 | 98.9 / 39.3 | 2.8 / 1.8 | 1.6 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 486,272 | 16.4 / 6.4 | 16.8 / 9.9 | 6.2 / 3.6 | 0.90–1.03 | 1.00–1.00 |
+| cutoff_rounded | 160,640 | 28.5 / 10.2 | 10.6 / 6.0 | 6.1 / 4.7 | 0.90–1.01 | 1.00–1.00 |
+| cutoff_ef16 | 149,888 | 45.6 / 17.0 | 8.5 / 5.5 | 5.0 / 4.1 | 0.99–1.01 | 1.00–1.00 |
+| checkpoint_512 | 109,504 | 9.6 / 4.1 | 9.8 / 4.5 | 6.9 / 4.3 | 0.99–1.00 | 1.01–1.01 |
+| mixed_arrays#control | 590,720 | 99.2 / 39.3 | 2.8 / 1.8 | 1.6 / 1.5 | 0.97–1.00 | 1.00–1.00 |
+| alphabet_order_free | 75,620–83,492 | 61.0 / 21.9 | 26.2 / 15.2 | – / – | 0.97–1.02 | 1.03–1.03 |
+| prob_order | 78,696–86,568 | 22.5 / 9.6 | 21.6 / 11.2 | 19.0 / 13.2 | 0.94–1.02 | 1.03–1.03 |
+| checkpoint_packed_ids | 109,504 | 12.7 / 5.5 | 11.4 / 5.4 | 8.1 / 5.1 | 0.95–1.01 | 1.01–1.01 |
+| checkpoint_packed_direct | 109,504 | 10.8 / 4.7 | 9.5 / 4.3 | 6.6 / 4.0 | 0.90–1.02 | 1.01–1.01 |
+| prob_order_ties | 78,696–86,568 | 22.5 / 9.3 | 21.6 / 11.2 | 16.8 / 11.5 | 0.91–1.03 | 1.02–1.03 |
+- prepare_us 빠른 순 3080: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … | 4090: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … (1위 같음)
+- select_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < cutoff_ef16 < checkpoint_packed_direct … | 4090: mixed_arrays#control < mixed_arrays < checkpoint_packed_direct < checkpoint_512 … (1위 다름)
+- rank_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < cutoff_ef16 < cutoff_rounded … | 4090: mixed_arrays < mixed_arrays#control < sampled_bidir < checkpoint_packed_direct … (1위 같음)
+
+**synthetic (softmax), 12288토큰, 전문가 256** (2개 경우)
+| 라우트 | 보관 B (4090) | 준비 µs 3080 / 4090 | FC1 µs 3080 / 4090 | rank µs 3080 / 4090 | 병합 비율 3080 | 병합 비율 4090 |
+|---|---|---|---|---|---|---|
+| mixed_arrays | 590,848 | 51.6 / 39.5 | 2.0 / 1.8 | 1.7 / 1.5 | 1.00–1.00 | 1.00–1.00 |
+| sampled_bidir | 541,696 | 9.5 / 6.8 | 13.1 / 9.7 | 6.3 / 3.6 | 1.01–1.03 | 1.00–1.00 |
+| cutoff_rounded | 160,768 | 15.3 / 10.4 | 7.7 / 5.9 | 6.0 / 4.4 | 1.00–1.01 | 1.00–1.00 |
+| cutoff_ef16 | 148,480 | 21.3 / 14.7 | 6.8 / 5.4 | 5.5 / 4.2 | 1.01–1.02 | 1.00–1.00 |
+| checkpoint_512 | 111,104 | 5.3 / 4.2 | 7.2 / 4.4 | 6.8 / 4.2 | 0.99–1.00 | 1.01–1.01 |
+| mixed_arrays#control | 590,848 | 51.7 / 39.6 | 2.1 / 1.8 | 1.7 / 1.5 | 0.99–1.00 | 1.00–1.00 |
+| alphabet_order_free | 78,884–88,164 | 27.8 / 21.8 | 20.3 / 16.0 | – / – | 1.01–1.02 | 1.03–1.03 |
+| prob_order | 81,960–91,240 | 11.8 / 9.3 | 16.7 / 11.1 | 19.6 / 13.1 | 1.01–1.02 | 1.03–1.03 |
+| checkpoint_packed_ids | 111,104 | 6.9 / 5.4 | 8.6 / 5.5 | 8.2 / 5.1 | 1.00–1.01 | 1.01–1.01 |
+| checkpoint_packed_direct | 111,104 | 5.9 / 4.5 | 7.0 / 4.4 | 6.6 / 4.0 | 1.00–1.00 | 1.01–1.01 |
+| prob_order_ties | 81,960–91,240 | 11.9 / 9.4 | 16.6 / 11.2 | 17.7 / 12.3 | 0.98–1.02 | 1.03–1.03 |
+- prepare_us 빠른 순 3080: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … | 4090: checkpoint_512 < checkpoint_packed_direct < checkpoint_packed_ids < sampled_bidir … (1위 같음)
+- select_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < cutoff_ef16 < checkpoint_packed_direct … | 4090: mixed_arrays#control < mixed_arrays < checkpoint_packed_direct < checkpoint_512 … (1위 다름)
+- rank_us 빠른 순 3080: mixed_arrays < mixed_arrays#control < cutoff_ef16 < cutoff_rounded … | 4090: mixed_arrays < mixed_arrays#control < sampled_bidir < checkpoint_packed_direct … (1위 같음)

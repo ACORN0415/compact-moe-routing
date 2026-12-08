@@ -1,0 +1,29 @@
+Captured routes; ELL slots / true assignments across all layers
+development/prefill-32 ELL median 2.69, max 4.00; active experts 28–32
+development/prefill-128 ELL median 2.78, max 4.00; active experts 31–32
+development/decode-0 ELL median 4.00, max 4.00; active experts 8–8
+development/decode-1 ELL median 4.00, max 4.00; active experts 8–8
+development/decode-2 ELL median 4.00, max 4.00; active experts 8–8
+development/decode-3 ELL median 4.00, max 4.00; active experts 8–8
+development/prefill-512 ELL median 2.76, max 4.00; active experts 31–32
+development/prefill-2048 ELL median 2.61, max 4.00; active experts 32–32
+validation/prefill-32 ELL median 2.81, max 4.00; active experts 29–32
+validation/prefill-128 ELL median 2.55, max 4.00; active experts 30–32
+validation/decode-0 ELL median 4.00, max 4.00; active experts 8–8
+validation/decode-1 ELL median 4.00, max 4.00; active experts 8–8
+validation/decode-2 ELL median 4.00, max 4.00; active experts 8–8
+validation/decode-3 ELL median 4.00, max 4.00; active experts 8–8
+validation/prefill-512 ELL median 2.55, max 4.00; active experts 30–32
+validation/prefill-2048 ELL median 2.53, max 4.00; active experts 31–32
+
+Latency change versus int32; median of paired percentage changes
+development/decode-0 mixed n=9: route -0.1%, prepared +0.3%, total +0.4% [+0.1, +0.7], faster 0/9, max abs 0, max relative L2 0
+development/prefill-128 mixed n=9: route +0.0%, prepared +0.1%, total -0.5% [-0.8, +0.0], faster 7/9, max abs 0, max relative L2 0
+development/prefill-2048 mixed n=9: route -0.2%, prepared -0.0%, total -0.0% [-0.2, +0.2], faster 6/9, max abs 0, max relative L2 0
+development/prefill-32 mixed n=9: route -0.5%, prepared +0.0%, total -0.0% [-0.5, +0.7], faster 5/9, max abs 0, max relative L2 0
+development/prefill-512 mixed n=9: route -0.2%, prepared -0.0%, total +0.2% [-0.9, +1.5], faster 2/9, max abs 0, max relative L2 0
+validation/decode-0 mixed n=9: route +0.0%, prepared +0.3%, total +0.3% [+0.1, +0.8], faster 0/9, max abs 0, max relative L2 0
+validation/prefill-128 mixed n=9: route +0.0%, prepared -0.2%, total -0.3% [-0.8, +0.3], faster 8/9, max abs 0, max relative L2 0
+validation/prefill-2048 mixed n=9: route -0.4%, prepared -0.0%, total -0.1% [-0.1, +0.1], faster 6/9, max abs 0, max relative L2 0
+validation/prefill-32 mixed n=9: route +0.3%, prepared +0.1%, total +0.1% [-0.4, +0.3], faster 3/9, max abs 0, max relative L2 0
+validation/prefill-512 mixed n=9: route -0.0%, prepared +0.0%, total +0.1% [-0.5, +0.5], faster 3/9, max abs 0, max relative L2 0

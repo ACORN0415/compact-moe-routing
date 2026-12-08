@@ -1,0 +1,39 @@
+Captured routes; ELL slots / true assignments across all layers
+development/prefill-32 ELL median 2.69, max 4.00; active experts 28–32
+development/prefill-128 ELL median 2.78, max 4.00; active experts 31–32
+development/decode-0 ELL median 4.00, max 4.00; active experts 8–8
+development/decode-1 ELL median 4.00, max 4.00; active experts 8–8
+development/decode-2 ELL median 4.00, max 4.00; active experts 8–8
+development/decode-3 ELL median 4.00, max 4.00; active experts 8–8
+development/prefill-512 ELL median 2.76, max 4.00; active experts 31–32
+development/prefill-2048 ELL median 2.61, max 4.00; active experts 32–32
+validation/prefill-32 ELL median 2.81, max 4.00; active experts 29–32
+validation/prefill-128 ELL median 2.55, max 4.00; active experts 30–32
+validation/decode-0 ELL median 4.00, max 4.00; active experts 8–8
+validation/decode-1 ELL median 4.00, max 4.00; active experts 8–8
+validation/decode-2 ELL median 4.00, max 4.00; active experts 8–8
+validation/decode-3 ELL median 4.00, max 4.00; active experts 8–8
+validation/prefill-512 ELL median 2.55, max 4.00; active experts 30–32
+validation/prefill-2048 ELL median 2.53, max 4.00; active experts 31–32
+
+Latency change versus int32; median of paired percentage changes
+development/decode-0 compact n=9: route +0.0%, prepared +5.0%, total +4.9% [+3.1, +5.5], faster 0/9, max abs 0.000244141, max relative L2 0.000152479
+development/decode-0 uint16 n=9: route +0.1%, prepared +0.3%, total +0.3% [-1.0, +0.8], faster 1/9, max abs 0, max relative L2 0
+development/prefill-128 compact n=9: route +0.1%, prepared +1.7%, total +1.6% [+1.1, +2.4], faster 0/9, max abs 0.000976562, max relative L2 9.52577e-05
+development/prefill-128 uint16 n=9: route +0.0%, prepared +0.4%, total +0.0% [-0.9, +0.3], faster 3/9, max abs 0, max relative L2 0
+development/prefill-2048 compact n=9: route +0.0%, prepared +0.2%, total -0.0% [-0.2, +0.1], faster 7/9, max abs 0, max relative L2 0
+development/prefill-2048 uint16 n=9: route -0.1%, prepared -0.1%, total -0.0% [-0.2, +0.1], faster 5/9, max abs 0, max relative L2 0
+development/prefill-32 compact n=9: route -0.1%, prepared +2.1%, total +2.2% [+1.0, +2.6], faster 0/9, max abs 0.000976562, max relative L2 9.67851e-05
+development/prefill-32 uint16 n=9: route -0.3%, prepared +0.0%, total -0.1% [-1.2, +0.4], faster 7/9, max abs 0, max relative L2 0
+development/prefill-512 compact n=9: route -0.1%, prepared +0.2%, total +0.0% [-0.3, +1.2], faster 4/9, max abs 0, max relative L2 0
+development/prefill-512 uint16 n=9: route -0.1%, prepared +0.2%, total +0.2% [-0.1, +0.6], faster 1/9, max abs 0, max relative L2 0
+validation/decode-0 compact n=9: route +1.1%, prepared +5.0%, total +5.1% [+4.6, +6.0], faster 0/9, max abs 0.000488281, max relative L2 0.000187963
+validation/decode-0 uint16 n=9: route +0.8%, prepared +0.4%, total +0.4% [+0.3, +1.0], faster 0/9, max abs 0, max relative L2 0
+validation/prefill-128 compact n=9: route +0.0%, prepared +1.6%, total +1.6% [+0.9, +1.7], faster 0/9, max abs 0.000976562, max relative L2 9.95563e-05
+validation/prefill-128 uint16 n=9: route -0.2%, prepared +0.1%, total +0.3% [-0.8, +0.6], faster 3/9, max abs 0, max relative L2 0
+validation/prefill-2048 compact n=9: route +0.0%, prepared +0.1%, total -0.0% [-0.4, +0.2], faster 5/9, max abs 0, max relative L2 0
+validation/prefill-2048 uint16 n=9: route +0.1%, prepared +0.0%, total -0.0% [-0.5, +0.2], faster 5/9, max abs 0, max relative L2 0
+validation/prefill-32 compact n=9: route -0.7%, prepared +1.8%, total +1.6% [+1.6, +2.0], faster 0/9, max abs 0.000976562, max relative L2 9.74775e-05
+validation/prefill-32 uint16 n=9: route +0.0%, prepared +0.0%, total -0.1% [-0.2, +0.3], faster 7/9, max abs 0, max relative L2 0
+validation/prefill-512 compact n=9: route -0.0%, prepared +0.1%, total +0.2% [-0.4, +0.5], faster 4/9, max abs 0, max relative L2 0
+validation/prefill-512 uint16 n=9: route -0.0%, prepared +0.0%, total -0.1% [-0.3, +0.3], faster 5/9, max abs 0, max relative L2 0
