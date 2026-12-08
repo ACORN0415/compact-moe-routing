@@ -8,6 +8,58 @@ produced by the router are excluded for every format. GPU allocator peak is repo
 separately. Experiments use an RTX 3080 (SM86), PyTorch 2.14.0+cu132, Triton 3.8.0,
 and Transformers 5.22.2.
 
+<!-- contents:start -->
+## Contents
+
+- [1. Sampled prefixes for the bidirectional bitmap](#1-sampled-prefixes-for-the-bidirectional-bitmap)
+- [Other representations from prior work](#other-representations-from-prior-work)
+- [2. Use the expert-major rank as a byte address](#2-use-the-expert-major-rank-as-a-byte-address)
+- [3. Build local token lists without a temporary bitmap](#3-build-local-token-lists-without-a-temporary-bitmap)
+- [4. Store expert ID and local row information together](#4-store-expert-id-and-local-row-information-together)
+- [5. Tile-local permutations with run translation](#5-tile-local-permutations-with-run-translation)
+- [6. Match the lifetime of the strongest explicit baselines](#6-match-the-lifetime-of-the-strongest-explicit-baselines)
+- [7. Recover the upper bits of stable rows from token cutoffs](#7-recover-the-upper-bits-of-stable-rows-from-token-cutoffs)
+- [8. Discard the low bits of token cutoffs exactly](#8-discard-the-low-bits-of-token-cutoffs-exactly)
+- [9. Bound the borrowed router IDs with checkpoint counts](#9-bound-the-borrowed-router-ids-with-checkpoint-counts)
+- [10. Order-free token expert sets](#10-order-free-token-expert-sets)
+- [11. Expert-mask route on CUDA](#11-expert-mask-route-on-cuda)
+- [12. Bit-packed combinadic route on CUDA](#12-bit-packed-combinadic-route-on-cuda)
+- [13. Store combinadic ranks, decode them once per lookup](#13-store-combinadic-ranks-decode-them-once-per-lookup)
+- [14. Rank token sets within each window's expert alphabet](#14-rank-token-sets-within-each-windows-expert-alphabet)
+- [15. Timing of the order-free routes (under external load)](#15-timing-of-the-order-free-routes-under-external-load)
+- [16. Window-alphabet route on CUDA](#16-window-alphabet-route-on-cuda)
+- [17. Where routing bytes matter](#17-where-routing-bytes-matter)
+- [18. Sequential context coding for stored routes](#18-sequential-context-coding-for-stored-routes)
+- [19. Independent segments with a stored prior](#19-independent-segments-with-a-stored-prior)
+- [20. One coder: segments, a shipped prior and the exact-k stop](#20-one-coder-segments-a-shipped-prior-and-the-exact-k-stop)
+- [21. Native decode throughput of segmented routes](#21-native-decode-throughput-of-segmented-routes)
+- [22. Random-access route coded against the previous token](#22-random-access-route-coded-against-the-previous-token)
+- [23. Checkpoint route against the controls: bytes, preparation and lookup](#23-checkpoint-route-against-the-controls-bytes-preparation-and-lookup)
+- [24. Size the checkpoint recount tile to the GPU](#24-size-the-checkpoint-recount-tile-to-the-gpu)
+- [25. Paired combine timing: what the load allows us to resolve](#25-paired-combine-timing-what-the-load-allows-us-to-resolve)
+- [26. Recover slot order from the probabilities: a strictly lossless set route](#26-recover-slot-order-from-the-probabilities-a-strictly-lossless-set-route)
+- [27. Whole Granite layers: what the route format costs end to end](#27-whole-granite-layers-what-the-route-format-costs-end-to-end)
+- [28. One tie-direction bit per token: almost no exceptions](#28-one-tie-direction-bit-per-token-almost-no-exceptions)
+- [29. Look up the bit-mask route in one launch](#29-look-up-the-bit-mask-route-in-one-launch)
+- [30. Fewer launches in preparation](#30-fewer-launches-in-preparation)
+- [31. A third real model, and when the bit-mask route is the right choice](#31-a-third-real-model-and-when-the-bit-mask-route-is-the-right-choice)
+- [32. Read bit-packed IDs inside the lookup kernels](#32-read-bit-packed-ids-inside-the-lookup-kernels)
+- [33. Backward lookups: what a route costs while it is held](#33-backward-lookups-what-a-route-costs-while-it-is-held)
+- [34. All four controls and all new routes in one run](#34-all-four-controls-and-all-new-routes-in-one-run)
+- [35. Reorder the probabilities in place to cut the bit-mask preparation peak](#35-reorder-the-probabilities-in-place-to-cut-the-bit-mask-preparation-peak)
+- [36. Window-aligned packed words: pack and count in one launch](#36-window-aligned-packed-words-pack-and-count-in-one-launch)
+- [37. Whole Qwen layers: the route format is worth at most 1%](#37-whole-qwen-layers-the-route-format-is-worth-at-most-1)
+- [38. The alphabet route in three launches: the smallest route stops being the slowest](#38-the-alphabet-route-in-three-launches-the-smallest-route-stops-being-the-slowest)
+- [39. Ranked masks: the bit-mask route at the alphabet route's size](#39-ranked-masks-the-bit-mask-route-at-the-alphabet-routes-size)
+- [40. All routes in one run after sections 36–39](#40-all-routes-in-one-run-after-sections-3639)
+- [41. In-place probabilities for every route, and a race found on the way](#41-in-place-probabilities-for-every-route-and-a-race-found-on-the-way)
+- [42. One launch fewer for mask and ranked preparation](#42-one-launch-fewer-for-mask-and-ranked-preparation)
+- [43. The ATen ops against stored sort maps, whole layer, stock PyTorch only](#43-the-aten-ops-against-stored-sort-maps-whole-layer-stock-pytorch-only)
+- [44. Checkpoints beyond 65,536 tokens: restart the counts per segment](#44-checkpoints-beyond-65536-tokens-restart-the-counts-per-segment)
+- [45. Whole layers at large batches: does the format matter once the sort is expensive?](#45-whole-layers-at-large-batches-does-the-format-matter-once-the-sort-is-expensive)
+
+<!-- contents:end -->
+
 ## Summary
 
 The recommended format is the token-window checkpoint route
