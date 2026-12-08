@@ -140,6 +140,25 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
+- What the formats are worth in practice (sections 37, 43): with tuned
+  kernels on every side a whole layer differs by at most 4% between formats,
+  because the GEMMs take 95–98% of it, and the route is about 0.1% of a
+  layer's peak. So the formats are a storage result at equal latency, not a
+  speed-up over tuned stored maps. Against routing written with stock
+  PyTorch ops (sort, gather and inverse maps, gathered sum) the native
+  checkpoint ops in the PyTorch fork are about 5× faster on routing, 7–32%
+  faster on whole layers and 38–54% lower in layer peak, and only they equal
+  the slot-order reference bitwise; that gain comes from the fused kernels,
+  and only the stored bytes (320 B against 131–262 KB) are specific to the
+  format.
+
+- Beyond 65,536 tokens (section 44): running counts restart every 65,536
+  tokens with one int32 base per expert and segment. Exact up to 262,144
+  tokens, 48–504× fewer bytes and 16–25× faster preparation than int32
+  mixed arrays, combine and backward within noise at top-8. The other three
+  controls reject these sizes. The window should hold at most 4,096 routes:
+  512 tokens up to top-8, 128 for top-32 (combine 1.12–1.14 → 1.01–1.02).
+
 - Beyond the borrowed IDs (sections 9–13): once checkpoints exist, the
   router's ID tensor dominates the resident route. Entropy-coding the IDs
   with the free per-window counts saves at most 18% for Qwen and 7% for
