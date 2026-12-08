@@ -9049,3 +9049,41 @@ top-2 [8 experts](segmented-window-sweep-top2-e8.csv), [64 experts](segmented-wi
 [top-2 maps](segmented-window-maps-top2.csv) ·
 [default window](segmented-checkpoints-auto-window.csv) ·
 [JetMoE windows](segmented-jetmoe-windows.csv)
+
+## 45. Whole layers at large batches: does the format matter once the sort is expensive?
+
+Section 44 shows that preparing int32 mixed arrays takes 154–596 µs at
+65,536–262,144 tokens against 9.5–26 µs for segmented checkpoints. This
+section puts both into a whole layer with the same tuned kernels on each
+side (grouped GEMMs with gathered inputs, fused combine), so only the route
+format differs. Real Granite expert weights (layers 0, 12, 23; 32 experts,
+hidden 1,024) and real Granite routes concatenated across layers; 31 paired
+rounds. Outputs are bitwise equal in all nine cases.
+
+| Tokens | Layer time, mixed (ms) | Segmented, whole layer (three layers) | Segmented, routing only | Routing share of the layer |
+| --- | --- | --- | --- | --- |
+| 16,384 | 10.6–12.0 | 0.980, 0.980, 1.060 | 0.908–0.915 | 4–5% |
+| 65,536 | 41.8–42.8 | 1.001, 0.999, 0.996 | 0.935–0.936 | 4–5% |
+| 98,304 | 67.4–96.1 | 0.971, 1.000, 0.973 | 0.940–0.943 (two layers) | 4% |
+
+- The routing part (prepare, FC1 map, combine without the GEMMs) is 6–9%
+  faster with segmented checkpoints, and it is 4–5% of the layer, so the
+  whole layer moves by well under 1%. No whole-layer ratio is resolved from
+  its same-code control (control quartiles reach 0.87–1.25 at 16,384 tokens
+  and 0.98–1.01 at 65,536).
+- So the answer is no: with tuned kernels on both sides the format is a
+  storage and preparation-peak result at large batches too (8,256 B against
+  3,145,856 B at 65,536 tokens), not a latency result.
+
+Limits:
+
+- The layer inputs are random; the routes are concatenations of real
+  routes from different layers.
+- Layer 0 at 98,304 tokens ran while another process held GPU memory
+  (7.3 GB in use at the start): its routing-only times are 25.9 ms for
+  mixed arrays and 7.2 ms for segmented, ten times the other layers. That
+  row is in the CSV and left out of the routing-only column above.
+- External load throughout (GPU utilization 7–99% in the telemetry
+  columns) and a PyTorch build on the CPU.
+
+[Whole layers at large batches](segmented-full-layer.csv)
