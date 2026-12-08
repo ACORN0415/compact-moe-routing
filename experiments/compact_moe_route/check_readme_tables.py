@@ -214,7 +214,7 @@ def main():
         quoted.append((f"59 {run} train", f"| {statistics.mean(losses[:50]):.3f} | {statistics.mean(losses[100:150]):.3f} | {statistics.mean(losses[250:]):.3f} |"))
         quoted.append((f"59 {run} held out", f"{float(mine[149]['held_out_loss']):.4f} / {float(mine[299]['held_out_loss']):.4f}"))
         quoted.append((f"59 {run} seconds", f"{float(mine[299]['seconds']):.1f} s"))
-    for r in rows("triton-train-keep.csv") + rows("triton-train-checkpointed.csv"):
+    for r in rows("triton-train-keep.csv") + rows("triton-train-checkpointed.csv") + rows("triton-train-split.csv"):
         label = f"60 {r['batch']}x{r['length']} {r['implementation']}"
         quoted.append((f"{label} step", f"{float(r['step_ms']):.1f} ms, {float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
         quoted.append((f"{label} peak", f"{int(r['step_peak_bytes']) / 2**20:,.0f} MB ({float(r['peak_ratio_to_grouped_mm']):.3f})"))

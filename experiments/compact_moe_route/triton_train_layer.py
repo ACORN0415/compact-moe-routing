@@ -133,3 +133,33 @@ def triton_train_output_experts_forward(self, hidden_states, top_k_index, top_k_
 
 def triton_train_none_experts_forward(self, hidden_states, top_k_index, top_k_weights):
     return FusedExperts.apply(hidden_states, self.gate_up_proj, self.down_proj, top_k_index, top_k_weights, "none")
+
+
+class TritonGroupedLinear(torch.autograd.Function):
+    """Only the grouped GEMM and its backward in Triton: input rows sorted by expert, weight (experts, out, in)."""
+
+    @staticmethod
+    def forward(ctx, rows, weight, offsets):
+        ctx.offsets = offsets
+        ctx.save_for_backward(rows, weight)
+        return grouped_gemm_direct(rows, weight.transpose(1, 2), offsets)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        rows, weight = ctx.saved_tensors
+        grad_rows = grouped_gemm_direct(grad_output.contiguous(), weight, ctx.offsets) if ctx.needs_input_grad[0] else None
+        grad_weight = grouped_weight_grad(grad_output.contiguous(), rows, ctx.offsets) if ctx.needs_input_grad[1] else None
+        return grad_rows, grad_weight, None
+
+
+def triton_gemm_only_train_experts_forward(self, hidden_states, top_k_index, top_k_weights):
+    """transformers' grouped path line for line, with torch's grouped_mm replaced by TritonGroupedLinear."""
+    tokens, top_k = top_k_index.shape
+    expert_ids, perm = torch.sort(top_k_index.reshape(-1))
+    counts = torch.histc(expert_ids.int(), bins=self.num_experts, min=0, max=self.num_experts - 1)
+    offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
+    projected = self._apply_gate(TritonGroupedLinear.apply(hidden_states[perm // top_k], self.gate_up_proj, offsets))
+    weighted = TritonGroupedLinear.apply(projected, self.down_proj, offsets) * top_k_weights.reshape(-1)[perm].unsqueeze(-1)
+    inverse = torch.empty_like(perm)
+    inverse[perm] = torch.arange(perm.numel(), device=perm.device)
+    return weighted[inverse].view(tokens, top_k, -1).sum(dim=1).to(hidden_states.dtype)

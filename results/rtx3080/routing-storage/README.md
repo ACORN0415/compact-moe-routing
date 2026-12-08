@@ -221,7 +221,11 @@ ordered combine can reconstruct the ranks in place.
   holds 5 sequences instead of 2 (sections 58–60). Stock gradient
   checkpointing around `grouped_mm` reaches the same peak, at 1.26–1.29
   of the default step's time where the Triton layer takes 0.55–0.71, so
-  the result is time at equal memory, not memory itself. A 300-step fine-tuning
+  the result is time at equal memory, not memory itself. A control that
+  swaps only the GEMM (with its own backward) is within 3–7% of the fused
+  layer's time but keeps `grouped_mm`'s full peak: the training speed is
+  PyTorch's grouped GEMM on pre-Hopper GPUs, and fusion's part is the
+  memory at that speed. A 300-step fine-tuning
   run ends at the same held-out loss with either layer (section 59). Route formats are
   again interchangeable, and no bfloat16 path is measurably closer to the
   FP32 model (section 57).
@@ -10419,3 +10423,45 @@ Same benchmark, 21 paired rounds:
   not repeat exactly).
 
 [With checkpointed `grouped_mm`](triton-train-checkpointed.csv)
+
+### How much of the training speed is only the GEMM kernels?
+
+As in section 56, a control keeps transformers' grouped path line for
+line (sort, `histc`, gather, autograd SwiGLU, bfloat16 weighted rows,
+inverse gather, sum) and replaces only `torch` `grouped_mm` by a Triton
+grouped linear with its own backward (`TritonGroupedLinear`: the forward
+GEMM, the same kernel for the input gradient and `grouped_weight_grad`
+for the weight gradient). 21 paired rounds:
+
+| Shape | Layer | Step time (ratio, quartiles) | Step peak (ratio) | Retained by MoE blocks |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | `grouped_mm` | 219.8 ms, 1.000 (1.000–1.000) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton GEMM only | 125.8 ms, 0.579 (0.563–0.584) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton fused, keeps both | 119.2 ms, 0.547 (0.535–0.562) | 335 MB (0.804) | 78 MB |
+| 1 × 128 | Triton fused, keeps nothing | 122.1 ms, 0.560 (0.549–0.564) | 288 MB (0.690) | 6 MB |
+| 1 × 512 | `grouped_mm` | 223.3 ms, 1.000 (1.000–1.000) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton GEMM only | 127.5 ms, 0.568 (0.562–0.580) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton fused, keeps both | 118.6 ms, 0.534 (0.525–0.542) | 847 MB (0.637) | 314 MB |
+| 1 × 512 | Triton fused, keeps nothing | 122.2 ms, 0.546 (0.536–0.556) | 559 MB (0.421) | 26 MB |
+| 2 × 512 | `grouped_mm` | 239.6 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | Triton GEMM only | 165.7 ms, 0.691 (0.682–0.703) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | Triton fused, keeps both | 161.6 ms, 0.675 (0.665–0.680) | 1,693 MB (0.637) | 627 MB |
+| 2 × 512 | Triton fused, keeps nothing | 167.8 ms, 0.703 (0.693–0.710) | 1,117 MB (0.420) | 51 MB |
+
+- Nearly all of the speed is the GEMM kernels. The GEMM-only control
+  already takes 0.568–0.691 of `grouped_mm`'s step; the fused layer is
+  0.93–0.97 of the control's time, so fusion and sort-free routing add
+  3–7% in a training step (9–18% in a forward, section 56; the
+  backward's SwiGLU derivative and scatter are still stock ops).
+- The speed-up over transformers is therefore mostly a statement about
+  PyTorch's `grouped_mm` on SM86, forward and backward, not about routing.
+- What the fused layer adds is memory at no cost in time: the control
+  keeps exactly `grouped_mm`'s peak (ratio 1.000), while the fused layer
+  that keeps nothing runs in 0.96–1.01 of the control's time at
+  0.420–0.690 of its peak.
+- Both controls together bound the claim: against a stock low-memory
+  step (checkpointed `grouped_mm`) the layer is 0.43–0.56 of the time;
+  against an equally fast step (GEMM-only) it is 0.42 of the peak at
+  512 tokens and above.
+
+[Training step, GEMM-only split](triton-train-split.csv)
