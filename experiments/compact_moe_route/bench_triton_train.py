@@ -24,11 +24,20 @@ import time
 from pathlib import Path
 
 import torch
+from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM
 from transformers.integrations import moe as hf_moe
 
 from experiments.compact_moe_route import triton_train_layer
 
+
+
+def grouped_mm_checkpointed_forward(self, hidden_states, top_k_index, top_k_weights):
+    """Control for the recomputing Triton modes: transformers' grouped_mm under PyTorch's gradient checkpointing."""
+    return checkpoint(hf_moe.grouped_mm_experts_forward, self, hidden_states, top_k_index, top_k_weights, use_reentrant=False)
+
+
+hf_moe.ALL_EXPERTS_FUNCTIONS.register("grouped_mm_checkpointed", grouped_mm_checkpointed_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train", triton_train_layer.triton_train_experts_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train_output", triton_train_layer.triton_train_output_experts_forward)
 hf_moe.ALL_EXPERTS_FUNCTIONS.register("triton_train_none", triton_train_layer.triton_train_none_experts_forward)

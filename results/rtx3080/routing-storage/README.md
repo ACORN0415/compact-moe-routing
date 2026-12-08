@@ -218,7 +218,10 @@ ordered combine can reconstruct the ranks in place.
   0.53–0.68 of the time and 36% less step memory at 512-token sequences;
   storing nothing for backward and repeating both GEMMs lowers the step
   peak to 42% of `grouped_mm`'s for 2–4% more time, so an 8 GiB budget
-  holds 5 sequences instead of 2 (sections 58–60). A 300-step fine-tuning
+  holds 5 sequences instead of 2 (sections 58–60). Stock gradient
+  checkpointing around `grouped_mm` reaches the same peak, at 1.26–1.29
+  of the default step's time where the Triton layer takes 0.55–0.71, so
+  the result is time at equal memory, not memory itself. A 300-step fine-tuning
   run ends at the same held-out loss with either layer (section 59). Route formats are
   again interchangeable, and no bfloat16 path is measurably closer to the
   FP32 model (section 57).
@@ -10378,3 +10381,41 @@ describes a related one); the contribution is the measurement on a GPU
 class without a shipped fused path.
 
 [Storage modes](triton-train-keep.csv) · [Keep nothing, alone](triton-train-keep-alone.csv)
+
+### The control that matters: `grouped_mm` under gradient checkpointing
+
+Storing nothing and recomputing is what `torch.utils.checkpoint` does for
+any module. Wrapping transformers' `grouped_mm_experts_forward` in it
+(non-reentrant, experts only) is a one-line change that needs no new
+kernel, so it is the baseline the memory result has to be judged against.
+Same benchmark, 21 paired rounds:
+
+| Shape | Layer | Step time (ratio, quartiles) | Step peak (ratio) | Retained by MoE blocks |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | `grouped_mm` | 219.3 ms, 1.000 (1.000–1.000) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | `grouped_mm` under `torch.utils.checkpoint` | 279.9 ms, 1.289 (1.251–1.302) | 288 MB (0.690) | 6 MB |
+| 1 × 128 | Triton, keeps nothing | 123.6 ms, 0.563 (0.551–0.579) | 288 MB (0.690) | 6 MB |
+| 1 × 512 | `grouped_mm` | 223.3 ms, 1.000 (1.000–1.000) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | `grouped_mm` under `torch.utils.checkpoint` | 284.7 ms, 1.275 (1.248–1.292) | 558 MB (0.420) | 25 MB |
+| 1 × 512 | Triton, keeps nothing | 122.6 ms, 0.548 (0.542–0.555) | 559 MB (0.421) | 26 MB |
+| 2 × 512 | `grouped_mm` | 237.2 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | `grouped_mm` under `torch.utils.checkpoint` | 300.6 ms, 1.257 (1.227–1.294) | 1,117 MB (0.420) | 51 MB |
+| 2 × 512 | Triton, keeps nothing | 168.0 ms, 0.709 (0.694–0.717) | 1,117 MB (0.420) | 51 MB |
+
+- The memory saving is not specific to the Triton layer. Checkpointed
+  `grouped_mm` reaches the same step peak to within 1 MB (0.420 of plain
+  `grouped_mm` at 512 tokens and above) and the same capacity.
+- What differs is the price. Checkpointing `grouped_mm` makes a step
+  26–29% slower than plain `grouped_mm`; the Triton layer at the same
+  peak is 29–45% faster than plain `grouped_mm`, which is
+  0.43–0.56 of the checkpointed step's time.
+- So the claim of sections 58 and 60 has to be read as time at equal
+  memory: on this GPU the low-memory training step costs 1.26–1.29 of
+  the default step with stock PyTorch and 0.55–0.71 with the Triton
+  layer. The capacity table above holds for both.
+- The checkpointed path reproduces plain `grouped_mm`'s loss exactly and
+  its probe gradients to within 0–3% (its recomputed forward is not
+  bitwise the first one: the unstable sort and the grouped kernels do
+  not repeat exactly).
+
+[With checkpointed `grouped_mm`](triton-train-checkpointed.csv)
