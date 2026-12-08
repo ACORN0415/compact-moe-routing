@@ -218,16 +218,16 @@ ordered combine can reconstruct the ranks in place.
   model is fusion and sort-free routing and the rest is PyTorch's grouped
   GEMM on pre-Hopper GPUs. With a backward added (weight-gradient kernel,
   pre-activations recomputed instead of stored) a training step takes
-  0.51–0.64 of the time and 36% less step memory at 512-token sequences;
+  0.49–0.61 of the time and 36% less step memory at 512-token sequences;
   storing nothing for backward and repeating both GEMMs lowers the step
   peak to 42% of `grouped_mm`'s for 3% more time, so an 8 GiB budget
   holds 5 sequences instead of 2 (sections 58–60). Stock gradient
   checkpointing around `grouped_mm` reaches the same peak, at 1.26–1.29
   of the default step's time where the Triton layer takes 0.55–0.71, so
   the result is time at equal memory, not memory itself. A control that
-  swaps only the GEMM (with its own backward) takes 0.57–0.70 and keeps
+  swaps only the GEMM (with its own backward) takes 0.57–0.67 and keeps
   `grouped_mm`'s full peak: most of the training speed is PyTorch's
-  grouped GEMM on pre-Hopper GPUs (section 61), and fusion adds 9–12% of
+  grouped GEMM on pre-Hopper GPUs (section 61), and fusion adds 10–14% of
   a step and the lower memory at that speed. A 300-step fine-tuning
   run ends at the same held-out loss with either layer (section 59). Route formats are
   again interchangeable, and no bfloat16 path is measurably closer to the
@@ -10474,6 +10474,40 @@ for the weight gradient). 21 paired rounds:
   512 tokens and above.
 
 [Training step, GEMM-only split](triton-train-split.csv)
+
+### Current kernels: 128 × 128 weight-gradient tiles
+
+Section 63 changed the weight-gradient kernel's output tiles to
+128 × 128. The same whole-model benchmark with that change, which is the
+state of the code, 21 paired rounds:
+
+| Shape | Layer | Step time (ratio, quartiles) | Step peak (ratio) | Retained by MoE blocks |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | `grouped_mm` | 220.1 ms, 1.000 (1.000–1.000) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton GEMM only | 126.0 ms, 0.580 (0.562–0.585) | 417 MB (1.000) | 199 MB |
+| 1 × 128 | Triton fused, keeps both | 109.6 ms, 0.504 (0.491–0.516) | 335 MB (0.804) | 78 MB |
+| 1 × 128 | Triton fused, keeps nothing | 112.6 ms, 0.519 (0.506–0.532) | 288 MB (0.690) | 6 MB |
+| 1 × 512 | `grouped_mm` | 222.6 ms, 1.000 (1.000–1.000) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton GEMM only | 126.4 ms, 0.571 (0.562–0.579) | 1,329 MB (1.000) | 796 MB |
+| 1 × 512 | Triton fused, keeps both | 109.3 ms, 0.490 (0.482–0.498) | 847 MB (0.637) | 314 MB |
+| 1 × 512 | Triton fused, keeps nothing | 111.6 ms, 0.501 (0.498–0.510) | 559 MB (0.421) | 26 MB |
+| 2 × 512 | `grouped_mm` | 237.6 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | Triton GEMM only | 159.0 ms, 0.670 (0.661–0.679) | 2,657 MB (1.000) | 1,591 MB |
+| 2 × 512 | Triton fused, keeps both | 142.7 ms, 0.602 (0.593–0.613) | 1,693 MB (0.637) | 627 MB |
+| 2 × 512 | Triton fused, keeps nothing | 147.7 ms, 0.619 (0.610–0.629) | 1,117 MB (0.420) | 51 MB |
+| 1 × 1,024 | `grouped_mm` | 239.8 ms, 1.000 (1.000–1.000) | 2,657 MB (1.000) | 1,591 MB |
+| 1 × 1,024 | Triton GEMM only | 161.5 ms, 0.673 (0.666–0.680) | 2,657 MB (1.000) | 1,591 MB |
+| 1 × 1,024 | Triton fused, keeps both | 144.8 ms, 0.605 (0.600–0.613) | 1,693 MB (0.637) | 627 MB |
+| 1 × 1,024 | Triton fused, keeps nothing | 149.6 ms, 0.625 (0.620–0.631) | 1,117 MB (0.421) | 51 MB |
+
+- A Granite training step is 0.490–0.605 of `grouped_mm`'s with both
+  activations kept, 0.501–0.625 with nothing kept (at 0.42 of the peak
+  from 512 tokens up) and 0.571–0.673 for the GEMM-only control, which
+  uses the same weight-gradient kernel.
+- These are the figures to quote for the layer as committed; the earlier
+  tables of sections 58–62 document the steps that led here.
+
+[Training step, current kernels](triton-train-tiles128.csv)
 
 ## 61. One grouped GEMM call on SM86: where the speed of sections 56–60 comes from
 
