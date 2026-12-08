@@ -59,6 +59,7 @@ and Transformers 5.22.2.
 - [45. Whole layers at large batches: does the format matter once the sort is expensive?](#45-whole-layers-at-large-batches-does-the-format-matter-once-the-sort-is-expensive)
 - [46. Section 43 again with real expert weights, and above 65,536 tokens](#46-section-43-again-with-real-expert-weights-and-above-65536-tokens)
 - [47. Which half gives the gain over stock ops: the routing or the reduction?](#47-which-half-gives-the-gain-over-stock-ops-the-routing-or-the-reduction)
+- [48. Stored maps with a fused combine, in ATen: what is left for the format?](#48-stored-maps-with-a-fused-combine-in-aten-what-is-left-for-the-format)
 
 <!-- contents:end -->
 
@@ -194,7 +195,7 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- What the formats are worth in practice (sections 37, 43, 46, 47): with tuned
+- What the formats are worth in practice (sections 37, 43, 46–48): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
   because the GEMMs take 95–98% of it, and the route is about 0.1% of a
   layer's peak. So the formats are a storage result at equal latency, not a
@@ -206,7 +207,11 @@ ordered combine can reconstruct the ranks in place.
   and only the stored bytes (320 B against 131–262 KB) are specific to the
   format. Swapping the halves separately (section 47) shows the fused
   reduction alone gives most of it; the sort-free route adds 11–13% of a
-  2,048-token Granite layer and 1–3% of a Qwen layer.
+  2,048-token Granite layer and 1–3% of a Qwen layer. With an experimental
+  ATen fused combine over stored maps (section 48), keeping maps built
+  without a sort is as fast as the checkpoint ops (0.988–1.009), so a
+  PyTorch change needs a fused combine and a sort-free partition; the
+  format itself adds only the kept bytes.
 
 - Beyond 65,536 tokens (section 44): running counts restart every 65,536
   tokens with one int32 base per expert and segment. Exact up to 262,144
@@ -9320,3 +9325,65 @@ Limits:
   columns).
 
 [Routing and reduction swapped separately](aten-layer-split.csv)
+
+## 48. Stored maps with a fused combine, in ATen: what is left for the format?
+
+The second review asked whether a PyTorch change needs the checkpoint
+format at all, or only a fused combine over stored maps. Section 47 could
+not answer directly because the fork had no such op. The experiment branch
+`moe-map-combine-experiment` (8406130, on top of 82dff93) adds
+`_moe_map_combine`: the same slot-order FP32 kernel as
+`_moe_checkpoint_combine`, with the rows read from a stored
+(tokens, top-k) int32 map. Its output is bitwise equal to the checkpoint
+combine. Real-weight cases of section 46, 31 paired rounds, ratios to
+`sorted_maps_gather`:
+
+- `sorted_maps_map_combine`: stock stable sort, int32 gather and inverse
+  maps kept, fused map combine.
+- `aten_maps_map_combine`: both maps built by the checkpoint ops (no sort)
+  and kept, fused map combine.
+
+| Case | Method | Kept bytes | Layer time (ratio) | Route-only time (ratio) | Layer peak |
+| --- | --- | --- | --- | --- | --- |
+| Granite, 2,048 tokens, 6 layers | sort maps, map combine | 131,200 | 0.820–0.844 | 0.506–0.519 | 120.4 MB |
+| | checkpoint-built maps, map combine | 131,200 | 0.711–0.729 | 0.193–0.197 | 120.3 MB |
+| | ATen checkpoint | 320 | 0.708–0.722 | 0.184–0.187 | 120.1 MB |
+| Qwen layer 19, 2,048 tokens, 2 offsets | sort maps, map combine | 132,096 | 0.907–0.921 | 0.397–0.400 | 184.4 MB |
+| | checkpoint-built maps, map combine | 132,096 | 0.872–0.885 | 0.214–0.214 | 184.3 MB |
+| | ATen checkpoint | 2,560 | 0.874–0.879 | 0.202–0.202 | 184.1 MB |
+| Qwen layer 19, 12,288 tokens, 2 offsets | sort maps, map combine | 787,456 | 0.771–0.772 | 0.273–0.273 | 1,065.6 MB |
+| | checkpoint-built maps, map combine | 787,456 | 0.757–0.760 | 0.230–0.230 | 1,064.9 MB |
+| | ATen checkpoint | 12,800 | 0.756–0.757 | 0.226–0.226 | 1,064.1 MB |
+
+What this shows:
+
+- All three fused variants are bitwise equal to the slot-order reference
+  in all 10 cases and have the same layer peak to within 1.5 MB. The peak
+  drop and the exact output need only the fused combine.
+- Once the maps are built without a sort, keeping them or reconstructing
+  rows from checkpoints makes no difference to a layer: the checkpoint ops
+  are at 0.988–1.009 of the kept-map variant's layer time, and their
+  routing part is 2–7% faster. The lookup-time recount costs nothing
+  measurable here.
+- The stock sort is what costs: with the same fused combine, sort-built
+  maps leave the layer 15–18% slower than the checkpoint ops on Granite,
+  3–4% on Qwen at 2,048 tokens and 2% at 12,288.
+- So the answer to the review's question: the latency and peak case for a
+  PyTorch change rests on two things, a fused slot-order combine and a
+  sort-free stable partition. The checkpoint format is one way to get the
+  second (its `_permute` op is that partition), and beyond that it
+  contributes only the kept bytes: 320 B against 131,200 B on Granite,
+  12,800 B against 787,456 B on Qwen at 12,288 tokens, about 0.1% of the
+  layer peak either way.
+
+Limits:
+
+- `_moe_map_combine` is an experiment: CUDA only, no autograd.
+- The sort baseline is `torch.sort(stable=True)` plus an inverse scatter;
+  a counting-sort op that emits both maps directly without checkpoints was
+  not written, so "sort-free partition" is measured only through the
+  checkpoint ops.
+- External load throughout (GPU utilization 6–98% in the telemetry
+  columns).
+
+[Stored maps with a fused combine](aten-layer-map-combine.csv)

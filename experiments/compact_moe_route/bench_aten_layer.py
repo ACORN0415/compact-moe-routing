@@ -18,7 +18,10 @@ allocation of one layer above its inputs and weights, and whether the output
 equals the slot-order FP32 reference bitwise. With --split the int32 and
 index_add_ baselines give way to two hybrids, ATen routing with the stock
 gathered sum and the stock sort with the ATen combine, which separate the
-gain of the routing ops from the gain of the fused reduction. Expert weights are random with
+gain of the routing ops from the gain of the fused reduction. On the fork's
+moe-map-combine-experiment branch (which adds torch._moe_map_combine, the
+same fused combine reading a stored int32 inverse map) --split instead
+compares stored maps + fused combine with the checkpoint ops. Expert weights are random with
 the model's shapes; routes and probabilities are the real ones (Qwen has no
 probabilities in its trace and gets softmax values).
 """
@@ -113,6 +116,30 @@ def methods(x, ids, probs, gate_up, down, experts, window, split=False):
         kept = route.offsets.nbytes + route.checkpoints.nbytes
         return moe.checkpoint_combine(y, ids, probs, route), kept
 
+    def sorted_maps_map_combine(gemm=True):
+        """Stored int32 maps from the stock sort, fused combine reading the inverse map."""
+        offsets, gather, inverse, _ = sort_maps(ids, experts, True)
+        kept = offsets.nbytes + gather.nbytes + inverse.nbytes
+        y = experts_out(x.index_select(0, gather), offsets, gemm)
+        return torch._moe_map_combine(y, inverse.view(tokens, top_k), probs), kept
+
+    def aten_maps_map_combine(gemm=True):
+        """Both maps from the checkpoint ops (no sort), kept, fused combine reading the inverse map."""
+        route = moe.checkpoint_route(ids, experts, window_tokens=window)
+        gather = moe.checkpoint_permute(ids, route, expert_order=True)
+        inverse = moe.checkpoint_permute(ids, route, expert_order=False)
+        kept = route.offsets.nbytes + gather.nbytes + inverse.nbytes
+        y = experts_out(x.index_select(0, gather), route.offsets, gemm)
+        return torch._moe_map_combine(y, inverse.view(tokens, top_k), probs), kept
+
+    if split and hasattr(torch, "_moe_map_combine"):
+        return {
+            "sorted_maps_gather": sorted_gather,
+            "sorted_maps_map_combine": sorted_maps_map_combine,
+            "aten_maps_map_combine": aten_maps_map_combine,
+            "sorted_route_aten_combine": sorted_route_fused_combine,
+            "aten_checkpoint": checkpoint,
+        }
     if split:
         return {
             "sorted_maps_gather": sorted_gather,
