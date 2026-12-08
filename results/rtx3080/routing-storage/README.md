@@ -63,6 +63,7 @@ and Transformers 5.22.2.
 - [49. Can stock ops build the maps without the stable sort?](#49-can-stock-ops-build-the-maps-without-the-stable-sort)
 - [50. Decode-sized batches: 1, 16 and 128 tokens](#50-decode-sized-batches-1-16-and-128-tokens)
 - [51. Correction: the stock baseline of sections 43 and 46–50 paid a host sync](#51-correction-the-stock-baseline-of-sections-43-and-4650-paid-a-host-sync)
+- [52. Forward plus backward: stock sort maps against the checkpoint ops](#52-forward-plus-backward-stock-sort-maps-against-the-checkpoint-ops)
 
 <!-- contents:end -->
 
@@ -198,7 +199,7 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- What the formats are worth in practice (sections 37, 43, 46–51): with tuned
+- What the formats are worth in practice (sections 37, 43, 46–52): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
   because the GEMMs take 95–98% of it, and the route is about 0.1% of a
   layer's peak. So the formats are a storage result at equal latency, not a
@@ -216,7 +217,9 @@ ordered combine can reconstruct the ranks in place.
   (320 B against 131–262 KB). Stock ops cannot express that partition
   cheaply: the stable sort is the best of them. At 1–128 tokens stock
   routing costs 307–342 µs of launch overhead against 76–105 µs for the
-  native ops, and the layer is 3–30% faster.
+  native ops, and the layer is 3–30% faster. A forward plus backward
+  step of the layer (section 52) is 10–24% faster and its peak 46–58%
+  lower.
 
 - Beyond 65,536 tokens (section 44): running counts restart every 65,536
   tokens with one int32 base per expert and segment. Exact up to 262,144
@@ -9671,3 +9674,54 @@ offsets found among three tried (`scatter_add_` and `histc` take 63–69 µs
 at one token).
 
 [2,048 tokens and above](aten-layer-partition-nosync.csv) · [1–128 tokens](aten-layer-decode-nosync.csv) · [Section 46's methods](aten-layer-real-nosync.csv) · [Section 43 and large batches](aten-layer-nosync.csv)
+
+## 52. Forward plus backward: stock sort maps against the checkpoint ops
+
+Sections 43–51 are forward only. `bench_aten_backward.py` runs one training
+step of the layer on the real-weight cases: the layer input (bfloat16) and
+the router probabilities (FP32) require gradients, the loss is the sum of
+the output, and autograd runs through each method (fork 8406130, the
+sync-free stock baseline of section 51, paired shuffled rounds of 5 steps,
+ratios to `sorted_maps_gather`). The checkpoint path differentiates through
+`_moe_checkpoint_combine_backward`; the stock paths through `index_select`,
+the gathered sum or `index_add_`.
+
+| Case | Method | Step time (ratio) | Step peak |
+| --- | --- | --- | --- |
+| Granite, 2,048 tokens, 6 layers, 31 rounds | sorted maps, gathered sum | 6.16–6.48 ms (1) | 252.3 MB |
+| | sorted maps, `index_add_` | 1.055–1.065 | 308.4 MB |
+| | ATen checkpoint | 4.83–5.10 ms (0.777–0.790) | 136.2 MB |
+| Qwen layer 19, 2,048 tokens, 2 offsets, 31 rounds | sorted maps, gathered sum | 23.9–24.7 ms (1) | 456.3 MB |
+| | sorted maps, `index_add_` | 1.028–1.029 | 568.4 MB |
+| | ATen checkpoint | 21.2–22.3 ms (0.893–0.901) | 200.2 MB |
+| Qwen layer 19, 12,288 tokens, 2 offsets, 11 rounds | sorted maps, gathered sum | 61.2–61.3 ms (1) | 2,737.9 MB |
+| | sorted maps, `index_add_` | 1.049–1.050 | 3,410.3 MB |
+| | ATen checkpoint | 46.4 ms (0.757–0.758) | 1,160.5 MB |
+
+- A training step is 10–24% faster with the checkpoint ops, about the same
+  ratios as the forward pass alone (0.751–0.906 in section 51), and the
+  upper quartile of every step ratio is below 1 (at most 0.918).
+- The step peak above inputs and weights falls 46–58%, more than the
+  forward peak (38–54%), because autograd keeps the gathered
+  (tokens, top-k, hidden) tensor and its FP32 product alive for the stock
+  reduction's backward.
+- Gradients are close but not bitwise. The input gradient differs from
+  the baseline's by at most 7.8e-3 on Granite (largest entry up to 676)
+  and 4.9e-4 on Qwen (largest entry 0.11–0.19). A second run of the
+  baseline differs from its first by the same maximum in 8 of the 10
+  cases, since `index_select`'s backward accumulates in no fixed order; in
+  one Granite case the baseline repeats exactly and the checkpoint path is
+  3.9e-3 away where the largest entry is 1.4, one bfloat16 step at that
+  magnitude. Probability gradients differ by at most 0.39% relative.
+
+Limits:
+
+- One layer, loss = sum of the output, no optimizer and no router: this is
+  the cost of the layer's forward and backward, not of a training step of a
+  model.
+- The 12,288-token rows have 11 rounds, not 31.
+- No kept-map variant: `_moe_map_combine` has no backward.
+- External load throughout (GPU utilization 11–99% in the telemetry
+  columns).
+
+[2,048 tokens](aten-layer-backward.csv) · [With 12,288 tokens](aten-layer-backward-12288.csv)
