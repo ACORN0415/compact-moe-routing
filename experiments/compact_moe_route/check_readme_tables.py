@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 to 46 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 47 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -47,6 +47,15 @@ def main():
             if r["method"] == "aten_checkpoint":
                 quoted.append((f"46 large {r['tokens']} ratios", f"({float(r['layer_ratio']):.3f})"))
                 quoted.append((f"46 large {r['tokens']} route ratio", f"({float(r['route_ratio']):.3f})"))
+    split = rows("aten-layer-split.csv")
+    for pick in (lambda r: r["model"] == "granite", lambda r: r["tokens"] == "12288",
+                 lambda r: r["model"] == "qwen36" and r["tokens"] == "2048"):
+        for method in ("aten_route_stock_sum", "sorted_route_aten_combine", "aten_checkpoint"):
+            mine = [r for r in split if pick(r) and r["method"] == method]
+            label = f"47 {mine[0]['model']} {mine[0]['tokens']} {method}"
+            quoted.append((f"{label} layer ratio", span([float(r["layer_ratio"]) for r in mine])))
+            quoted.append((f"{label} route ratio", span([float(r["route_ratio"]) for r in mine])))
+            quoted.append((f"{label} peak MB", f"{int(mine[0]['layer_peak_bytes']) / 2**20:,.1f} MB"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))

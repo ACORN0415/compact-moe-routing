@@ -58,6 +58,7 @@ and Transformers 5.22.2.
 - [44. Checkpoints beyond 65,536 tokens: restart the counts per segment](#44-checkpoints-beyond-65536-tokens-restart-the-counts-per-segment)
 - [45. Whole layers at large batches: does the format matter once the sort is expensive?](#45-whole-layers-at-large-batches-does-the-format-matter-once-the-sort-is-expensive)
 - [46. Section 43 again with real expert weights, and above 65,536 tokens](#46-section-43-again-with-real-expert-weights-and-above-65536-tokens)
+- [47. Which half gives the gain over stock ops: the routing or the reduction?](#47-which-half-gives-the-gain-over-stock-ops-the-routing-or-the-reduction)
 
 <!-- contents:end -->
 
@@ -193,7 +194,7 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- What the formats are worth in practice (sections 37, 43, 46): with tuned
+- What the formats are worth in practice (sections 37, 43, 46, 47): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
   because the GEMMs take 95–98% of it, and the route is about 0.1% of a
   layer's peak. So the formats are a storage result at equal latency, not a
@@ -203,7 +204,9 @@ ordered combine can reconstruct the ranks in place.
   faster on whole layers and 38–54% lower in layer peak, and only they equal
   the slot-order reference bitwise; that gain comes from the fused kernels,
   and only the stored bytes (320 B against 131–262 KB) are specific to the
-  format.
+  format. Swapping the halves separately (section 47) shows the fused
+  reduction alone gives most of it; the sort-free route adds 11–13% of a
+  2,048-token Granite layer and 1–3% of a Qwen layer.
 
 - Beyond 65,536 tokens (section 44): running counts restart every 65,536
   tokens with one int32 base per expert and segment. Exact up to 262,144
@@ -9261,3 +9264,59 @@ Limits:
   use.
 
 [Real weights](aten-layer-real.csv) · [Above 65,536 tokens](aten-layer-large.csv)
+
+## 47. Which half gives the gain over stock ops: the routing or the reduction?
+
+Sections 43 and 46 say that most of the gain over sort maps is "fused
+kernels, not the format", without measuring it. Two hybrids swap one half
+each, on the real-weight cases of section 46 (fork 82dff93, 31 paired
+rounds, ratios to `sorted_maps_gather`):
+
+- `aten_route_stock_sum`: `_moe_checkpoint_route` and both `_permute` maps
+  replace the sort; the reduction stays the stock gathered sum.
+- `sorted_route_aten_combine`: the stock sort makes the gather map; the
+  reduction is `_moe_checkpoint_combine` (which needs the checkpoint route,
+  so that is built too).
+
+| Case | Method | Layer time (ratio) | Route-only time (ratio) | Layer peak | Bitwise |
+| --- | --- | --- | --- | --- | --- |
+| Granite, 2,048 tokens, 6 layers | ATen route, stock sum | 0.893–0.902 | 0.687–0.698 | 224.1 MB | 2 of 6 |
+| | stock sort, ATen combine | 0.830–0.843 | 0.523–0.531 | 120.3 MB | 6 of 6 |
+| | ATen checkpoint (both) | 0.706–0.730 | 0.180–0.187 | 120.1 MB | 6 of 6 |
+| Qwen layer 19, 2,048 tokens, 2 offsets | ATen route, stock sum | 0.964–0.979 | 0.814–0.816 | 448.1 MB | 0 of 2 |
+| | stock sort, ATen combine | 0.906–0.912 | 0.402–0.404 | 184.3 MB | 2 of 2 |
+| | ATen checkpoint (both) | 0.881–0.882 | 0.200–0.202 | 184.1 MB | 2 of 2 |
+| Qwen layer 19, 12,288 tokens, 2 offsets | ATen route, stock sum | 0.985–0.988 | 0.955–0.958 | 2,688.8 MB | 0 of 2 |
+| | stock sort, ATen combine | 0.770–0.774 | 0.271–0.273 | 1,064.9 MB | 2 of 2 |
+| | ATen checkpoint (both) | 0.757–0.759 | 0.225–0.227 | 1,064.1 MB | 2 of 2 |
+
+What this shows:
+
+- The fused reduction is the larger half everywhere, and at 12,288 tokens
+  it is nearly all of it: swapping only the reduction gives 0.770–0.774 of
+  the baseline layer against 0.757–0.759 for both halves. The peak drop
+  (38–54%) and the bitwise output come with the reduction alone.
+- Replacing the sort matters at small batches: on Granite it takes the
+  layer from 0.830–0.843 to 0.706–0.730, because a 16,384-route stable sort
+  plus the inverse scatter costs about as much as the reduction there. On
+  Qwen it adds 1–3% of the layer.
+- So the review's reading is confirmed with numbers: over stock PyTorch,
+  the latency and peak gain is mainly a fused slot-order combine. The
+  checkpoint route adds the sort-free preparation (worth 11–13% of a
+  2,048-token Granite layer, 1–3% of a Qwen layer) and the
+  kept bytes.
+
+Limits:
+
+- `sorted_route_aten_combine` still reconstructs rows from checkpoints
+  inside the combine. A fused combine reading a stored inverse map does not
+  exist in the fork, so this is not the "stored maps + fused combine"
+  design itself; sections 37–40 measure that design with Triton kernels
+  (mixed arrays), where it is within 4% of checkpoints.
+- The stock-sum hybrid's peak is above the baseline's (224.1 against
+  192.4 MB) because the benchmark keeps the gathered expert inputs alive
+  through the reduction in that method; it is not a property of the ops.
+- External load throughout (GPU utilization 1–97% in the telemetry
+  columns).
+
+[Routing and reduction swapped separately](aten-layer-split.csv)

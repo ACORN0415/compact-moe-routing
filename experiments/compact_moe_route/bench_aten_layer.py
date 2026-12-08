@@ -15,7 +15,10 @@ bfloat16) and reduce the expert rows back to token order.
 Reported per case: paired whole-layer and route-only (no GEMM) times, the
 bytes each method keeps between preparation and the reduction, the peak
 allocation of one layer above its inputs and weights, and whether the output
-equals the slot-order FP32 reference bitwise. Expert weights are random with
+equals the slot-order FP32 reference bitwise. With --split the int32 and
+index_add_ baselines give way to two hybrids, ATen routing with the stock
+gathered sum and the stock sort with the ATen combine, which separate the
+gain of the routing ops from the gain of the fused reduction. Expert weights are random with
 the model's shapes; routes and probabilities are the real ones (Qwen has no
 probabilities in its trace and gets softmax values).
 """
@@ -52,7 +55,7 @@ def sort_maps(ids, experts, narrow):
     return offsets, gather, inverse, order
 
 
-def methods(x, ids, probs, gate_up, down, experts, window):
+def methods(x, ids, probs, gate_up, down, experts, window, split=False):
     tokens, top_k = ids.shape
     hidden = x.shape[1]
 
@@ -88,6 +91,35 @@ def methods(x, ids, probs, gate_up, down, experts, window):
         y = experts_out(rows, route.offsets, gemm)
         return moe.checkpoint_combine(y, ids, probs, route), kept
 
+    def checkpoint_route_stock_sum(gemm=True):
+        """ATen route and maps, stock reduction: what the routing ops alone change."""
+        route = moe.checkpoint_route(ids, experts, window_tokens=window)
+        gather = moe.checkpoint_permute(ids, route, expert_order=True)
+        inverse = moe.checkpoint_permute(ids, route, expert_order=False)
+        kept = route.offsets.nbytes + inverse.nbytes
+        rows = x.index_select(0, gather)
+        del gather
+        y = experts_out(rows, route.offsets, gemm)
+        picked = y.index_select(0, inverse).view(tokens, top_k, hidden)
+        return (picked.float() * probs.float().unsqueeze(-1)).sum(1).to(x.dtype), kept
+
+    def sorted_route_fused_combine(gemm=True):
+        """Stock sort for the gather map, ATen fused combine: what the reduction alone changes."""
+        offsets, gather, _, _ = sort_maps(ids, experts, True)
+        rows = x.index_select(0, gather)
+        del gather
+        y = experts_out(rows, offsets, gemm)
+        route = moe.checkpoint_route(ids, experts, window_tokens=window)
+        kept = route.offsets.nbytes + route.checkpoints.nbytes
+        return moe.checkpoint_combine(y, ids, probs, route), kept
+
+    if split:
+        return {
+            "sorted_maps_gather": sorted_gather,
+            "aten_route_stock_sum": checkpoint_route_stock_sum,
+            "sorted_route_aten_combine": sorted_route_fused_combine,
+            "aten_checkpoint": checkpoint,
+        }
     return {
         "sorted_maps_gather": sorted_gather,
         "sorted_maps_int32": lambda gemm=True: sorted_gather(gemm, True),
@@ -187,6 +219,8 @@ def main():
     parser.add_argument("--real-qwen", type=Path, help="dump of real Qwen layer-19 weights and batches")
     parser.add_argument("--large-tokens", type=int, nargs="*", default=[],
                         help="extra batches above 65,536 tokens (needs the segmented ops)")
+    parser.add_argument("--split", action="store_true",
+                        help="replace the int32 and index_add_ baselines with two hybrids that swap one half each")
     args = parser.parse_args()
     rows = []
     for model, sample, ids, probs, experts, x, gate_up, down in cases(args):
@@ -194,7 +228,7 @@ def main():
         tokens, top_k = ids.shape
         x, gate_up, down = (t.cuda().to(torch.bfloat16).contiguous() for t in (x, gate_up, down))
         hidden, inner = x.shape[1], down.shape[1]
-        calls = methods(x, ids, probs, gate_up, down, experts, args.window)
+        calls = methods(x, ids, probs, gate_up, down, experts, args.window, args.split)
         expected = reference(x, ids, probs, gate_up, down, experts)
         names = list(calls)
         for name in names:  # warm up
