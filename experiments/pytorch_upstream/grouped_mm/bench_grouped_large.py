@@ -20,13 +20,14 @@ def wall(fn, inner):
 def main():
     p = argparse.ArgumentParser(); p.add_argument("output"); p.add_argument("--rounds", type=int, default=11)
     p.add_argument("--max-input-mib", type=int, default=1536, help="skip cases whose rows x K input is larger than this")
+    p.add_argument("--rows-per-group", type=int, nargs="*", default=[2048, 8192, 32768])
     args = p.parse_args()
     torch.manual_seed(0)
     rows_out = []
     for K, N in ((1024, 512), (2048, 768), (4096, 1024)):
         for G in (2, 4, 8):
             w = torch.randn(G, K, N, device="cuda", dtype=torch.bfloat16)
-            for rows_per_group in (2048, 8192, 32768):
+            for rows_per_group in args.rows_per_group:
                 rows = G * rows_per_group
                 if rows * K * 2 > args.max_input_mib << 20:
                     print(f"G={G:<2} K={K:<5} N={N:<5} rows={rows:<7} skipped: input larger than {args.max_input_mib} MiB", flush=True)
@@ -52,7 +53,11 @@ def main():
                         "weight_grad": (lambda: torch._grouped_mm(at, dy, offs=offs), loop_dw),
                     }
                     for name, (new, old) in cases.items():
-                        new(); old()
+                        ref, got = old(), new()
+                        step = max(1, ref.shape[0] // 4096)  # compare a sample of the rows; the float32 copies of all of them would not fit
+                        ref_s, got_s = ref[::step].float(), got[::step].float()
+                        rel_err = ((got_s - ref_s).abs().max() / ref_s.abs().max()).item()
+                        del ref, got, ref_s, got_s
                         inner = max(2, min(50, int(30 / max(wall(old, 2), 0.05))))
                         tn, to = [], []
                         for _ in range(args.rounds):
@@ -63,9 +68,9 @@ def main():
                         row = dict(groups=G, k=K, n=N, rows=rows, dist=dist, empty_groups=int((counts == 0).sum()), op=name,
                                    grouped_mm_ms=statistics.median(tn), per_group_mm_ms=statistics.median(to),
                                    ratio=statistics.median(ratios), ratio_q1=ratios[len(ratios) // 4], ratio_q3=ratios[3 * len(ratios) // 4],
-                                   rows_per_group=rows_per_group, work_per_group=rows * K * N // G)
+                                   rows_per_group=rows_per_group, work_per_group=rows * K * N // G, max_rel_err_vs_loop=rel_err)
                         rows_out.append(row)
-                        print(f"G={G:<2} K={K:<5} N={N:<5} rows={rows:<7} {dist:<7} {name:<12} {row['grouped_mm_ms']:8.3f} vs {row['per_group_mm_ms']:8.3f} ms  x{row['ratio']:.2f}  work/group={row['work_per_group']:.2e}", flush=True)
+                        print(f"G={G:<2} K={K:<5} N={N:<5} rows={rows:<7} {dist:<7} {name:<12} {row['grouped_mm_ms']:8.3f} vs {row['per_group_mm_ms']:8.3f} ms  x{row['ratio']:.2f}  work/group={row['work_per_group']:.2e}  err={rel_err:.1e}", flush=True)
                 del a, dy, at
             del w
     with open(args.output, "w", newline="") as f:
