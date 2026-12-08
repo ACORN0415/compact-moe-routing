@@ -147,3 +147,5 @@ python -m experiments.compact_moe_route.bench_aten_layer OUT.csv --granite GRANI
 - 속도는 mixed arrays 대비 같은 라운드의 비율로 보고하고, 같은 코드의 대조군(`mixed_arrays#control`)과 GPU 텔레메트리를 같이 기록합니다.
 - 경쟁 조건 검사는 수백 회 반복합니다(41절: 1회 통과율이 13~72%였던 버그가 있었습니다).
 - 포크에서는 사람이 내용을 승인하기 전에 GitHub 이슈·PR을 열거나 댓글을 달지 않습니다(포크의 AI 정책).
+
+PyTorch 본체 CUDA 커널 패치(`sampled_addmm`, `grouped_mm`)를 4090에서 다시 재는 방법은 [PYTORCH-UPSTREAM-HANDOFF.ko.md](PYTORCH-UPSTREAM-HANDOFF.ko.md)에 따로 있습니다.
