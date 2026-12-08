@@ -8972,19 +8972,33 @@ the same combine cost and 2 µs more per map; at 4,096 tokens (8,192 routes)
 the maps cost 10 µs more, and beyond that the combine pays. Mixed arrays
 hold 2,097,184 B here.
 
-`segmented_checkpoint_route.default_window(top_k)` turns this into a
-default: the largest window of at most 4,096 routes (2,048 tokens for
-top-2, 512 for top-8, 128 for top-32). On the density inputs of the table
-above, against the fixed 512-token window in the same rounds:
+A first default, "the largest window of at most 4,096 routes" (2,048
+tokens for top-2, 128 for top-32), was run on the density inputs against
+the fixed 512-token window in the same rounds:
 
 | Input | Window | Bytes | Combine | FC1 / rank map (µs) |
 | --- | --- | --- | --- | --- |
 | 8 or 64 experts, top-2 | 512 | 4,144 / 33,152 | 1.023–1.029 | 11–13 |
-| | 2,048 (default) | 1,072 / 8,576 | 1.019–1.025 | 14–16 |
+| | 2,048 | 1,072 / 8,576 | 1.019–1.025 | 14–16 |
 | 256 experts, top-32 | 512 | 132,608 | 1.115 / 1.143 | 263–280 |
-| | 128 (default) | 525,824 | 1.009 / 1.016 | 150–166 |
+| | 128 | 525,824 | 1.009 / 1.016 | 150–166 |
 
-All default-window routes are exact. top-8 keeps the 512-token window.
+Shortening the window for top-32 holds up. Lengthening it for top-2 does
+not survive the real JetMoE batches (8 experts, top-2, 2,048 and 4,096
+tokens, 8 captures, all exact):
+
+| Window | Bytes, 2,048 / 4,096 tokens | Combine | FC1 map | Rank map |
+| --- | --- | --- | --- | --- |
+| 512 | 80 / 144 | 1.044–1.062 | 0.92–1.27 | 1.95–2.14 |
+| 1,024 | 48 / 80 | 1.054–1.075 | 1.04–1.52 | 2.29–2.47 |
+| 2,048 | 32 / 48 | 1.071–1.113 | 1.23–1.77 | 2.71–2.94 |
+
+There the longer window saves 48–96 bytes of a route that is already 200×
+smaller than mixed arrays (16,416 / 32,800 B) and costs 3–6% more in the
+combine. So `segmented_checkpoint_route.default_window(top_k)` only
+shortens: 512 tokens, cut to hold at most 4,096 routes (512 up to top-8,
+128 for top-32). Longer windows stay an explicit choice for large top-2
+batches.
 
 ### Backward at large batches
 
@@ -9014,4 +9028,5 @@ at 12,288 tokens and is inside the control's spread from 65,536 tokens up.
 window sweep [top-32](segmented-window-sweep-top32.csv), [top-8](segmented-window-sweep-top8.csv),
 top-2 [8 experts](segmented-window-sweep-top2-e8.csv), [64 experts](segmented-window-sweep-top2-e64.csv),
 [top-2 maps](segmented-window-maps-top2.csv) ·
-[default window](segmented-checkpoints-auto-window.csv)
+[default window](segmented-checkpoints-auto-window.csv) ·
+[JetMoE windows](segmented-jetmoe-windows.csv)

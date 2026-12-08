@@ -114,8 +114,11 @@ def _combine(source, ids, checkpoints, bases, ends, probs, output, source_stride
 
 
 def default_window(top_k):
-    """Largest window of at most 4,096 routes: lookups recount part of a window, so its routes set their cost."""
-    return max(32, 4096 // triton.next_power_of_2(top_k))
+    """512 tokens, shortened to hold at most 4,096 routes: lookups recount part of a window.
+
+    Longer windows for small top-k save bytes on large batches but cost 2-6% in the combine on 2,048-4,096-token ones.
+    """
+    return max(32, min(512, 4096 // triton.next_power_of_2(top_k)))
 
 
 def prepare(ids, experts, *, window_tokens=512, segment_tokens=65536):
