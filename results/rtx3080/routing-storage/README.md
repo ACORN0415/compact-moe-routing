@@ -57,6 +57,7 @@ and Transformers 5.22.2.
 - [43. The ATen ops against stored sort maps, whole layer, stock PyTorch only](#43-the-aten-ops-against-stored-sort-maps-whole-layer-stock-pytorch-only)
 - [44. Checkpoints beyond 65,536 tokens: restart the counts per segment](#44-checkpoints-beyond-65536-tokens-restart-the-counts-per-segment)
 - [45. Whole layers at large batches: does the format matter once the sort is expensive?](#45-whole-layers-at-large-batches-does-the-format-matter-once-the-sort-is-expensive)
+- [46. Section 43 again with real expert weights, and above 65,536 tokens](#46-section-43-again-with-real-expert-weights-and-above-65536-tokens)
 
 <!-- contents:end -->
 
@@ -192,7 +193,7 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- What the formats are worth in practice (sections 37, 43): with tuned
+- What the formats are worth in practice (sections 37, 43, 46): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
   because the GEMMs take 95–98% of it, and the route is about 0.1% of a
   layer's peak. So the formats are a storage result at equal latency, not a
@@ -8909,6 +8910,7 @@ Limits:
   kernels instead of sort + gather + sum", and a fused combine over stored
   maps would get most of the time and peak benefit too. What is specific to
   the checkpoint format is the kept bytes (320 B against 131–262 KB).
+- Section 46 repeats this with real expert weights and above 65,536 tokens.
 - Expert weights are random with reduced shapes (hidden 1,024; inner 512 for
   Granite, 256 for Qwen); routes and Granite probabilities are real, Qwen
   probabilities are softmax values.
@@ -9189,3 +9191,73 @@ Limits:
   columns) and a PyTorch build on the CPU.
 
 [Whole layers at large batches](segmented-full-layer.csv)
+
+## 46. Section 43 again with real expert weights, and above 65,536 tokens
+
+Section 43 used random expert weights with reduced shapes, and the fork
+rejected more than 65,536 tokens. Both limits are lifted here. The fork is
+at 82dff93 (`moe-checkpoint-routing-aten-segments-wip`: section 43's ops
+rebased onto upstream 3dd360b plus the segment bases of section 44, built
+from source; `test/nn/test_moe_routing.py` passes 44 tests on CPU and CUDA).
+Same methods, same 31 paired shuffled rounds, ratios to `sorted_maps_gather`.
+
+### Real weights
+
+Layer inputs, routes, probabilities and expert weights are the model's own:
+Granite layers 0, 12 and 23 on two prompts (hidden 1,024, inner 512, 32
+experts) and Qwen layer 19 at two trace offsets (hidden 2,048, inner 512,
+256 experts).
+
+| Case | Method | Kept bytes | Layer peak | Layer time (ratio) | Route-only time (ratio) |
+| --- | --- | --- | --- | --- | --- |
+| Granite, 2,048 tokens, 6 layers | sorted maps (int64) | 262,272 | 192.4 MB | 2.95–3.15 ms (1) | 1.04–1.07 ms (1) |
+| | sorted maps (int32) | 131,200 | 192.3 MB | 0.996–1.028 | 0.998–1.023 |
+| | sorted + `index_add_` | 163,968 | 168.3 MB | 1.032–1.047 | 1.099–1.127 |
+| | ATen checkpoint | 320 | 120.1 MB | 2.09–2.29 ms (0.710–0.728) | 0.19–0.20 ms (0.183–0.190) |
+| Qwen layer 19, 2,048 tokens, 2 offsets | sorted maps (int64) | 263,168 | 384.4 MB | 11.7–12.1 ms (1) | 1.72–1.74 ms (1) |
+| | ATen checkpoint | 2,560 | 184.1 MB | 10.1–10.9 ms (0.875–0.899) | 0.35 ms (0.200–0.201) |
+| Qwen layer 19, 12,288 tokens, 2 offsets | sorted maps (int64) | 1,573,888 | 2,306.6 MB | 27.1–27.2 ms (1) | 8.5–8.6 ms (1) |
+| | sorted + `index_add_` | 984,064 | 2,018.1 MB | 1.058–1.062 | 1.182 |
+| | ATen checkpoint | 12,800 | 1,064.1 MB | 20.5–20.6 ms (0.757–0.758) | 1.9 ms (0.221–0.222) |
+
+- The section 43 result holds with real weights: routing about 5× faster,
+  whole layer 10–29% faster, layer peak 38–54% lower. The upper quartile of
+  every checkpoint layer ratio is below 1 (at most 0.913).
+- The checkpoint output equals the slot-order FP32 reference bitwise in all
+  10 cases. The three sort baselines match in 2 of 10 cases each
+  (difference up to 9.8e-4).
+
+### Above 65,536 tokens
+
+The Qwen trace's layers one after another (top-8, 256 experts), random
+weights with hidden 256 and inner 128 so that the baselines fit in 10 GB.
+
+| Tokens | Method | Kept bytes | Layer peak | Layer time (ratio) | Route-only time (ratio) |
+| --- | --- | --- | --- | --- | --- |
+| 98,304 | sorted maps (int64) | 12,583,936 | 2,325.0 MB | 19.2 ms (1) | 8.7 ms (1) |
+| | ATen checkpoint | 99,840 | 1,352.2 MB | 12.3 ms (0.645) | 2.0 ms (0.225) |
+| 131,072 | sorted maps (int64) | 16,778,240 | 3,100.0 MB | 23.1 ms (1) | 11.5 ms (1) |
+| | ATen checkpoint | 132,608 | 1,800.3 MB | 14.4 ms (0.619) | 2.6 ms (0.227) |
+| 262,144 | sorted maps (int64) | 33,555,456 | 6,200.0 MB | 40.0 ms (1) | 22.8 ms (1) |
+| | ATen checkpoint | 265,728 | 3,592.4 MB | 22.2 ms (0.556) | 5.2 ms (0.226) |
+
+- The segmented ATen ops are bitwise equal to the reference at all three
+  sizes, keep 126 times fewer bytes than the int64 maps and stay at 0.23 of
+  the sort route's time.
+- The whole-layer ratio falls with the batch (0.645 to 0.556) only because
+  the layer is small here: routing is 45–57% of the baseline layer at hidden
+  256, against 14–36% with the real shapes above. These rows show that the
+  ops work and scale past one segment, not what a real layer gains.
+
+Limits:
+
+- Same reading as section 43: the baseline is stock ops, so most of the time
+  and peak gain is fused kernels, not the format. What the format itself
+  contributes is the kept bytes.
+- The large batches use random weights with reduced shapes and a route made
+  by concatenating layers.
+- External load throughout (GPU utilization 12–97% in the telemetry
+  columns); the 262,144-token case ran with 9.9 GB of the card's 10 GB in
+  use.
+
+[Real weights](aten-layer-real.csv) · [Above 65,536 tokens](aten-layer-large.csv)

@@ -1,4 +1,4 @@
-"""Recompute the figures quoted in README sections 43 to 45 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 46 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
@@ -31,6 +31,22 @@ def main():
         quoted.append((f"43 {label} route ratio", span([float(r["route_ratio"]) for r in mine])))
         quoted.append((f"43 {label} peak MB", f"{int(mine[0]['layer_peak_bytes']) / 2**20:.1f} MB"))
         quoted.append((f"43 {label} kept bytes", f"{int(mine[0]['kept_bytes']):,}"))
+    real = rows("aten-layer-real.csv")
+    for label, pick in (("Granite", lambda r: r["model"] == "granite"),
+                        ("Qwen 2,048", lambda r: r["model"] == "qwen36" and r["tokens"] == "2048"),
+                        ("Qwen 12,288", lambda r: r["model"] == "qwen36" and r["tokens"] == "12288")):
+        mine = [r for r in real if pick(r) and r["method"] == "aten_checkpoint"]
+        quoted.append((f"46 real {label} layer ratio", span([float(r["layer_ratio"]) for r in mine])))
+        quoted.append((f"46 real {label} route ratio", span([float(r["route_ratio"]) for r in mine])))
+        quoted.append((f"46 real {label} peak MB", f"{int(mine[0]['layer_peak_bytes']) / 2**20:,.1f} MB"))
+        quoted.append((f"46 real {label} kept bytes", f"{int(mine[0]['kept_bytes']):,}"))
+    for r in rows("aten-layer-large.csv"):
+        if int(r["tokens"]) > 65536 and r["method"] in ("aten_checkpoint", "sorted_maps_gather"):
+            quoted.append((f"46 large {r['tokens']} {r['method']} kept bytes", f"{int(r['kept_bytes']):,}"))
+            quoted.append((f"46 large {r['tokens']} {r['method']} peak MB", f"{int(r['layer_peak_bytes']) / 2**20:,.1f} MB"))
+            if r["method"] == "aten_checkpoint":
+                quoted.append((f"46 large {r['tokens']} ratios", f"({float(r['layer_ratio']):.3f})"))
+                quoted.append((f"46 large {r['tokens']} route ratio", f"({float(r['route_ratio']):.3f})"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))

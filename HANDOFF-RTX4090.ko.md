@@ -13,7 +13,7 @@
 | `research/routing-storage` | 위와 같음. 지금까지 연구 커밋을 쌓은 브랜치입니다. |
 | `main-legacy` | 이전 main(29d8e64). src 구조, OLMoE·작업공간 실험. 새 main에는 들어 있지 않습니다. |
 
-멈춘 뒤 4090 서버가 없어 같은 날 3080에서 작업을 다시 이어갔습니다. 그 뒤에 추가된 것은 45절(큰 배치의 층 전체 비교), 분할 체크포인트 반복 검사, 결과 README의 절 목차(`readme_contents.py`로 재생성)입니다. 포크 빌드도 3080에서 다시 돌리는 중이라, 아래 포크 상태는 빌드가 끝나면 바뀝니다.
+멈춘 뒤 4090 서버가 없어 같은 날 3080에서 작업을 다시 이어갔습니다. 그 뒤에 추가된 것은 45절(큰 배치의 층 전체 비교), 분할 체크포인트 반복 검사, 결과 README의 절 목차(`readme_contents.py`로 재생성)입니다. 포크도 3080에서 빌드·테스트를 마쳤고(82dff93), 실제 가중치와 65,536토큰 초과 측정이 46절로 들어갔습니다.
 
 완료되어 커밋된 것(README 절 번호):
 
@@ -33,16 +33,15 @@
 |---|---|
 | `moe-checkpoint-routing-aten` (d530306) | 기존 ATen 구현 + 역전파. 3080에서 빌드·테스트된 마지막 상태는 5038af1(역전파 커밋 이전)입니다. |
 | `moe-checkpoint-routing-aten-rebased` (3e36fcd) | 위 4개 커밋을 upstream main(3dd360b)에 충돌 없이 리베이스한 것. **빌드·테스트 안 됨.** |
-| `moe-checkpoint-routing-aten-segments-wip` (e883338) | 리베이스 위에 65,536토큰 상한 해제를 얹은 WIP. **컴파일된 적 없음.** |
+| `moe-checkpoint-routing-aten-segments-wip` (82dff93) | 리베이스 위에 65,536토큰 상한 해제를 얹은 것. 3080에서 빌드했고 `test/nn/test_moe_routing.py` 44개 통과(1개 건너뜀). 브랜치 이름에만 wip가 남아 있습니다. |
 
-3080에서는 리베이스 후 전체 재빌드가 996/1369에서 중단됐습니다(MAX_JOBS=3으로 약 3시간 진행). 그래서 리베이스 브랜치와 WIP 브랜치 모두 검증되지 않았습니다. WIP는 Python 참조 구현을 완전 탐색 루프와 대조했고, CUDA 스캔·조회 로직을 Python으로 흉내 내 7개 형상에서 맞는 것만 확인했습니다.
+리베이스 브랜치(3e36fcd) 자체는 따로 빌드하지 않았지만, 그 위의 82dff93이 빌드·테스트됐으므로 리베이스된 4개 커밋도 함께 검증된 셈입니다. `lintrunner -a`는 이 변경과 무관한 `torch/fx/graph.py` 구문 분석 오류 하나만 보고합니다.
 
 ## 2. 4090에서 먼저 할 일 (순서대로)
 
-1. **포크 빌드와 테스트.** `moe-checkpoint-routing-aten-segments-wip`를 체크아웃해 빌드하고 `python test/nn/test_moe_routing.py`를 돌립니다. 새 테스트는 `test_more_than_one_segment`, `test_one_expert_across_segments`입니다. 컴파일 오류가 나면 WIP 커밋(파일 6개)만 보면 됩니다. 통과하면 커밋 메시지에서 WIP 표시를 지우고 Test Plan을 실제 명령과 결과로 바꿉니다.
-2. **43절을 실제 가중치로 재측정.** 아래 4절의 명령입니다. 지금 43절은 난수 가중치, 축소된 Qwen 크기, 포크 5038af1 기준입니다.
-3. **포크에서 131,072토큰 층 측정.** `bench_aten_layer.py --large-tokens 131072`. 상한 해제가 빌드돼야 돌아갑니다.
-4. **4090에서 주요 표 재현.** 지금까지의 수치는 전부 RTX 3080(SM86) 한 대, 그것도 외부 GPU 부하(사용률 8~98%)가 걸린 상태에서 잰 것입니다. 4090에서 44절과 요약 표(40절)를 다시 재면 "한 기종에서만 검증"이라는 한계가 줄어듭니다. 결과는 `results/rtx4090/routing-storage/`에 따로 두는 것을 권합니다.
+1. **포크 빌드.** 4090에서는 `moe-checkpoint-routing-aten-segments-wip`(82dff93)를 `TORCH_CUDA_ARCH_LIST=8.9`로 다시 빌드하고 `python test/nn/test_moe_routing.py`를 돌립니다. 3080에서는 이미 통과했습니다.
+2. **43·46절 재측정(선택).** 실제 가중치 측정과 65,536토큰 초과 측정은 3080에서 끝나 46절에 있습니다. 큰 배치 쪽은 10 GB 한계 때문에 hidden 256의 난수 가중치로 쟀으므로, 4090에서는 실제 크기로 다시 잴 수 있습니다.
+3. **4090에서 주요 표 재현.** 지금까지의 수치는 전부 RTX 3080(SM86) 한 대, 그것도 외부 GPU 부하(사용률 8~98%)가 걸린 상태에서 잰 것입니다. 4090에서 44절과 요약 표(40절)를 다시 재면 "한 기종에서만 검증"이라는 한계가 줄어듭니다. 결과는 `results/rtx4090/routing-storage/`에 따로 두는 것을 권합니다.
 
 열려 있는 질문 하나: 원본 PyTorch에 PR을 낸다면 체크포인트 형식이 꼭 필요한지입니다. 지연만 보면 "저장된 맵 + 융합 병합 커널"로도 층 전체 차이가 4% 이내입니다(37~40절의 mixed arrays 대조군이 그 구성). 체크포인트가 더 주는 것은 정렬 없는 준비(Granite 2,048토큰 41 → 3.3 µs, 큰 배치 154~596 → 9.5~26 µs), 준비 피크, 보관 바이트입니다. 포크에 맵 기반 융합 병합 연산이 없어서 ATen끼리의 직접 비교는 아직 없습니다.
 
@@ -112,7 +111,7 @@ python -m experiments.compact_moe_route.bench_segmented_jetmoe_windows OUT.csv -
 # 난수 가중치 (지금 43절의 표)
 python -m experiments.compact_moe_route.bench_aten_layer OUT.csv --granite GRANITE_ROUTE --qwen QWEN_JSONL
 
-# 실제 가중치: 먼저 Triton 환경에서 덤프, 그다음 포크 환경에서 측정 (둘 다 아직 실행한 적 없음)
+# 실제 가중치: 먼저 Triton 환경에서 덤프, 그다음 포크 환경에서 측정 (3080에서 실행해 46절에 기록)
 python -m experiments.compact_moe_route.dump_real_layers GRANITE_MODEL CORPUS granite-real.pt \
   --qwen-trace QWEN_JSONL --qwen-weights QWEN_TENSOR_CACHE --qwen-output qwen-real.pt
 python -m experiments.compact_moe_route.bench_aten_layer OUT.csv --granite GRANITE_ROUTE --qwen QWEN_JSONL \
