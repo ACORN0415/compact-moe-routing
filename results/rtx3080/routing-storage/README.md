@@ -8955,7 +8955,29 @@ or fewer; top-8 is already there at 512. The top-32 quartiles are wide in
 this run (control 0.90–1.09), so differences of a few percent between the
 windows below 512 are not resolved.
 
+### Backward at large batches
+
+Batches above 65,536 tokens are mostly a training case, so the backward of
+the combine (gradients for the expert rows and the probabilities in one
+call) got the same treatment: rows recounted in-kernel from the segmented
+route, against the kernel that reads the stored int32 map of mixed arrays.
+31 paired rounds, hidden 256:
+
+| Batch | Stored map (µs) | Segmented (ratio, quartiles) | Control quartiles | Bytes |
+| --- | --- | --- | --- | --- |
+| Qwen 12,288, 6 segments | 168 | 1.037 (1.027–1.046) | 0.988–1.009 | 17,920 vs 590,848 |
+| Qwen 65,536 | 869 | 1.005 (0.917–1.020) | 0.985–1.011 | 66,048 vs 3,146,752 |
+| Qwen 131,072 | 1,732 | 1.008 (0.890–1.094) | 0.875–1.176 | 132,608 vs 8,389,632 |
+| Qwen 262,144 | 3,658 | 0.997 (0.929–1.074) | 0.932–1.070 | 265,728 vs 16,778,240 |
+| Granite 98,304 | 1,617 | 0.998 (0.854–1.016) | 0.844–1.185 | 12,480 vs 6,291,584 |
+
+Both gradients equal the stored-map result bitwise in every case, and on
+the 12,288-token case the stored-map result equals torch autograd
+(grad_source bitwise, grad_probs to half precision). The recount costs 3.7%
+at 12,288 tokens and is inside the control's spread from 65,536 tokens up.
+
 [Segmented checkpoints](segmented-checkpoints.csv) ·
+[backward](segmented-backward.csv) ·
 [density inputs](segmented-checkpoints-density.csv) ·
 [top-32 repeat](segmented-checkpoints-top32.csv) ·
 window sweep [top-32](segmented-window-sweep-top32.csv), [top-8](segmented-window-sweep-top8.csv)

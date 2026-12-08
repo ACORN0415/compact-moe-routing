@@ -182,3 +182,61 @@ def combine(source, ids, probabilities, route, *, tile_tokens=8, block=128, colu
             window_routes, triton.next_power_of_2(window_routes), tile_tokens, tile_block, row_bits, hidden, block,
             min(column_tiles, triton.cdiv(hidden, block)), route.group, route.bases is not None)
     return output
+
+
+def _backward_kernel():
+    from experiments.compact_moe_route.backward_route import _scatter_dot
+
+    @triton.jit
+    def _backward(source, grad_out, grad_source, grad_probs, ids, checkpoints, bases, ends, probs, source_stride,
+                  tokens, top_k: tl.constexpr, k_block: tl.constexpr, experts: tl.constexpr,
+                  expert_block: tl.constexpr, window_routes: tl.constexpr, window_block: tl.constexpr,
+                  tile_tokens: tl.constexpr, tile_block: tl.constexpr, row_bits: tl.constexpr,
+                  hidden: tl.constexpr, block: tl.constexpr, blocks: tl.constexpr, group: tl.constexpr,
+                  segmented: tl.constexpr):
+        tile_routes: tl.constexpr = tile_tokens * top_k
+        start = tl.program_id(0) * tile_routes
+        slot, rows, valid = _rows(ids, checkpoints, bases, ends, start, tokens * top_k, experts, window_routes,
+                                  window_block, tile_routes, tile_block, expert_block, group, segmented)
+        ordered = tl.sort(tl.where(valid, (slot << row_bits) | rows, 0x7fffffff), descending=False)
+        token_in_tile = tl.arange(0, tile_tokens)
+        token = tl.program_id(0) * tile_tokens + token_in_tile
+        active = token < tokens
+        column = tl.arange(0, k_block)
+        row = tl.zeros((tile_tokens, k_block), tl.int32)
+        for i in tl.static_range(top_k):
+            picked = tl.gather(ordered, token_in_tile * top_k + i, 0) & ((1 << row_bits) - 1)
+            row = tl.where(column[None, :] == i, picked[:, None], row)
+        weight = tl.load(probs + token[:, None] * top_k + column[None, :],
+                         active[:, None] & (column[None, :] < top_k), 0).to(tl.float32)
+        _scatter_dot(source, grad_out, grad_source, grad_probs, token, active, row, weight, source_stride, top_k,
+                     k_block, tile_tokens, hidden, block, blocks)
+
+    return _backward
+
+
+_BACKWARD = None
+
+
+def backward(source, grad_out, ids, probs, route, *, tile_tokens=8, block=128):
+    """Gradients of the combine for the expert rows and the probabilities, with the rows recounted in-kernel."""
+    global _BACKWARD
+    if _BACKWARD is None:
+        _BACKWARD = _backward_kernel()
+    tokens, top_k = ids.shape
+    experts, hidden = route.offsets.numel(), source.shape[1]
+    window_routes = route.window_tokens * top_k
+    tile_block = triton.next_power_of_2(tile_tokens * top_k)
+    row_bits = (ids.numel() - 1).bit_length()
+    if row_bits + (tile_block - 1).bit_length() > 31:
+        raise ValueError("too many routes for the combined slot and row key")
+    grad_source = torch.empty((ids.numel(), hidden), dtype=source.dtype, device=source.device)
+    grad_probs = torch.empty((tokens, top_k), dtype=probs.dtype, device=source.device)
+    with torch.cuda.device(ids.device):
+        _BACKWARD[(triton.cdiv(tokens, tile_tokens),)](
+            source, grad_out, grad_source, grad_probs, ids, route.checkpoints,
+            route.offsets if route.bases is None else route.bases, route.offsets, probs, source.stride(0), tokens,
+            top_k, triton.next_power_of_2(top_k), experts, triton.next_power_of_2(experts), window_routes,
+            triton.next_power_of_2(window_routes), tile_tokens, tile_block, row_bits, hidden, block,
+            triton.cdiv(hidden, block), route.group, route.bases is not None)
+    return grad_source, grad_probs
