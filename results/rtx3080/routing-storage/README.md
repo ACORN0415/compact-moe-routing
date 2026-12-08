@@ -68,6 +68,7 @@ and Transformers 5.22.2.
 - [54. The layer again, against transformers' own grouped path](#54-the-layer-again-against-transformers-own-grouped-path)
 - [55. Does the lower layer peak buy training capacity? No](#55-does-the-lower-layer-peak-buy-training-capacity-no)
 - [56. A fused layer for GPUs the shipped fused paths do not support](#56-a-fused-layer-for-gpus-the-shipped-fused-paths-do-not-support)
+- [57. Is the FP32-accumulating combine closer to the FP32 model? Not measurably](#57-is-the-fp32-accumulating-combine-closer-to-the-fp32-model-not-measurably)
 
 <!-- contents:end -->
 
@@ -10087,3 +10088,46 @@ Limits:
 
 [Whole model, Triton layer](triton-model.csv) ·
 [GEMM-only split](triton-model-split.csv)
+
+## 57. Is the FP32-accumulating combine closer to the FP32 model? Not measurably
+
+Section 55 left one question: the checkpoint path's gradient is 10–16%
+from `grouped_mm`'s while `grouped_mm` repeats exactly, and the checkpoint
+combine sums in FP32 where transformers sums in bfloat16 (up to 2.0 from
+the slot-order FP32 reference in one layer, section 54). If that made the
+whole model closer to FP32, accuracy would be an advantage of its own.
+`bench_aten_fp32_reference.py` loads Granite in FP32 (exact, the checkpoint
+is bfloat16), takes `grouped_mm` in FP32 as the reference, converts the
+model back to bfloat16 and measures each implementation against it: logits
+at every position, and the gradients of `down_proj` in the first, middle
+and last layer. 8 prompts per length from the WikiText stream; median
+(minimum–maximum) of the relative L2 distance.
+
+| Tokens | Implementation | Logits, relative L2 | Next-token agreement | Gradient, layer 0 | Gradient, layer 12 | Gradient, layer 23 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 128 | `eager` | 0.0305 (0.0220–0.0324) | 0.969 (0.930–0.977) | 0.115 (0.082–0.197) | 0.102 (0.080–0.116) | 0.051 (0.037–0.065) |
+| 128 | `grouped_mm` | 0.0293 (0.0258–0.0355) | 0.969 (0.953–0.984) | 0.098 (0.078–0.134) | 0.094 (0.071–0.138) | 0.050 (0.042–0.061) |
+| 128 | `moe_checkpoint` | 0.0272 (0.0255–0.0390) | 0.965 (0.945–0.977) | 0.097 (0.089–0.146) | 0.094 (0.079–0.126) | 0.043 (0.037–0.057) |
+| 512 | `eager` | 0.0336 (0.0261–0.0378) | 0.970 (0.955–0.984) | 0.144 (0.098–0.180) | 0.116 (0.099–0.152) | 0.053 (0.040–0.063) |
+| 512 | `grouped_mm` | 0.0343 (0.0264–0.0403) | 0.968 (0.943–0.982) | 0.154 (0.106–0.191) | 0.129 (0.101–0.165) | 0.055 (0.041–0.074) |
+| 512 | `moe_checkpoint` | 0.0326 (0.0278–0.0417) | 0.970 (0.959–0.979) | 0.137 (0.098–0.202) | 0.117 (0.092–0.159) | 0.054 (0.042–0.071) |
+
+- The FP32 floor is far below all of this: `eager` in FP32 is 7e-7 to
+  1e-6 from the reference in logits and 1e-6 to 8e-6 in gradients.
+- Every bfloat16 implementation is about 3% from the FP32 model in
+  logits and 4–20% in gradients, and their ranges overlap in every
+  column. The checkpoint path is closer than `grouped_mm` in 3–7 of 8
+  prompts depending on the column, with median ratios between 0.89 and
+  1.03; `eager` against `grouped_mm` looks the same. No implementation is
+  resolved as more accurate.
+- So the 10–16% gap of section 55 is what any two bfloat16 paths show
+  here: each is deterministic (a second `grouped_mm` run reproduces every
+  figure exactly), and all sit at a similar distance from FP32 in
+  different directions. The per-layer exactness of the fused combine does
+  not survive 24 layers of bfloat16 as a model-level accuracy gain.
+- Next-token agreement with the FP32 model is 96–97% for all three.
+
+Limits: one model, 16 prompts, one loss; no training run, so nothing here
+says whether either path trains better.
+
+[FP32 reference](aten-fp32-reference.csv)

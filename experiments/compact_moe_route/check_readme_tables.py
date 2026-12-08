@@ -1,10 +1,11 @@
-"""Recompute the figures quoted in README sections 43 to 56 from their CSVs.
+"""Recompute the figures quoted in README sections 43 to 57 from their CSVs.
 
 Prints one line per quoted range and whether the README contains the
 formatted value, so tables are checked against the data instead of by eye.
 """
 
 import csv
+import statistics
 import sys
 from pathlib import Path
 
@@ -182,6 +183,15 @@ def main():
                 quoted.append((label, f"{float(r['ratio_to_grouped_mm']):.3f} ({float(r['grouped_q1']):.3f}–{float(r['grouped_q3']):.3f})"))
             elif r["implementation"] == "grouped_mm" or name == "triton-model.csv":
                 quoted.append((label, f"{float(r['forward_us']) / 1e3:.1f} ms"))
+    reference = rows("aten-fp32-reference.csv")
+    for length in ("128", "512"):
+        for name in ("eager", "grouped_mm", "moe_checkpoint"):
+            mine = [r for r in reference if r["length"] == length and r["implementation"] == name and r["dtype"] == "bfloat16"]
+            for column, digits in (("logits_rel_l2", 4), ("argmax_agreement", 3), ("grad_rel_l2_layer0", 3),
+                                   ("grad_rel_l2_layer12", 3), ("grad_rel_l2_layer23", 3)):
+                values = [float(r[column]) for r in mine]
+                quoted.append((f"57 {length} {name} {column}",
+                               f"{statistics.median(values):.{digits}f} ({min(values):.{digits}f}–{max(values):.{digits}f})"))
     for r in rows("segmented-checkpoints.csv"):
         if r["method"] == "segmented" and r["prepare_us"] and "seg8192" not in r["sample"]:
             quoted.append((f"44 {r['sample']} bytes", f"{int(r['resident_bytes']):,}"))
