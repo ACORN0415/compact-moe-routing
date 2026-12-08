@@ -9417,7 +9417,7 @@ Qwen layers concatenated, top-8, 256 experts, random weights with hidden
 All three are bitwise equal to the reference. The same holds as at 2,048
 and 12,288 tokens: the checkpoint ops are at 0.987–0.988 of the kept-map
 variant's layer time, inside the quartiles of both ratios, and the kept
-maps cost 6–8 MB where the checkpoints cost 0.1 MB, which is 0.4% of the
+maps cost 6–8 MB where the checkpoints cost 0.1 MB, which is 0.5% of the
 layer peak. The stock sort costs 3% of these small layers.
 
 [Above 65,536 tokens](aten-layer-map-combine-large.csv)
