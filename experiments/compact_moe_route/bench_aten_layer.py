@@ -21,7 +21,9 @@ gathered sum and the stock sort with the ATen combine, which separate the
 gain of the routing ops from the gain of the fused reduction. On the fork's
 moe-map-combine-experiment branch (which adds torch._moe_map_combine, the
 same fused combine reading a stored int32 inverse map) --split instead
-compares stored maps + fused combine with the checkpoint ops. Expert weights are random with
+compares stored maps + fused combine with the checkpoint ops. --split partition
+keeps the fused map combine fixed and varies how the maps are built: stable
+sort, unstable sort of a unique key, one-hot running counts, checkpoint ops. Expert weights are random with
 the model's shapes; routes and probabilities are the real ones (Qwen has no
 probabilities in its trace and gets softmax values).
 """
@@ -132,6 +134,47 @@ def methods(x, ids, probs, gate_up, down, experts, window, split=False):
         y = experts_out(x.index_select(0, gather), route.offsets, gemm)
         return torch._moe_map_combine(y, inverse.view(tokens, top_k), probs), kept
 
+    def cumsum_maps(narrow_counts):
+        """Stable partition from stock ops without a sort: rank = running count of the route's expert."""
+        flat = ids.reshape(-1).long()
+        onehot = F.one_hot(flat, experts).to(torch.int32 if not narrow_counts else torch.int16)
+        rank = onehot.cumsum(0, dtype=torch.int32).gather(1, flat.unsqueeze(1)).squeeze(1) - 1
+        del onehot
+        offsets = torch.bincount(flat, minlength=experts).cumsum(0).to(torch.int32)
+        inverse = (offsets - torch.bincount(flat, minlength=experts).int())[flat] + rank
+        gather = torch.empty_like(inverse)
+        gather[inverse.long()] = torch.arange(flat.numel(), device=flat.device, dtype=torch.int32) // top_k
+        return offsets, gather, inverse
+
+    def cumsum_maps_map_combine(gemm=True):
+        offsets, gather, inverse = cumsum_maps(False)
+        kept = offsets.nbytes + gather.nbytes + inverse.nbytes
+        y = experts_out(x.index_select(0, gather), offsets, gemm)
+        return torch._moe_map_combine(y, inverse.view(tokens, top_k), probs), kept
+
+    def keysort_maps_map_combine(gemm=True):
+        """Unstable sort of the unique key id * routes + position, which is stable by construction."""
+        flat = ids.reshape(-1).long()
+        routes = flat.numel()
+        order = torch.sort(flat * routes + torch.arange(routes, device=flat.device)).values % routes
+        gather = (order // top_k).int()
+        inverse = torch.empty(routes, dtype=torch.int32, device=flat.device)
+        inverse[order] = torch.arange(routes, device=flat.device, dtype=torch.int32)
+        del order
+        offsets = torch.bincount(flat, minlength=experts).cumsum(0).to(torch.int32)
+        kept = offsets.nbytes + gather.nbytes + inverse.nbytes
+        y = experts_out(x.index_select(0, gather), offsets, gemm)
+        return torch._moe_map_combine(y, inverse.view(tokens, top_k), probs), kept
+
+    if split == "partition":
+        return {
+            "sorted_maps_gather": sorted_gather,
+            "sorted_maps_map_combine": sorted_maps_map_combine,
+            "keysort_maps_map_combine": keysort_maps_map_combine,
+            "cumsum_maps_map_combine": cumsum_maps_map_combine,
+            "aten_maps_map_combine": aten_maps_map_combine,
+            "aten_checkpoint": checkpoint,
+        }
     if split and hasattr(torch, "_moe_map_combine"):
         return {
             "sorted_maps_gather": sorted_gather,
@@ -246,8 +289,9 @@ def main():
     parser.add_argument("--real-qwen", type=Path, help="dump of real Qwen layer-19 weights and batches")
     parser.add_argument("--large-tokens", type=int, nargs="*", default=[],
                         help="extra batches above 65,536 tokens (needs the segmented ops)")
-    parser.add_argument("--split", action="store_true",
-                        help="replace the int32 and index_add_ baselines with two hybrids that swap one half each")
+    parser.add_argument("--split", nargs="?", const=True, default=False, choices=("partition",),
+                        help="replace the int32 and index_add_ baselines with hybrids that swap one half each; "
+                             "'partition' compares stock ways to build the maps under the fused map combine")
     args = parser.parse_args()
     rows = []
     for model, sample, ids, probs, experts, x, gate_up, down in cases(args):

@@ -60,6 +60,7 @@ and Transformers 5.22.2.
 - [46. Section 43 again with real expert weights, and above 65,536 tokens](#46-section-43-again-with-real-expert-weights-and-above-65536-tokens)
 - [47. Which half gives the gain over stock ops: the routing or the reduction?](#47-which-half-gives-the-gain-over-stock-ops-the-routing-or-the-reduction)
 - [48. Stored maps with a fused combine, in ATen: what is left for the format?](#48-stored-maps-with-a-fused-combine-in-aten-what-is-left-for-the-format)
+- [49. Can stock ops build the maps without the stable sort?](#49-can-stock-ops-build-the-maps-without-the-stable-sort)
 
 <!-- contents:end -->
 
@@ -195,7 +196,7 @@ ordered combine can reconstruct the ranks in place.
   | probability order, alphabet sets, direction bit | 86,632 | 31.5 | 17.0 | 19.0 | 1.01–1.02 |
   | the same with fused preparation and lookups (section 38) | 86,632 | 11.9 | 16.3 | 17.4 | 1.01 |
 
-- What the formats are worth in practice (sections 37, 43, 46–48): with tuned
+- What the formats are worth in practice (sections 37, 43, 46–49): with tuned
   kernels on every side a whole layer differs by at most 4% between formats,
   because the GEMMs take 95–98% of it, and the route is about 0.1% of a
   layer's peak. So the formats are a storage result at equal latency, not a
@@ -211,7 +212,8 @@ ordered combine can reconstruct the ranks in place.
   ATen fused combine over stored maps (section 48), keeping maps built
   without a sort is as fast as the checkpoint ops (0.988–1.009), so a
   PyTorch change needs a fused combine and a sort-free partition; the
-  format itself adds only the kept bytes.
+  format itself adds only the kept bytes. Stock ops cannot express that
+  partition cheaply (section 49): the stable sort is the best of them.
 
 - Beyond 65,536 tokens (section 44): running counts restart every 65,536
   tokens with one int32 base per expert and segment. Exact up to 262,144
@@ -9387,3 +9389,52 @@ Limits:
   columns).
 
 [Stored maps with a fused combine](aten-layer-map-combine.csv)
+
+## 49. Can stock ops build the maps without the stable sort?
+
+Section 48 left one gap: "sort-free partition" was measured only through
+the checkpoint ops. Here the fused map combine of section 48 is fixed and
+only the way the two int32 maps are built changes (fork 8406130, real-weight
+cases of section 46, 31 paired rounds, ratios to `sorted_maps_gather`):
+
+- `sorted_maps_map_combine`: `torch.sort(stable=True)` and an inverse
+  scatter (section 48's row).
+- `keysort_maps_map_combine`: an ordinary sort of the unique int64 key
+  `id * routes + position`, which is stable by construction.
+- `cumsum_maps_map_combine`: no sort; the rank of a route is the running
+  count of its expert, from `one_hot(ids).cumsum(0)` and a gather.
+- `aten_maps_map_combine`: both maps from `_moe_checkpoint_permute`.
+
+| Case | Maps built by | Layer time (ratio) | Route-only time (ratio) |
+| --- | --- | --- | --- |
+| Granite, 2,048 tokens, 6 layers | stable sort | 0.825–0.843 | 0.53–0.54 ms (0.507–0.520) |
+| | unique-key sort | 0.868–0.884 | 0.64–0.66 ms (0.615–0.631) |
+| | one-hot running counts | 1.611–1.645 | 2.92–2.94 ms (2.781–2.841) |
+| | checkpoint ops | 0.712–0.728 | 0.20–0.21 ms (0.194–0.201) |
+| Qwen layer 19, 2,048 tokens, 2 offsets | stable sort | 0.901–0.909 | 0.70 ms (0.404–0.411) |
+| | unique-key sort | 0.910–0.916 | 0.80–0.81 ms (0.470–0.473) |
+| | one-hot running counts | 1.323–1.324 | 5.50–5.51 ms (3.197–3.235) |
+| | checkpoint ops | 0.877–0.885 | 0.37 ms (0.214–0.216) |
+| Qwen layer 19, 12,288 tokens, 2 offsets | stable sort | 0.771–0.773 | 2.33–2.35 ms (0.274–0.276) |
+| | unique-key sort | 0.776–0.777 | 2.43–2.44 ms (0.286–0.286) |
+| | one-hot running counts | 1.791–1.793 | 30.0–30.1 ms (3.541–3.545) |
+| | checkpoint ops | 0.757–0.759 | 1.95–1.97 ms (0.229–0.231) |
+
+- All four are bitwise equal to the slot-order reference in all 10 cases
+  and have the same layer peak to within 1.5 MB.
+- No stock formulation beats the stable sort. The unique-key sort is
+  4–23% slower on routing, and the sort-free running counts are 2.8–3.5
+  times slower than even the unfused baseline, because they scan a
+  (routes, experts) matrix: 25 million counters for 98,304 routes and 256
+  experts.
+- So the sort-free partition needs a native kernel; stock PyTorch has no
+  cheap way to express it. With the fused combine in place, that kernel is
+  worth 11–12% of a 2,048-token Granite layer, 2% of a 2,048-token Qwen
+  layer and 1% of a 12,288-token one (stable sort row against checkpoint
+  ops row).
+
+Limits: the same real-weight cases and external load as section 48 (GPU
+utilization 8–97% in the telemetry columns); `one_hot` running counts are
+the only sort-free stock formulation tried.
+
+[Ways to build the maps](aten-layer-partition.csv)
