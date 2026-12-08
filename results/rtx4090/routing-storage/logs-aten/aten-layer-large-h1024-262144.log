@@ -1,0 +1,19 @@
+CMD: /home/devel/Projects/pytorch-aten/.venv/bin/python -m experiments.compact_moe_route.bench_aten_layer results/rtx4090/routing-storage/aten-layer-large-h1024-262144.csv --granite results/local/rtx4090-inputs/granite-route.pt --qwen results/local/rtx4090-inputs/qwen-trace-download/qwen36.jsonl --only-large --large-tokens 262144 --large-shape 1024 256
+[before 2026-12-09 01:50:36] loadavg: 1.72 1.80 1.69 | gpu util,mem: 0 %, 2842 MiB | compute apps: 
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/home/devel/Projects/compact-moe-routing/experiments/compact_moe_route/bench_aten_layer.py", line 396, in <module>
+    main()
+  File "/home/devel/Projects/pytorch-aten/torch/utils/_contextlib.py", line 157, in inference_mode
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/devel/Projects/compact-moe-routing/experiments/compact_moe_route/bench_aten_layer.py", line 349, in main
+    calls[name]()
+  File "/home/devel/Projects/compact-moe-routing/experiments/compact_moe_route/bench_aten_layer.py", line 86, in sorted_gather
+    return (picked.float() * probs.float().unsqueeze(-1)).sum(1).to(x.dtype), kept
+            ^^^^^^^^^^^^^^
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 8.00 GiB. GPU 0 has a total capacity of 23.54 GiB of which 7.22 GiB is free. Including non-PyTorch memory, this process has 13.54 GiB memory in use. Of the allocated memory 9.43 GiB is allocated by PyTorch, and 3.65 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+[after 2026-12-09 01:50:38] loadavg: 1.82 1.82 1.70 | gpu util,mem: 18 %, 2842 MiB | compute apps: 
+compile-during-run-check: none
+rc=1 elapsed=2s

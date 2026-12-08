@@ -1,0 +1,27 @@
+CMD: /home/devel/Projects/pytorch-aten/.venv/bin/python -m experiments.compact_moe_route.bench_aten_layer results/rtx4090/routing-storage/aten-layer-large-h2048-81920.csv --granite results/local/rtx4090-inputs/granite-route.pt --qwen results/local/rtx4090-inputs/qwen-trace-download/qwen36.jsonl --only-large --large-tokens 81920 --large-shape 2048 512
+[before 2026-12-09 01:53:23] loadavg: 1.73 1.66 1.65 | gpu util,mem: 3 %, 2454 MiB | compute apps: 
+{'model': 'qwen36', 'sample': 'layers_concat_81920', 'tokens': 81920, 'experts': 256, 'top_k': 8, 'hidden': 2048, 'inner': 512, 'window': 512, 'weights': 'random', 'method': 'sorted_maps_gather', 'bitwise_reference': False, 'max_abs_diff': 0.00390625, 'kept_bytes': 10486784, 'layer_peak_bytes': 16124478464, 'route_only_peak_bytes': 16124478464, 'weight_bytes': 1610612736, 'kept_share_of_layer_peak': 0.0006503642287354045, 'kept_share_of_weights': 0.0065110524495442705, 'layer_us': 73610.65596342087, 'layer_ratio': 1.0, 'layer_q1': 1.0, 'layer_q3': 1.0, 'route_us': 38842.87104010582, 'route_ratio': 1.0, 'route_share_of_layer': 0.5276800013765384, 'gpu_start': '100/23330/57', 'gpu_end': '100/23686/63'}
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/home/devel/Projects/compact-moe-routing/experiments/compact_moe_route/bench_aten_layer.py", line 396, in <module>
+    main()
+  File "/home/devel/Projects/pytorch-aten/torch/utils/_contextlib.py", line 157, in inference_mode
+    return func(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^
+  File "/home/devel/Projects/compact-moe-routing/experiments/compact_moe_route/bench_aten_layer.py", line 365, in main
+    layer_peak, kept = peak(calls[name])
+                       ^^^^^^^^^^^^^^^^^
+  File "/home/devel/Projects/compact-moe-routing/experiments/compact_moe_route/bench_aten_layer.py", line 259, in peak
+    out, kept = call()
+                ^^^^^^
+  File "/home/devel/Projects/compact-moe-routing/experiments/compact_moe_route/bench_aten_layer.py", line 228, in <lambda>
+    "sorted_maps_int32": lambda gemm=True: sorted_gather(gemm, True),
+                                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/devel/Projects/compact-moe-routing/experiments/compact_moe_route/bench_aten_layer.py", line 86, in sorted_gather
+    return (picked.float() * probs.float().unsqueeze(-1)).sum(1).to(x.dtype), kept
+            ~~~~~~~~~~~~~~~^~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 5.00 GiB. GPU 0 has a total capacity of 23.54 GiB of which 416.31 MiB is free. Including non-PyTorch memory, this process has 20.35 GiB memory in use. Of the allocated memory 12.45 GiB is allocated by PyTorch, and 7.44 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+[after 2026-12-09 01:54:28] loadavg: 1.52 1.61 1.63 | gpu util,mem: 29 %, 2842 MiB | compute apps: 
+compile-during-run-check: none
+rc=1 elapsed=65s

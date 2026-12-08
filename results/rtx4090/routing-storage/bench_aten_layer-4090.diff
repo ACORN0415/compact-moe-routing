@@ -1,0 +1,30 @@
+--- /tmp/claude-1000/-home-devel/7ca5394a-f608-4b4b-9034-ec1ae0c076f4/scratchpad/bench_aten_layer.py.orig	2026-12-08 22:57:31.032234742 +0900
++++ experiments/compact_moe_route/bench_aten_layer.py	2026-12-08 22:57:31.036234710 +0900
+@@ -306,7 +306,7 @@
+         ids = stream[:tokens].contiguous()
+         g = torch.Generator().manual_seed(tokens)
+         probs = (torch.randn(tokens, 16, generator=g) * 1.5).softmax(-1).sort(1, descending=True).values
+-        yield "qwen36", f"layers_concat_{tokens}", ids, probs[:, :ids.shape[1]].contiguous(), 256, 256, 128
++        yield "qwen36", f"layers_concat_{tokens}", ids, probs[:, :ids.shape[1]].contiguous(), 256, *args.large_shape
+ 
+ 
+ @torch.inference_mode()
+@@ -322,6 +322,9 @@
+     parser.add_argument("--real-qwen", type=Path, help="dump of real Qwen layer-19 weights and batches")
+     parser.add_argument("--large-tokens", type=int, nargs="*", default=[],
+                         help="extra batches above 65,536 tokens (needs the segmented ops)")
++    parser.add_argument("--large-shape", type=int, nargs=2, default=[256, 128], metavar=("HIDDEN", "INNER"),
++                        help="expert shape of the --large-tokens batches (256 128 fits 10 GB)")
++    parser.add_argument("--only-large", action="store_true", help="skip the 2,048 and 12,288-token cases")
+     parser.add_argument("--split", nargs="?", const=True, default=False, choices=("partition", "transformers"),
+                         help="replace the int32 and index_add_ baselines with hybrids that swap one half each; "
+                              "'partition' compares stock ways to build the maps under the fused map combine")
+@@ -329,7 +332,7 @@
+                         help="run each case on its first N tokens only (decode-sized batches)")
+     args = parser.parse_args()
+     rows = []
+-    selected = [case for case in cases(args) for _ in [0]]
++    selected = (case for case in cases(args) if not args.only_large or case[1].startswith("layers_concat_"))
+     if args.truncate:
+         selected = [(model, f"{sample}_first{n}", ids[:n], probs[:n], experts, x[:n], gate_up, down)
+                     for model, sample, ids, probs, experts, x, gate_up, down in selected for n in args.truncate

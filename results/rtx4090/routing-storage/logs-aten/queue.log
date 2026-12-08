@@ -18,3 +18,8 @@ aten-model-generate rc=0
 aten-train-capacity rc=0
 aten-fp32-reference rc=0
 aten-layer-large-h1024-98304 rc=0
+aten-layer-large-h1024-131072 rc=0
+aten-layer-large-h1024-262144 rc=1
+aten-layer-large-h2048-98304 rc=1
+aten-layer-large-h2048-131072 rc=1
+QUEUE DONE
