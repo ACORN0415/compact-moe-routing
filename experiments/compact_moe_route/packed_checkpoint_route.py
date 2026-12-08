@@ -147,9 +147,11 @@ def prepare_packed_checkpoints(ids, experts, *, window_tokens=512):
     """Returns (words, CheckpointRoute); the router IDs are not needed afterwards.
 
     Two launches: one kernel packs each window and counts its experts, one scans the counts.
+    Above 65,536 tokens the running counts are stored as int32 instead of uint16; the lookup
+    kernels read either width through the pointer type.
     """
     tokens, top_k = ids.shape
-    if not (ids.is_contiguous() and 1 <= experts <= 256 and 1 <= tokens <= 65536
+    if not (ids.is_contiguous() and 1 <= experts <= 256 and 1 <= tokens and ids.numel() < 2 ** 28
             and window_tokens in (32, 64, 128, 256, 512)):
         raise ValueError("unsupported packed checkpoint shape")
     bits = id_bits(experts)
@@ -160,7 +162,8 @@ def prepare_packed_checkpoints(ids, experts, *, window_tokens=512):
     last_routes = tokens * top_k - (windows - 1) * window_routes
     words = torch.empty((windows - 1) * window_words + triton.cdiv(last_routes, per_word), dtype=torch.int32,
                         device=ids.device)
-    checkpoints = torch.empty((windows - 1, experts), dtype=torch.uint16, device=ids.device)
+    checkpoints = torch.empty((windows - 1, experts), dtype=torch.uint16 if tokens <= 65536 else torch.int32,
+                              device=ids.device)
     ends = torch.empty(experts, dtype=torch.int32, device=ids.device)
     expert_block = triton.next_power_of_2(experts)
     _pack_window[(windows,)](ids, words, checkpoints, ends, ids.numel(), experts, window_routes, windows, expert_block,

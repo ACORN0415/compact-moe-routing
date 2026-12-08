@@ -9071,6 +9071,44 @@ shortens: 512 tokens, cut to hold at most 4,096 routes (512 up to top-8,
 128 for top-32). Longer windows stay an explicit choice for large top-2
 batches.
 
+### Two simpler alternatives: int32 counts, and bit-packed IDs
+
+The obvious way past 65,536 tokens is to store the running counts as int32
+and change nothing else; the lookup kernels read either width. A third
+route packs the IDs as in section 36 and keeps int32 counts, so it needs
+nothing from the router afterwards. Same paired rounds, ratios to mixed
+arrays, 31 rounds:
+
+| Batch | Route | Route bytes | + borrowed UInt8 IDs | Prepare | FC1 / rank map | Combine |
+| --- | --- | --- | --- | --- | --- | --- |
+| Granite 98,304 | segmented | 12,480 | 786,432 | 0.038 | 0.42 / 3.37 | 1.009 |
+| | int32 counts | 24,576 | 786,432 | 0.038 | 0.42 / 3.35 | 1.009 |
+| | packed IDs, int32 counts | 549,120 | 0 | 0.044 | 0.51 / 3.94 | 1.002 |
+| | mixed arrays | 6,291,584 | 0 | 1 | 1 / 1 | 1 |
+| Qwen 131,072 | segmented | 132,608 | 1,048,576 | 0.045 | 1.83 / 3.01 | 1.005 |
+| | int32 counts | 262,144 | 1,048,576 | 0.044 | 1.83 / 2.98 | 1.005 |
+| | packed IDs, int32 counts | 1,310,720 | 0 | 0.051 | 1.83 / 3.09 | 1.001 |
+| | mixed arrays | 8,389,632 | 0 | 1 | 1 / 1 | 1 |
+| Qwen 262,144 | segmented | 265,728 | 2,097,152 | 0.041 | 1.70 / 2.92 | 1.003 |
+| | int32 counts | 524,288 | 2,097,152 | 0.040 | 1.70 / 2.91 | 1.003 |
+| | packed IDs, int32 counts | 2,621,440 | 0 | 0.067 | 1.70 / 2.95 | 1.049 |
+| | mixed arrays | 16,778,240 | 0 | 1 | 1 / 1 | 1 |
+
+- Segmenting buys nothing in time over int32 counts. Over the 13 timed
+  batches (three real, ten density) the segmented-to-int32 ratio is
+  0.99–1.02 for both maps and 1.00–1.02 for the combine; the preparation,
+  at 6–40 µs, scatters between 0.74 and 1.16 with no consistent sign. What
+  segmenting saves is half of the checkpoint bytes, and on the real batches
+  those are 1.6–13% of the IDs the route borrows anyway. Int32 counts are the simpler choice unless the
+  checkpoint bytes themselves matter; the segmented layout keeps one dtype
+  for all sizes, which is why the ATen work in the fork uses it.
+- Packing the IDs helps only below 8 bits per expert: 30% fewer total bytes
+  for Granite (5 bits), none for Qwen's 256 experts, where the packed route
+  is the UInt8 IDs plus int32 counts. Its maps and combine match the others
+  except on the largest batch (combine 1.049) and at top-32 (rank map 7.7
+  against 5.3).
+- All three are exact on every input (134 rows, no failure).
+
 ### Repeat stress
 
 The scan kernel loads and stores the same checkpoint memory in one program,
@@ -9102,6 +9140,7 @@ the 12,288-token case the stored-map result equals torch autograd
 at 12,288 tokens and is inside the control's spread from 65,536 tokens up.
 
 [Segmented checkpoints](segmented-checkpoints.csv) ·
+[alternatives](segmented-checkpoints-alternatives.csv) ·
 [repeat stress](segmented-repeat.csv) ·
 [backward](segmented-backward.csv) ·
 [density inputs](segmented-checkpoints-density.csv) ·

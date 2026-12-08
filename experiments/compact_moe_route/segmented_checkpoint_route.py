@@ -121,8 +121,11 @@ def default_window(top_k):
     return max(32, min(512, 4096 // triton.next_power_of_2(top_k)))
 
 
-def prepare(ids, experts, *, window_tokens=512, segment_tokens=65536):
-    """window_tokens=None picks default_window(top_k)."""
+def prepare(ids, experts, *, window_tokens=512, segment_tokens=65536, wide=False):
+    """window_tokens=None picks default_window(top_k).
+
+    wide=True is the plain alternative: one segment with int32 running counts (twice the checkpoint bytes).
+    """
     tokens, top_k = ids.shape
     if window_tokens is None:
         window_tokens = default_window(top_k)
@@ -131,12 +134,13 @@ def prepare(ids, experts, *, window_tokens=512, segment_tokens=65536):
             or not window_tokens <= segment_tokens <= 65536 or ids.numel() >= 2 ** 28):
         raise ValueError("unsupported segmented checkpoint route")
     windows = triton.cdiv(tokens, window_tokens)
-    group = segment_tokens // window_tokens
+    group = max(windows, 1) if wide else segment_tokens // window_tokens
     segments = triton.cdiv(windows, group)
     window_routes = window_tokens * top_k
     expert_block = triton.next_power_of_2(experts)
     ends = torch.empty(experts, dtype=torch.int32, device=ids.device)
-    checkpoints = torch.empty((max(windows - 1, 0), experts), dtype=torch.uint16, device=ids.device)
+    checkpoints = torch.empty((max(windows - 1, 0), experts), dtype=torch.int32 if wide else torch.uint16,
+                              device=ids.device)
     bases = torch.empty((segments - 1, experts), dtype=torch.int32, device=ids.device) if segments > 1 else None
     with torch.cuda.device(ids.device):
         _window_counts[(windows,)](ids, checkpoints, ends, ends, ids.numel(), experts, window_routes, windows,

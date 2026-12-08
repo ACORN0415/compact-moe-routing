@@ -19,7 +19,7 @@ from pathlib import Path
 
 import torch
 
-from experiments.compact_moe_route import segmented_checkpoint_route as seg
+from experiments.compact_moe_route import packed_checkpoint_route, segmented_checkpoint_route as seg
 from experiments.compact_moe_route.bench_checkpoint import peak_bytes
 from experiments.compact_moe_route.bench_checkpoint_route import preparations, stable_maps
 from experiments.compact_moe_route.bench_routing_storage import capture_batched_timing, maps
@@ -151,6 +151,29 @@ def main():
                 combine=torch.equal(combines["checkpoint_plain"]().view(torch.int16), reference.view(torch.int16)))
             if segments == 1:  # one segment stores exactly the plain route
                 exact["segmented"]["same_as_plain"] = torch.equal(route.checkpoints, plain.checkpoints)
+        if timed and tokens > 65536 and window in (32, 64, 128, 256, 512):
+            # Two simpler ways past 65,536 tokens: int32 running counts, with borrowed or bit-packed IDs.
+            wide = seg.prepare(ids, experts, window_tokens=window, wide=True)
+            words, packed = packed_checkpoint_route.prepare_packed_checkpoints(ids, experts, window_tokens=window)
+            prepares["checkpoint_int32"] = partial(seg.prepare, ids, experts, window_tokens=window, wide=True)
+            prepares["packed_ids_int32"] = partial(packed_checkpoint_route.prepare_packed_checkpoints, ids, experts,
+                                                   window_tokens=window)
+            sizes["checkpoint_int32"] = seg.resident_bytes(wide)
+            sizes["packed_ids_int32"] = packed_checkpoint_route.resident_bytes(words, packed)
+            selects["checkpoint_int32"] = partial(seg.expand, ids, wide, out, expert_order=True)
+            ranks["checkpoint_int32"] = partial(seg.expand, ids, wide, out, expert_order=False)
+            combines["checkpoint_int32"] = partial(seg.combine, source, ids, probs, wide)
+            selects["packed_ids_int32"] = partial(packed_checkpoint_route.expand_packed, words, packed, out, tokens,
+                                                  top_k, expert_order=True)
+            ranks["packed_ids_int32"] = partial(packed_checkpoint_route.expand_packed, words, packed, out, tokens,
+                                                top_k, expert_order=False)
+            combines["packed_ids_int32"] = partial(packed_checkpoint_route.combine_packed, source, words, probs, packed)
+            for name in ("checkpoint_int32", "packed_ids_int32"):
+                exact[name] = dict(fc1=torch.equal(selects[name](), expected[1]),
+                                   rank=torch.equal(ranks[name](), expected[2]),
+                                   combine=torch.equal(combines[name]().view(torch.int16), reference.view(torch.int16)))
+            exact["checkpoint_int32"]["offsets"] = torch.equal(wide.offsets, expected[0])
+            exact["packed_ids_int32"]["offsets"] = torch.equal(packed.offsets, expected[0])
         unsupported = {}
         if timed:
             controls = preparations(ids, experts, (window,))
@@ -190,6 +213,8 @@ def main():
             row = dict(model=model, sample=sample, tokens=tokens, experts=experts, top_k=top_k, window=window,
                        segment_tokens=segment_tokens, segments=segments, method=name,
                        all_equal=all(exact[name].values()), resident_bytes=sizes[name],
+                       # IDs the route still needs from the router, as UInt8 (0 if it holds or replaces them)
+                       borrowed_id_bytes=0 if name.startswith(("mixed", "packed")) else ids.numel(),
                        prepare_peak_bytes=peak_bytes(prepares[name]))
             for stage in ("prepare", "select", "rank", "combine"):
                 values = timing[stage][name] if timed else ("",) * 4
