@@ -67,6 +67,7 @@ and Transformers 5.22.2.
 - [53. The whole Granite model against transformers' own experts implementations](#53-the-whole-granite-model-against-transformers-own-experts-implementations)
 - [54. The layer again, against transformers' own grouped path](#54-the-layer-again-against-transformers-own-grouped-path)
 - [55. Does the lower layer peak buy training capacity? No](#55-does-the-lower-layer-peak-buy-training-capacity-no)
+- [56. A fused layer for GPUs the shipped fused paths do not support](#56-a-fused-layer-for-gpus-the-shipped-fused-paths-do-not-support)
 
 <!-- contents:end -->
 
@@ -10018,3 +10019,71 @@ attention, which inflates the attention share), one prompt stream, no
 optimizer step.
 
 [Training capacity](aten-train-capacity.csv)
+
+## 56. A fused layer for GPUs the shipped fused paths do not support
+
+transformers ships two fused expert paths, `sonicmoe` and `deepgemm`; both
+need SM90 or newer and do not load on an RTX 3080 (SM86) or 4090 (SM89).
+On those cards the fastest shipped path is `grouped_mm`. `bench_triton_model.py`
+registers this repository's Triton layer as an experts implementation in the
+unmodified `GraniteMoeForCausalLM` and runs it on release PyTorch
+2.14.0+cu132 with Triton 3.8.0 (no fork): a sort-free checkpoint route, the
+FC1 gather and SwiGLU fused into the first grouped GEMM, a second grouped
+GEMM and the fused slot-order FP32 combine. 31 paired shuffled rounds of 3
+forwards; ratios to `grouped_mm`, quartiles in brackets.
+
+| Shape | `eager` | `grouped_mm` | Triton, checkpoint route | Triton, stored mixed maps |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | 514.2 ms | 70.5 ms | 0.497 (0.485–0.506) | 0.481 (0.467–0.487) |
+| 1 × 512 | 513.9 ms | 69.4 ms | 0.526 (0.517–0.542) | 0.514 (0.502–0.520) |
+| 1 × 2,048 | 540.2 ms | 94.3 ms | 0.675 (0.669–0.678) | 0.701 (0.695–0.705) |
+| 8 × 512 | 575.9 ms | 151.9 ms | 0.741 (0.737–0.742) | 0.756 (0.752–0.758) |
+| 4 × 2,048 | 684.6 ms | 281.8 ms | 0.817 (0.814–0.818) | 0.826 (0.824–0.827) |
+
+- The whole model is 18–51% faster than with transformers' fastest path
+  for this GPU, resolved in every shape. The forward peak is identical to
+  the byte, and the next token agrees with `eager` in every shape.
+- The route format again does not matter: checkpoints and stored mixed
+  maps are within 0.03 of each other, each ahead in some shapes.
+- Logits differ from `grouped_mm` by 0.22–0.75 where `grouped_mm` itself
+  differs from `eager` by 0.23–1.44 (largest logit 18–26).
+
+How much of that is only a better grouped GEMM? A second run replaces the
+stored-map column with `triton_gemm_only`: transformers' path line for line
+(sort, `histc`, gather, bfloat16 weighted rows, inverse gather, sum) with
+only `torch` `grouped_mm` swapped for the unfused Triton GEMM.
+
+| Shape | `grouped_mm` | Triton GEMM only | Triton fused layer | Fused / GEMM only |
+| --- | --- | --- | --- | --- |
+| 1 × 128 | 70.5 ms | 0.542 (0.531–0.556) | 0.488 (0.480–0.502) | 0.90 |
+| 1 × 512 | 67.1 ms | 0.587 (0.572–0.597) | 0.532 (0.514–0.537) | 0.90 |
+| 1 × 2,048 | 93.0 ms | 0.821 (0.815–0.825) | 0.675 (0.668–0.677) | 0.82 |
+| 8 × 512 | 149.8 ms | 0.889 (0.887–0.893) | 0.739 (0.737–0.741) | 0.83 |
+| 4 × 2,048 | 277.9 ms | 0.962 (0.960–0.964) | 0.819 (0.816–0.820) | 0.85 |
+
+- At small shapes most of the gain is the GEMM call itself: `grouped_mm`
+  in this PyTorch build has a fixed cost near 1 ms per call on SM86, and
+  48 calls are most of a 70 ms forward. That part is a kernel-quality
+  gap in PyTorch for pre-Hopper GPUs, not a routing result.
+- What fusion and sort-free routing add on top of an equal GEMM is
+  9–10% of the whole model at 128–512 tokens and 15–18% at 2,048–8,192
+  tokens, and it grows with size while the GEMM-only gain shrinks to 4%.
+  This is the part that belongs to this study, and it is larger than the
+  4–9% of section 53 because there the GEMMs were PyTorch's.
+
+Limits:
+
+- Forward only. The Triton kernels have no backward, so no training step.
+- One model (Granite, 32 experts, top-8, hidden 1,024) on one GPU. Expert
+  weights are transposed once per layer into the layout the Triton GEMM
+  reads (a second copy of the expert weights, made before timing).
+- Not compared with SonicMoE or DeepGEMM, which cannot run here; on SM90+
+  those are the baseline to beat and nothing here says how this layer
+  does against them.
+- Decode is not covered; transformers decodes with `batched_mm` (section
+  53).
+- External load throughout (GPU utilization 15–100% in the telemetry
+  columns).
+
+[Whole model, Triton layer](triton-model.csv) ·
+[GEMM-only split](triton-model-split.csv)

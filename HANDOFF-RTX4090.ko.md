@@ -48,6 +48,8 @@
 
 **모델 전체 측정(53절).** `bench_aten_model.py`는 포크 가상환경에 `transformers==5.22.2`가 필요합니다(3080의 `/home/pytorch-aten/.venv`에는 설치함). 토큰 ID는 다른 환경에서 WikiText를 토크나이즈해 1차원 텐서로 저장한 파일을 `--tokens`로 넘깁니다. 4090에서는 flash 어텐션을 켠 빌드로 다시 재면 MoE 비중이 달라질 수 있습니다. 52절(순전파+역전파)은 `bench_aten_backward.py`, 세그먼트 검증은 `check_aten_segments.py`입니다.
 
+**54~56절.** 54절은 `bench_aten_layer.py --split transformers`(transformers 경로 복제본이 비율 기준), 55절은 `bench_aten_train_capacity.py`(학습 용량, 부정 결과), 56절은 `bench_triton_model.py`와 `--split`입니다. 56절은 포크가 아니라 릴리스 PyTorch + Triton + transformers 환경(3080의 `/home/python-gpu-audit-vllm/.venv`)에서 돌립니다. 4090(SM89)도 SonicMoE·DeepGEMM이 안 되므로 같은 비교가 그대로 성립하고, 24 GB에서는 더 큰 형태를 잴 수 있습니다. `bench_aten_fp32_reference.py`는 FP32 모델을 기준으로 bfloat16 구현들의 로짓·그래디언트 거리를 잽니다.
+
 PR 구성에 대한 질문(체크포인트 형식이 꼭 필요한가)은 48절에서 답했습니다. 포크 실험 브랜치 `moe-map-combine-experiment`(8406130)에 저장된 맵을 읽는 융합 병합 연산을 넣어 재 보니, 정렬 없이 만든 맵을 보관하는 구성이 체크포인트 연산과 층 시간이 같습니다(51절 정정 기준 0.988~1.001). 지연과 피크에 필요한 것은 융합 병합과 정렬 없는 안정 분할 두 가지이고, 형식 자체가 더 주는 것은 보관 바이트뿐입니다. 3080의 /home/pytorch-aten에는 지금 이 실험 브랜치가 설치돼 있습니다.
 
 ## 3. 환경
