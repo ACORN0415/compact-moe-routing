@@ -1,0 +1,22 @@
+Loading weights:   0%|          | 0/218 [00:00<?, ?it/s]Loading weights: 100%|██████████| 218/218 [00:00<00:00, 25710.22it/s]
+/home/devel/Projects/compact-moe-routing/experiments/compact_moe_route/bench_triton_finetune.py:87: UserWarning: Converting a tensor with requires_grad=True to a scalar may lead to unexpected behavior.
+Consider using tensor.detach() first. (Triggered internally at /__w/pytorch/pytorch/torch/csrc/autograd/generated/python_variable_methods.cpp:820.)
+  rows.append(dict(seed=args.seed, run=label, step=step, train_loss=float(loss), held_out_loss=held if evaluated or step == 0 else "",
+{'seed': 0, 'run': 'grouped_mm', 'step': 49, 'train_loss': 2.5689682960510254, 'held_out_loss': 2.4504621475934982, 'seconds': 2.4578524939715862}
+{'seed': 0, 'run': 'grouped_mm', 'step': 99, 'train_loss': 2.876817464828491, 'held_out_loss': 2.428912803530693, 'seconds': 4.810373175889254}
+{'seed': 0, 'run': 'grouped_mm', 'step': 149, 'train_loss': 1.9485288858413696, 'held_out_loss': 2.447199374437332, 'seconds': 7.158072169870138}
+{'seed': 0, 'run': 'grouped_mm', 'step': 199, 'train_loss': 2.1396288871765137, 'held_out_loss': 2.4394011944532394, 'seconds': 9.512189581990242}
+{'seed': 0, 'run': 'grouped_mm', 'step': 249, 'train_loss': 2.703458070755005, 'held_out_loss': 2.4549823105335236, 'seconds': 11.872689552605152}
+{'seed': 0, 'run': 'grouped_mm', 'step': 299, 'train_loss': 1.6898852586746216, 'held_out_loss': 2.4594517201185226, 'seconds': 14.227005027234554}
+{'seed': 0, 'run': 'grouped_mm_again', 'step': 49, 'train_loss': 2.5719261169433594, 'held_out_loss': 2.4505015462636948, 'seconds': 2.354214023798704}
+{'seed': 0, 'run': 'grouped_mm_again', 'step': 99, 'train_loss': 2.8770017623901367, 'held_out_loss': 2.4277517050504684, 'seconds': 4.7092326283454895}
+{'seed': 0, 'run': 'grouped_mm_again', 'step': 149, 'train_loss': 1.9479600191116333, 'held_out_loss': 2.447088062763214, 'seconds': 7.059891812503338}
+{'seed': 0, 'run': 'grouped_mm_again', 'step': 199, 'train_loss': 2.1394808292388916, 'held_out_loss': 2.438725084066391, 'seconds': 9.410057336091995}
+{'seed': 0, 'run': 'grouped_mm_again', 'step': 249, 'train_loss': 2.6990714073181152, 'held_out_loss': 2.456554263830185, 'seconds': 11.761985745280981}
+{'seed': 0, 'run': 'grouped_mm_again', 'step': 299, 'train_loss': 1.692119836807251, 'held_out_loss': 2.459976702928543, 'seconds': 14.192212015390396}
+{'seed': 0, 'run': 'triton_train', 'step': 49, 'train_loss': 2.5723137855529785, 'held_out_loss': 2.452317237854004, 'seconds': 1.7198142297565937}
+{'seed': 0, 'run': 'triton_train', 'step': 99, 'train_loss': 2.8737008571624756, 'held_out_loss': 2.431152105331421, 'seconds': 3.4188209138810635}
+{'seed': 0, 'run': 'triton_train', 'step': 149, 'train_loss': 1.9589399099349976, 'held_out_loss': 2.4492538571357727, 'seconds': 5.11756880953908}
+{'seed': 0, 'run': 'triton_train', 'step': 199, 'train_loss': 2.1404976844787598, 'held_out_loss': 2.438128277659416, 'seconds': 6.81692835316062}
+{'seed': 0, 'run': 'triton_train', 'step': 249, 'train_loss': 2.698559522628784, 'held_out_loss': 2.454985573887825, 'seconds': 8.51460537314415}
+{'seed': 0, 'run': 'triton_train', 'step': 299, 'train_loss': 1.6928342580795288, 'held_out_loss': 2.4593945741653442, 'seconds': 10.215083088725805}

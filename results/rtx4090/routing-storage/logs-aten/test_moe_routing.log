@@ -1,0 +1,12 @@
+/home/devel/Projects/pytorch-aten/torch/testing/_internal/common_device_type.py:947: UserWarning: PyTorch was compiled without cuDNN/MIOpen support. To use cuDNN/MIOpen, rebuild PyTorch making sure the library is visible to the build system.
+  cls.no_cudnn = not torch.backends.cudnn.is_acceptable(t)
+/home/devel/Projects/pytorch-aten/torch/testing/_internal/common_device_type.py:947: UserWarning: PyTorch was compiled without cuDNN/MIOpen support. To use cuDNN/MIOpen, rebuild PyTorch making sure the library is visible to the build system.
+  cls.no_cudnn = not torch.backends.cudnn.is_acceptable(t)
+..............W1208 23:23:47.595000 1694195 torch/utils/flop_counter.py:114] triton not found; flop counting will not work for triton kernels
+......../home/devel/Projects/pytorch-aten/torch/testing/_internal/common_device_type.py:947: UserWarning: PyTorch was compiled without cuDNN/MIOpen support. To use cuDNN/MIOpen, rebuild PyTorch making sure the library is visible to the build system.
+  cls.no_cudnn = not torch.backends.cudnn.is_acceptable(t)
+...............s......
+----------------------------------------------------------------------
+Ran 44 tests in 118.789s
+
+OK (skipped=1)

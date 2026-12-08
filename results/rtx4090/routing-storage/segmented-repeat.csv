@@ -1,0 +1,9 @@
+sample,tokens,experts,top_k,window,segment_tokens,trials,offsets_equal,wrong_prepare,wrong_fc1,wrong_rank
+qwen_concat,131072,256,8,512,65536,300,True,0,0,0
+qwen_concat,262144,256,8,512,65536,300,True,0,0,0
+qwen_concat_w32,140000,256,8,32,65536,300,True,0,0,0
+qwen_layer19_seg2048,12288,256,8,512,2048,300,True,0,0,0
+qwen_layer0_seg512,13000,256,8,512,512,300,True,0,0,0
+same_experts,131072,32,8,512,65536,300,True,0,0,0
+uniform_8x2,200000,8,2,128,65536,300,True,0,0,0
+uniform_256x32,70000,256,32,128,65536,300,True,0,0,0

@@ -1,0 +1,9 @@
+{'sample': 'qwen_concat', 'tokens': 131072, 'experts': 256, 'top_k': 8, 'window': 512, 'segment_tokens': 65536, 'trials': 300, 'offsets_equal': True, 'wrong_prepare': 0, 'wrong_fc1': 0, 'wrong_rank': 0}
+{'sample': 'qwen_concat', 'tokens': 262144, 'experts': 256, 'top_k': 8, 'window': 512, 'segment_tokens': 65536, 'trials': 300, 'offsets_equal': True, 'wrong_prepare': 0, 'wrong_fc1': 0, 'wrong_rank': 0}
+{'sample': 'qwen_concat_w32', 'tokens': 140000, 'experts': 256, 'top_k': 8, 'window': 32, 'segment_tokens': 65536, 'trials': 300, 'offsets_equal': True, 'wrong_prepare': 0, 'wrong_fc1': 0, 'wrong_rank': 0}
+{'sample': 'qwen_layer19_seg2048', 'tokens': 12288, 'experts': 256, 'top_k': 8, 'window': 512, 'segment_tokens': 2048, 'trials': 300, 'offsets_equal': True, 'wrong_prepare': 0, 'wrong_fc1': 0, 'wrong_rank': 0}
+{'sample': 'qwen_layer0_seg512', 'tokens': 13000, 'experts': 256, 'top_k': 8, 'window': 512, 'segment_tokens': 512, 'trials': 300, 'offsets_equal': True, 'wrong_prepare': 0, 'wrong_fc1': 0, 'wrong_rank': 0}
+{'sample': 'same_experts', 'tokens': 131072, 'experts': 32, 'top_k': 8, 'window': 512, 'segment_tokens': 65536, 'trials': 300, 'offsets_equal': True, 'wrong_prepare': 0, 'wrong_fc1': 0, 'wrong_rank': 0}
+{'sample': 'uniform_8x2', 'tokens': 200000, 'experts': 8, 'top_k': 2, 'window': 128, 'segment_tokens': 65536, 'trials': 300, 'offsets_equal': True, 'wrong_prepare': 0, 'wrong_fc1': 0, 'wrong_rank': 0}
+{'sample': 'uniform_256x32', 'tokens': 70000, 'experts': 256, 'top_k': 32, 'window': 128, 'segment_tokens': 65536, 'trials': 300, 'offsets_equal': True, 'wrong_prepare': 0, 'wrong_fc1': 0, 'wrong_rank': 0}
+8 cases; 2400 preparations; failures: 0

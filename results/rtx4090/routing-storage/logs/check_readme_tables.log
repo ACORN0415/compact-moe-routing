@@ -1,0 +1,1098 @@
+ok   43 Granite layer ratio 0.679–0.752
+ok   43 Granite route ratio 0.181–0.190
+ok   43 Granite peak MB 120.1 MB
+ok   43 Granite kept bytes 320
+ok   43 Qwen 2,048 layer ratio 0.928–0.933
+ok   43 Qwen 2,048 route ratio 0.185–0.191
+ok   43 Qwen 2,048 peak MB 96.1 MB
+ok   43 Qwen 2,048 kept bytes 2,560
+ok   43 Qwen 12,288 layer ratio 0.763–0.780
+ok   43 Qwen 12,288 route ratio 0.207–0.216
+ok   43 Qwen 12,288 peak MB 536.1 MB
+ok   43 Qwen 12,288 kept bytes 12,800
+ok   46 real Granite layer ratio 0.710–0.728
+ok   46 real Granite route ratio 0.183–0.190
+ok   46 real Granite peak MB 120.1 MB
+ok   46 real Granite kept bytes 320
+ok   46 real Qwen 2,048 layer ratio 0.875–0.899
+ok   46 real Qwen 2,048 route ratio 0.200–0.201
+ok   46 real Qwen 2,048 peak MB 184.1 MB
+ok   46 real Qwen 2,048 kept bytes 2,560
+ok   46 real Qwen 12,288 layer ratio 0.757–0.758
+ok   46 real Qwen 12,288 route ratio 0.221–0.222
+ok   46 real Qwen 12,288 peak MB 1,064.1 MB
+ok   46 real Qwen 12,288 kept bytes 12,800
+ok   46 large 98304 sorted_maps_gather kept bytes 12,583,936
+ok   46 large 98304 sorted_maps_gather peak MB 2,325.0 MB
+ok   46 large 98304 aten_checkpoint kept bytes 99,840
+ok   46 large 98304 aten_checkpoint peak MB 1,352.2 MB
+ok   46 large 98304 ratios (0.645)
+ok   46 large 98304 route ratio (0.225)
+ok   46 large 131072 sorted_maps_gather kept bytes 16,778,240
+ok   46 large 131072 sorted_maps_gather peak MB 3,100.0 MB
+ok   46 large 131072 aten_checkpoint kept bytes 132,608
+ok   46 large 131072 aten_checkpoint peak MB 1,800.3 MB
+ok   46 large 131072 ratios (0.619)
+ok   46 large 131072 route ratio (0.227)
+ok   46 large 262144 sorted_maps_gather kept bytes 33,555,456
+ok   46 large 262144 sorted_maps_gather peak MB 6,200.0 MB
+ok   46 large 262144 aten_checkpoint kept bytes 265,728
+ok   46 large 262144 aten_checkpoint peak MB 3,592.4 MB
+ok   46 large 262144 ratios (0.556)
+ok   46 large 262144 route ratio (0.226)
+ok   47 granite 2048 aten_route_stock_sum layer ratio 0.893–0.902
+ok   47 granite 2048 aten_route_stock_sum route ratio 0.687–0.698
+ok   47 granite 2048 aten_route_stock_sum peak MB 224.1 MB
+ok   47 granite 2048 sorted_route_aten_combine layer ratio 0.830–0.843
+ok   47 granite 2048 sorted_route_aten_combine route ratio 0.523–0.531
+ok   47 granite 2048 sorted_route_aten_combine peak MB 120.3 MB
+ok   47 granite 2048 aten_checkpoint layer ratio 0.706–0.730
+ok   47 granite 2048 aten_checkpoint route ratio 0.180–0.187
+ok   47 granite 2048 aten_checkpoint peak MB 120.1 MB
+ok   47 qwen36 12288 aten_route_stock_sum layer ratio 0.985–0.988
+ok   47 qwen36 12288 aten_route_stock_sum route ratio 0.955–0.958
+ok   47 qwen36 12288 aten_route_stock_sum peak MB 2,688.8 MB
+ok   47 qwen36 12288 sorted_route_aten_combine layer ratio 0.770–0.774
+ok   47 qwen36 12288 sorted_route_aten_combine route ratio 0.271–0.273
+ok   47 qwen36 12288 sorted_route_aten_combine peak MB 1,064.9 MB
+ok   47 qwen36 12288 aten_checkpoint layer ratio 0.757–0.759
+ok   47 qwen36 12288 aten_checkpoint route ratio 0.225–0.227
+ok   47 qwen36 12288 aten_checkpoint peak MB 1,064.1 MB
+ok   47 qwen36 2048 aten_route_stock_sum layer ratio 0.964–0.979
+ok   47 qwen36 2048 aten_route_stock_sum route ratio 0.814–0.816
+ok   47 qwen36 2048 aten_route_stock_sum peak MB 448.1 MB
+ok   47 qwen36 2048 sorted_route_aten_combine layer ratio 0.906–0.912
+ok   47 qwen36 2048 sorted_route_aten_combine route ratio 0.402–0.404
+ok   47 qwen36 2048 sorted_route_aten_combine peak MB 184.3 MB
+ok   47 qwen36 2048 aten_checkpoint layer ratio 0.881–0.882
+ok   47 qwen36 2048 aten_checkpoint route ratio 0.200–0.202
+ok   47 qwen36 2048 aten_checkpoint peak MB 184.1 MB
+ok   48 granite 2048 sorted_maps_map_combine layer ratio 0.820–0.844
+ok   48 granite 2048 sorted_maps_map_combine route ratio 0.506–0.519
+ok   48 granite 2048 sorted_maps_map_combine peak MB 120.4 MB
+ok   48 granite 2048 sorted_maps_map_combine kept bytes 131,200
+ok   48 granite 2048 aten_maps_map_combine layer ratio 0.711–0.729
+ok   48 granite 2048 aten_maps_map_combine route ratio 0.193–0.197
+ok   48 granite 2048 aten_maps_map_combine peak MB 120.3 MB
+ok   48 granite 2048 aten_maps_map_combine kept bytes 131,200
+ok   48 granite 2048 aten_checkpoint layer ratio 0.708–0.722
+ok   48 granite 2048 aten_checkpoint route ratio 0.184–0.187
+ok   48 granite 2048 aten_checkpoint peak MB 120.1 MB
+ok   48 granite 2048 aten_checkpoint kept bytes 320
+ok   48 qwen36 12288 sorted_maps_map_combine layer ratio 0.771–0.772
+ok   48 qwen36 12288 sorted_maps_map_combine route ratio 0.273–0.273
+ok   48 qwen36 12288 sorted_maps_map_combine peak MB 1,065.6 MB
+ok   48 qwen36 12288 sorted_maps_map_combine kept bytes 787,456
+ok   48 qwen36 12288 aten_maps_map_combine layer ratio 0.757–0.760
+ok   48 qwen36 12288 aten_maps_map_combine route ratio 0.230–0.230
+ok   48 qwen36 12288 aten_maps_map_combine peak MB 1,064.9 MB
+ok   48 qwen36 12288 aten_maps_map_combine kept bytes 787,456
+ok   48 qwen36 12288 aten_checkpoint layer ratio 0.756–0.757
+ok   48 qwen36 12288 aten_checkpoint route ratio 0.226–0.226
+ok   48 qwen36 12288 aten_checkpoint peak MB 1,064.1 MB
+ok   48 qwen36 12288 aten_checkpoint kept bytes 12,800
+ok   48 qwen36 2048 sorted_maps_map_combine layer ratio 0.907–0.921
+ok   48 qwen36 2048 sorted_maps_map_combine route ratio 0.397–0.400
+ok   48 qwen36 2048 sorted_maps_map_combine peak MB 184.4 MB
+ok   48 qwen36 2048 sorted_maps_map_combine kept bytes 132,096
+ok   48 qwen36 2048 aten_maps_map_combine layer ratio 0.872–0.885
+ok   48 qwen36 2048 aten_maps_map_combine route ratio 0.214–0.214
+ok   48 qwen36 2048 aten_maps_map_combine peak MB 184.3 MB
+ok   48 qwen36 2048 aten_maps_map_combine kept bytes 132,096
+ok   48 qwen36 2048 aten_checkpoint layer ratio 0.874–0.879
+ok   48 qwen36 2048 aten_checkpoint route ratio 0.202–0.202
+ok   48 qwen36 2048 aten_checkpoint peak MB 184.1 MB
+ok   48 qwen36 2048 aten_checkpoint kept bytes 2,560
+ok   49 granite 2048 sorted_maps_map_combine layer ratio 0.825–0.843
+ok   49 granite 2048 sorted_maps_map_combine route ratio 0.507–0.520
+ok   49 granite 2048 keysort_maps_map_combine layer ratio 0.868–0.884
+ok   49 granite 2048 keysort_maps_map_combine route ratio 0.615–0.631
+ok   49 granite 2048 cumsum_maps_map_combine layer ratio 1.611–1.645
+ok   49 granite 2048 cumsum_maps_map_combine route ratio 2.781–2.841
+ok   49 granite 2048 aten_maps_map_combine layer ratio 0.712–0.728
+ok   49 granite 2048 aten_maps_map_combine route ratio 0.194–0.201
+ok   49 qwen36 12288 sorted_maps_map_combine layer ratio 0.771–0.773
+ok   49 qwen36 12288 sorted_maps_map_combine route ratio 0.274–0.276
+ok   49 qwen36 12288 keysort_maps_map_combine layer ratio 0.776–0.777
+ok   49 qwen36 12288 keysort_maps_map_combine route ratio 0.286–0.286
+ok   49 qwen36 12288 cumsum_maps_map_combine layer ratio 1.791–1.793
+ok   49 qwen36 12288 cumsum_maps_map_combine route ratio 3.541–3.545
+ok   49 qwen36 12288 aten_maps_map_combine layer ratio 0.757–0.759
+ok   49 qwen36 12288 aten_maps_map_combine route ratio 0.229–0.231
+ok   49 qwen36 2048 sorted_maps_map_combine layer ratio 0.901–0.909
+ok   49 qwen36 2048 sorted_maps_map_combine route ratio 0.404–0.411
+ok   49 qwen36 2048 keysort_maps_map_combine layer ratio 0.910–0.916
+ok   49 qwen36 2048 keysort_maps_map_combine route ratio 0.470–0.473
+ok   49 qwen36 2048 cumsum_maps_map_combine layer ratio 1.323–1.324
+ok   49 qwen36 2048 cumsum_maps_map_combine route ratio 3.197–3.235
+ok   49 qwen36 2048 aten_maps_map_combine layer ratio 0.877–0.885
+ok   49 qwen36 2048 aten_maps_map_combine route ratio 0.214–0.216
+ok   50 granite 1 sorted_maps_map_combine layer ratio 0.935–0.970
+ok   50 granite 1 sorted_maps_map_combine route ratio 0.880–0.929
+ok   50 granite 1 sorted_maps_map_combine route us 396–439 µs
+ok   50 granite 1 aten_maps_map_combine layer ratio 0.623–0.652
+ok   50 granite 1 aten_maps_map_combine route ratio 0.187–0.217
+ok   50 granite 1 aten_maps_map_combine route us 89–96 µs
+ok   50 granite 1 aten_checkpoint layer ratio 0.615–0.637
+ok   50 granite 1 aten_checkpoint route ratio 0.160–0.183
+ok   50 granite 1 aten_checkpoint route us 76–83 µs
+ok   50 granite 128 sorted_maps_map_combine layer ratio 0.951–0.975
+ok   50 granite 128 sorted_maps_map_combine route ratio 0.873–0.908
+ok   50 granite 128 sorted_maps_map_combine route us 407–444 µs
+ok   50 granite 128 aten_maps_map_combine layer ratio 0.811–0.820
+ok   50 granite 128 aten_maps_map_combine route ratio 0.202–0.225
+ok   50 granite 128 aten_maps_map_combine route us 98–104 µs
+ok   50 granite 128 aten_checkpoint layer ratio 0.800–0.813
+ok   50 granite 128 aten_checkpoint route ratio 0.179–0.196
+ok   50 granite 128 aten_checkpoint route us 87–96 µs
+ok   50 qwen36 1 sorted_maps_map_combine layer ratio 0.962–0.974
+ok   50 qwen36 1 sorted_maps_map_combine route ratio 0.896–0.912
+ok   50 qwen36 1 sorted_maps_map_combine route us 433–441 µs
+ok   50 qwen36 1 aten_maps_map_combine layer ratio 0.768–0.788
+ok   50 qwen36 1 aten_maps_map_combine route ratio 0.184–0.189
+ok   50 qwen36 1 aten_maps_map_combine route us 88–91 µs
+ok   50 qwen36 1 aten_checkpoint layer ratio 0.762–0.773
+ok   50 qwen36 1 aten_checkpoint route ratio 0.159–0.160
+ok   50 qwen36 1 aten_checkpoint route us 76–78 µs
+ok   50 qwen36 128 sorted_maps_map_combine layer ratio 0.987–0.995
+ok   50 qwen36 128 sorted_maps_map_combine route ratio 0.903–0.910
+ok   50 qwen36 128 sorted_maps_map_combine route us 439–447 µs
+ok   50 qwen36 128 aten_maps_map_combine layer ratio 0.919–0.940
+ok   50 qwen36 128 aten_maps_map_combine route ratio 0.203–0.210
+ok   50 qwen36 128 aten_maps_map_combine route us 99–104 µs
+ok   50 qwen36 128 aten_checkpoint layer ratio 0.914–0.933
+ok   50 qwen36 128 aten_checkpoint route ratio 0.178–0.183
+ok   50 qwen36 128 aten_checkpoint route us 87–89 µs
+ok   51 partition granite 2048 sorted_maps_map_combine layer ratio 0.818–0.832
+ok   51 partition granite 2048 sorted_maps_map_combine route ratio 0.413–0.426
+ok   51 partition granite 2048 sorted_maps_map_combine route us 354–362 µs
+ok   51 partition granite 2048 aten_maps_map_combine layer ratio 0.760–0.775
+ok   51 partition granite 2048 aten_maps_map_combine route ratio 0.236–0.244
+ok   51 partition granite 2048 aten_maps_map_combine route us 202–207 µs
+ok   51 partition granite 2048 aten_checkpoint layer ratio 0.751–0.772
+ok   51 partition granite 2048 aten_checkpoint route ratio 0.222–0.228
+ok   51 partition granite 2048 aten_checkpoint route us 190–195 µs
+ok   51 partition qwen36 2048 sorted_maps_map_combine layer ratio 0.902–0.918
+ok   51 partition qwen36 2048 sorted_maps_map_combine route ratio 0.327–0.331
+ok   51 partition qwen36 2048 sorted_maps_map_combine route us 503–506 µs
+ok   51 partition qwen36 2048 aten_maps_map_combine layer ratio 0.894–0.894
+ok   51 partition qwen36 2048 aten_maps_map_combine route ratio 0.241–0.243
+ok   51 partition qwen36 2048 aten_maps_map_combine route us 365–367 µs
+ok   51 partition qwen36 2048 aten_checkpoint layer ratio 0.887–0.906
+ok   51 partition qwen36 2048 aten_checkpoint route ratio 0.227–0.230
+ok   51 partition qwen36 2048 aten_checkpoint route us 344–347 µs
+ok   51 partition qwen36 12288 sorted_maps_map_combine layer ratio 0.771–0.772
+ok   51 partition qwen36 12288 sorted_maps_map_combine route ratio 0.255–0.255
+ok   51 partition qwen36 12288 sorted_maps_map_combine route us 2,115–2,118 µs
+ok   51 partition qwen36 12288 aten_maps_map_combine layer ratio 0.764–0.766
+ok   51 partition qwen36 12288 aten_maps_map_combine route ratio 0.237–0.238
+ok   51 partition qwen36 12288 aten_maps_map_combine route us 1,975–1,976 µs
+ok   51 partition qwen36 12288 aten_checkpoint layer ratio 0.764–0.764
+ok   51 partition qwen36 12288 aten_checkpoint route ratio 0.229–0.229
+ok   51 partition qwen36 12288 aten_checkpoint route us 1,885–1,899 µs
+ok   51 decode-no granite 1 sorted_maps_map_combine layer ratio 0.927–0.947
+ok   51 decode-no granite 1 sorted_maps_map_combine route ratio 0.852–0.859
+ok   51 decode-no granite 1 sorted_maps_map_combine route us 266–278 µs
+ok   51 decode-no granite 1 aten_maps_map_combine layer ratio 0.716–0.737
+ok   51 decode-no granite 1 aten_maps_map_combine route ratio 0.290–0.298
+ok   51 decode-no granite 1 aten_maps_map_combine route us 91–96 µs
+ok   51 decode-no granite 1 aten_checkpoint layer ratio 0.702–0.724
+ok   51 decode-no granite 1 aten_checkpoint route ratio 0.246–0.265
+ok   51 decode-no granite 1 aten_checkpoint route us 80–82 µs
+ok   51 decode-no granite 128 sorted_maps_map_combine layer ratio 0.964–0.980
+ok   51 decode-no granite 128 sorted_maps_map_combine route ratio 0.836–0.860
+ok   51 decode-no granite 128 sorted_maps_map_combine route us 279–286 µs
+ok   51 decode-no granite 128 aten_maps_map_combine layer ratio 0.872–0.895
+ok   51 decode-no granite 128 aten_maps_map_combine route ratio 0.307–0.314
+ok   51 decode-no granite 128 aten_maps_map_combine route us 103–105 µs
+ok   51 decode-no granite 128 aten_checkpoint layer ratio 0.870–0.882
+ok   51 decode-no granite 128 aten_checkpoint route ratio 0.268–0.278
+ok   51 decode-no granite 128 aten_checkpoint route us 90–97 µs
+ok   51 decode-no qwen36 1 sorted_maps_map_combine layer ratio 0.961–0.971
+ok   51 decode-no qwen36 1 sorted_maps_map_combine route ratio 0.847–0.857
+ok   51 decode-no qwen36 1 sorted_maps_map_combine route us 261–270 µs
+ok   51 decode-no qwen36 1 aten_maps_map_combine layer ratio 0.846–0.858
+ok   51 decode-no qwen36 1 aten_maps_map_combine route ratio 0.288–0.293
+ok   51 decode-no qwen36 1 aten_maps_map_combine route us 89–91 µs
+ok   51 decode-no qwen36 1 aten_checkpoint layer ratio 0.840–0.847
+ok   51 decode-no qwen36 1 aten_checkpoint route ratio 0.244–0.252
+ok   51 decode-no qwen36 1 aten_checkpoint route us 76–78 µs
+ok   51 decode-no qwen36 128 sorted_maps_map_combine layer ratio 0.980–0.995
+ok   51 decode-no qwen36 128 sorted_maps_map_combine route ratio 0.838–0.848
+ok   51 decode-no qwen36 128 sorted_maps_map_combine route us 272–276 µs
+ok   51 decode-no qwen36 128 aten_maps_map_combine layer ratio 0.953–0.965
+ok   51 decode-no qwen36 128 aten_maps_map_combine route ratio 0.307–0.312
+ok   51 decode-no qwen36 128 aten_maps_map_combine route us 99–102 µs
+ok   51 decode-no qwen36 128 aten_checkpoint layer ratio 0.948–0.968
+ok   51 decode-no qwen36 128 aten_checkpoint route ratio 0.271–0.277
+ok   51 decode-no qwen36 128 aten_checkpoint route us 88–89 µs
+ok   51 random granite layer ratio 0.754–0.766
+ok   51 random granite route ratio 0.223–0.228
+ok   51 random qwen 2048 layer ratio 0.932–0.938
+ok   51 random qwen 2048 route ratio 0.228–0.231
+ok   51 random qwen 12288 layer ratio 0.772–0.779
+ok   51 random qwen 12288 route ratio 0.228–0.231
+ok   51 random 98304 ratios (0.231) | 0.655
+ok   51 random 131072 ratios (0.231) | 0.620
+ok   48 large 98304 sorted_maps_map_combine 6,292,480 | 1,365.1 MB | 12.87 ms (0.675) | 2.24 ms (0.267)
+ok   48 large 98304 aten_maps_map_combine 6,292,480 | 1,358.2 MB | 12.64 ms (0.665) | 2.00 ms (0.237)
+ok   48 large 98304 aten_checkpoint 99,840 | 1,352.2 MB | 12.47 ms (0.660) | 1.97 ms (0.233)
+ok   48 large 131072 sorted_maps_map_combine 8,389,632 | 1,816.1 MB | 14.61 ms (0.635) | 2.96 ms (0.264)
+ok   48 large 131072 aten_maps_map_combine 8,389,632 | 1,808.3 MB | 14.29 ms (0.621) | 2.63 ms (0.234)
+ok   48 large 131072 aten_checkpoint 132,608 | 1,800.3 MB | 14.12 ms (0.615) | 2.61 ms (0.231)
+ok   52 granite 2048 sorted_maps_scatter step ratio 1.055–1.065
+ok   52 granite 2048 sorted_maps_scatter peak 308.4 MB
+ok   52 granite 2048 aten_checkpoint step ratio 0.777–0.790
+ok   52 granite 2048 aten_checkpoint peak 136.2 MB
+ok   52 qwen36 2048 sorted_maps_scatter step ratio 1.028–1.029
+ok   52 qwen36 2048 sorted_maps_scatter peak 568.4 MB
+ok   52 qwen36 2048 aten_checkpoint step ratio 0.893–0.901
+ok   52 qwen36 2048 aten_checkpoint peak 200.2 MB
+ok   52 qwen36 12288 sorted_maps_scatter step ratio 1.049–1.050
+ok   52 qwen36 12288 sorted_maps_scatter peak 3,410.3 MB
+ok   52 qwen36 12288 aten_checkpoint step ratio 0.757–0.758
+ok   52 qwen36 12288 aten_checkpoint peak 1,160.5 MB
+ok   53 prefill 1x128 eager 547.3 ms
+ok   53 prefill 1x128 grouped_mm 87.2 ms
+ok   53 prefill 1x128 moe_checkpoint 82.4 ms
+ok   53 prefill 1x128 ratio 0.934 (0.920–0.965)
+ok   53 prefill 1x512 eager 533.7 ms
+ok   53 prefill 1x512 grouped_mm 83.1 ms
+ok   53 prefill 1x512 moe_checkpoint 78.5 ms
+ok   53 prefill 1x512 ratio 0.940 (0.925–0.965)
+ok   53 prefill 1x2048 eager 682.2 ms
+ok   53 prefill 1x2048 grouped_mm 226.6 ms
+ok   53 prefill 1x2048 moe_checkpoint 217.4 ms
+ok   53 prefill 1x2048 ratio 0.961 (0.955–0.967)
+ok   53 prefill 8x512 eager 654.1 ms
+ok   53 prefill 8x512 grouped_mm 220.1 ms
+ok   53 prefill 8x512 moe_checkpoint 206.4 ms
+ok   53 prefill 8x512 ratio 0.937 (0.934–0.940)
+ok   53 decode 1x1 eager 181.5 ms
+ok   53 decode 1x1 grouped_mm 62.7 ms
+ok   53 decode 1x1 moe_checkpoint 57.3 ms
+ok   53 decode 1x1 ratio 0.907 (0.881–0.941)
+ok   53 decode 16x1 eager 517.2 ms
+ok   53 decode 16x1 grouped_mm 86.9 ms
+ok   53 decode 16x1 moe_checkpoint 81.0 ms
+ok   53 decode 16x1 ratio 0.929 (0.913–0.957)
+ok   53 split prefill 1x128 sort_map_combine 0.980 (0.964–0.997)
+ok   53 split prefill 1x128 checkpoint_maps 0.950 (0.921–0.971)
+ok   53 split prefill 1x128 moe_checkpoint 0.921 (0.906–0.950)
+ok   53 split prefill 1x512 sort_map_combine 0.957 (0.906–0.993)
+ok   53 split prefill 1x512 checkpoint_maps 0.922 (0.873–0.955)
+ok   53 split prefill 1x512 moe_checkpoint 0.915 (0.870–0.936)
+ok   53 split prefill 1x2048 sort_map_combine 0.992 (0.986–0.999)
+ok   53 split prefill 1x2048 checkpoint_maps 0.964 (0.959–0.969)
+ok   53 split prefill 1x2048 moe_checkpoint 0.962 (0.957–0.971)
+ok   53 split prefill 8x512 sort_map_combine 0.956 (0.955–0.962)
+ok   53 split prefill 8x512 checkpoint_maps 0.935 (0.932–0.938)
+ok   53 split prefill 8x512 moe_checkpoint 0.936 (0.931–0.939)
+ok   53 split decode 1x1 sort_map_combine 0.972 (0.922–0.986)
+ok   53 split decode 1x1 checkpoint_maps 0.900 (0.858–0.919)
+ok   53 split decode 1x1 moe_checkpoint 0.888 (0.860–0.904)
+ok   53 split decode 16x1 sort_map_combine 0.976 (0.937–1.004)
+ok   53 split decode 16x1 checkpoint_maps 0.928 (0.890–0.951)
+ok   53 split decode 16x1 moe_checkpoint 0.918 (0.886–0.950)
+ok   53 train 128 eager 1,290.8 ms
+ok   53 train 128 grouped_mm 283.3 ms
+ok   53 train 128 moe_checkpoint 267.1 ms
+ok   53 train 128 ratio 0.948 (0.929–0.956)
+ok   53 train 512 eager 1,395.1 ms
+ok   53 train 512 grouped_mm 289.6 ms
+ok   53 train 512 moe_checkpoint 267.3 ms
+ok   53 train 512 ratio 0.919 (0.904–0.935)
+ok   53 batched prefill 1x128 batched_mm 3.243 (3.142–3.398)
+ok   53 batched prefill 1x128 moe_checkpoint 0.935 (0.913–0.959)
+ok   53 batched prefill 1x512 batched_mm 423.007 (416.029–435.868)
+ok   53 batched prefill 1x512 moe_checkpoint 0.932 (0.901–0.973)
+ok   53 batched decode 1x1 batched_mm 0.720 (0.706–0.739)
+ok   53 batched decode 1x1 moe_checkpoint 0.893 (0.882–0.904)
+ok   53 batched decode 16x1 batched_mm 0.674 (0.660–0.866)
+ok   53 batched decode 16x1 moe_checkpoint 0.932 (0.921–0.966)
+ok   53 generate 1 default 2,606.7 ms
+ok   53 generate 1 moe_checkpoint 1.317 (1.292–1.365)
+ok   53 generate 1 checkpoint_or_batched 0.997 (0.975–1.003)
+ok   53 generate 8 default 2,869.8 ms
+ok   53 generate 8 moe_checkpoint 1.749 (1.718–1.791)
+ok   53 generate 8 checkpoint_or_batched 1.002 (0.954–1.031)
+ok   54 granite 2048 transformers_grouped_mm peak 132.3 MB
+ok   54 granite 2048 sorted_maps_gather peak 192.4 MB
+ok   54 granite 2048 sorted_maps_gather layer ratio 1.139–1.154
+ok   54 granite 2048 sorted_maps_gather route ratio 1.684–1.712
+ok   54 granite 2048 sorted_maps_map_combine peak 120.4 MB
+ok   54 granite 2048 sorted_maps_map_combine layer ratio 0.937–0.952
+ok   54 granite 2048 sorted_maps_map_combine route ratio 0.692–0.708
+ok   54 granite 2048 aten_maps_map_combine peak 120.3 MB
+ok   54 granite 2048 aten_maps_map_combine layer ratio 0.873–0.893
+ok   54 granite 2048 aten_maps_map_combine route ratio 0.392–0.405
+ok   54 granite 2048 aten_checkpoint peak 120.1 MB
+ok   54 granite 2048 aten_checkpoint layer ratio 0.869–0.883
+ok   54 granite 2048 aten_checkpoint route ratio 0.383–0.386
+ok   54 qwen36 2048 transformers_grouped_mm peak 264.3 MB
+ok   54 qwen36 2048 sorted_maps_gather peak 384.4 MB
+ok   54 qwen36 2048 sorted_maps_gather layer ratio 1.061–1.061
+ok   54 qwen36 2048 sorted_maps_gather route ratio 1.796–1.801
+ok   54 qwen36 2048 sorted_maps_map_combine peak 184.4 MB
+ok   54 qwen36 2048 sorted_maps_map_combine layer ratio 0.963–0.965
+ok   54 qwen36 2048 sorted_maps_map_combine route ratio 0.577–0.578
+ok   54 qwen36 2048 aten_maps_map_combine peak 184.3 MB
+ok   54 qwen36 2048 aten_maps_map_combine layer ratio 0.953–0.957
+ok   54 qwen36 2048 aten_maps_map_combine route ratio 0.426–0.426
+ok   54 qwen36 2048 aten_checkpoint peak 184.1 MB
+ok   54 qwen36 2048 aten_checkpoint layer ratio 0.946–0.950
+ok   54 qwen36 2048 aten_checkpoint route ratio 0.405–0.406
+ok   54 qwen36 12288 transformers_grouped_mm peak 1,586.1 MB
+ok   54 qwen36 12288 sorted_maps_gather peak 2,306.6 MB
+ok   54 qwen36 12288 sorted_maps_gather layer ratio 1.160–1.162
+ok   54 qwen36 12288 sorted_maps_gather route ratio 1.846–1.851
+ok   54 qwen36 12288 sorted_maps_map_combine peak 1,065.6 MB
+ok   54 qwen36 12288 sorted_maps_map_combine layer ratio 0.897–0.899
+ok   54 qwen36 12288 sorted_maps_map_combine route ratio 0.467–0.468
+ok   54 qwen36 12288 aten_maps_map_combine peak 1,064.9 MB
+ok   54 qwen36 12288 aten_maps_map_combine layer ratio 0.891–0.893
+ok   54 qwen36 12288 aten_maps_map_combine route ratio 0.439–0.442
+ok   54 qwen36 12288 aten_checkpoint peak 1,064.1 MB
+ok   54 qwen36 12288 aten_checkpoint layer ratio 0.890–0.891
+ok   54 qwen36 12288 aten_checkpoint route ratio 0.431–0.432
+ok   54 decode granite 1 aten_maps_map_combine 0.743–0.774
+ok   54 decode granite 1 aten_checkpoint 0.740–0.758
+ok   54 decode granite 16 aten_maps_map_combine 0.894–0.923
+ok   54 decode granite 16 aten_checkpoint 0.876–0.904
+ok   54 decode granite 128 aten_maps_map_combine 0.894–0.908
+ok   54 decode granite 128 aten_checkpoint 0.884–0.906
+ok   54 decode qwen36 1 aten_maps_map_combine 0.861–0.872
+ok   54 decode qwen36 1 aten_checkpoint 0.842–0.859
+ok   54 decode qwen36 16 aten_maps_map_combine 0.920–0.939
+ok   54 decode qwen36 16 aten_checkpoint 0.920–0.941
+ok   54 decode qwen36 128 aten_maps_map_combine 0.947–0.973
+ok   54 decode qwen36 128 aten_checkpoint 0.963–0.973
+ok   55 1x128 grouped_mm peak 473 MB
+ok   55 1x128 grouped_mm attention 72 MB
+ok   55 1x128 moe_checkpoint peak 473 MB
+ok   55 1x128 moe_checkpoint attention 72 MB
+ok   55 1x128 moe_checkpoint peak ratio (0.999)
+ok   55 1x128 moe_checkpoint time ratio 0.934
+ok   55 1x128 moe_checkpoint moe / 198 MB
+ok   55 1x256 grouped_mm peak 827 MB
+ok   55 1x256 grouped_mm attention 192 MB
+ok   55 1x256 moe_checkpoint peak 826 MB
+ok   55 1x256 moe_checkpoint attention 192 MB
+ok   55 1x256 moe_checkpoint peak ratio (0.999)
+ok   55 1x256 moe_checkpoint time ratio 0.889
+ok   55 1x256 moe_checkpoint moe / 397 MB
+ok   55 1x512 grouped_mm peak 1,808 MB
+ok   55 1x512 grouped_mm attention 576 MB
+ok   55 1x512 moe_checkpoint peak 1,806 MB
+ok   55 1x512 moe_checkpoint attention 576 MB
+ok   55 1x512 moe_checkpoint peak ratio (0.999)
+ok   55 1x512 moe_checkpoint time ratio 0.944
+ok   55 1x512 moe_checkpoint moe / 794 MB
+ok   55 2x512 grouped_mm peak 3,615 MB
+ok   55 2x512 grouped_mm attention 1,152 MB
+ok   55 2x512 moe_checkpoint peak 3,612 MB
+ok   55 2x512 moe_checkpoint attention 1,152 MB
+ok   55 2x512 moe_checkpoint peak ratio (0.999)
+ok   55 2x512 moe_checkpoint time ratio 0.934
+ok   55 2x512 moe_checkpoint moe / 1,587 MB
+ok   56 triton-model.csv 1x128 eager 514.2 ms
+ok   56 triton-model.csv 1x128 grouped_mm 70.5 ms
+ok   56 triton-model.csv 1x128 triton_checkpoint 0.497 (0.485–0.506)
+ok   56 triton-model.csv 1x128 triton_mixed 0.481 (0.467–0.487)
+ok   56 triton-model.csv 1x512 eager 513.9 ms
+ok   56 triton-model.csv 1x512 grouped_mm 69.4 ms
+ok   56 triton-model.csv 1x512 triton_checkpoint 0.526 (0.517–0.542)
+ok   56 triton-model.csv 1x512 triton_mixed 0.514 (0.502–0.520)
+ok   56 triton-model.csv 1x2048 eager 540.2 ms
+ok   56 triton-model.csv 1x2048 grouped_mm 94.3 ms
+ok   56 triton-model.csv 1x2048 triton_checkpoint 0.675 (0.669–0.678)
+ok   56 triton-model.csv 1x2048 triton_mixed 0.701 (0.695–0.705)
+ok   56 triton-model.csv 8x512 eager 575.9 ms
+ok   56 triton-model.csv 8x512 grouped_mm 151.9 ms
+ok   56 triton-model.csv 8x512 triton_checkpoint 0.741 (0.737–0.742)
+ok   56 triton-model.csv 8x512 triton_mixed 0.756 (0.752–0.758)
+ok   56 triton-model.csv 4x2048 eager 684.6 ms
+ok   56 triton-model.csv 4x2048 grouped_mm 281.8 ms
+ok   56 triton-model.csv 4x2048 triton_checkpoint 0.817 (0.814–0.818)
+ok   56 triton-model.csv 4x2048 triton_mixed 0.826 (0.824–0.827)
+ok   56 triton-model-split.csv 1x128 grouped_mm 70.5 ms
+ok   56 triton-model-split.csv 1x128 triton_gemm_only 0.542 (0.531–0.556)
+ok   56 triton-model-split.csv 1x128 triton_checkpoint 0.488 (0.480–0.502)
+ok   56 triton-model-split.csv 1x512 grouped_mm 67.1 ms
+ok   56 triton-model-split.csv 1x512 triton_gemm_only 0.587 (0.572–0.597)
+ok   56 triton-model-split.csv 1x512 triton_checkpoint 0.532 (0.514–0.537)
+ok   56 triton-model-split.csv 1x2048 grouped_mm 93.0 ms
+ok   56 triton-model-split.csv 1x2048 triton_gemm_only 0.821 (0.815–0.825)
+ok   56 triton-model-split.csv 1x2048 triton_checkpoint 0.675 (0.668–0.677)
+ok   56 triton-model-split.csv 8x512 grouped_mm 149.8 ms
+ok   56 triton-model-split.csv 8x512 triton_gemm_only 0.889 (0.887–0.893)
+ok   56 triton-model-split.csv 8x512 triton_checkpoint 0.739 (0.737–0.741)
+ok   56 triton-model-split.csv 4x2048 grouped_mm 277.9 ms
+ok   56 triton-model-split.csv 4x2048 triton_gemm_only 0.962 (0.960–0.964)
+ok   56 triton-model-split.csv 4x2048 triton_checkpoint 0.819 (0.816–0.820)
+ok   57 128 eager logits_rel_l2 0.0305 (0.0220–0.0324)
+ok   57 128 eager argmax_agreement 0.969 (0.930–0.977)
+ok   57 128 eager grad_rel_l2_layer0 0.115 (0.082–0.197)
+ok   57 128 eager grad_rel_l2_layer12 0.102 (0.080–0.116)
+ok   57 128 eager grad_rel_l2_layer23 0.051 (0.037–0.065)
+ok   57 128 grouped_mm logits_rel_l2 0.0293 (0.0258–0.0355)
+ok   57 128 grouped_mm argmax_agreement 0.969 (0.953–0.984)
+ok   57 128 grouped_mm grad_rel_l2_layer0 0.098 (0.078–0.134)
+ok   57 128 grouped_mm grad_rel_l2_layer12 0.094 (0.071–0.138)
+ok   57 128 grouped_mm grad_rel_l2_layer23 0.050 (0.042–0.061)
+ok   57 128 moe_checkpoint logits_rel_l2 0.0272 (0.0255–0.0390)
+ok   57 128 moe_checkpoint argmax_agreement 0.965 (0.945–0.977)
+ok   57 128 moe_checkpoint grad_rel_l2_layer0 0.097 (0.089–0.146)
+ok   57 128 moe_checkpoint grad_rel_l2_layer12 0.094 (0.079–0.126)
+ok   57 128 moe_checkpoint grad_rel_l2_layer23 0.043 (0.037–0.057)
+ok   57 512 eager logits_rel_l2 0.0336 (0.0261–0.0378)
+ok   57 512 eager argmax_agreement 0.970 (0.955–0.984)
+ok   57 512 eager grad_rel_l2_layer0 0.144 (0.098–0.180)
+ok   57 512 eager grad_rel_l2_layer12 0.116 (0.099–0.152)
+ok   57 512 eager grad_rel_l2_layer23 0.053 (0.040–0.063)
+ok   57 512 grouped_mm logits_rel_l2 0.0343 (0.0264–0.0403)
+ok   57 512 grouped_mm argmax_agreement 0.968 (0.943–0.982)
+ok   57 512 grouped_mm grad_rel_l2_layer0 0.154 (0.106–0.191)
+ok   57 512 grouped_mm grad_rel_l2_layer12 0.129 (0.101–0.165)
+ok   57 512 grouped_mm grad_rel_l2_layer23 0.055 (0.041–0.074)
+ok   57 512 moe_checkpoint logits_rel_l2 0.0326 (0.0278–0.0417)
+ok   57 512 moe_checkpoint argmax_agreement 0.970 (0.959–0.979)
+ok   57 512 moe_checkpoint grad_rel_l2_layer0 0.137 (0.098–0.202)
+ok   57 512 moe_checkpoint grad_rel_l2_layer12 0.117 (0.092–0.159)
+ok   57 512 moe_checkpoint grad_rel_l2_layer23 0.054 (0.042–0.071)
+ok   58 1x128 grouped_mm step 217.3 ms
+ok   58 1x128 grouped_mm peak 417 MB
+ok   58 1x128 grouped_mm moe 199 MB
+ok   58 1x128 triton_train step 115.9 ms
+ok   58 1x128 triton_train peak 335 MB
+ok   58 1x128 triton_train moe 78 MB
+ok   58 1x128 triton_train ratio 0.541 (0.532–0.548)
+ok   58 1x128 triton_train peak ratio (0.804)
+ok   58 1x256 grouped_mm step 219.3 ms
+ok   58 1x256 grouped_mm peak 675 MB
+ok   58 1x256 grouped_mm moe 398 MB
+ok   58 1x256 triton_train step 115.7 ms
+ok   58 1x256 triton_train peak 479 MB
+ok   58 1x256 triton_train moe 157 MB
+ok   58 1x256 triton_train ratio 0.531 (0.521–0.550)
+ok   58 1x256 triton_train peak ratio (0.710)
+ok   58 1x512 grouped_mm step 221.6 ms
+ok   58 1x512 grouped_mm peak 1,329 MB
+ok   58 1x512 grouped_mm moe 796 MB
+ok   58 1x512 triton_train step 115.7 ms
+ok   58 1x512 triton_train peak 847 MB
+ok   58 1x512 triton_train moe 314 MB
+ok   58 1x512 triton_train ratio 0.525 (0.516–0.533)
+ok   58 1x512 triton_train peak ratio (0.637)
+ok   58 2x512 grouped_mm step 237.4 ms
+ok   58 2x512 grouped_mm peak 2,657 MB
+ok   58 2x512 grouped_mm moe 1,591 MB
+ok   58 2x512 triton_train step 159.0 ms
+ok   58 2x512 triton_train peak 1,693 MB
+ok   58 2x512 triton_train moe 627 MB
+ok   58 2x512 triton_train ratio 0.674 (0.658–0.681)
+ok   58 2x512 triton_train peak ratio (0.637)
+ok   58 1x1024 grouped_mm step 235.4 ms
+ok   58 1x1024 grouped_mm peak 2,657 MB
+ok   58 1x1024 grouped_mm moe 1,591 MB
+ok   58 1x1024 triton_train step 160.6 ms
+ok   58 1x1024 triton_train peak 1,693 MB
+ok   58 1x1024 triton_train moe 627 MB
+ok   58 1x1024 triton_train ratio 0.682 (0.668–0.689)
+ok   58 1x1024 triton_train peak ratio (0.637)
+ok   58/60 triton-train-alone.csv 3x512 step 198.1 ms
+ok   58/60 triton-train-alone.csv 3x512 total 7.49 GiB
+ok   58/60 triton-train-alone.csv 4x512 step 248.2 ms
+ok   58/60 triton-train-alone.csv 4x512 total 8.30 GiB
+ok   58/60 triton-train-alone.csv 2x1024 step 254.9 ms
+ok   58/60 triton-train-alone.csv 2x1024 total 8.30 GiB
+ok   58/60 triton-train-alone.csv 5x512 step 400.1 ms
+ok   58/60 triton-train-alone.csv 5x512 total 9.12 GiB
+ok   58/60 triton-train-alone.csv 6x512 step 843.4 ms
+ok   58/60 triton-train-alone.csv 6x512 total 9.95 GiB
+ok   58/60 triton-train-alone.csv 7x512 step 3,467.0 ms
+ok   58/60 triton-train-alone.csv 7x512 total 10.78 GiB
+ok   58/60 triton-train-alone.csv 8x512 step 5,399.2 ms
+ok   58/60 triton-train-alone.csv 8x512 total 11.60 GiB
+ok   58/60 triton-train-keep-alone.csv 4x512 step 256.4 ms
+ok   58/60 triton-train-keep-alone.csv 4x512 total 7.17 GiB
+ok   58/60 triton-train-keep-alone.csv 5x512 step 342.5 ms
+ok   58/60 triton-train-keep-alone.csv 5x512 total 7.72 GiB
+ok   58/60 triton-train-keep-alone.csv 6x512 step 427.6 ms
+ok   58/60 triton-train-keep-alone.csv 6x512 total 8.26 GiB
+ok   58/60 triton-train-keep-alone.csv 7x512 step 569.5 ms
+ok   58/60 triton-train-keep-alone.csv 7x512 total 8.81 GiB
+ok   58/60 triton-train-keep-alone.csv 8x512 step 697.1 ms
+ok   58/60 triton-train-keep-alone.csv 8x512 total 9.35 GiB
+ok   58/60 triton-train-keep-alone.csv 9x512 step 985.5 ms
+ok   58/60 triton-train-keep-alone.csv 9x512 total 9.90 GiB
+ok   59 grouped_mm train | 2.296 | 2.120 | 2.131 |
+ok   59 grouped_mm held out 2.2911 / 2.2670
+ok   59 grouped_mm seconds 42.5 s
+ok   59 grouped_mm_again train | 2.296 | 2.120 | 2.131 |
+ok   59 grouped_mm_again held out 2.2907 / 2.2670
+ok   59 grouped_mm_again seconds 42.3 s
+ok   59 triton_train train | 2.296 | 2.120 | 2.131 |
+ok   59 triton_train held out 2.2910 / 2.2674
+ok   59 triton_train seconds 26.6 s
+ok   60 1x128 grouped_mm step 216.9 ms, 1.000 (1.000–1.000)
+ok   60 1x128 grouped_mm peak 417 MB (1.000)
+ok   60 1x128 grouped_mm moe 199 MB |
+ok   60 1x128 triton_train step 116.4 ms, 0.540 (0.529–0.548)
+ok   60 1x128 triton_train peak 335 MB (0.804)
+ok   60 1x128 triton_train moe 78 MB |
+ok   60 1x128 triton_train_output step 117.1 ms, 0.541 (0.529–0.554)
+ok   60 1x128 triton_train_output peak 311 MB (0.746)
+ok   60 1x128 triton_train_output moe 54 MB |
+ok   60 1x128 triton_train_none step 120.4 ms, 0.561 (0.538–0.581)
+ok   60 1x128 triton_train_none peak 288 MB (0.690)
+ok   60 1x128 triton_train_none moe 6 MB |
+ok   60 1x512 grouped_mm step 218.7 ms, 1.000 (1.000–1.000)
+ok   60 1x512 grouped_mm peak 1,329 MB (1.000)
+ok   60 1x512 grouped_mm moe 796 MB |
+ok   60 1x512 triton_train step 116.2 ms, 0.536 (0.524–0.539)
+ok   60 1x512 triton_train peak 847 MB (0.637)
+ok   60 1x512 triton_train moe 314 MB |
+ok   60 1x512 triton_train_output step 117.4 ms, 0.536 (0.526–0.546)
+ok   60 1x512 triton_train_output peak 751 MB (0.565)
+ok   60 1x512 triton_train_output moe 218 MB |
+ok   60 1x512 triton_train_none step 119.6 ms, 0.549 (0.539–0.556)
+ok   60 1x512 triton_train_none peak 559 MB (0.421)
+ok   60 1x512 triton_train_none moe 26 MB |
+ok   60 2x512 grouped_mm step 236.0 ms, 1.000 (1.000–1.000)
+ok   60 2x512 grouped_mm peak 2,657 MB (1.000)
+ok   60 2x512 grouped_mm moe 1,591 MB |
+ok   60 2x512 triton_train step 158.6 ms, 0.673 (0.665–0.684)
+ok   60 2x512 triton_train peak 1,693 MB (0.637)
+ok   60 2x512 triton_train moe 627 MB |
+ok   60 2x512 triton_train_output step 160.9 ms, 0.685 (0.672–0.695)
+ok   60 2x512 triton_train_output peak 1,501 MB (0.565)
+ok   60 2x512 triton_train_output moe 435 MB |
+ok   60 2x512 triton_train_none step 164.8 ms, 0.701 (0.691–0.713)
+ok   60 2x512 triton_train_none peak 1,117 MB (0.420)
+ok   60 2x512 triton_train_none moe 51 MB |
+ok   60 1x1024 grouped_mm step 238.1 ms, 1.000 (1.000–1.000)
+ok   60 1x1024 grouped_mm peak 2,657 MB (1.000)
+ok   60 1x1024 grouped_mm moe 1,591 MB |
+ok   60 1x1024 triton_train step 161.8 ms, 0.681 (0.670–0.687)
+ok   60 1x1024 triton_train peak 1,693 MB (0.637)
+ok   60 1x1024 triton_train moe 627 MB |
+ok   60 1x1024 triton_train_output step 163.5 ms, 0.689 (0.679–0.696)
+ok   60 1x1024 triton_train_output peak 1,501 MB (0.565)
+ok   60 1x1024 triton_train_output moe 435 MB |
+ok   60 1x1024 triton_train_none step 167.4 ms, 0.704 (0.697–0.711)
+ok   60 1x1024 triton_train_none peak 1,117 MB (0.421)
+ok   60 1x1024 triton_train_none moe 51 MB |
+ok   60 1x128 grouped_mm step 219.3 ms, 1.000 (1.000–1.000)
+ok   60 1x128 grouped_mm peak 417 MB (1.000)
+ok   60 1x128 grouped_mm moe 199 MB |
+ok   60 1x128 grouped_mm_checkpointed step 279.9 ms, 1.289 (1.251–1.302)
+ok   60 1x128 grouped_mm_checkpointed peak 288 MB (0.690)
+ok   60 1x128 grouped_mm_checkpointed moe 6 MB |
+ok   60 1x128 triton_train_none step 123.6 ms, 0.563 (0.551–0.579)
+ok   60 1x128 triton_train_none peak 288 MB (0.690)
+ok   60 1x128 triton_train_none moe 6 MB |
+ok   60 1x512 grouped_mm step 223.3 ms, 1.000 (1.000–1.000)
+ok   60 1x512 grouped_mm peak 1,329 MB (1.000)
+ok   60 1x512 grouped_mm moe 796 MB |
+ok   60 1x512 grouped_mm_checkpointed step 284.7 ms, 1.275 (1.248–1.292)
+ok   60 1x512 grouped_mm_checkpointed peak 558 MB (0.420)
+ok   60 1x512 grouped_mm_checkpointed moe 25 MB |
+ok   60 1x512 triton_train_none step 122.6 ms, 0.548 (0.542–0.555)
+ok   60 1x512 triton_train_none peak 559 MB (0.421)
+ok   60 1x512 triton_train_none moe 26 MB |
+ok   60 2x512 grouped_mm step 237.2 ms, 1.000 (1.000–1.000)
+ok   60 2x512 grouped_mm peak 2,657 MB (1.000)
+ok   60 2x512 grouped_mm moe 1,591 MB |
+ok   60 2x512 grouped_mm_checkpointed step 300.6 ms, 1.257 (1.227–1.294)
+ok   60 2x512 grouped_mm_checkpointed peak 1,117 MB (0.420)
+ok   60 2x512 grouped_mm_checkpointed moe 51 MB |
+ok   60 2x512 triton_train_none step 168.0 ms, 0.709 (0.694–0.717)
+ok   60 2x512 triton_train_none peak 1,117 MB (0.420)
+ok   60 2x512 triton_train_none moe 51 MB |
+ok   60 1x128 grouped_mm step 219.8 ms, 1.000 (1.000–1.000)
+ok   60 1x128 grouped_mm peak 417 MB (1.000)
+ok   60 1x128 grouped_mm moe 199 MB |
+ok   60 1x128 triton_gemm_only step 125.8 ms, 0.579 (0.563–0.584)
+ok   60 1x128 triton_gemm_only peak 417 MB (1.000)
+ok   60 1x128 triton_gemm_only moe 199 MB |
+ok   60 1x128 triton_train step 119.2 ms, 0.547 (0.535–0.562)
+ok   60 1x128 triton_train peak 335 MB (0.804)
+ok   60 1x128 triton_train moe 78 MB |
+ok   60 1x128 triton_train_none step 122.1 ms, 0.560 (0.549–0.564)
+ok   60 1x128 triton_train_none peak 288 MB (0.690)
+ok   60 1x128 triton_train_none moe 6 MB |
+ok   60 1x512 grouped_mm step 223.3 ms, 1.000 (1.000–1.000)
+ok   60 1x512 grouped_mm peak 1,329 MB (1.000)
+ok   60 1x512 grouped_mm moe 796 MB |
+ok   60 1x512 triton_gemm_only step 127.5 ms, 0.568 (0.562–0.580)
+ok   60 1x512 triton_gemm_only peak 1,329 MB (1.000)
+ok   60 1x512 triton_gemm_only moe 796 MB |
+ok   60 1x512 triton_train step 118.6 ms, 0.534 (0.525–0.542)
+ok   60 1x512 triton_train peak 847 MB (0.637)
+ok   60 1x512 triton_train moe 314 MB |
+ok   60 1x512 triton_train_none step 122.2 ms, 0.546 (0.536–0.556)
+ok   60 1x512 triton_train_none peak 559 MB (0.421)
+ok   60 1x512 triton_train_none moe 26 MB |
+ok   60 2x512 grouped_mm step 239.6 ms, 1.000 (1.000–1.000)
+ok   60 2x512 grouped_mm peak 2,657 MB (1.000)
+ok   60 2x512 grouped_mm moe 1,591 MB |
+ok   60 2x512 triton_gemm_only step 165.7 ms, 0.691 (0.682–0.703)
+ok   60 2x512 triton_gemm_only peak 2,657 MB (1.000)
+ok   60 2x512 triton_gemm_only moe 1,591 MB |
+ok   60 2x512 triton_train step 161.6 ms, 0.675 (0.665–0.680)
+ok   60 2x512 triton_train peak 1,693 MB (0.637)
+ok   60 2x512 triton_train moe 627 MB |
+ok   60 2x512 triton_train_none step 167.8 ms, 0.703 (0.693–0.710)
+ok   60 2x512 triton_train_none peak 1,117 MB (0.420)
+ok   60 2x512 triton_train_none moe 51 MB |
+ok   60 1x128 grouped_mm step 219.3 ms, 1.000 (1.000–1.000)
+ok   60 1x128 grouped_mm peak 417 MB (1.000)
+ok   60 1x128 grouped_mm moe 199 MB |
+ok   60 1x128 triton_gemm_only step 126.7 ms, 0.579 (0.567–0.594)
+ok   60 1x128 triton_gemm_only peak 417 MB (1.000)
+ok   60 1x128 triton_gemm_only moe 199 MB |
+ok   60 1x128 triton_train step 111.6 ms, 0.509 (0.502–0.518)
+ok   60 1x128 triton_train peak 335 MB (0.804)
+ok   60 1x128 triton_train moe 78 MB |
+ok   60 1x128 triton_train_none step 115.0 ms, 0.523 (0.510–0.529)
+ok   60 1x128 triton_train_none peak 288 MB (0.690)
+ok   60 1x128 triton_train_none moe 6 MB |
+ok   60 1x512 grouped_mm step 221.9 ms, 1.000 (1.000–1.000)
+ok   60 1x512 grouped_mm peak 1,329 MB (1.000)
+ok   60 1x512 grouped_mm moe 796 MB |
+ok   60 1x512 triton_gemm_only step 126.2 ms, 0.570 (0.561–0.584)
+ok   60 1x512 triton_gemm_only peak 1,329 MB (1.000)
+ok   60 1x512 triton_gemm_only moe 796 MB |
+ok   60 1x512 triton_train step 111.7 ms, 0.505 (0.496–0.508)
+ok   60 1x512 triton_train peak 847 MB (0.637)
+ok   60 1x512 triton_train moe 314 MB |
+ok   60 1x512 triton_train_none step 114.7 ms, 0.520 (0.512–0.527)
+ok   60 1x512 triton_train_none peak 559 MB (0.421)
+ok   60 1x512 triton_train_none moe 26 MB |
+ok   60 2x512 grouped_mm step 239.7 ms, 1.000 (1.000–1.000)
+ok   60 2x512 grouped_mm peak 2,657 MB (1.000)
+ok   60 2x512 grouped_mm moe 1,591 MB |
+ok   60 2x512 triton_gemm_only step 165.3 ms, 0.690 (0.684–0.699)
+ok   60 2x512 triton_gemm_only peak 2,657 MB (1.000)
+ok   60 2x512 triton_gemm_only moe 1,591 MB |
+ok   60 2x512 triton_train step 149.6 ms, 0.624 (0.617–0.632)
+ok   60 2x512 triton_train peak 1,693 MB (0.637)
+ok   60 2x512 triton_train moe 627 MB |
+ok   60 2x512 triton_train_none step 154.5 ms, 0.645 (0.640–0.651)
+ok   60 2x512 triton_train_none peak 1,117 MB (0.420)
+ok   60 2x512 triton_train_none moe 51 MB |
+ok   60 1x1024 grouped_mm step 238.3 ms, 1.000 (1.000–1.000)
+ok   60 1x1024 grouped_mm peak 2,657 MB (1.000)
+ok   60 1x1024 grouped_mm moe 1,591 MB |
+ok   60 1x1024 triton_gemm_only step 167.1 ms, 0.704 (0.693–0.708)
+ok   60 1x1024 triton_gemm_only peak 2,657 MB (1.000)
+ok   60 1x1024 triton_gemm_only moe 1,591 MB |
+ok   60 1x1024 triton_train step 151.8 ms, 0.638 (0.628–0.642)
+ok   60 1x1024 triton_train peak 1,693 MB (0.637)
+ok   60 1x1024 triton_train moe 627 MB |
+ok   60 1x1024 triton_train_none step 157.2 ms, 0.659 (0.649–0.663)
+ok   60 1x1024 triton_train_none peak 1,117 MB (0.421)
+ok   60 1x1024 triton_train_none moe 51 MB |
+ok   60 1x128 grouped_mm step 213.4 ms, 1.000 (1.000–1.000)
+ok   60 1x128 grouped_mm peak 417 MB (1.000)
+ok   60 1x128 grouped_mm moe 199 MB |
+ok   60 1x128 padded_bmm step 128.3 ms, 0.601 (0.587–0.607)
+ok   60 1x128 padded_bmm peak 702 MB (1.681)
+ok   60 1x128 padded_bmm moe 484 MB |
+ok   60 1x128 triton_gemm_only step 125.5 ms, 0.586 (0.571–0.591)
+ok   60 1x128 triton_gemm_only peak 417 MB (1.000)
+ok   60 1x128 triton_gemm_only moe 199 MB |
+ok   60 1x128 triton_train_none step 114.5 ms, 0.536 (0.521–0.539)
+ok   60 1x128 triton_train_none peak 288 MB (0.690)
+ok   60 1x128 triton_train_none moe 6 MB |
+ok   60 1x512 grouped_mm step 220.6 ms, 1.000 (1.000–1.000)
+ok   60 1x512 grouped_mm peak 1,329 MB (1.000)
+ok   60 1x512 grouped_mm moe 796 MB |
+ok   60 1x512 padded_bmm step 164.8 ms, 0.747 (0.730–0.760)
+ok   60 1x512 padded_bmm peak 2,466 MB (1.856)
+ok   60 1x512 padded_bmm moe 1,926 MB |
+ok   60 1x512 triton_gemm_only step 127.8 ms, 0.579 (0.570–0.590)
+ok   60 1x512 triton_gemm_only peak 1,329 MB (1.000)
+ok   60 1x512 triton_gemm_only moe 796 MB |
+ok   60 1x512 triton_train_none step 113.7 ms, 0.517 (0.504–0.521)
+ok   60 1x512 triton_train_none peak 559 MB (0.421)
+ok   60 1x512 triton_train_none moe 26 MB |
+ok   60 1x128 grouped_mm step 220.1 ms, 1.000 (1.000–1.000)
+ok   60 1x128 grouped_mm peak 417 MB (1.000)
+ok   60 1x128 grouped_mm moe 199 MB |
+ok   60 1x128 triton_gemm_only step 126.0 ms, 0.580 (0.562–0.585)
+ok   60 1x128 triton_gemm_only peak 417 MB (1.000)
+ok   60 1x128 triton_gemm_only moe 199 MB |
+ok   60 1x128 triton_train step 109.6 ms, 0.504 (0.491–0.516)
+ok   60 1x128 triton_train peak 335 MB (0.804)
+ok   60 1x128 triton_train moe 78 MB |
+ok   60 1x128 triton_train_none step 112.6 ms, 0.519 (0.506–0.532)
+ok   60 1x128 triton_train_none peak 288 MB (0.690)
+ok   60 1x128 triton_train_none moe 6 MB |
+ok   60 1x512 grouped_mm step 222.6 ms, 1.000 (1.000–1.000)
+ok   60 1x512 grouped_mm peak 1,329 MB (1.000)
+ok   60 1x512 grouped_mm moe 796 MB |
+ok   60 1x512 triton_gemm_only step 126.4 ms, 0.571 (0.562–0.579)
+ok   60 1x512 triton_gemm_only peak 1,329 MB (1.000)
+ok   60 1x512 triton_gemm_only moe 796 MB |
+ok   60 1x512 triton_train step 109.3 ms, 0.490 (0.482–0.498)
+ok   60 1x512 triton_train peak 847 MB (0.637)
+ok   60 1x512 triton_train moe 314 MB |
+ok   60 1x512 triton_train_none step 111.6 ms, 0.501 (0.498–0.510)
+ok   60 1x512 triton_train_none peak 559 MB (0.421)
+ok   60 1x512 triton_train_none moe 26 MB |
+ok   60 2x512 grouped_mm step 237.6 ms, 1.000 (1.000–1.000)
+ok   60 2x512 grouped_mm peak 2,657 MB (1.000)
+ok   60 2x512 grouped_mm moe 1,591 MB |
+ok   60 2x512 triton_gemm_only step 159.0 ms, 0.670 (0.661–0.679)
+ok   60 2x512 triton_gemm_only peak 2,657 MB (1.000)
+ok   60 2x512 triton_gemm_only moe 1,591 MB |
+ok   60 2x512 triton_train step 142.7 ms, 0.602 (0.593–0.613)
+ok   60 2x512 triton_train peak 1,693 MB (0.637)
+ok   60 2x512 triton_train moe 627 MB |
+ok   60 2x512 triton_train_none step 147.7 ms, 0.619 (0.610–0.629)
+ok   60 2x512 triton_train_none peak 1,117 MB (0.420)
+ok   60 2x512 triton_train_none moe 51 MB |
+ok   60 1x1024 grouped_mm step 239.8 ms, 1.000 (1.000–1.000)
+ok   60 1x1024 grouped_mm peak 2,657 MB (1.000)
+ok   60 1x1024 grouped_mm moe 1,591 MB |
+ok   60 1x1024 triton_gemm_only step 161.5 ms, 0.673 (0.666–0.680)
+ok   60 1x1024 triton_gemm_only peak 2,657 MB (1.000)
+ok   60 1x1024 triton_gemm_only moe 1,591 MB |
+ok   60 1x1024 triton_train step 144.8 ms, 0.605 (0.600–0.613)
+ok   60 1x1024 triton_train peak 1,693 MB (0.637)
+ok   60 1x1024 triton_train moe 627 MB |
+ok   60 1x1024 triton_train_none step 149.6 ms, 0.625 (0.620–0.631)
+ok   60 1x1024 triton_train_none peak 1,117 MB (0.421)
+ok   60 1x1024 triton_train_none moe 51 MB |
+ok   60 1x128 grouped_mm step 224.4 ms, 1.000 (1.000–1.000)
+ok   60 1x128 grouped_mm peak 417 MB (1.000)
+ok   60 1x128 grouped_mm moe 199 MB |
+ok   60 1x128 triton_gemm_only step 127.0 ms, 0.576 (0.550–0.588)
+ok   60 1x128 triton_gemm_only peak 417 MB (1.000)
+ok   60 1x128 triton_gemm_only moe 199 MB |
+ok   60 1x128 triton_train_projected step 112.3 ms, 0.499 (0.489–0.511)
+ok   60 1x128 triton_train_projected peak 359 MB (0.861)
+ok   60 1x128 triton_train_projected moe 102 MB |
+ok   60 1x128 triton_train step 114.1 ms, 0.511 (0.495–0.529)
+ok   60 1x128 triton_train peak 335 MB (0.804)
+ok   60 1x128 triton_train moe 78 MB |
+ok   60 1x128 triton_train_output step 114.4 ms, 0.511 (0.494–0.525)
+ok   60 1x128 triton_train_output peak 311 MB (0.746)
+ok   60 1x128 triton_train_output moe 54 MB |
+ok   60 1x128 triton_train_none step 115.0 ms, 0.517 (0.502–0.529)
+ok   60 1x128 triton_train_none peak 288 MB (0.690)
+ok   60 1x128 triton_train_none moe 6 MB |
+ok   60 1x512 grouped_mm step 227.3 ms, 1.000 (1.000–1.000)
+ok   60 1x512 grouped_mm peak 1,329 MB (1.000)
+ok   60 1x512 grouped_mm moe 796 MB |
+ok   60 1x512 triton_gemm_only step 127.2 ms, 0.562 (0.553–0.576)
+ok   60 1x512 triton_gemm_only peak 1,329 MB (1.000)
+ok   60 1x512 triton_gemm_only moe 796 MB |
+ok   60 1x512 triton_train_projected step 110.2 ms, 0.486 (0.481–0.495)
+ok   60 1x512 triton_train_projected peak 943 MB (0.710)
+ok   60 1x512 triton_train_projected moe 410 MB |
+ok   60 1x512 triton_train step 109.5 ms, 0.484 (0.477–0.491)
+ok   60 1x512 triton_train peak 847 MB (0.637)
+ok   60 1x512 triton_train moe 314 MB |
+ok   60 1x512 triton_train_output step 110.6 ms, 0.491 (0.483–0.497)
+ok   60 1x512 triton_train_output peak 751 MB (0.565)
+ok   60 1x512 triton_train_output moe 218 MB |
+ok   60 1x512 triton_train_none step 112.9 ms, 0.499 (0.492–0.506)
+ok   60 1x512 triton_train_none peak 559 MB (0.421)
+ok   60 1x512 triton_train_none moe 26 MB |
+ok   60 2x512 grouped_mm step 244.7 ms, 1.000 (1.000–1.000)
+ok   60 2x512 grouped_mm peak 2,657 MB (1.000)
+ok   60 2x512 grouped_mm moe 1,591 MB |
+ok   60 2x512 triton_gemm_only step 165.2 ms, 0.668 (0.656–0.681)
+ok   60 2x512 triton_gemm_only peak 2,657 MB (1.000)
+ok   60 2x512 triton_gemm_only moe 1,591 MB |
+ok   60 2x512 triton_train_projected step 140.2 ms, 0.573 (0.559–0.582)
+ok   60 2x512 triton_train_projected peak 1,885 MB (0.710)
+ok   60 2x512 triton_train_projected moe 819 MB |
+ok   60 2x512 triton_train step 149.5 ms, 0.601 (0.586–0.611)
+ok   60 2x512 triton_train peak 1,693 MB (0.637)
+ok   60 2x512 triton_train moe 627 MB |
+ok   60 2x512 triton_train_output step 151.4 ms, 0.607 (0.583–0.622)
+ok   60 2x512 triton_train_output peak 1,501 MB (0.565)
+ok   60 2x512 triton_train_output moe 435 MB |
+ok   60 2x512 triton_train_none step 155.1 ms, 0.616 (0.597–0.636)
+ok   60 2x512 triton_train_none peak 1,117 MB (0.420)
+ok   60 2x512 triton_train_none moe 51 MB |
+ok   60 1x1024 grouped_mm step 260.4 ms, 1.000 (1.000–1.000)
+ok   60 1x1024 grouped_mm peak 2,657 MB (1.000)
+ok   60 1x1024 grouped_mm moe 1,591 MB |
+ok   60 1x1024 triton_gemm_only step 169.5 ms, 0.655 (0.643–0.661)
+ok   60 1x1024 triton_gemm_only peak 2,657 MB (1.000)
+ok   60 1x1024 triton_gemm_only moe 1,591 MB |
+ok   60 1x1024 triton_train_projected step 145.9 ms, 0.563 (0.552–0.568)
+ok   60 1x1024 triton_train_projected peak 1,885 MB (0.710)
+ok   60 1x1024 triton_train_projected moe 819 MB |
+ok   60 1x1024 triton_train step 152.2 ms, 0.584 (0.580–0.593)
+ok   60 1x1024 triton_train peak 1,693 MB (0.637)
+ok   60 1x1024 triton_train moe 627 MB |
+ok   60 1x1024 triton_train_output step 154.1 ms, 0.593 (0.583–0.597)
+ok   60 1x1024 triton_train_output peak 1,501 MB (0.565)
+ok   60 1x1024 triton_train_output moe 435 MB |
+ok   60 1x1024 triton_train_none step 158.1 ms, 0.607 (0.599–0.613)
+ok   60 1x1024 triton_train_none peak 1,117 MB (0.421)
+ok   60 1x1024 triton_train_none moe 51 MB |
+ok   61 1 torch_grouped_mm forward time 242 µs
+ok   61 1 loop_mm forward time 212 µs
+ok   61 1 loop_mm forward ratio 0.878 (0.840–0.898)
+ok   61 1 padded_bmm forward time 417 µs
+ok   61 1 padded_bmm forward ratio 1.712 (1.629–1.770)
+ok   61 1 triton forward time 85 µs
+ok   61 1 triton forward ratio 0.347 (0.329–0.366)
+ok   61 1 torch_grouped_mm forward+backward time 1,130 µs
+ok   61 1 padded_bmm forward+backward time 1,014 µs
+ok   61 1 padded_bmm forward+backward ratio 0.893 (0.863–0.934)
+ok   61 1 triton forward+backward time 276 µs
+ok   61 1 triton forward+backward ratio 0.244 (0.238–0.251)
+ok   61 16 torch_grouped_mm forward time 760 µs
+ok   61 16 loop_mm forward time 1,031 µs
+ok   61 16 loop_mm forward ratio 1.358 (1.328–1.391)
+ok   61 16 padded_bmm forward time 410 µs
+ok   61 16 padded_bmm forward ratio 0.543 (0.523–0.563)
+ok   61 16 triton forward time 135 µs
+ok   61 16 triton forward ratio 0.178 (0.171–0.184)
+ok   61 16 torch_grouped_mm forward+backward time 2,280 µs
+ok   61 16 padded_bmm forward+backward time 940 µs
+ok   61 16 padded_bmm forward+backward ratio 0.411 (0.399–0.445)
+ok   61 16 triton forward+backward time 391 µs
+ok   61 16 triton forward+backward ratio 0.171 (0.165–0.177)
+ok   61 128 torch_grouped_mm forward time 822 µs
+ok   61 128 loop_mm forward time 1,118 µs
+ok   61 128 loop_mm forward ratio 1.372 (1.329–1.405)
+ok   61 128 padded_bmm forward time 414 µs
+ok   61 128 padded_bmm forward ratio 0.495 (0.484–0.521)
+ok   61 128 triton forward time 144 µs
+ok   61 128 triton forward ratio 0.175 (0.170–0.182)
+ok   61 128 torch_grouped_mm forward+backward time 2,446 µs
+ok   61 128 padded_bmm forward+backward time 1,097 µs
+ok   61 128 padded_bmm forward+backward ratio 0.452 (0.433–0.464)
+ok   61 128 triton forward+backward time 452 µs
+ok   61 128 triton forward+backward ratio 0.185 (0.177–0.190)
+ok   61 512 torch_grouped_mm forward time 750 µs
+ok   61 512 loop_mm forward time 980 µs
+ok   61 512 loop_mm forward ratio 1.307 (1.278–1.339)
+ok   61 512 padded_bmm forward time 688 µs
+ok   61 512 padded_bmm forward ratio 0.912 (0.894–0.934)
+ok   61 512 triton forward time 247 µs
+ok   61 512 triton forward ratio 0.331 (0.324–0.336)
+ok   61 512 torch_grouped_mm forward+backward time 2,271 µs
+ok   61 512 padded_bmm forward+backward time 1,746 µs
+ok   61 512 padded_bmm forward+backward ratio 0.774 (0.748–0.788)
+ok   61 512 triton forward+backward time 834 µs
+ok   61 512 triton forward+backward ratio 0.368 (0.355–0.376)
+ok   61 2048 torch_grouped_mm forward time 1,161 µs
+ok   61 2048 loop_mm forward time 1,083 µs
+ok   61 2048 loop_mm forward ratio 0.928 (0.908–0.967)
+ok   61 2048 padded_bmm forward time 2,199 µs
+ok   61 2048 padded_bmm forward ratio 1.919 (1.835–1.957)
+ok   61 2048 triton forward time 762 µs
+ok   61 2048 triton forward ratio 0.656 (0.645–0.669)
+ok   61 2048 torch_grouped_mm forward+backward time 3,408 µs
+ok   61 2048 padded_bmm forward+backward time 5,851 µs
+ok   61 2048 padded_bmm forward+backward ratio 1.732 (1.685–1.743)
+ok   61 2048 triton forward+backward time 2,769 µs
+ok   61 2048 triton forward+backward ratio 0.818 (0.801–0.824)
+ok   62 1x128 padded_bmm 0.593 (0.587–0.602)
+ok   62 1x128 triton_gemm_only 0.538 (0.530–0.545)
+ok   62 1x128 triton_checkpoint 0.490 (0.481–0.494)
+ok   62 1x512 padded_bmm 0.671 (0.655–0.678)
+ok   62 1x512 triton_gemm_only 0.582 (0.567–0.592)
+ok   62 1x512 triton_checkpoint 0.526 (0.505–0.532)
+ok   62 1x2048 padded_bmm 1.406 (1.395–1.409)
+ok   62 1x2048 triton_gemm_only 0.825 (0.815–0.827)
+ok   62 1x2048 triton_checkpoint 0.679 (0.673–0.683)
+ok   62 8x512 padded_bmm 1.546 (1.541–1.549)
+ok   62 8x512 triton_gemm_only 0.894 (0.890–0.896)
+ok   62 8x512 triton_checkpoint 0.742 (0.739–0.744)
+ok   62 4x2048 padded_bmm 1.649 (1.647–1.650)
+ok   62 4x2048 triton_gemm_only 0.964 (0.962–0.965)
+ok   62 4x2048 triton_checkpoint 0.820 (0.819–0.821)
+ok   63 ('granite', '2048', 'grouped_mm') time 7.73–8.05 ms
+ok   63 ('granite', '2048', 'padded_bmm') time 11.31–14.49 ms
+ok   63 ('granite', '2048', 'padded_bmm') ratio 1.402–1.870
+ok   63 ('granite', '2048', 'padded_bmm') peak ratio (2.205–3.479)
+ok   63 ('granite', '2048', 'triton_fused') time 4.51–4.64 ms
+ok   63 ('granite', '2048', 'triton_fused') ratio 0.560–0.591
+ok   63 ('granite', '2048', 'triton_fused') peak ratio (0.934–0.934)
+ok   63 ('granite', '2048', 'triton_fused_keep_none') time 4.94–5.10 ms
+ok   63 ('granite', '2048', 'triton_fused_keep_none') ratio 0.616–0.651
+ok   63 ('granite', '2048', 'triton_fused_keep_none') peak ratio (0.548–0.548)
+ok   63 ('granite', '2048', 'triton_gemm_only') time 5.64–5.74 ms
+ok   63 ('granite', '2048', 'triton_gemm_only') ratio 0.697–0.734
+ok   63 ('granite', '2048', 'triton_gemm_only') peak ratio (1.000–1.000)
+ok   63 ('granite', '512', 'grouped_mm') time 5.75–8.15 ms
+ok   63 ('granite', '512', 'padded_bmm') time 4.25–5.27 ms
+ok   63 ('granite', '512', 'padded_bmm') ratio 0.657–0.824
+ok   63 ('granite', '512', 'padded_bmm') peak ratio (3.603–3.969)
+ok   63 ('granite', '512', 'triton_fused') time 1.50–1.83 ms
+ok   63 ('granite', '512', 'triton_fused') ratio 0.227–0.265
+ok   63 ('granite', '512', 'triton_fused') peak ratio (1.258–1.258)
+ok   63 ('granite', '512', 'triton_fused_keep_none') time 1.61–1.95 ms
+ok   63 ('granite', '512', 'triton_fused_keep_none') ratio 0.246–0.281
+ok   63 ('granite', '512', 'triton_fused_keep_none') peak ratio (0.738–0.738)
+ok   63 ('granite', '512', 'triton_gemm_only') time 2.13–2.99 ms
+ok   63 ('granite', '512', 'triton_gemm_only') ratio 0.351–0.371
+ok   63 ('granite', '512', 'triton_gemm_only') peak ratio (0.999–0.999)
+ok   63 ('qwen36', '2048', 'grouped_mm') time 30.05–33.31 ms
+ok   63 ('qwen36', '2048', 'triton_fused') time 15.09–15.25 ms
+ok   63 ('qwen36', '2048', 'triton_fused') ratio 0.460–0.499
+ok   63 ('qwen36', '2048', 'triton_fused') peak ratio (1.209–1.209)
+ok   63 ('qwen36', '2048', 'triton_fused_keep_none') time 16.24–16.42 ms
+ok   63 ('qwen36', '2048', 'triton_fused_keep_none') ratio 0.493–0.543
+ok   63 ('qwen36', '2048', 'triton_fused_keep_none') peak ratio (0.684–0.684)
+ok   63 ('qwen36', '2048', 'triton_gemm_only') time 15.05–15.08 ms
+ok   63 ('qwen36', '2048', 'triton_gemm_only') ratio 0.453–0.505
+ok   63 ('qwen36', '2048', 'triton_gemm_only') peak ratio (0.999–0.999)
+ok   63 ('qwen36', '512', 'grouped_mm') time 22.46–26.79 ms
+ok   63 ('qwen36', '512', 'triton_fused') time 9.08–9.47 ms
+ok   63 ('qwen36', '512', 'triton_fused') ratio 0.356–0.404
+ok   63 ('qwen36', '512', 'triton_fused') peak ratio (1.209–1.209)
+ok   63 ('qwen36', '512', 'triton_fused_keep_none') time 9.70–10.12 ms
+ok   63 ('qwen36', '512', 'triton_fused_keep_none') ratio 0.380–0.430
+ok   63 ('qwen36', '512', 'triton_fused_keep_none') peak ratio (0.684–0.684)
+ok   63 ('qwen36', '512', 'triton_gemm_only') time 8.06–8.34 ms
+ok   63 ('qwen36', '512', 'triton_gemm_only') ratio 0.312–0.355
+ok   63 ('qwen36', '512', 'triton_gemm_only') peak ratio (0.999–0.999)
+ok   63 projected ('granite', '2048', 'triton_fused') ratio 0.565–0.593
+ok   63 projected ('granite', '2048', 'triton_fused_keep_projected') ratio 0.500–0.529
+ok   63 projected ('granite', '2048', 'triton_gemm_only') ratio 0.703–0.743
+ok   63 projected ('granite', '512', 'triton_fused') ratio 0.254–0.261
+ok   63 projected ('granite', '512', 'triton_fused_keep_projected') ratio 0.235–0.242
+ok   63 projected ('granite', '512', 'triton_gemm_only') ratio 0.363–0.376
+ok   63 projected ('qwen36', '2048', 'triton_fused') ratio 0.467–0.486
+ok   63 projected ('qwen36', '2048', 'triton_fused_keep_projected') ratio 0.375–0.388
+ok   63 projected ('qwen36', '2048', 'triton_gemm_only') ratio 0.467–0.482
+ok   63 projected ('qwen36', '512', 'triton_fused') ratio 0.352–0.389
+ok   63 projected ('qwen36', '512', 'triton_fused_keep_projected') ratio 0.271–0.301
+ok   63 projected ('qwen36', '512', 'triton_gemm_only') ratio 0.312–0.348
+ok   59 long 0 grouped_mm train | 2.176 | 1.703 | 0.955 |
+ok   59 long 0 grouped_mm held out 2.2744 / 2.4081 / 2.7843
+ok   59 long 0 grouped_mm_again train | 2.176 | 1.703 | 0.955 |
+ok   59 long 0 grouped_mm_again held out 2.2743 / 2.4073 / 2.7842
+ok   59 long 0 triton_train_none train | 2.176 | 1.704 | 0.956 |
+ok   59 long 0 triton_train_none held out 2.2747 / 2.4083 / 2.7883
+ok   59 long 1 grouped_mm train | 2.162 | 1.695 | 0.941 |
+ok   59 long 1 grouped_mm held out 2.2769 / 2.3991 / 2.7572
+ok   59 long 1 grouped_mm_again train | 2.162 | 1.695 | 0.941 |
+ok   59 long 1 grouped_mm_again held out 2.2764 / 2.3992 / 2.7617
+ok   59 long 1 triton_train_none train | 2.162 | 1.695 | 0.942 |
+ok   59 long 1 triton_train_none held out 2.2769 / 2.3984 / 2.7651
+ok   44 layers_concat_65536 bytes 66,048
+ok   44 layers_concat_65536 prepare ratio (0.063)
+ok   44 layers_concat_65536 combine ratio 1.012
+ok   44 layers_concat_131072 bytes 132,608
+ok   44 layers_concat_131072 prepare ratio (0.047)
+ok   44 layers_concat_131072 combine ratio 1.008
+ok   44 layers_concat_262144 bytes 265,728
+ok   44 layers_concat_262144 prepare ratio (0.042)
+ok   44 layers_concat_262144 combine ratio 1.095
+ok   44 layers_concat_98304 bytes 12,480
+ok   44 layers_concat_98304 prepare ratio (0.040)
+ok   44 layers_concat_98304 combine ratio 1.007
+ok   44 backward layer19_12288_seg2048 1.037 (1.027–1.046)
+ok   44 backward layers_concat_65536 1.005 (0.917–1.020)
+ok   44 backward layers_concat_131072 1.008 (0.890–1.094)
+ok   44 backward layers_concat_262144 0.997 (0.929–1.074)
+ok   44 backward layers_concat_98304 0.998 (0.854–1.016)
+ok   44 density uniform_8x2_131072 prepare 0.083
+ok   44 density uniform_8x2_131072 select 0.29
+ok   44 density uniform_8x2_131072 rank 3.06
+ok   44 density uniform_8x2_131072 combine 1.031
+ok   44 density zipf_8x2_131072 prepare 0.084
+ok   44 density zipf_8x2_131072 select 0.13
+ok   44 density zipf_8x2_131072 rank 2.95
+ok   44 density zipf_8x2_131072 combine 1.026
+ok   44 density uniform_64x2_131072 prepare 0.083
+ok   44 density uniform_64x2_131072 select 1.89
+ok   44 density uniform_64x2_131072 rank 4.52
+ok   44 density uniform_64x2_131072 combine 1.020
+ok   44 density zipf_64x2_131072 prepare 0.100
+ok   44 density zipf_64x2_131072 select 0.21
+ok   44 density zipf_64x2_131072 rank 3.13
+ok   44 density zipf_64x2_131072 combine 1.025
+ok   44 density uniform_32x8_131072 prepare 0.037
+ok   44 density uniform_32x8_131072 select 0.49
+ok   44 density uniform_32x8_131072 rank 3.08
+ok   44 density uniform_32x8_131072 combine 1.007
+ok   44 density zipf_32x8_131072 prepare 0.039
+ok   44 density zipf_32x8_131072 select 0.15
+ok   44 density zipf_32x8_131072 rank 2.93
+ok   44 density zipf_32x8_131072 combine 1.004
+ok   44 density uniform_256x8_131072 prepare 0.045
+ok   44 density uniform_256x8_131072 select 2.19
+ok   44 density uniform_256x8_131072 rank 2.97
+ok   44 density uniform_256x8_131072 combine 1.003
+ok   44 density zipf_256x8_131072 prepare 0.045
+ok   44 density zipf_256x8_131072 select 0.19
+ok   44 density zipf_256x8_131072 rank 2.97
+ok   44 density zipf_256x8_131072 combine 1.008
+ok   44 density uniform_256x32_131072 prepare 0.024
+ok   44 density uniform_256x32_131072 select 3.52
+ok   44 density uniform_256x32_131072 rank 5.28
+ok   44 density uniform_256x32_131072 combine 1.110
+ok   44 density zipf_256x32_131072 prepare 0.025
+ok   44 density zipf_256x32_131072 select 0.86
+ok   44 density zipf_256x32_131072 rank 5.33
+ok   44 density zipf_256x32_131072 combine 1.084
+ok   44 sweep top-32 w32 1.015
+ok   44 sweep top-32 w64 0.958
+ok   44 sweep top-32 w128 1.001
+ok   44 sweep top-32 w256 1.002
+ok   44 sweep top-32 w512 1.101
+ok   44 sweep top-8 w32 1.009
+ok   44 sweep top-8 w64 1.007
+ok   44 sweep top-8 w128 1.006
+ok   44 sweep top-8 w256 1.005
+ok   44 sweep top-8 w512 1.006
+ok   44 alternatives layers_concat_131072 segmented bytes 132,608
+ok   44 alternatives layers_concat_131072 segmented prepare 0.045
+ok   44 alternatives layers_concat_131072 segmented maps 1.83 / 3.01
+ok   44 alternatives layers_concat_131072 segmented combine 1.005
+ok   44 alternatives layers_concat_131072 checkpoint_int32 bytes 262,144
+ok   44 alternatives layers_concat_131072 checkpoint_int32 prepare 0.044
+ok   44 alternatives layers_concat_131072 checkpoint_int32 maps 1.83 / 2.98
+ok   44 alternatives layers_concat_131072 checkpoint_int32 combine 1.005
+ok   44 alternatives layers_concat_131072 packed_ids_int32 bytes 1,310,720
+ok   44 alternatives layers_concat_131072 packed_ids_int32 prepare 0.051
+ok   44 alternatives layers_concat_131072 packed_ids_int32 maps 1.83 / 3.09
+ok   44 alternatives layers_concat_131072 packed_ids_int32 combine 1.001
+ok   44 alternatives layers_concat_262144 segmented bytes 265,728
+ok   44 alternatives layers_concat_262144 segmented prepare 0.041
+ok   44 alternatives layers_concat_262144 segmented maps 1.70 / 2.92
+ok   44 alternatives layers_concat_262144 segmented combine 1.003
+ok   44 alternatives layers_concat_262144 checkpoint_int32 bytes 524,288
+ok   44 alternatives layers_concat_262144 checkpoint_int32 prepare 0.040
+ok   44 alternatives layers_concat_262144 checkpoint_int32 maps 1.70 / 2.91
+ok   44 alternatives layers_concat_262144 checkpoint_int32 combine 1.003
+ok   44 alternatives layers_concat_262144 packed_ids_int32 bytes 2,621,440
+ok   44 alternatives layers_concat_262144 packed_ids_int32 prepare 0.067
+ok   44 alternatives layers_concat_262144 packed_ids_int32 maps 1.70 / 2.95
+ok   44 alternatives layers_concat_262144 packed_ids_int32 combine 1.049
+ok   44 alternatives layers_concat_98304 segmented bytes 12,480
+ok   44 alternatives layers_concat_98304 segmented prepare 0.038
+ok   44 alternatives layers_concat_98304 segmented maps 0.42 / 3.37
+ok   44 alternatives layers_concat_98304 segmented combine 1.009
+ok   44 alternatives layers_concat_98304 checkpoint_int32 bytes 24,576
+ok   44 alternatives layers_concat_98304 checkpoint_int32 prepare 0.038
+ok   44 alternatives layers_concat_98304 checkpoint_int32 maps 0.42 / 3.35
+ok   44 alternatives layers_concat_98304 checkpoint_int32 combine 1.009
+ok   44 alternatives layers_concat_98304 packed_ids_int32 bytes 549,120
+ok   44 alternatives layers_concat_98304 packed_ids_int32 prepare 0.044
+ok   44 alternatives layers_concat_98304 packed_ids_int32 maps 0.51 / 3.94
+ok   44 alternatives layers_concat_98304 packed_ids_int32 combine 1.002
+ok   45 development0 16384 layer ratio 0.980
+ok   45 development0 65536 layer ratio 1.001
+ok   45 development0 98304 layer ratio 0.971
+ok   45 development12 16384 layer ratio 0.980
+ok   45 development12 65536 layer ratio 0.999
+ok   45 development12 98304 layer ratio 1.000
+ok   45 development23 16384 layer ratio 1.060
+ok   45 development23 65536 layer ratio 0.996
+ok   45 development23 98304 layer ratio 0.973
+1097 figures; 0 not found in the README
