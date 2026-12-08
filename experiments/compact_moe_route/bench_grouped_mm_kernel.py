@@ -1,7 +1,8 @@
 """One grouped GEMM call on this GPU: torch's grouped_mm, a loop of torch.mm, and the Triton kernel.
 
 Sections 56 and 60 attribute most of the speed-up over transformers to the
-grouped GEMM itself. This times the single call, forward and (for the two
+grouped GEMM itself. This times the single call (plus padded_bmm, the stock
+one-call alternative that pads every expert to the largest group), forward and (for the two
 autograd-capable paths plus the Triton pair) the backward that produces both
 the input and the weight gradient, on real Granite routes cut to the given
 token counts. Weights are (experts, in, out) for torch and for the loop, and
@@ -29,6 +30,17 @@ def loop_mm(rows, weight, ends):
             torch.mm(rows[start:end], weight[expert], out=out[start:end])
         start = end
     return out
+
+
+def padded_bmm(rows, weight, expert_of_row, offsets):
+    """Stock one-call alternative: pad every expert to the largest group and use torch.bmm."""
+    experts = weight.shape[0]
+    starts = offsets - offsets.diff(prepend=offsets.new_zeros(1))
+    rank = torch.arange(rows.shape[0], device=rows.device) - starts[expert_of_row]
+    width = int((offsets.diff(prepend=offsets.new_zeros(1))).max())  # host sync, as a real implementation would pay
+    padded = rows.new_zeros(experts, width, rows.shape[1])
+    padded[expert_of_row, rank] = rows
+    return torch.bmm(padded, weight)[expert_of_row, rank]
 
 
 def main():
@@ -70,10 +82,12 @@ def main():
         methods = {
             "torch_grouped_mm forward": lambda: torch.nn.functional.grouped_mm(rows, weight, offs=offsets),
             "loop_mm forward": lambda: loop_mm(rows, weight, ends),
+            "padded_bmm forward": lambda: padded_bmm(rows, weight, ids, offsets),
             "triton forward": lambda: grouped_gemm_direct(rows, weight, offsets),
             "torch_grouped_mm forward+backward": autograd_step(lambda x, w: torch.nn.functional.grouped_mm(x, w, offs=offsets)),
             "loop_mm forward+backward": autograd_step(lambda x, w: torch.cat(
                 [x[a:b] @ w[e] for e, (a, b) in enumerate(zip([0] + ends[:-1], ends)) if b > a])),
+            "padded_bmm forward+backward": autograd_step(lambda x, w: padded_bmm(x, w, ids, offsets)),
             "triton forward+backward": triton_step,
         }
         reference = methods["loop_mm forward"]().float()
@@ -96,6 +110,7 @@ def main():
             kind = name.split(" ", 1)[1]
             ratios = [a / b for a, b in zip(samples[name], samples[f"torch_grouped_mm {kind}"])]
             rows_csv.append(dict(tokens=tokens, rows=ids.numel(), experts_hit=int((offsets.diff(prepend=offsets.new_zeros(1)) > 0).sum()),
+                                 largest_group=int(offsets.diff(prepend=offsets.new_zeros(1)).max()),
                                  method=name.split(" ")[0], kind=kind, call_us=statistics.median(samples[name]),
                                  ratio_to_torch=statistics.median(ratios), q1=statistics.quantiles(ratios, n=4)[0],
                                  q3=statistics.quantiles(ratios, n=4)[2], max_abs_diff_to_loop=errors.get(name, ""),

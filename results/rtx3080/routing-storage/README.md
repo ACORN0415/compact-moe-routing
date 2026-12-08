@@ -10472,35 +10472,58 @@ for the weight gradient). 21 paired rounds:
 Sections 56 and 60 found that most of the speed-up over transformers is
 the grouped GEMM itself. `bench_grouped_mm_kernel.py` times one call with
 Granite's first projection shape (32 experts, 1,024 → 1,024, bfloat16) on
-a real Granite route cut to 1–2,048 tokens: `torch.nn.functional.grouped_mm`,
-a Python loop of `torch.mm` over the experts (transformers' fallback), and
-the Triton kernel; then forward plus the backward that yields the input
-and the weight gradient (autograd for `grouped_mm`; forward GEMM, input-
-gradient GEMM and `grouped_weight_grad` for Triton). Release PyTorch
-2.14.0+cu132, 31 paired rounds of 20 calls, ratios to `grouped_mm`:
+a real Granite route cut to 1–2,048 tokens:
 
-| Tokens (rows) | `grouped_mm` forward | Loop of `torch.mm` | Triton forward | `grouped_mm` forward + backward | Triton forward + backward |
-| --- | --- | --- | --- | --- | --- |
-| 1 (8) | 240 µs | 207 µs, 0.873 (0.840–0.921) | 85 µs, 0.355 (0.332–0.371) | 1,136 µs | 278 µs, 0.245 (0.233–0.254) |
-| 16 (128) | 742 µs | 1,003 µs, 1.348 (1.307–1.424) | 135 µs, 0.183 (0.171–0.190) | 2,260 µs | 394 µs, 0.173 (0.160–0.180) |
-| 128 (1,024) | 796 µs | 1,099 µs, 1.372 (1.349–1.414) | 143 µs, 0.179 (0.171–0.183) | 2,472 µs | 450 µs, 0.183 (0.175–0.192) |
-| 512 (4,096) | 747 µs | 969 µs, 1.285 (1.257–1.320) | 245 µs, 0.330 (0.321–0.334) | 2,269 µs | 830 µs, 0.367 (0.349–0.378) |
-| 2,048 (16,384) | 1,161 µs | 1,053 µs, 0.920 (0.892–0.940) | 746 µs, 0.646 (0.635–0.666) | 3,381 µs | 2,753 µs, 0.814 (0.798–0.833) |
+- `torch.nn.functional.grouped_mm`;
+- a Python loop of `torch.mm` over the experts (transformers' fallback);
+- padded `bmm`, the stock one-call alternative: scatter every expert's
+  rows into an (experts, largest group, hidden) tensor, one `torch.bmm`,
+  gather back;
+- the Triton kernel.
 
-- `grouped_mm` costs 0.74–0.80 ms per call from 128 to 4,096 rows,
+Then forward plus the backward that yields the input and the weight
+gradient (autograd for the stock paths; forward GEMM, input-gradient GEMM
+and `grouped_weight_grad` for Triton). Release PyTorch 2.14.0+cu132, 31
+paired rounds of 20 calls, ratios to `grouped_mm` with quartiles.
+
+Forward:
+
+| Tokens (rows, largest group) | `grouped_mm` | Loop of `torch.mm` | Padded `bmm` | Triton |
+| --- | --- | --- | --- | --- |
+| 1 (8, 1) | 242 µs | 212 µs, 0.878 (0.840–0.898) | 417 µs, 1.712 (1.629–1.770) | 85 µs, 0.347 (0.329–0.366) |
+| 16 (128, 9) | 760 µs | 1,031 µs, 1.358 (1.328–1.391) | 410 µs, 0.543 (0.523–0.563) | 135 µs, 0.178 (0.171–0.184) |
+| 128 (1,024, 87) | 822 µs | 1,118 µs, 1.372 (1.329–1.405) | 414 µs, 0.495 (0.484–0.521) | 144 µs, 0.175 (0.170–0.182) |
+| 512 (4,096, 352) | 750 µs | 980 µs, 1.307 (1.278–1.339) | 688 µs, 0.912 (0.894–0.934) | 247 µs, 0.331 (0.324–0.336) |
+| 2,048 (16,384, 1,335) | 1,161 µs | 1,083 µs, 0.928 (0.908–0.967) | 2,199 µs, 1.919 (1.835–1.957) | 762 µs, 0.656 (0.645–0.669) |
+
+Forward and backward:
+
+| Tokens (rows, largest group) | `grouped_mm` | Padded `bmm` | Triton |
+| --- | --- | --- | --- |
+| 1 (8, 1) | 1,130 µs | 1,014 µs, 0.893 (0.863–0.934) | 276 µs, 0.244 (0.238–0.251) |
+| 16 (128, 9) | 2,280 µs | 940 µs, 0.411 (0.399–0.445) | 391 µs, 0.171 (0.165–0.177) |
+| 128 (1,024, 87) | 2,446 µs | 1,097 µs, 0.452 (0.433–0.464) | 452 µs, 0.185 (0.177–0.190) |
+| 512 (4,096, 352) | 2,271 µs | 1,746 µs, 0.774 (0.748–0.788) | 834 µs, 0.368 (0.355–0.376) |
+| 2,048 (16,384, 1,335) | 3,408 µs | 5,851 µs, 1.732 (1.685–1.743) | 2,769 µs, 0.818 (0.801–0.824) |
+
+- `grouped_mm` costs 0.75–0.82 ms per call from 128 to 4,096 rows,
   independent of the work, and its output equals the loop of `torch.mm`
-  bit for bit in every case. The loop itself takes 0.87–1.37 of its time.
-  Both facts say that on this GPU `grouped_mm` runs as one matrix product
-  per expert, and PyTorch's source confirms it (checked in the fork's
-  tree, `aten/src/ATen/native/cuda/GroupedBlas.cpp` at be6edbd):
-  `select_grouped_mm_kernel` takes the CUTLASS kernel only on SM90 and
-  SM100 (and cuBLASLt on its own supported architectures); everything
-  else goes to `_grouped_mm_fallback`, which copies the offsets to the
-  host (a sync) and calls `mm_out` per group.
-- The Triton kernel is one launch: 2.8–5.6 times faster up to 4,096
+  bit for bit in every case. PyTorch's source confirms why (checked in
+  the fork's tree, `aten/src/ATen/native/cuda/GroupedBlas.cpp` at
+  be6edbd): `select_grouped_mm_kernel` takes the CUTLASS kernel only on
+  SM90 and SM100 (and cuBLASLt on its own supported architectures);
+  everything else goes to `_grouped_mm_fallback`, which copies the
+  offsets to the host (a sync) and calls `mm_out` per group.
+- The Triton kernel is one launch: 2.8–5.7 times faster up to 4,096
   rows and 1.5 times at 16,384 rows, where the arithmetic starts to
-  dominate. Forward plus backward shows the same picture (4.1–5.8 times
-  up to 1,024 rows, 2.7 times at 4,096, 1.2 times at 16,384).
+  dominate. Forward plus backward: 4.1–5.8 times up to 1,024 rows, 2.7
+  times at 4,096, 1.2 times at 16,384.
+- Padded `bmm` shows that stock PyTorch can do better than `grouped_mm`
+  here without a new kernel: about 2 times faster at 128 and 1,024 rows.
+  It loses again as the route skews: at 16,384 rows the largest group is
+  1,335 rows against a mean of 512, so it multiplies 2.6 times the rows
+  and is 1.9 times slower than `grouped_mm`. The Triton kernel is 2.8–3.0
+  times faster than padded `bmm` at every size above one token.
 - A Granite forward makes 48 such calls and a training step 48 forward
   and 96 backward products: at 512 tokens that is about 36 ms of the
   69 ms forward of section 56. This is the gap the GEMM-only controls
@@ -10508,11 +10531,12 @@ gradient GEMM and `grouped_weight_grad` for Triton). Release PyTorch
 - So the large numbers of sections 56–60 are specific to GPUs where
   `grouped_mm` has no fused kernel and to batches of a few thousand rows
   or fewer. They say nothing about SM90+, and they shrink as the batch
-  grows (0.65 of a call at 16,384 rows).
+  grows (0.66 of a call at 16,384 rows).
 
 Limits: one shape, one route, synthetic weights and activations; the
-autograd loop of `torch.mm` (6–7 times slower than `grouped_mm`) is listed
-in the CSV only. Triton's output differs from the loop by at most 0.03
-(bfloat16, different accumulation order).
+autograd loop of `torch.mm` (6–7 times slower than `grouped_mm`) is in
+the CSV only; padded `bmm` was not run as an experts implementation in
+the whole model. Triton's and padded `bmm`'s outputs differ from the loop
+by at most 0.03 (bfloat16, different accumulation order).
 
 [Grouped GEMM call](grouped-mm-kernel.csv)
