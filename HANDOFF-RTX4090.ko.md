@@ -50,7 +50,13 @@
 
 **54~56절.** 54절은 `bench_aten_layer.py --split transformers`(transformers 경로 복제본이 비율 기준), 55절은 `bench_aten_train_capacity.py`(학습 용량, 부정 결과), 56절은 `bench_triton_model.py`와 `--split`입니다. 56절은 포크가 아니라 릴리스 PyTorch + Triton + transformers 환경(3080의 `/home/python-gpu-audit-vllm/.venv`)에서 돌립니다. 4090(SM89)도 SonicMoE·DeepGEMM이 안 되므로 같은 비교가 그대로 성립하고, 24 GB에서는 더 큰 형태를 잴 수 있습니다. `bench_aten_fp32_reference.py`는 FP32 모델을 기준으로 bfloat16 구현들의 로짓·그래디언트 거리를 잽니다.
 
-**57~58절.** 58절의 학습 가능한 Triton 층은 `triton_train_layer.py`(`FusedExperts`, `grouped_weight_grad`), 벤치는 `bench_triton_train.py`입니다(`--names triton_train`으로 단독 실행). CUDA OOM 뒤에는 컨텍스트를 못 쓰므로 스크립트가 그 형태에서 멈춥니다. 4090(24 GB)에서는 `grouped_mm`도 더 큰 배치가 올라가므로 512×N 축을 더 길게 잴 수 있습니다. 남은 일: 역전파의 SwiGLU 미분·확률 그래디언트 융합, 옵티마이저를 포함한 짧은 실제 학습으로 손실 곡선 비교.
+**57~63절(Triton 층, 릴리스 PyTorch 환경).** 포크가 아니라 릴리스 PyTorch + Triton + transformers 환경에서 돌립니다(3080은 `/home/python-gpu-audit-vllm/.venv`).
+
+- 학습 가능한 층: `triton_train_layer.py`. `FusedExperts`(저장 모드 `keep` = `projected`/`both`/`output`/`none`), 커널 `grouped_weight_grad`(출력 타일 128×128), `combine_backward`, `swiglu_backward`, 대조군 `TritonGroupedLinear`(GEMM만 교체)와 `padded_bmm_experts_forward`(스톡 패딩 bmm).
+- 벤치: `bench_triton_model.py`(forward, `--split`, `--names`), `bench_triton_train.py`(모델 전체 학습 스텝, `--names`로 구현 선택, `grouped_mm_checkpointed` 대조군 포함), `bench_triton_finetune.py`(AdamW 300스텝 손실 곡선), `bench_triton_layer_train.py`(실제 Granite·Qwen 층 한 개, `--models`, `--methods`), `bench_grouped_mm_kernel.py`(GEMM 한 번), `bench_aten_fp32_reference.py`(FP32 기준 정확도, 포크 환경).
+- 주의: CUDA OOM이 한 번 나면 그 프로세스의 컨텍스트를 못 씁니다. 스크립트는 그 형태에서 멈추고 CSV를 남기도록 돼 있습니다. 구현별 그래디언트 사본을 GPU에 쌓으면 페이징으로 시간이 망가집니다(63절에서 한 번 폐기).
+- 4090에서 다시 잴 가치가 있는 것: SM89도 `grouped_mm`이 폴백이므로(61절) 같은 비교가 성립합니다. 24 GB라 `grouped_mm`이 512×N 축에서 더 멀리 가고, Qwen 층의 패딩 bmm과 모델 전체 Qwen 측정도 가능할 수 있습니다.
+- 남은 일: 긴 학습의 수렴 확인(59절은 300스텝), SM90 이상에서 SonicMoE·DeepGEMM과의 비교(여기서는 불가), 모드 자동 선택 규칙, 디코드(transformers는 `batched_mm` 사용).
 
 PR 구성에 대한 질문(체크포인트 형식이 꼭 필요한가)은 48절에서 답했습니다. 포크 실험 브랜치 `moe-map-combine-experiment`(8406130)에 저장된 맵을 읽는 융합 병합 연산을 넣어 재 보니, 정렬 없이 만든 맵을 보관하는 구성이 체크포인트 연산과 층 시간이 같습니다(51절 정정 기준 0.988~1.001). 지연과 피크에 필요한 것은 융합 병합과 정렬 없는 안정 분할 두 가지이고, 형식 자체가 더 주는 것은 보관 바이트뿐입니다. 3080의 /home/pytorch-aten에는 지금 이 실험 브랜치가 설치돼 있습니다.
 
