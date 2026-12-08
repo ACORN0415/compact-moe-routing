@@ -8972,6 +8972,20 @@ the same combine cost and 2 µs more per map; at 4,096 tokens (8,192 routes)
 the maps cost 10 µs more, and beyond that the combine pays. Mixed arrays
 hold 2,097,184 B here.
 
+`segmented_checkpoint_route.default_window(top_k)` turns this into a
+default: the largest window of at most 4,096 routes (2,048 tokens for
+top-2, 512 for top-8, 128 for top-32). On the density inputs of the table
+above, against the fixed 512-token window in the same rounds:
+
+| Input | Window | Bytes | Combine | FC1 / rank map (µs) |
+| --- | --- | --- | --- | --- |
+| 8 or 64 experts, top-2 | 512 | 4,144 / 33,152 | 1.023–1.029 | 11–13 |
+| | 2,048 (default) | 1,072 / 8,576 | 1.019–1.025 | 14–16 |
+| 256 experts, top-32 | 512 | 132,608 | 1.115 / 1.143 | 263–280 |
+| | 128 (default) | 525,824 | 1.009 / 1.016 | 150–166 |
+
+All default-window routes are exact. top-8 keeps the 512-token window.
+
 ### Backward at large batches
 
 Batches above 65,536 tokens are mostly a training case, so the backward of
@@ -8999,4 +9013,5 @@ at 12,288 tokens and is inside the control's spread from 65,536 tokens up.
 [top-32 repeat](segmented-checkpoints-top32.csv) ·
 window sweep [top-32](segmented-window-sweep-top32.csv), [top-8](segmented-window-sweep-top8.csv),
 top-2 [8 experts](segmented-window-sweep-top2-e8.csv), [64 experts](segmented-window-sweep-top2-e64.csv),
-[top-2 maps](segmented-window-maps-top2.csv)
+[top-2 maps](segmented-window-maps-top2.csv) ·
+[default window](segmented-checkpoints-auto-window.csv)

@@ -113,8 +113,16 @@ def _combine(source, ids, checkpoints, bases, ends, probs, output, source_stride
         tl.store(output + token[:, None].to(tl.int64) * hidden + col[None, :], accum, valid_out)
 
 
+def default_window(top_k):
+    """Largest window of at most 4,096 routes: lookups recount part of a window, so its routes set their cost."""
+    return max(32, 4096 // triton.next_power_of_2(top_k))
+
+
 def prepare(ids, experts, *, window_tokens=512, segment_tokens=65536):
+    """window_tokens=None picks default_window(top_k)."""
     tokens, top_k = ids.shape
+    if window_tokens is None:
+        window_tokens = default_window(top_k)
     if (ids.ndim != 2 or not ids.is_cuda or not ids.is_contiguous() or not 1 <= top_k <= min(32, experts)
             or not 1 <= experts <= 256 or window_tokens & (window_tokens - 1) or segment_tokens % window_tokens
             or not window_tokens <= segment_tokens <= 65536 or ids.numel() >= 2 ** 28):

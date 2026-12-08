@@ -125,6 +125,18 @@ def main():
             rank=torch.equal(ranks["segmented"](), expected[2]),
             combine=torch.equal(combines["segmented"]().view(torch.int16), reference.view(torch.int16)))
         segments = 1 if route.bases is None else route.bases.shape[0] + 1
+        if timed and seg.default_window(top_k) != window:  # the window chosen from top-k alone
+            auto = seg.prepare(ids, experts, window_tokens=None, segment_tokens=segment_tokens)
+            name = f"segmented_auto_w{auto.window_tokens}"
+            prepares[name] = partial(seg.prepare, ids, experts, window_tokens=None, segment_tokens=segment_tokens)
+            sizes[name] = seg.resident_bytes(auto)
+            selects[name] = partial(seg.expand, ids, auto, out, expert_order=True)
+            ranks[name] = partial(seg.expand, ids, auto, out, expert_order=False)
+            combines[name] = partial(seg.combine, source, ids, probs, auto)
+            exact[name] = dict(offsets=torch.equal(auto.offsets, expected[0]),
+                               fc1=torch.equal(selects[name](), expected[1]),
+                               rank=torch.equal(ranks[name](), expected[2]),
+                               combine=torch.equal(combines[name]().view(torch.int16), reference.view(torch.int16)))
         if tokens <= 65536 and window in (32, 64, 128, 256, 512):
             plain = prepare_checkpoints(ids, experts, window_tokens=window)
             prepares["checkpoint_plain"] = partial(prepare_checkpoints, ids, experts, window_tokens=window)
