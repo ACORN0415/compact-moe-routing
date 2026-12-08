@@ -83,3 +83,17 @@ compact-route-3 rc=0 [after 2026-12-08 23:51:38] loadavg=1.34 4.05 8.37 gpu=1 %,
 mixed-route-3 rc=0 [before 2026-12-08 23:52:46] loadavg=1.37 3.51 7.89 gpu=1 %, 1990 MiB, 52 compilers=0 compute_apps=
 mixed-route-3 rc=0 [after 2026-12-08 23:53:00] loadavg=1.50 3.44 7.79 gpu=30 %, 2198 MiB, 56 compilers=0 compute_apps=
 QUEUE_C_DONE
+triton-model-large-4090 rc=0 [before 2026-12-08 23:54:35] loadavg=1.55 2.93 7.18 gpu=5 %, 2842 MiB, 51 compilers=0 compute_apps=
+triton-model-large-4090 rc=0 [after 2026-12-09 00:04:14] loadavg=1.30 1.74 4.56 gpu=8 %, 2847 MiB, 60 compilers=0 compute_apps=
+triton-train-large-4090 rc=0 [before 2026-12-09 00:04:56] loadavg=1.61 1.76 4.44 gpu=12 %, 2847 MiB, 57 compilers=0 compute_apps=
+triton-train-large-4090 rc=0 [after 2026-12-09 00:09:19] loadavg=1.76 1.63 3.70 gpu=6 %, 2842 MiB, 59 compilers=0 compute_apps=
+triton-train-padded-large-4090 rc=0 [before 2026-12-09 00:10:36] loadavg=1.47 1.58 3.52 gpu=15 %, 2842 MiB, 52 compilers=0 compute_apps=
+triton-train-padded-large-4090 rc=0 [after 2026-12-09 00:11:30] loadavg=3.11 2.01 3.55 gpu=9 %, 814 MiB, 59 compilers=0 compute_apps=
+triton-train-alone rc=0 [before 2026-12-09 00:11:55] loadavg=2.67 1.99 3.51 gpu=35 %, 1190 MiB, 54 compilers=0 compute_apps=
+triton-train-alone rc=0 [after 2026-12-09 00:12:17] loadavg=2.50 1.99 3.47 gpu=0 %, 1526 MiB, 56 compilers=0 compute_apps=
+triton-train-keep-alone rc=0 [before 2026-12-09 00:12:48] loadavg=1.78 1.87 3.37 gpu=29 %, 1998 MiB, 55 compilers=0 compute_apps=
+triton-train-keep-alone rc=0 [after 2026-12-09 00:13:21] loadavg=1.72 1.85 3.32 gpu=1 %, 2510 MiB, 59 compilers=0 compute_apps=
+triton-layer-train-qwen-padded-4090 rc=0 [before 2026-12-09 00:13:40] loadavg=3.37 2.17 3.39 gpu=2 %, 2798 MiB, 49 compilers=0 compute_apps=
+triton-layer-train-qwen-padded-4090 rc=0 [after 2026-12-09 00:15:06] loadavg=2.13 2.07 3.25 gpu=0 %, 2842 MiB, 58 compilers=0 compute_apps=
+triton-layer-train-qwen-12288-4090 rc=0 [before 2026-12-09 00:17:17] loadavg=1.54 1.84 3.00 gpu=43 %, 1522 MiB, 52 compilers=0 compute_apps=
+triton-layer-train-qwen-12288-4090 rc=0 [after 2026-12-09 00:18:56] loadavg=1.81 1.89 2.90 gpu=0 %, 2842 MiB, 60 compilers=0 compute_apps=
