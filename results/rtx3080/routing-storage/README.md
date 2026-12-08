@@ -9623,6 +9623,11 @@ The checkpoint ops took 22.1–22.2 ms in both runs.
 - The earlier CSVs are kept as measured; the tables in sections 46–50 are
   left as they were and each section now points here.
 
+The Triton sections (up to 45) are not affected: `bench_routing_storage.py`
+times preparation and lookups as CUDA Graph replays, and a graph cannot
+contain an op that reads back to the host. Only `bench_aten_layer.py`,
+which times eager calls, could carry this cost.
+
 Limits: external load throughout (GPU utilization 1–100% in the telemetry
 columns). `searchsorted` is the fastest sync-free formulation of the
 offsets found among three tried (`scatter_add_` and `histc` take 63–69 µs
