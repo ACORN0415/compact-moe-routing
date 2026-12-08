@@ -16,7 +16,9 @@ same combine.
 Reported per batch shape: paired forward times of the whole model, the peak
 allocation of one forward, and the logits against the eager implementation
 (largest absolute difference and next-token agreement). Decode rows time one
-new token on a cached prefix.
+new token on a cached prefix. With --train the benchmark times forward, the
+language-model loss and backward through the whole model instead, and
+compares the loss and one expert weight's gradient with eager.
 """
 
 import argparse
@@ -88,7 +90,55 @@ def timed(run, repeats):
     return (time.perf_counter() - start) / repeats * 1e6
 
 
-@torch.inference_mode()
+def train_main(args, model, stream, use):
+    """Forward, loss and backward through the whole model; no optimizer step."""
+    probe = model.model.layers[0].block_sparse_moe.experts.down_proj
+    rows = []
+    for batch, length in ((1, 128), (1, 512)):
+        ids = stream[: batch * length].view(batch, length)
+
+        def run():
+            model.zero_grad(set_to_none=False)  # gradients stay allocated, so the peak below is activations
+            loss = model(ids, labels=ids, use_cache=False).loss
+            loss.backward()
+            return loss
+
+        grads, losses = {}, {}
+        for name in NAMES:
+            use(name)
+            run()
+            losses[name] = float(run())
+            grads[name] = probe.grad.float().clone()
+        samples = {name: [] for name in NAMES}
+        order = list(NAMES)
+        rng = random.Random(11)
+        start = telemetry()
+        for _ in range(args.rounds):
+            rng.shuffle(order)
+            for name in order:
+                use(name)
+                samples[name].append(timed(run, args.repeats))
+        end = telemetry()
+        for name in NAMES:
+            use(name)
+            torch.cuda.synchronize()
+            before = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            run()
+            torch.cuda.synchronize()
+            peak = torch.cuda.max_memory_allocated() - before
+            ratios = [a / b for a, b in zip(samples[name], samples["grouped_mm"])]
+            rows.append(dict(
+                batch=batch, tokens=length, implementation=name, step_us=statistics.median(samples[name]),
+                ratio_to_grouped_mm=statistics.median(ratios), grouped_q1=statistics.quantiles(ratios, n=4)[0],
+                grouped_q3=statistics.quantiles(ratios, n=4)[2], step_peak_bytes=peak, loss=losses[name],
+                loss_eager=losses["eager"],
+                grad_rel_l2_to_eager=float((grads[name] - grads["eager"]).norm() / grads["eager"].norm()),
+                gpu_start=start, gpu_end=end))
+            print(rows[-1], flush=True)
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -99,6 +149,7 @@ def main():
     parser.add_argument("--decode-batch", type=int, nargs="*", default=[1, 16])
     parser.add_argument("--rounds", type=int, default=31)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--train", action="store_true", help="time forward, loss and backward instead")
     parser.add_argument("--split", action="store_true",
                         help="add two hybrids (needs the fork's moe-map-combine-experiment branch)")
     args = parser.parse_args()
@@ -116,6 +167,14 @@ def main():
             if getattr(module, "config", None) is not None and hasattr(module.config, "_experts_implementation"):
                 module.config._experts_implementation = name
 
+    if args.train:
+        rows = train_main(args, model, stream, use)
+        with args.output.open("w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        return
+    torch.set_grad_enabled(False)
     shapes = [("prefill", 1, n) for n in args.prefill] + [("prefill", b, 512) for b in args.batch_prefill]
     shapes += [("decode", b, 512) for b in args.decode_batch]
     rows = []

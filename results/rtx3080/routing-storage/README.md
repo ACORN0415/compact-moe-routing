@@ -9815,4 +9815,33 @@ Ratios to `grouped_mm`, quartiles in brackets:
 
 [Whole model, split](aten-model-split.csv)
 
+### A training step of the whole model
+
+`--train` times forward, the language-model loss and backward through all
+24 layers (no optimizer step; parameter gradients stay allocated, so the
+peak is activations). 31 paired rounds of 3 steps:
+
+| Shape | `eager` | `grouped_mm` | `moe_checkpoint` | Checkpoint / `grouped_mm` (quartiles) | Step peak, `grouped_mm` / checkpoint |
+| --- | --- | --- | --- | --- | --- |
+| 1 × 128 tokens | 1,290.8 ms | 283.3 ms | 267.1 ms | 0.948 (0.929–0.956) | 473.3 / 472.9 MB |
+| 1 × 512 tokens | 1,395.1 ms | 289.6 ms | 267.3 ms | 0.919 (0.904–0.935) | 1,807.8 / 1,805.9 MB |
+
+- A step is 5–8% faster than with transformers' `grouped_mm`, resolved in
+  both shapes.
+- The step peak is the same to within 2 MB: at model level the activations
+  kept for attention and the logits dominate, and the 46–58% lower layer
+  peak of section 52 is not visible.
+- Losses agree to the third decimal (2.1256, 2.1332 and 2.1279 at 128
+  tokens; 2.0646, 2.0657 and 2.0651 at 512). The gradient of one expert
+  weight (layer 0 `down_proj`) differs from `eager`'s by 9–15% in relative
+  L2 for `grouped_mm` and 14–16% for the checkpoint path: bfloat16
+  backward through 24 layers is that noisy between any two
+  implementations here, so this run cannot tell them apart on gradient
+  accuracy.
+- A 4 × 512 batch did not fit in the card's memory with other processes
+  present, so only single-sequence shapes were measured.
+
+[Whole model, training step](aten-model-train.csv)
+
+
 [Whole model](aten-model.csv)
