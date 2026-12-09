@@ -1,0 +1,48 @@
+Criteria of analyze_select.py on sm80-grouped-select-before-quiet.csv, the rerun of the build without a criterion with --max-wait 120.
+dataset                           criterion                            n | moved    min  gmean    max |  kept  gmean  worst | regret gm  worst | time vs fused
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+4090 select even (quiet rerun)    none (always fused)                360 |     0    nan    nan    nan |   360   0.71  10.90 |     1.152  10.90 |         1.000
+4090 select even (quiet rerun)    P: tiles<96 & K/G>=256|512(2Dx2D)  360 |   107   0.22   1.28  10.90 |   253   0.56   2.03 |     1.069   4.56 |         0.928
+4090 select even (quiet rerun)    P256: tiles<96 & K/G>=256          360 |   115   0.22   1.21  10.90 |   245   0.56   2.03 |     1.084   4.56 |         0.941
+4090 select even (quiet rerun)    P512: tiles<96 & K/G>=512 (implemented) 360 |    92   0.22   1.38  10.90 |   268   0.57   2.03 |     1.062   4.56 |         0.922
+4090 select even (quiet rerun)    tiles<96 & K/G>=128                360 |   140   0.20   1.03  10.90 |   220   0.57   2.03 |     1.141   4.96 |         0.990
+4090 select even (quiet rerun)    Q: tiles<48 & K/G>=1024            360 |    62   0.41   1.73  10.90 |   298   0.59   2.03 |     1.048   2.44 |         0.910
+4090 select even (quiet rerun)    tiles<128 & K/G>=512               360 |   110   0.22   1.27  10.90 |   250   0.55   2.03 |     1.071   4.56 |         0.930
+4090 select even (quiet rerun)    tiles<64 & K/G>=512                360 |    90   0.22   1.38  10.90 |   270   0.57   2.03 |     1.062   4.56 |         0.922
+
+4090 select single (quiet rerun)  none (always fused)                300 |     0    nan    nan    nan |   300   1.22  11.23 |     1.415  11.23 |         1.000
+4090 select single (quiet rerun)  P: tiles<96 & K/G>=256|512(2Dx2D)  300 |    76   0.93   3.02  11.23 |   224   0.89   2.68 |     1.069   2.68 |         0.756
+4090 select single (quiet rerun)  P256: tiles<96 & K/G>=256          300 |    84   0.93   2.80  11.23 |   216   0.88   2.68 |     1.060   2.68 |         0.750
+4090 select single (quiet rerun)  P512: tiles<96 & K/G>=512 (implemented) 300 |    63   1.13   3.27  11.23 |   237   0.94   4.57 |     1.103   4.57 |         0.780
+4090 select single (quiet rerun)  tiles<96 & K/G>=128                300 |   109   0.64   2.40  11.23 |   191   0.83   2.68 |     1.029   2.68 |         0.728
+4090 select single (quiet rerun)  Q: tiles<48 & K/G>=1024            300 |    41   1.97   3.72  11.23 |   259   1.02   6.54 |     1.182   6.54 |         0.836
+4090 select single (quiet rerun)  tiles<128 & K/G>=512               300 |    76   0.87   2.69  11.23 |   224   0.93   4.57 |     1.101   4.57 |         0.778
+4090 select single (quiet rerun)  tiles<64 & K/G>=512                300 |    62   1.55   3.32  11.23 |   238   0.94   4.57 |     1.104   4.57 |         0.780
+
+4090 select all 660 (quiet rerun) none (always fused)                660 |     0    nan    nan    nan |   660   0.91  11.23 |     1.265  11.23 |         1.000
+4090 select all 660 (quiet rerun) P: tiles<96 & K/G>=256|512(2Dx2D)  660 |   183   0.22   1.83  11.23 |   477   0.70   2.68 |     1.069   4.56 |         0.846
+4090 select all 660 (quiet rerun) P256: tiles<96 & K/G>=256          660 |   199   0.22   1.72  11.23 |   461   0.69   2.68 |     1.073   4.56 |         0.849
+4090 select all 660 (quiet rerun) P512: tiles<96 & K/G>=512 (implemented) 660 |   155   0.22   1.96  11.23 |   505   0.72   4.57 |     1.080   4.57 |         0.854
+4090 select all 660 (quiet rerun) tiles<96 & K/G>=128                660 |   249   0.20   1.49  11.23 |   411   0.67   2.68 |     1.089   4.96 |         0.861
+4090 select all 660 (quiet rerun) Q: tiles<48 & K/G>=1024            660 |   103   0.41   2.35  11.23 |   557   0.76   6.54 |     1.107   6.54 |         0.875
+4090 select all 660 (quiet rerun) tiles<128 & K/G>=512               660 |   186   0.22   1.72  11.23 |   474   0.71   4.57 |     1.084   4.57 |         0.858
+4090 select all 660 (quiet rerun) tiles<64 & K/G>=512                660 |   152   0.22   1.98  11.23 |   508   0.72   4.57 |     1.081   4.57 |         0.855
+
+4090 quiet select + validate + large (860)none (always fused)                860 |     0    nan    nan    nan |   860   0.87  11.23 |     1.229  11.23 |         1.000
+4090 quiet select + validate + large (860)P: tiles<96 & K/G>=256|512(2Dx2D)  860 |   213   0.22   1.79  11.23 |   647   0.69   2.68 |     1.064   4.56 |         0.866
+4090 quiet select + validate + large (860)P256: tiles<96 & K/G>=256          860 |   231   0.15   1.67  11.23 |   629   0.69   2.68 |     1.071   6.75 |         0.872
+4090 quiet select + validate + large (860)P512: tiles<96 & K/G>=512 (implemented) 860 |   181   0.22   1.89  11.23 |   679   0.71   4.57 |     1.075   4.57 |         0.874
+4090 quiet select + validate + large (860)tiles<96 & K/G>=128                860 |   283   0.15   1.46  11.23 |   577   0.68   2.68 |     1.084   6.75 |         0.882
+4090 quiet select + validate + large (860)Q: tiles<48 & K/G>=1024            860 |   127   0.31   2.20  11.23 |   733   0.75   6.54 |     1.094   6.54 |         0.890
+4090 quiet select + validate + large (860)tiles<128 & K/G>=512               860 |   240   0.22   1.61  11.23 |   620   0.69   4.57 |     1.077   4.57 |         0.876
+4090 quiet select + validate + large (860)tiles<64 & K/G>=512                860 |   178   0.22   1.91  11.23 |   682   0.71   4.57 |     1.075   4.57 |         0.875
+
+grid search on the 860 cases, best by regret geomean:
+   tiles<48   K/G>=256  : regret gm 1.071 worst 6.75 moved 226 kept worst 2.68 moved min 0.15
+   tiles<64   K/G>=256  : regret gm 1.071 worst 6.75 moved 226 kept worst 2.68 moved min 0.15
+   tiles<96   K/G>=256  : regret gm 1.071 worst 6.75 moved 231 kept worst 2.68 moved min 0.15
+   tiles<96   K/G>=512  : regret gm 1.075 worst 4.57 moved 181 kept worst 4.57 moved min 0.22
+   tiles<48   K/G>=512  : regret gm 1.075 worst 4.57 moved 178 kept worst 4.57 moved min 0.22
+   tiles<64   K/G>=512  : regret gm 1.075 worst 4.57 moved 178 kept worst 4.57 moved min 0.22
+   tiles<128  K/G>=256  : regret gm 1.076 worst 6.75 moved 300 kept worst 2.68 moved min 0.15
+   tiles<128  K/G>=512  : regret gm 1.077 worst 4.57 moved 240 kept worst 4.57 moved min 0.22

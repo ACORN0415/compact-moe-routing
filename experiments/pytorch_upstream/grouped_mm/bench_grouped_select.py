@@ -14,6 +14,22 @@ rounds:
   loop_k4      the Python loop at (rows, K - 4, N), the control for that substitution:
                loop_k4 / loop shows what the narrower K alone changes.
 
+On a build whose sm80_grouped_mm_supported has a size criterion, "fused" is whatever that build
+selects at (rows, K, N). The path column records what it was: after the timing each case runs
+the call once under the profiler, and the per-group fallback shows as aten::mm calls. The
+criterion_fallback column is the criterion of grouped-mm-sm8x-select recomputed here from the
+shapes (fewer than 96 output tiles of 128 x 128 and an inner dimension of at least 512 per
+group), whatever the build does. When path is "fallback", fused_ms is the real fallback at K
+and fused_over_fallback shows how good a stand-in the K - 4 call is.
+
+Another process that uses the GPU now and then (a desktop application is enough) makes every
+kernel launch several times dearer while it is active, which slows the loop and the fallback
+far more than the single fused launch. With --max-wait S a calibration (16 torch.mm of
+64 x 64) is timed before and after each case; when either takes more than --calib-tol times
+the fastest calibration seen so far, the script waits until the calibration is fast again (at
+most S seconds) and measures the case again. calib_before_ms, calib_after_ms, attempts and
+disturbed (1 when the kept measurement still had a slow calibration) are recorded either way.
+
 "even" gives every group the same number of rows, "single" puts all rows into group 0,
 "uniform" draws a group per row and "skewed" draws from the first groups // 8 groups, as
 bench_grouped.py does. In weight_grad the kernel sees M = K, inner dimension = rows.
@@ -24,6 +40,15 @@ def wall(fn, inner):
     torch.cuda.synchronize(); t = time.perf_counter()
     for _ in range(inner): fn()
     torch.cuda.synchronize(); return (time.perf_counter() - t) / inner * 1e3
+
+def observed_path(fn):
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        fn()
+    return "fallback" if any(e.key == "aten::mm" for e in prof.key_averages()) else "fused"
+
+def criterion_fallback(M, K, N, G, min_tiles=96, max_k_per_group=512):
+    # M, K, N of the kernel problem: forward (rows, K, N), weight_grad (K, rows, N)
+    return -(-M // 128) * -(-N // 128) < min_tiles and K >= max_k_per_group * G
 
 def group_counts(dist, G, rows):
     if dist == "even":
@@ -41,8 +66,16 @@ def main():
     p.add_argument("--configs", nargs="*", default=None, help="G,K,N triples; replaces --groups x --kn")
     p.add_argument("--dists", nargs="*", default=["even", "single"])
     p.add_argument("--budget-ms", type=float, default=20, help="target time of one timed batch of calls")
+    p.add_argument("--max-wait", type=float, default=0, help="seconds to wait for a quiet GPU before measuring a disturbed case again; 0 never repeats")
+    p.add_argument("--max-attempts", type=int, default=5)
+    p.add_argument("--calib-tol", type=float, default=1.3)
     args = p.parse_args()
     torch.manual_seed(0)
+    ca, cb = torch.randn(64, 64, device="cuda", dtype=torch.bfloat16), torch.randn(64, 64, device="cuda", dtype=torch.bfloat16)
+    def calib_fn():
+        for _ in range(16): torch.mm(ca, cb)
+    def calib(): return min(wall(calib_fn, 10) for _ in range(3))
+    calib_best = min(calib() for _ in range(20))
     configs = [tuple(map(int, c.split(","))) for c in args.configs] if args.configs else \
         [(G, *map(int, kn.split(","))) for kn in args.kn for G in args.groups]
     rows_out = []
@@ -77,23 +110,37 @@ def main():
                 }
                 for name, fns in cases.items():
                     for fn in fns.values(): fn()
-                    inner = max(2, min(50, int(args.budget_ms / max(wall(fns["loop"], 2), 0.05))))
-                    t = {k: [] for k in fns}
-                    for _ in range(args.rounds):
-                        order = list(fns); random.shuffle(order)
-                        for k in order:
-                            t[k].append(wall(fns[k], inner))
+                    for attempt in range(1, args.max_attempts + 1):
+                        c0 = calib(); calib_best = min(calib_best, c0)
+                        if args.max_wait and attempt < args.max_attempts:
+                            waited = time.time()
+                            while c0 > args.calib_tol * calib_best and time.time() - waited < args.max_wait:
+                                time.sleep(1); c0 = calib(); calib_best = min(calib_best, c0)
+                        inner = max(2, min(50, int(args.budget_ms / max(wall(fns["loop"], 2), 0.05))))
+                        t = {k: [] for k in fns}
+                        for _ in range(args.rounds):
+                            order = list(fns); random.shuffle(order)
+                            for k in order:
+                                t[k].append(wall(fns[k], inner))
+                        c1 = calib(); calib_best = min(calib_best, c1)
+                        disturbed = max(c0, c1) > args.calib_tol * calib_best
+                        if not disturbed or not args.max_wait:
+                            break
                     med = {k: statistics.median(v) for k, v in t.items()}
                     def ratio(x, y):
                         r = sorted(p_ / q_ for p_, q_ in zip(t[x], t[y])); return statistics.median(r), r[len(r) // 4], r[3 * len(r) // 4]
                     rf, rf1, rf3 = ratio("fused", "fallback"); rl, _, _ = ratio("fused", "loop")
+                    path = observed_path(fns["fused"])
+                    crit = criterion_fallback(rows, K, N, G) if name == "forward" else criterion_fallback(K, rows, N, G)
                     row = dict(groups=G, k=K, n=N, rows=rows, dist=dist, empty_groups=int((counts == 0).sum()), max_group_rows=int(counts.max()), op=name,
                                fused_ms=med["fused"], loop_ms=med["loop"], fallback_k4_ms=med["fallback"], loop_k4_ms=med["loop_k4"],
                                fused_over_fallback=rf, fused_over_fallback_q1=rf1, fused_over_fallback_q3=rf3, fused_over_loop=rl,
-                               fallback_over_loop_k4=ratio("fallback", "loop_k4")[0], loop_k4_over_loop=ratio("loop_k4", "loop")[0])
+                               fallback_over_loop_k4=ratio("fallback", "loop_k4")[0], loop_k4_over_loop=ratio("loop_k4", "loop")[0],
+                               path=path, criterion_fallback=int(crit),
+                               calib_before_ms=c0, calib_after_ms=c1, attempts=attempt, disturbed=int(disturbed))
                     rows_out.append(row)
                     print(f"G={G:<3} K={K:<5} N={N:<5} rows={rows:<6} {dist:<7} {name:<12} fused {med['fused']:8.4f}  fallback {med['fallback']:8.4f}  loop {med['loop']:8.4f} ms"
-                          f"  fused/fallback x{rf:5.2f}  fused/loop x{rl:5.2f}  loop_k4/loop x{row['loop_k4_over_loop']:.2f}", flush=True)
+                          f"  fused/fallback x{rf:5.2f}  fused/loop x{rl:5.2f}  loop_k4/loop x{row['loop_k4_over_loop']:.2f}  {path}{'  DISTURBED' if disturbed else ''}{f'  attempts={attempt}' if attempt > 1 else ''}", flush=True)
             del a, dy, a4, at, a4t
         del w, w4
     with open(args.output, "w", newline="") as f:
