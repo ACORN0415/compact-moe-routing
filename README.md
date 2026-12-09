@@ -1,5 +1,7 @@
 # Compact MoE Routing
 
+[![CI](https://github.com/ACORN0415/compact-moe-routing/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ACORN0415/compact-moe-routing/actions/workflows/ci.yml)
+
 전문가별로 그룹화한 MoE의 라우팅 메타데이터(전문가 순서 맵과 역위치 맵)를 무손실로 더 작게 저장하는 형식을 연구하는 PyTorch/Triton 실험입니다.
 
 현재 결과를 정리하면 다음과 같습니다. 전체 기록은 [RTX 3080 라우팅 저장 형식 연구](results/rtx3080/routing-storage/README.md)에 있고, 괄호 안은 그 문서의 절 번호입니다.
@@ -100,6 +102,8 @@ RTX 3080에서 실제 Granite 라우팅으로 비교한 결과, 혼합 폭은 32
 ## 실행 환경
 
 RTX 3080 측정에는 Python 3.12, PyTorch 2.14.0+cu132, Triton 3.8.0, Transformers 5.22.2를 사용했습니다. RTX 4090 측정은 드라이버가 CUDA 12.6까지만 지원해 PyTorch 2.14.0+cu126을 썼고 나머지 버전은 같습니다. 라우팅 트레이스를 수집하려면 `transformers`, `pyarrow`, `huggingface_hub`가 필요합니다. vLLM 비교에는 같은 PyTorch/CUDA 환경의 `vllm==0.34.0`이 필요합니다.
+
+CI는 GPU가 없는 GitHub 러너에서 실행합니다. 모든 Python 파일의 구문과 정의되지 않은 이름, 문서의 상대 링크를 검사하고, `check_readme_tables.py`로 [라우팅 저장 형식 연구](results/rtx3080/routing-storage/README.md) 43~63절에 인용한 수치를 CSV에서 다시 계산해 문서와 대조합니다. [triton-moe](triton-moe/README.md)는 CPU 전용 PyTorch·Triton 환경에서 설치와 import, 테스트 수집까지 확인하며 테스트 본문은 CUDA GPU가 없어 모두 건너뜁니다. Triton·CUDA 커널의 실행과 정확도, 벤치마크 측정, PyTorch 포크의 네이티브 연산은 검사하지 않습니다. 이 항목은 GPU에서 연구 문서의 명령으로 확인합니다.
 
 저장소 루트에서 `python granite_prepare.py results/local/granite-input`으로 고정 리비전의 Granite 모델과 WikiText를 준비한 뒤 연구 문서의 명령으로 캡처와 벤치마크를 실행할 수 있습니다.
 

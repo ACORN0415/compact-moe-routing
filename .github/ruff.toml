@@ -1,0 +1,21 @@
+# CI runs only the error classes: syntax errors, invalid comparisons and
+# statements, and undefined names. Style rules are not enforced.
+target-version = "py310"
+
+[lint]
+select = ["E9", "F63", "F7", "F82"]
+
+[lint.per-file-ignores]
+# These benchmarks `del` large tensors at the end of a loop body that lambdas
+# defined earlier in the same body still name, which F821 reports.
+"experiments/compact_moe_route/bench_aten_backward.py" = ["F821"]
+"experiments/compact_moe_route/bench_aten_layer.py" = ["F821"]
+"experiments/compact_moe_route/bench_backward.py" = ["F821"]
+"experiments/compact_moe_route/bench_decode_graph.py" = ["F821"]
+"experiments/compact_moe_route/bench_segmented_full_layer.py" = ["F821"]
+"experiments/compact_moe_route/bench_serving_workspace.py" = ["F821"]
+"experiments/pytorch_upstream/grouped_mm/bench_grouped_large.py" = ["F821"]
+"experiments/pytorch_upstream/grouped_mm/bench_grouped_select.py" = ["F821"]
+"experiments/pytorch_upstream/grouped_mm/probe_zero_fill.py" = ["F821"]
+"experiments/pytorch_upstream/sampled_addmm/bench_batched_layout.py" = ["F821"]
+"triton-moe/benchmarks/compare_research.py" = ["F821"]

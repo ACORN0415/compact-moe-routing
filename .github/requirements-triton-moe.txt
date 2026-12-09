@@ -1,0 +1,7 @@
+# CPU-only environment for installing triton-moe and collecting its tests.
+# torch and triton match the versions triton-moe was measured with;
+# the +cpu wheel comes from the PyTorch CPU index and has no CUDA runtime.
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.14.0+cpu
+triton==3.8.0
+pytest
