@@ -109,13 +109,16 @@ class _FusedExperts(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, hidden, gate_up, down, expert_ids, probabilities, keep):
+        tiles = K.tuning(hidden.device)
         route = K.prepare_route(expert_ids, gate_up.shape[0])
         if keep == "projected":
-            projected = K.grouped_gemm(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens)
+            projected = K.grouped_gemm(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens,
+                                       tile=tiles["gemm_projected"])
             activated = K.swiglu_from_projected(projected)
         else:
-            activated = K.grouped_gemm(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens, swiglu=True)
-        expert_output = K.grouped_gemm(activated, down.transpose(1, 2), route.offsets)
+            activated = K.grouped_gemm(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens, swiglu=True,
+                                       tile=tiles["gemm_fused"])
+        expert_output = K.grouped_gemm(activated, down.transpose(1, 2), route.offsets, tile=tiles["gemm_down"])
         ctx.route = route
         ctx.keep = keep
         if keep == "projected":
@@ -130,27 +133,34 @@ class _FusedExperts(torch.autograd.Function):
     def backward(ctx, grad_output):
         hidden, gate_up, down, probabilities, *kept = ctx.saved_tensors
         route = ctx.route
+        tiles = K.tuning(hidden.device)
         if ctx.keep == "projected":
             projected = kept[0]
         else:
-            projected = K.grouped_gemm(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens)
+            projected = K.grouped_gemm(hidden, gate_up.transpose(1, 2), route.offsets, token_ids=route.tokens,
+                                       tile=tiles["gemm_projected"])
         activated = kept[0] if ctx.keep == "both" else K.swiglu_from_projected(projected)
-        expert_output = kept[-1] if kept else K.grouped_gemm(activated, down.transpose(1, 2), route.offsets)
+        expert_output = kept[-1] if kept else K.grouped_gemm(activated, down.transpose(1, 2), route.offsets,
+                                                             tile=tiles["gemm_down"])
         grad_expert, grad_probabilities = K.combine_backward(
             grad_output.contiguous(), expert_output, route.inverse, probabilities, ctx.needs_input_grad[4])
         del expert_output
-        grad_down = K.grouped_weight_grad(grad_expert, activated, route.offsets) if ctx.needs_input_grad[2] else None
+        grad_down = None
+        if ctx.needs_input_grad[2]:
+            grad_down = K.grouped_weight_grad(grad_expert, activated, route.offsets, tile=tiles["weight_grad_down"])
         # With weights stored as (experts, out, in), dY @ W reads them as they are.
-        grad_projected = K.swiglu_backward(projected, K.grouped_gemm(grad_expert, down, route.offsets))
+        grad_projected = K.swiglu_backward(projected, K.grouped_gemm(grad_expert, down, route.offsets, tile=tiles["gemm_grad"]))
         del grad_expert, activated, projected
         grad_gate_up = None
         if ctx.needs_input_grad[1]:
-            grad_gate_up = K.grouped_weight_grad(grad_projected, hidden, route.offsets, token_ids=route.tokens)
+            grad_gate_up = K.grouped_weight_grad(grad_projected, hidden, route.offsets, token_ids=route.tokens,
+                                                 tile=tiles["weight_grad_gate_up"])
         grad_hidden = None
         if ctx.needs_input_grad[0]:
             # The scatter back to tokens is the combine at unit weights.
             ones = torch.ones_like(probabilities)
-            grad_hidden = K.combine(K.grouped_gemm(grad_projected, gate_up, route.offsets), route.inverse, ones)
+            grad_hidden = K.combine(K.grouped_gemm(grad_projected, gate_up, route.offsets, tile=tiles["gemm_grad"]),
+                                    route.inverse, ones)
         return grad_hidden, grad_gate_up, grad_down, None, grad_probabilities, None
 
 
