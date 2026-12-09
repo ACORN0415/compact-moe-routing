@@ -155,7 +155,7 @@ def site_calls(hidden, ids, probs, gate_up, down, copies=1):
     grad_rows = K.grouped_gemm(grad_projected, gate_up, route.offsets)
     ones = torch.ones_like(probs)
     w1, w2 = Cycle(gate_up, copies), Cycle(down, copies)
-    return dict(
+    calls = dict(
         route=lambda tile=None: K.prepare_route(ids, gate_up.shape[0], tile=tile),
         gemm_fused=lambda tile=None: K.grouped_gemm(hidden, w1.next(True), route.offsets, token_ids=route.tokens, swiglu=True, tile=tile),
         gemm_projected=lambda tile=None: K.grouped_gemm(hidden, w1.next(True), route.offsets, token_ids=route.tokens, tile=tile),
@@ -170,6 +170,10 @@ def site_calls(hidden, ids, probs, gate_up, down, copies=1):
         swiglu=lambda tile=None: K.swiglu_from_projected(projected, tile=tile),
         swiglu_backward=lambda tile=None: K.swiglu_backward(projected, grad_activated, tile=tile),
     )
+    sites = K.tuning(hidden.device)
+    renamed = dict(combine_ones="combine", swiglu_backward="swiglu")
+    # Without a tile every call uses its own site's options, as the layer does.
+    return {name: (lambda tile=None, call=call, own=sites[renamed.get(name, name)]: call(tile or own)) for name, call in calls.items()}
 
 
 def grouped_mm_module(gate_up, down):
