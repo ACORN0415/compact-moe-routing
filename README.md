@@ -8,7 +8,7 @@
 
 ## 한 줄 요약
 
-라우팅 저장 형식은 바이트만 줄이고 속도는 바꾸지 못합니다. 측정에서 나온 큰 속도 차이는 형식이 아니라, PyTorch `grouped_mm`이 SM90 미만 GPU에서 전문가별 루프로 동작한다는 데서 나옵니다. 그 구간을 메우는 Triton 층(순전파와 역전파)이 이 저장소에서 조건 없이 쓸 수 있는 결과물입니다.
+라우팅 저장 형식은 바이트만 줄이고 속도는 바꾸지 못합니다. 측정에서 나온 큰 속도 차이는 형식이 아니라, PyTorch `grouped_mm`이 SM90 미만 GPU에서 전문가별 루프로 동작한다는 데서 나옵니다. 그 구간을 메우는 Triton 층(순전파와 역전파)이 이 저장소에서 조건 없이 쓸 수 있는 결과물이고, [triton-moe](triton-moe/README.md)에 단독 패키지로 있습니다.
 
 ## 1. 저장 형식: 바이트는 줄고 속도는 같다
 
@@ -32,7 +32,7 @@ transformers 자체의 `grouped_mm` 경로를 기준으로 한 수치입니다.
 
 ## 3. Triton 층: SM90 미만 GPU에서의 큰 차이
 
-transformers의 융합 경로(SonicMoE, DeepGEMM)는 SM90 이상만 지원합니다. 릴리스 PyTorch 2.14에 이 저장소의 Triton 층을 등록해 RTX 3080(SM86)에서 `grouped_mm`과 비교했습니다.
+transformers의 융합 경로(SonicMoE, DeepGEMM)는 SM90 이상만 지원합니다. 릴리스 PyTorch 2.14에 이 저장소의 Triton 층을 등록해 RTX 3080(SM86)에서 `grouped_mm`과 비교했습니다. 이 층만 따로 쓰려면 [triton-moe](triton-moe/README.md)를 설치하면 됩니다. 아래 수치는 연구용 구현(`experiments/compact_moe_route/`)으로 잰 것이고, 패키지는 같은 커널입니다.
 
 | 범위 | RTX 3080, `grouped_mm` 대비 | RTX 4090(SM89), `grouped_mm` 대비 | 절 |
 | --- | --- | --- | --- |
@@ -82,7 +82,7 @@ RTX 4090(SM89)도 SonicMoE·DeepGEMM을 쓸 수 없고 `grouped_mm`이 폴백으
 
 ## 다음 단계
 
-연구 기여로는 약하고 엔지니어링 기여로는 분명합니다. 결과물은 이 저장소와 PyTorch 포크(`ACORN0415/pytorch`)에만 두고, PyTorch나 transformers 본체에는 이슈나 PR을 내지 않기로 했습니다(2026-12-09). 남은 일은 Triton 층을 단독 구현으로 정리하는 것입니다.
+연구 기여로는 약하고 엔지니어링 기여로는 분명합니다. 결과물은 이 저장소와 PyTorch 포크(`ACORN0415/pytorch`)에만 두고, PyTorch나 transformers 본체에는 이슈나 PR을 내지 않기로 했습니다(2026-12-09). Triton 층은 연구용 스크립트에서 떼어 [triton-moe](triton-moe/README.md)에 단독 패키지로 정리했습니다(2026-12-09). 의존성은 PyTorch와 Triton뿐이고, 연구 구현과 출력·그래디언트가 비트 단위로 같으며, 지원 범위·저장 모드·테스트는 그 README에 있습니다. 남은 일은 [그 README의 한계](triton-moe/README.md#한계)에 적은 것(다른 SM90 미만 GPU, SM90 이상에서의 비교, 긴 학습, 저장 모드 자동 선택)입니다.
 
 RTX 4090 재측정의 환경과 재현 방법은 [HANDOFF-RTX4090.ko.md](HANDOFF-RTX4090.ko.md)에, PyTorch 본체 CUDA 커널 패치(`sampled_addmm`, `grouped_mm`)의 상태와 두 GPU 결과는 [PYTORCH-UPSTREAM-HANDOFF.ko.md](PYTORCH-UPSTREAM-HANDOFF.ko.md)에 있습니다.
 

@@ -17,6 +17,11 @@ the pre-activations with one more grouped GEMM and uses
 
 Weights are in transformers' layout, (experts, out, in). The forward GEMMs
 read them through a transposed view; nothing is copied.
+
+This file is the code the recorded benchmarks ran and stays as it is. To use
+the layer elsewhere, install triton-moe/ from the repository root: the same
+kernels without the research switches, with input checks and tests.
+triton-moe/tests/test_legacy_equivalence.py holds the two to the same bits.
 """
 
 import torch
