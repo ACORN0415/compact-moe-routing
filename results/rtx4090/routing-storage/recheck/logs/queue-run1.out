@@ -1,0 +1,20 @@
+triton-model rc=0 10:24:37
+triton-model-padded rc=0 10:29:35
+triton-train-frontier rc=0 10:37:48
+triton-train-checkpointed rc=0 10:39:20
+triton-train rc=0 10:41:03
+triton-train-padded rc=0 10:41:43
+grouped-mm-kernel rc=0 10:42:34
+triton-layer-train rc=0 10:43:06
+triton-layer-train-qwen rc=0 10:44:03
+aten-layer-vs-transformers rc=0 10:44:54
+aten-model rc=0 10:47:08
+aten-model-train rc=0 10:49:19
+aten-model-generate rc=0 10:52:03
+aten-model-batched rc=0 10:55:56
+aten-layer-real-nosync rc=0 10:57:00
+prob-order-timing rc=0
+triton-layer-train-projected-qwen36 rc=0 11:03:00
+segmented-jetmoe-windows rc=0 11:03:20
+segmented-checkpoints rc=0 11:04:07
+QUEUE_run1_DONE 2026-12-09 11:04:09

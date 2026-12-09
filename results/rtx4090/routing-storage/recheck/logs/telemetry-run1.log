@@ -1,0 +1,95 @@
+triton-model [before 2026-12-09 10:23:05 epoch=1796779385] loadavg=0.95 0.84 0.87 gpu=0 %, 1802 MiB, 34 compilers=0 apps=
+triton-model [after 2026-12-09 10:24:37 epoch=1796779477] loadavg=1.65 1.13 0.98 gpu=4 %, 2842 MiB, 51 compilers=0 apps=
+triton-model attempt=1 rc=0 start=1796779392 end=1796779470 max_compilers_during=0
+BENCH_START 2026-12-09 10:23:12 epoch=1796779392
+BENCH_END 2026-12-09 10:24:30 epoch=1796779470 rc=0
+triton-model-padded [before 2026-12-09 10:27:24 epoch=1796779644] loadavg=1.81 1.54 1.17 gpu=3 %, 1162 MiB, 40 compilers=0 apps=
+triton-model-padded [after 2026-12-09 10:29:35 epoch=1796779775] loadavg=1.22 1.42 1.18 gpu=4 %, 2842 MiB, 53 compilers=0 apps=
+triton-model-padded attempt=1 rc=0 start=1796779651 end=1796779768 max_compilers_during=0
+BENCH_START 2026-12-09 10:27:31 epoch=1796779651
+BENCH_END 2026-12-09 10:29:28 epoch=1796779768 rc=0
+triton-train-frontier [before 2026-12-09 10:36:29 epoch=1796780189] loadavg=1.78 1.63 1.34 gpu=83 %, 2842 MiB, 39 compilers=0 apps=
+triton-train-frontier [after 2026-12-09 10:37:48 epoch=1796780268] loadavg=1.37 1.54 1.34 gpu=88 %, 1530 MiB, 51 compilers=0 apps=
+triton-train-frontier attempt=1 rc=0 start=1796780196 end=1796780261 max_compilers_during=0
+BENCH_START 2026-12-09 10:36:36 epoch=1796780196
+BENCH_END 2026-12-09 10:37:41 epoch=1796780261 rc=0
+triton-train-checkpointed [before 2026-12-09 10:38:33 epoch=1796780313] loadavg=2.74 1.99 1.51 gpu=4 %, 2218 MiB, 42 compilers=0 apps=
+triton-train-checkpointed [after 2026-12-09 10:39:20 epoch=1796780360] loadavg=2.35 2.00 1.54 gpu=88 %, 2842 MiB, 47 compilers=0 apps=
+triton-train-checkpointed attempt=1 rc=0 start=1796780321 end=1796780353 max_compilers_during=0
+BENCH_START 2026-12-09 10:38:41 epoch=1796780321
+BENCH_END 2026-12-09 10:39:13 epoch=1796780353 rc=0
+triton-train [before 2026-12-09 10:39:27 epoch=1796780367] loadavg=2.33 2.00 1.54 gpu=0 %, 2842 MiB, 46 compilers=0 apps=
+triton-train [after 2026-12-09 10:41:03 epoch=1796780463] loadavg=2.15 1.97 1.58 gpu=88 %, 2842 MiB, 54 compilers=0 apps=
+triton-train attempt=1 rc=0 start=1796780374 end=1796780456 max_compilers_during=0
+BENCH_START 2026-12-09 10:39:34 epoch=1796780374
+BENCH_END 2026-12-09 10:40:56 epoch=1796780456 rc=0
+triton-train-padded [before 2026-12-09 10:41:05 epoch=1796780465] loadavg=2.15 1.97 1.58 gpu=17 %, 2842 MiB, 53 compilers=0 apps=
+triton-train-padded [after 2026-12-09 10:41:43 epoch=1796780503] loadavg=1.59 1.85 1.55 gpu=86 %, 534 MiB, 50 compilers=0 apps=
+triton-train-padded attempt=1 rc=0 start=1796780472 end=1796780496 max_compilers_during=0
+BENCH_START 2026-12-09 10:41:12 epoch=1796780472
+BENCH_END 2026-12-09 10:41:36 epoch=1796780496 rc=0
+grouped-mm-kernel [before 2026-12-09 10:41:43 epoch=1796780503] loadavg=1.59 1.85 1.55 gpu=86 %, 534 MiB, 50 compilers=0 apps=
+grouped-mm-kernel [after 2026-12-09 10:42:34 epoch=1796780554] loadavg=1.32 1.73 1.52 gpu=92 %, 1310 MiB, 53 compilers=0 apps=
+grouped-mm-kernel attempt=1 rc=0 start=1796780510 end=1796780547 max_compilers_during=0
+BENCH_START 2026-12-09 10:41:50 epoch=1796780510
+BENCH_END 2026-12-09 10:42:27 epoch=1796780547 rc=0
+triton-layer-train [before 2026-12-09 10:42:34 epoch=1796780554] loadavg=1.32 1.73 1.52 gpu=58 %, 1310 MiB, 53 compilers=0 apps=
+triton-layer-train [after 2026-12-09 10:43:06 epoch=1796780586] loadavg=1.37 1.71 1.52 gpu=28 %, 1798 MiB, 51 compilers=0 apps=
+triton-layer-train attempt=1 rc=0 start=1796780561 end=1796780579 max_compilers_during=0
+BENCH_START 2026-12-09 10:42:41 epoch=1796780561
+BENCH_END 2026-12-09 10:42:59 epoch=1796780579 rc=0
+triton-layer-train-qwen [before 2026-12-09 10:43:06 epoch=1796780586] loadavg=1.37 1.71 1.52 gpu=28 %, 1798 MiB, 51 compilers=0 apps=
+triton-layer-train-qwen [after 2026-12-09 10:44:03 epoch=1796780643] loadavg=1.53 1.69 1.53 gpu=71 %, 2678 MiB, 53 compilers=0 apps=
+triton-layer-train-qwen attempt=1 rc=0 start=1796780593 end=1796780636 max_compilers_during=0
+BENCH_START 2026-12-09 10:43:13 epoch=1796780593
+BENCH_END 2026-12-09 10:43:56 epoch=1796780636 rc=0
+aten-layer-vs-transformers [before 2026-12-09 10:44:03 epoch=1796780643] loadavg=1.53 1.69 1.53 gpu=4 %, 2678 MiB, 52 compilers=0 apps=
+aten-layer-vs-transformers [after 2026-12-09 10:44:54 epoch=1796780694] loadavg=2.01 1.82 1.58 gpu=74 %, 2842 MiB, 53 compilers=0 apps=
+aten-layer-vs-transformers attempt=1 rc=0 start=1796780650 end=1796780687 max_compilers_during=0
+BENCH_START 2026-12-09 10:44:10 epoch=1796780650
+BENCH_END 2026-12-09 10:44:47 epoch=1796780687 rc=0
+aten-model [before 2026-12-09 10:44:54 epoch=1796780694] loadavg=2.01 1.82 1.58 gpu=74 %, 2842 MiB, 53 compilers=0 apps=
+aten-model [after 2026-12-09 10:47:08 epoch=1796780828] loadavg=1.47 1.64 1.54 gpu=53 %, 910 MiB, 49 compilers=0 apps=
+aten-model attempt=1 rc=0 start=1796780701 end=1796780821 max_compilers_during=0
+BENCH_START 2026-12-09 10:45:01 epoch=1796780701
+BENCH_END 2026-12-09 10:47:01 epoch=1796780821 rc=0
+aten-model-train [before 2026-12-09 10:47:08 epoch=1796780828] loadavg=1.47 1.64 1.54 gpu=53 %, 910 MiB, 49 compilers=0 apps=
+aten-model-train [after 2026-12-09 10:49:19 epoch=1796780959] loadavg=1.33 1.56 1.53 gpu=77 %, 2842 MiB, 53 compilers=0 apps=
+aten-model-train attempt=1 rc=0 start=1796780835 end=1796780952 max_compilers_during=0
+BENCH_START 2026-12-09 10:47:15 epoch=1796780835
+BENCH_END 2026-12-09 10:49:12 epoch=1796780952 rc=0
+aten-model-generate [before 2026-12-09 10:49:19 epoch=1796780959] loadavg=1.33 1.56 1.53 gpu=77 %, 2842 MiB, 53 compilers=0 apps=
+aten-model-generate [after 2026-12-09 10:52:03 epoch=1796781123] loadavg=1.48 1.58 1.54 gpu=89 %, 834 MiB, 49 compilers=0 apps=
+aten-model-generate attempt=1 rc=0 start=1796780966 end=1796781116 max_compilers_during=0
+BENCH_START 2026-12-09 10:49:26 epoch=1796780966
+BENCH_END 2026-12-09 10:51:56 epoch=1796781116 rc=0
+aten-model-batched [before 2026-12-09 10:52:14 epoch=1796781134] loadavg=1.70 1.62 1.56 gpu=1 %, 1002 MiB, 48 compilers=0 apps=
+aten-model-batched [after 2026-12-09 10:55:56 epoch=1796781356] loadavg=1.96 1.77 1.62 gpu=86 %, 2842 MiB, 49 compilers=0 apps=
+aten-model-batched attempt=1 rc=0 start=1796781141 end=1796781349 max_compilers_during=0
+BENCH_START 2026-12-09 10:52:21 epoch=1796781141
+BENCH_END 2026-12-09 10:55:49 epoch=1796781349 rc=0
+aten-layer-real-nosync [before 2026-12-09 10:56:09 epoch=1796781369] loadavg=1.68 1.72 1.61 gpu=4 %, 2842 MiB, 52 compilers=0 apps=
+aten-layer-real-nosync [after 2026-12-09 10:57:00 epoch=1796781420] loadavg=1.82 1.76 1.63 gpu=91 %, 790 MiB, 54 compilers=0 apps=
+aten-layer-real-nosync attempt=1 rc=0 start=1796781376 end=1796781413 max_compilers_during=0
+BENCH_START 2026-12-09 10:56:16 epoch=1796781376
+BENCH_END 2026-12-09 10:56:53 epoch=1796781413 rc=0
+prob-order-timing [before 2026-12-09 11:00:44 epoch=1796781644] loadavg=1.30 1.56 1.58 gpu=62 %, 2842 MiB, 52 compilers=0 apps=
+prob-order-timing [after 2026-12-09 11:01:32 epoch=1796781692] loadavg=1.39 1.55 1.58 gpu=88 %, 2842 MiB, 52 compilers=0 apps=
+prob-order-timing attempt=1 rc=0 start=1796781651 end=1796781685 max_compilers_during=0
+BENCH_START 2026-12-09 11:00:51 epoch=1796781651
+BENCH_END 2026-12-09 11:01:25 epoch=1796781685 rc=0
+triton-layer-train-projected-qwen36 [before 2026-12-09 11:02:05 epoch=1796781725] loadavg=1.73 1.63 1.60 gpu=4 %, 846 MiB, 44 compilers=0 apps=
+triton-layer-train-projected-qwen36 [after 2026-12-09 11:03:00 epoch=1796781780] loadavg=1.46 1.57 1.58 gpu=88 %, 1694 MiB, 52 compilers=0 apps=
+triton-layer-train-projected-qwen36 attempt=1 rc=0 start=1796781732 end=1796781773 max_compilers_during=0
+BENCH_START 2026-12-09 11:02:12 epoch=1796781732
+BENCH_END 2026-12-09 11:02:53 epoch=1796781773 rc=0
+segmented-jetmoe-windows [before 2026-12-09 11:03:03 epoch=1796781783] loadavg=1.46 1.57 1.58 gpu=0 %, 1734 MiB, 51 compilers=0 apps=
+segmented-jetmoe-windows [after 2026-12-09 11:03:20 epoch=1796781800] loadavg=1.48 1.57 1.58 gpu=91 %, 1990 MiB, 48 compilers=0 apps=
+segmented-jetmoe-windows attempt=1 rc=0 start=1796781790 end=1796781793 max_compilers_during=0
+BENCH_START 2026-12-09 11:03:10 epoch=1796781790
+BENCH_END 2026-12-09 11:03:13 epoch=1796781793 rc=0
+segmented-checkpoints [before 2026-12-09 11:03:40 epoch=1796781820] loadavg=2.96 1.94 1.71 gpu=0 %, 2294 MiB, 46 compilers=0 apps=
+segmented-checkpoints [after 2026-12-09 11:04:07 epoch=1796781847] loadavg=3.51 2.13 1.77 gpu=59 %, 2718 MiB, 47 compilers=0 apps=
+segmented-checkpoints attempt=1 rc=0 start=1796781827 end=1796781840 max_compilers_during=0
+BENCH_START 2026-12-09 11:03:47 epoch=1796781827
+BENCH_END 2026-12-09 11:04:00 epoch=1796781840 rc=0

@@ -1,0 +1,5 @@
+CMD: python -m experiments.compact_moe_route.bench_prob_order results/local/rtx4090-inputs/qwen-trace-download/qwen36.jsonl results/local/rtx4090-inputs/granite-route.pt --jetmoe results/local/rtx4090-inputs/jetmoe-route.pt
+prob-order-timing [before 2026-12-09 11:00:44 epoch=1796781644] loadavg=1.30 1.56 1.58 gpu=62 %, 2842 MiB, 52 compilers=0 apps=
+BENCH_START 2026-12-09 11:00:51 epoch=1796781651
+BENCH_END 2026-12-09 11:01:25 epoch=1796781685 rc=0
+prob-order-timing [after 2026-12-09 11:01:32 epoch=1796781692] loadavg=1.39 1.55 1.58 gpu=88 %, 2842 MiB, 52 compilers=0 apps=
