@@ -1,0 +1,10 @@
+part 1: 6000 cases (3015 at 16 tokens x 32 experts x top-8), 0 failed
+   offsets: 0 failures
+   gather: 0 failures
+   inverse: 0 failures
+   combine: 0 failures
+   map_combine: 0 failures
+   combine_cuda_equals_cpu: 0 failures
+   maps_cuda_equal_cpu: 0 failures
+part 2: 200 inputs x 100 repeats = 20000 runs, 0 differed from the first run
+part 3: 24 real decode layers x 300 repeats = 7200 whole checkpoint forwards, 0 differed from the first run

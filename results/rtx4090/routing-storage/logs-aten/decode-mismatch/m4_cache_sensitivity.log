@@ -1,0 +1,22 @@
+[transformers] Ignoring clean_up_tokenization_spaces=True for BPE tokenizer TokenizersBackend. The clean_up_tokenization post-processing step is designed for WordPiece tokenizers and is destructive for BPE (it strips spaces before punctuation). Set clean_up_tokenization_spaces=False to suppress this warning, or set clean_up_tokenization_spaces_for_bpe_even_though_it_will_corrupt_output=True to force cleanup anyway.
+token 432 = ' of' | token 810 = ' by'
+sequence 8 context tail: 'ired Friend Wei ( Chinese : 贈衛八處士 ) . Like many other poems' | true next token: ' in'
+prefill_impl decode_impl  logit[432] logit[810]  argmax  flips_vs_eager_decode(16 seq)
+eager          eager             21.2500 21.2500   432 0
+eager          grouped_mm        21.2500 21.1250   432 0
+eager          batched_mm        21.2500 21.1250   432 0
+eager          sort_map_combine  21.1250 21.2500   810 1
+eager          checkpoint_maps   21.1250 21.2500   810 1
+eager          moe_checkpoint    21.1250 21.2500   810 1
+grouped_mm     eager             21.1250 21.1250   432 0
+grouped_mm     grouped_mm        21.1250 21.1250   432 0
+grouped_mm     batched_mm        21.1250 21.1250   432 0
+grouped_mm     sort_map_combine  21.1250 21.1250   432 0
+grouped_mm     checkpoint_maps   21.1250 21.1250   432 0
+grouped_mm     moe_checkpoint    21.1250 21.1250   432 0
+moe_checkpoint eager             21.1250 21.1250   432 0
+moe_checkpoint grouped_mm        21.2500 21.1250   432 0
+moe_checkpoint batched_mm        21.2500 21.1250   432 0
+moe_checkpoint sort_map_combine  21.1250 21.2500   810 1
+moe_checkpoint checkpoint_maps   21.1250 21.2500   810 1
+moe_checkpoint moe_checkpoint    21.1250 21.2500   810 1
