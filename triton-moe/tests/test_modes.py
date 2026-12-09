@@ -21,16 +21,24 @@ def test_default_mode():
 
 @pytest.mark.parametrize("shape", [(64, 8, 32, 96, 48), (700, 8, 32, 256, 128), (2048, 8, 32, 128, 64), (500, 2, 8, 96, 48)],
                          ids=lambda s: "x".join(map(str, s)))
-def test_recomputing_modes_agree_bitwise(shape):
-    """ "output" and "none" recompute with the kernels that "both" ran in the forward, so all three agree to the bit
+def test_modes_agree(shape):
+    """ "output" and "none" recompute with the kernels that "both" ran in the forward, so the three agree to the bit
 
-    in the output; "output" and "none" also agree to the bit in every gradient.
+    in the output, and "output" and "none" in every gradient. "projected" (in the forward) and "both" (in the
+    backward) take the SwiGLU output from a different kernel than the other modes, which writes the same
+    formula as gate * (1 / (1 + exp(-gate))) instead of gate / (1 + exp(-gate)). On the GPUs measured that gave
+    the same bits everywhere; the test allows it one differently rounded element in ten thousand.
     """
     case = make_case(*shape, seed=7)
-    both, output, none = (run_layer(case, keep) for keep in ("both", "output", "none"))
-    assert torch.equal(both["out"], output["out"]) and torch.equal(both["out"], none["out"])
+    results = {keep: run_layer(case, keep) for keep in KEEP_MODES}
+    output = results["output"]
+    assert torch.equal(results["both"]["out"], output["out"]) and torch.equal(results["none"]["out"], output["out"])
     for name in LEAVES:
-        assert torch.equal(output[name], none[name]), name
+        assert torch.equal(results["none"][name], output[name]), name
+    for keep in ("projected", "both"):
+        for name in ("out", *LEAVES):
+            differing = (results[keep][name] != output[name]).float().mean().item()
+            assert differing <= 1e-4, f"{keep} {name}: {differing:.2e} of the elements differ from keep='output'"
 
 
 @pytest.mark.parametrize("keep", KEEP_MODES)

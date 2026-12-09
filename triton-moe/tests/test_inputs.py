@@ -22,29 +22,29 @@ def test_supported_inputs_have_no_reason():
 
 
 @pytest.mark.parametrize("changes,fragment", [
-    (dict(hidden=torch.zeros(8, 16, dtype=torch.bfloat16)), "CUDA only"),
-    (dict(ids=torch.zeros(8, 2, dtype=torch.int64)), "same CUDA device"),
-    (dict(hidden=torch.zeros(8, 16, device="cuda")), "bfloat16 or float16"),
-    (dict(hidden=torch.zeros(8, 16, device="cuda", dtype=torch.float64)), "bfloat16 or float16"),
-    (dict(gate_up=torch.zeros(4, 16, 16, device="cuda")), "weights must have hidden's dtype"),
-    (dict(down=torch.zeros(4, 16, 8, device="cuda", dtype=torch.float16)), "weights must have hidden's dtype"),
-    (dict(hidden=torch.zeros(8, 2, 16, device="cuda", dtype=torch.bfloat16)), "expected hidden"),
-    (dict(gate_up=torch.zeros(4, 15, 16, device="cuda", dtype=torch.bfloat16)), "inconsistent shapes"),
-    (dict(gate_up=torch.zeros(4, 16, 12, device="cuda", dtype=torch.bfloat16)), "inconsistent shapes"),
-    (dict(down=torch.zeros(4, 8, 16, device="cuda", dtype=torch.bfloat16)), "inconsistent shapes"),
-    (dict(down=torch.zeros(5, 16, 8, device="cuda", dtype=torch.bfloat16)), "inconsistent shapes"),
-    (dict(ids=torch.zeros(7, 2, device="cuda", dtype=torch.int64)), "expert_ids must be"),
-    (dict(ids=torch.zeros(16, device="cuda", dtype=torch.int64)), "expert_ids must be"),
-    (dict(ids=torch.zeros(8, 2, device="cuda", dtype=torch.uint8)), "int32 or int64"),
-    (dict(ids=torch.zeros(8, 2, device="cuda")), "int32 or int64"),
-    (dict(ids=torch.zeros(8, 0, device="cuda", dtype=torch.int64), probs=torch.zeros(8, 0, device="cuda")), "top_k"),
-    (dict(ids=torch.zeros(8, MAX_TOP_K + 1, device="cuda", dtype=torch.int64),
+    (lambda: dict(hidden=torch.zeros(8, 16, dtype=torch.bfloat16)), "CUDA only"),
+    (lambda: dict(ids=torch.zeros(8, 2, dtype=torch.int64)), "same CUDA device"),
+    (lambda: dict(hidden=torch.zeros(8, 16, device="cuda")), "bfloat16 or float16"),
+    (lambda: dict(hidden=torch.zeros(8, 16, device="cuda", dtype=torch.float64)), "bfloat16 or float16"),
+    (lambda: dict(gate_up=torch.zeros(4, 16, 16, device="cuda")), "weights must have hidden's dtype"),
+    (lambda: dict(down=torch.zeros(4, 16, 8, device="cuda", dtype=torch.float16)), "weights must have hidden's dtype"),
+    (lambda: dict(hidden=torch.zeros(8, 2, 16, device="cuda", dtype=torch.bfloat16)), "expected hidden"),
+    (lambda: dict(gate_up=torch.zeros(4, 15, 16, device="cuda", dtype=torch.bfloat16)), "inconsistent shapes"),
+    (lambda: dict(gate_up=torch.zeros(4, 16, 12, device="cuda", dtype=torch.bfloat16)), "inconsistent shapes"),
+    (lambda: dict(down=torch.zeros(4, 8, 16, device="cuda", dtype=torch.bfloat16)), "inconsistent shapes"),
+    (lambda: dict(down=torch.zeros(5, 16, 8, device="cuda", dtype=torch.bfloat16)), "inconsistent shapes"),
+    (lambda: dict(ids=torch.zeros(7, 2, device="cuda", dtype=torch.int64)), "expert_ids must be"),
+    (lambda: dict(ids=torch.zeros(16, device="cuda", dtype=torch.int64)), "expert_ids must be"),
+    (lambda: dict(ids=torch.zeros(8, 2, device="cuda", dtype=torch.uint8)), "int32 or int64"),
+    (lambda: dict(ids=torch.zeros(8, 2, device="cuda")), "int32 or int64"),
+    (lambda: dict(ids=torch.zeros(8, 0, device="cuda", dtype=torch.int64), probs=torch.zeros(8, 0, device="cuda")), "top_k"),
+    (lambda: dict(ids=torch.zeros(8, MAX_TOP_K + 1, device="cuda", dtype=torch.int64),
           probs=torch.zeros(8, MAX_TOP_K + 1, device="cuda")), "top_k"),
-    (dict(probs=torch.zeros(8, 3, device="cuda")), "probabilities"),
-    (dict(probs=torch.zeros(8, 2, device="cuda", dtype=torch.float64)), "probabilities must be"),
+    (lambda: dict(probs=torch.zeros(8, 3, device="cuda")), "probabilities"),
+    (lambda: dict(probs=torch.zeros(8, 2, device="cuda", dtype=torch.float64)), "probabilities must be"),
 ], ids=lambda value: value if isinstance(value, str) else "")
 def test_unsupported_inputs_raise(changes, fragment):
-    args = arguments(**changes)
+    args = arguments(**changes())  # built here: collection must work without a GPU
     reason = unsupported_reason(*args)
     assert reason is not None and fragment in reason, reason
     with pytest.raises(UnsupportedInputError, match=fragment):
