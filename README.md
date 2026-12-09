@@ -82,7 +82,7 @@ RTX 4090(SM89)도 SonicMoE·DeepGEMM을 쓸 수 없고 `grouped_mm`이 폴백으
 
 ## 다음 단계
 
-연구 기여로는 약하고 엔지니어링 기여로는 분명합니다. 그래서 다음 일은 논문이 아니라 업스트림 쪽입니다: Triton 층을 단독 구현으로 정리하고, PyTorch(`grouped_mm` 폴백)와 transformers(SM90 미만용 경로)에 낼 이슈 초안을 준비합니다. GitHub에는 검토·승인 전에는 아무것도 올리지 않습니다.
+연구 기여로는 약하고 엔지니어링 기여로는 분명합니다. 결과물은 이 저장소와 PyTorch 포크(`ACORN0415/pytorch`)에만 두고, PyTorch나 transformers 본체에는 이슈나 PR을 내지 않기로 했습니다(2026-12-09). 남은 일은 Triton 층을 단독 구현으로 정리하는 것입니다.
 
 RTX 4090 재측정의 환경과 재현 방법은 [HANDOFF-RTX4090.ko.md](HANDOFF-RTX4090.ko.md)에, PyTorch 본체 CUDA 커널 패치(`sampled_addmm`, `grouped_mm`)의 상태와 두 GPU 결과는 [PYTORCH-UPSTREAM-HANDOFF.ko.md](PYTORCH-UPSTREAM-HANDOFF.ko.md)에 있습니다.
 

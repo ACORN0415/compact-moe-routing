@@ -1,0 +1,42 @@
+== bench_grouped_select.py, even / single: 660 cases ==
+  observed path differs from the criterion in 0 cases; fallback observed in 155
+ all: moved 155 of 660
+  no criterion (before)              n=660  gmean 1.249  median 1.00  p90 2.56  p99 6.67  worst 10.96  >1.25x: 151  >2x: 100
+  predicted regret                   n=660  gmean 1.073  median 1.00  p90 1.23  p99 3.13  worst 5.10  >1.25x: 64  >2x: 23
+  measured regret                    n=660  gmean 1.074  median 1.00  p90 1.25  p99 3.19  worst 5.14  >1.25x: 65  >2x: 22
+ even / uniform: moved 92 of 360
+  no criterion (before)              n=360  gmean 1.131  median 1.00  p90 1.60  p99 5.56  worst 10.77  >1.25x: 50  >2x: 29
+  predicted regret                   n=360  gmean 1.051  median 1.00  p90 1.07  p99 2.88  worst 5.10  >1.25x: 25  >2x: 8
+  measured regret                    n=360  gmean 1.052  median 1.00  p90 1.07  p99 2.88  worst 5.14  >1.25x: 25  >2x: 8
+ single / skewed: moved 63 of 300
+  no criterion (before)              n=300  gmean 1.409  median 1.00  p90 3.01  p99 10.04  worst 10.96  >1.25x: 101  >2x: 71
+  predicted regret                   n=300  gmean 1.100  median 1.00  p90 1.48  p99 3.18  worst 4.31  >1.25x: 39  >2x: 15
+  measured regret                    n=300  gmean 1.101  median 1.00  p90 1.48  p99 3.34  worst 4.44  >1.25x: 40  >2x: 14
+ forward: moved 51 of 330
+  no criterion (before)              n=330  gmean 1.194  median 1.00  p90 2.22  p99 4.85  worst 6.11  >1.25x: 72  >2x: 40
+  predicted regret                   n=330  gmean 1.067  median 1.00  p90 1.17  p99 3.13  worst 4.31  >1.25x: 28  >2x: 12
+  measured regret                    n=330  gmean 1.069  median 1.00  p90 1.19  p99 3.19  worst 4.44  >1.25x: 29  >2x: 12
+ weight_grad: moved 104 of 330
+  no criterion (before)              n=330  gmean 1.307  median 1.00  p90 3.01  p99 10.04  worst 10.96  >1.25x: 79  >2x: 60
+  predicted regret                   n=330  gmean 1.079  median 1.00  p90 1.34  p99 2.88  worst 5.10  >1.25x: 36  >2x: 11
+  measured regret                    n=330  gmean 1.079  median 1.00  p90 1.33  p99 2.88  worst 5.14  >1.25x: 36  >2x: 10
+ moved inputs: real fallback at K (after) / stand-in for it (before, K - 4 scaled):
+                                     n=155  gmean 0.995  median 1.00  p90 1.04  p99 1.11  worst 1.35  >1.25x: 1  >2x: 0
+ moved inputs: real fallback at K (after) / K - 4 stand-in in the same run:
+                                     n=155  gmean 0.991  median 1.00  p90 1.02  p99 1.12  worst 1.15  >1.25x: 0  >2x: 0
+ moved inputs the kernel would have won: 33 of 155, fallback / kernel gmean 1.67 worst 5.14
+ moved inputs the kernel lost: 122, kernel / fallback gmean 2.63 worst 11.46
+ kept inputs: kernel time after / before:
+                                     n=505  gmean 1.006  median 1.00  p90 1.03  p99 1.09  worst 1.10  >1.25x: 0  >2x: 0
+    (the reciprocal)                 n=505  gmean 0.994  median 1.00  p90 1.01  p99 1.04  worst 1.09  >1.25x: 0  >2x: 0
+ total time of the selected path / always the kernel (before): gmean 0.858
+ worst 8 by measured regret (G, K, N, rows, dist, op):
+   G=16  K=512   N=256   rows=8192   even    weight_grad  tiles=8     K/G=512      moved selected 0.1117 ms  other path 0.0217 ms  regret x5.14 (predicted x5.10)
+   G=16  K=4096  N=1024  rows=64     single  forward      tiles=8     K/G=256      kept  selected 0.1019 ms  other path 0.0230 ms  regret x4.44 (predicted x4.31)
+   G=40  K=512   N=256   rows=32768  even    weight_grad  tiles=8     K/G=819      moved selected 0.2908 ms  other path 0.0778 ms  regret x3.74 (predicted x3.70)
+   G=16  K=256   N=1024  rows=8192   even    weight_grad  tiles=16    K/G=512      moved selected 0.1390 ms  other path 0.0385 ms  regret x3.61 (predicted x3.61)
+   G=8   K=2048  N=256   rows=64     single  forward      tiles=2     K/G=256      kept  selected 0.0584 ms  other path 0.0174 ms  regret x3.36 (predicted x3.13)
+   G=8   K=2048  N=256   rows=512    single  forward      tiles=8     K/G=256      kept  selected 0.0585 ms  other path 0.0175 ms  regret x3.34 (predicted x3.18)
+   G=8   K=2048  N=768   rows=64     single  forward      tiles=6     K/G=256      kept  selected 0.0583 ms  other path 0.0183 ms  regret x3.19 (predicted x3.23)
+   G=40  K=256   N=1024  rows=32768  even    weight_grad  tiles=16    K/G=819      moved selected 0.3765 ms  other path 0.1307 ms  regret x2.88 (predicted x2.88)
+

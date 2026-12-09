@@ -1,0 +1,175 @@
+kernel always (no criterion), bench_grouped_select.py 660 cases; 'old' = c4493b5 (zero fill of the whole output), 'new' = fill of K == 0 groups only
+ weight_grad even     n=180  kernel new/old gmean 0.841 min 0.52 max 1.02   fallback new/old gmean 1.013
+ weight_grad single   n=150  kernel new/old gmean 0.979 min 0.80 max 1.08   fallback new/old gmean 1.007
+ weight_grad all      n=330  kernel new/old gmean 0.902 min 0.52 max 1.08   fallback new/old gmean 1.010
+ forward all          n=330  kernel new/old gmean 1.003 min 0.92 max 1.09   fallback new/old gmean 1.012
+dataset                           criterion                            n | moved    min  gmean    max |  kept  gmean  worst | regret gm  worst | time vs fused
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+old kernel, weight_grad           none                               330 |     0    nan    nan    nan |   330   0.95  11.23 |     1.334  11.23 |         1.000
+old kernel, weight_grad           tiles<96 & K/G>=512 (d5d27c8)      330 |   104   0.22   1.90  11.23 |   226   0.69   2.43 |     1.090   4.56 |         0.817
+old kernel, weight_grad           2Dx2D tiles<32 & K/G>=256          330 |    60   0.22   2.00  11.23 |   270   0.81   3.11 |     1.176   4.56 |         0.882
+old kernel, weight_grad           2Dx2D tiles<32 & K/G>=512          330 |    52   0.22   2.28  11.23 |   278   0.81   3.11 |     1.171   4.56 |         0.878
+old kernel, weight_grad           2Dx2D tiles<32 & K/G>=1024         330 |    38   0.41   2.96  11.23 |   292   0.82   6.54 |     1.177   6.54 |         0.883
+old kernel, weight_grad           2Dx2D tiles<32 & K/G>=2048         330 |    30   0.41   3.48  11.23 |   300   0.84   6.54 |     1.191   6.54 |         0.893
+old kernel, weight_grad           2Dx2D tiles<48 & K/G>=256          330 |   120   0.22   1.71  11.23 |   210   0.68   2.43 |     1.098   4.56 |         0.823
+old kernel, weight_grad           2Dx2D tiles<48 & K/G>=512          330 |   104   0.22   1.90  11.23 |   226   0.69   2.43 |     1.090   4.56 |         0.817
+old kernel, weight_grad           2Dx2D tiles<48 & K/G>=1024         330 |    76   0.41   2.29  11.23 |   254   0.73   6.54 |     1.102   6.54 |         0.826
+old kernel, weight_grad           2Dx2D tiles<48 & K/G>=2048         330 |    60   0.41   2.55  11.23 |   270   0.77   6.54 |     1.125   6.54 |         0.843
+old kernel, weight_grad           2Dx2D tiles<64 & K/G>=256          330 |   120   0.22   1.71  11.23 |   210   0.68   2.43 |     1.098   4.56 |         0.823
+old kernel, weight_grad           2Dx2D tiles<64 & K/G>=512          330 |   104   0.22   1.90  11.23 |   226   0.69   2.43 |     1.090   4.56 |         0.817
+old kernel, weight_grad           2Dx2D tiles<64 & K/G>=1024         330 |    76   0.41   2.29  11.23 |   254   0.73   6.54 |     1.102   6.54 |         0.826
+old kernel, weight_grad           2Dx2D tiles<64 & K/G>=2048         330 |    60   0.41   2.55  11.23 |   270   0.77   6.54 |     1.125   6.54 |         0.843
+old kernel, weight_grad           2Dx2D tiles<96 & K/G>=256          330 |   120   0.22   1.71  11.23 |   210   0.68   2.43 |     1.098   4.56 |         0.823
+old kernel, weight_grad           2Dx2D tiles<96 & K/G>=512          330 |   104   0.22   1.90  11.23 |   226   0.69   2.43 |     1.090   4.56 |         0.817
+old kernel, weight_grad           2Dx2D tiles<96 & K/G>=1024         330 |    76   0.41   2.29  11.23 |   254   0.73   6.54 |     1.102   6.54 |         0.826
+old kernel, weight_grad           2Dx2D tiles<96 & K/G>=2048         330 |    60   0.41   2.55  11.23 |   270   0.77   6.54 |     1.125   6.54 |         0.843
+old kernel, weight_grad           2Dx2D tiles<128 & K/G>=256         330 |   150   0.22   1.51  11.23 |   180   0.65   2.43 |     1.107   4.56 |         0.830
+old kernel, weight_grad           2Dx2D tiles<128 & K/G>=512         330 |   130   0.22   1.64  11.23 |   200   0.67   2.43 |     1.096   4.56 |         0.822
+old kernel, weight_grad           2Dx2D tiles<128 & K/G>=1024        330 |    95   0.41   1.93  11.23 |   235   0.72   6.54 |     1.104   6.54 |         0.828
+old kernel, weight_grad           2Dx2D tiles<128 & K/G>=2048        330 |    75   0.41   2.11  11.23 |   255   0.75   6.54 |     1.125   6.54 |         0.844
+
+dataset                           criterion                            n | moved    min  gmean    max |  kept  gmean  worst | regret gm  worst | time vs fused
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+new kernel, weight_grad           none                               330 |     0    nan    nan    nan |   330   0.85  10.96 |     1.307  10.96 |         1.000
+new kernel, weight_grad           tiles<96 & K/G>=512 (d5d27c8)      330 |   104   0.20   1.84  10.96 |   226   0.60   2.46 |     1.079   5.10 |         0.825
+new kernel, weight_grad           2Dx2D tiles<32 & K/G>=256          330 |    60   0.20   1.94  10.96 |   270   0.71   3.07 |     1.159   5.10 |         0.887
+new kernel, weight_grad           2Dx2D tiles<32 & K/G>=512          330 |    52   0.20   2.22  10.96 |   278   0.71   3.07 |     1.153   5.10 |         0.882
+new kernel, weight_grad           2Dx2D tiles<32 & K/G>=1024         330 |    38   0.39   2.89  10.96 |   292   0.72   6.55 |     1.157   6.55 |         0.885
+new kernel, weight_grad           2Dx2D tiles<32 & K/G>=2048         330 |    30   0.39   3.42  10.96 |   300   0.74   6.55 |     1.169   6.55 |         0.894
+new kernel, weight_grad           2Dx2D tiles<48 & K/G>=256          330 |   120   0.20   1.65  10.96 |   210   0.58   2.46 |     1.091   5.10 |         0.834
+new kernel, weight_grad           2Dx2D tiles<48 & K/G>=512          330 |   104   0.20   1.84  10.96 |   226   0.60   2.46 |     1.079   5.10 |         0.825
+new kernel, weight_grad           2Dx2D tiles<48 & K/G>=1024         330 |    76   0.39   2.24  10.96 |   254   0.64   6.55 |     1.086   6.55 |         0.831
+new kernel, weight_grad           2Dx2D tiles<48 & K/G>=2048         330 |    60   0.39   2.51  10.96 |   270   0.67   6.55 |     1.106   6.55 |         0.846
+new kernel, weight_grad           2Dx2D tiles<64 & K/G>=256          330 |   120   0.20   1.65  10.96 |   210   0.58   2.46 |     1.091   5.10 |         0.834
+new kernel, weight_grad           2Dx2D tiles<64 & K/G>=512          330 |   104   0.20   1.84  10.96 |   226   0.60   2.46 |     1.079   5.10 |         0.825
+new kernel, weight_grad           2Dx2D tiles<64 & K/G>=1024         330 |    76   0.39   2.24  10.96 |   254   0.64   6.55 |     1.086   6.55 |         0.831
+new kernel, weight_grad           2Dx2D tiles<64 & K/G>=2048         330 |    60   0.39   2.51  10.96 |   270   0.67   6.55 |     1.106   6.55 |         0.846
+new kernel, weight_grad           2Dx2D tiles<96 & K/G>=256          330 |   120   0.20   1.65  10.96 |   210   0.58   2.46 |     1.091   5.10 |         0.834
+new kernel, weight_grad           2Dx2D tiles<96 & K/G>=512          330 |   104   0.20   1.84  10.96 |   226   0.60   2.46 |     1.079   5.10 |         0.825
+new kernel, weight_grad           2Dx2D tiles<96 & K/G>=1024         330 |    76   0.39   2.24  10.96 |   254   0.64   6.55 |     1.086   6.55 |         0.831
+new kernel, weight_grad           2Dx2D tiles<96 & K/G>=2048         330 |    60   0.39   2.51  10.96 |   270   0.67   6.55 |     1.106   6.55 |         0.846
+new kernel, weight_grad           2Dx2D tiles<128 & K/G>=256         330 |   150   0.20   1.45  10.96 |   180   0.55   2.46 |     1.106   5.10 |         0.846
+new kernel, weight_grad           2Dx2D tiles<128 & K/G>=512         330 |   130   0.20   1.59  10.96 |   200   0.57   2.46 |     1.088   5.10 |         0.832
+new kernel, weight_grad           2Dx2D tiles<128 & K/G>=1024        330 |    95   0.39   1.88  10.96 |   235   0.62   6.55 |     1.089   6.55 |         0.833
+new kernel, weight_grad           2Dx2D tiles<128 & K/G>=2048        330 |    75   0.39   2.08  10.96 |   255   0.65   6.55 |     1.107   6.55 |         0.847
+
+dataset                           criterion                            n | moved    min  gmean    max |  kept  gmean  worst | regret gm  worst | time vs fused
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+new kernel, weight_grad even      none                               180 |     0    nan    nan    nan |   180   0.63  10.77 |     1.148  10.77 |         1.000
+new kernel, weight_grad even      tiles<96 & K/G>=512 (d5d27c8)      180 |    60   0.20   1.13  10.77 |   120   0.47   1.18 |     1.101   5.10 |         0.959
+new kernel, weight_grad even      2Dx2D tiles<32 & K/G>=256          180 |    34   0.20   1.08  10.77 |   146   0.55   3.07 |     1.131   5.10 |         0.985
+new kernel, weight_grad even      2Dx2D tiles<32 & K/G>=512          180 |    30   0.20   1.23  10.77 |   150   0.55   3.07 |     1.109   5.10 |         0.966
+new kernel, weight_grad even      2Dx2D tiles<32 & K/G>=1024         180 |    22   0.39   1.77  10.77 |   158   0.54   3.07 |     1.070   3.07 |         0.933
+new kernel, weight_grad even      2Dx2D tiles<32 & K/G>=2048         180 |    18   0.39   2.18  10.77 |   162   0.55   3.07 |     1.062   3.07 |         0.925
+new kernel, weight_grad even      2Dx2D tiles<48 & K/G>=256          180 |    68   0.20   1.02  10.77 |   112   0.47   1.18 |     1.139   5.10 |         0.992
+new kernel, weight_grad even      2Dx2D tiles<48 & K/G>=512          180 |    60   0.20   1.13  10.77 |   120   0.47   1.18 |     1.101   5.10 |         0.959
+new kernel, weight_grad even      2Dx2D tiles<48 & K/G>=1024         180 |    44   0.39   1.48  10.77 |   136   0.47   1.35 |     1.043   2.55 |         0.908
+new kernel, weight_grad even      2Dx2D tiles<48 & K/G>=2048         180 |    36   0.39   1.72  10.77 |   144   0.49   1.35 |     1.030   2.55 |         0.898
+new kernel, weight_grad even      2Dx2D tiles<64 & K/G>=256          180 |    68   0.20   1.02  10.77 |   112   0.47   1.18 |     1.139   5.10 |         0.992
+new kernel, weight_grad even      2Dx2D tiles<64 & K/G>=512          180 |    60   0.20   1.13  10.77 |   120   0.47   1.18 |     1.101   5.10 |         0.959
+new kernel, weight_grad even      2Dx2D tiles<64 & K/G>=1024         180 |    44   0.39   1.48  10.77 |   136   0.47   1.35 |     1.043   2.55 |         0.908
+new kernel, weight_grad even      2Dx2D tiles<64 & K/G>=2048         180 |    36   0.39   1.72  10.77 |   144   0.49   1.35 |     1.030   2.55 |         0.898
+new kernel, weight_grad even      2Dx2D tiles<96 & K/G>=256          180 |    68   0.20   1.02  10.77 |   112   0.47   1.18 |     1.139   5.10 |         0.992
+new kernel, weight_grad even      2Dx2D tiles<96 & K/G>=512          180 |    60   0.20   1.13  10.77 |   120   0.47   1.18 |     1.101   5.10 |         0.959
+new kernel, weight_grad even      2Dx2D tiles<96 & K/G>=1024         180 |    44   0.39   1.48  10.77 |   136   0.47   1.35 |     1.043   2.55 |         0.908
+new kernel, weight_grad even      2Dx2D tiles<96 & K/G>=2048         180 |    36   0.39   1.72  10.77 |   144   0.49   1.35 |     1.030   2.55 |         0.898
+new kernel, weight_grad even      2Dx2D tiles<128 & K/G>=256         180 |    85   0.20   0.97  10.77 |    95   0.43   1.07 |     1.167   5.10 |         1.016
+new kernel, weight_grad even      2Dx2D tiles<128 & K/G>=512         180 |    75   0.20   1.06  10.77 |   105   0.43   1.07 |     1.122   5.10 |         0.978
+new kernel, weight_grad even      2Dx2D tiles<128 & K/G>=1024        180 |    55   0.39   1.33  10.77 |   125   0.45   1.35 |     1.052   2.55 |         0.917
+new kernel, weight_grad even      2Dx2D tiles<128 & K/G>=2048        180 |    45   0.39   1.50  10.77 |   135   0.47   1.35 |     1.036   2.55 |         0.903
+
+dataset                           criterion                            n | moved    min  gmean    max |  kept  gmean  worst | regret gm  worst | time vs fused
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+new kernel, weight_grad single    none                               150 |     0    nan    nan    nan |   150   1.22  10.96 |     1.529  10.96 |         1.000
+new kernel, weight_grad single    tiles<96 & K/G>=512 (d5d27c8)      150 |    44   1.73   3.56  10.96 |   106   0.79   2.46 |     1.053   2.46 |         0.689
+new kernel, weight_grad single    2Dx2D tiles<32 & K/G>=256          150 |    26   0.95   4.15  10.96 |   124   0.95   3.03 |     1.195   3.03 |         0.782
+new kernel, weight_grad single    2Dx2D tiles<32 & K/G>=512          150 |    22   2.19   4.98  10.96 |   128   0.96   3.03 |     1.208   3.03 |         0.790
+new kernel, weight_grad single    2Dx2D tiles<32 & K/G>=1024         150 |    16   2.56   5.68  10.96 |   134   1.02   6.55 |     1.270   6.55 |         0.831
+new kernel, weight_grad single    2Dx2D tiles<32 & K/G>=2048         150 |    12   4.21   6.72  10.96 |   138   1.06   6.55 |     1.312   6.55 |         0.859
+new kernel, weight_grad single    2Dx2D tiles<48 & K/G>=256          150 |    52   0.95   3.07  10.96 |    98   0.75   2.46 |     1.036   2.46 |         0.678
+new kernel, weight_grad single    2Dx2D tiles<48 & K/G>=512          150 |    44   1.73   3.56  10.96 |   106   0.79   2.46 |     1.053   2.46 |         0.689
+new kernel, weight_grad single    2Dx2D tiles<48 & K/G>=1024         150 |    32   1.96   3.95  10.96 |   118   0.89   6.55 |     1.140   6.55 |         0.746
+new kernel, weight_grad single    2Dx2D tiles<48 & K/G>=2048         150 |    24   2.72   4.43  10.96 |   126   0.96   6.55 |     1.205   6.55 |         0.788
+new kernel, weight_grad single    2Dx2D tiles<64 & K/G>=256          150 |    52   0.95   3.07  10.96 |    98   0.75   2.46 |     1.036   2.46 |         0.678
+new kernel, weight_grad single    2Dx2D tiles<64 & K/G>=512          150 |    44   1.73   3.56  10.96 |   106   0.79   2.46 |     1.053   2.46 |         0.689
+new kernel, weight_grad single    2Dx2D tiles<64 & K/G>=1024         150 |    32   1.96   3.95  10.96 |   118   0.89   6.55 |     1.140   6.55 |         0.746
+new kernel, weight_grad single    2Dx2D tiles<64 & K/G>=2048         150 |    24   2.72   4.43  10.96 |   126   0.96   6.55 |     1.205   6.55 |         0.788
+new kernel, weight_grad single    2Dx2D tiles<96 & K/G>=256          150 |    52   0.95   3.07  10.96 |    98   0.75   2.46 |     1.036   2.46 |         0.678
+new kernel, weight_grad single    2Dx2D tiles<96 & K/G>=512          150 |    44   1.73   3.56  10.96 |   106   0.79   2.46 |     1.053   2.46 |         0.689
+new kernel, weight_grad single    2Dx2D tiles<96 & K/G>=1024         150 |    32   1.96   3.95  10.96 |   118   0.89   6.55 |     1.140   6.55 |         0.746
+new kernel, weight_grad single    2Dx2D tiles<96 & K/G>=2048         150 |    24   2.72   4.43  10.96 |   126   0.96   6.55 |     1.205   6.55 |         0.788
+new kernel, weight_grad single    2Dx2D tiles<128 & K/G>=256         150 |    65   0.71   2.45  10.96 |    85   0.72   2.46 |     1.037   2.46 |         0.678
+new kernel, weight_grad single    2Dx2D tiles<128 & K/G>=512         150 |    55   0.84   2.79  10.96 |    95   0.76   2.46 |     1.049   2.46 |         0.686
+new kernel, weight_grad single    2Dx2D tiles<128 & K/G>=1024        150 |    40   0.84   3.05  10.96 |   110   0.88   6.55 |     1.136   6.55 |         0.743
+new kernel, weight_grad single    2Dx2D tiles<128 & K/G>=2048        150 |    30   1.08   3.37  10.96 |   120   0.95   6.55 |     1.199   6.55 |         0.784
+
+dataset                           criterion                            n | moved    min  gmean    max |  kept  gmean  worst | regret gm  worst | time vs fused
+--------------------------------------------------------------------------------------------------------------------------------------------------------------
+new kernel, all 660               none                               660 |     0    nan    nan    nan |   660   0.86  10.96 |     1.249  10.96 |         1.000
+new kernel, all 660               tiles<96 & K/G>=512 (d5d27c8)      660 |   155   0.20   1.91  10.96 |   505   0.67   4.31 |     1.073   5.10 |         0.859
+new kernel, all 660               2Dx2D tiles<32 & K/G>=256          660 |   111   0.20   1.99  10.96 |   549   0.72   4.31 |     1.112   5.10 |         0.890
+new kernel, all 660               2Dx2D tiles<32 & K/G>=512          660 |   103   0.20   2.14  10.96 |   557   0.72   4.31 |     1.109   5.10 |         0.888
+new kernel, all 660               2Dx2D tiles<32 & K/G>=1024         660 |    89   0.39   2.38  10.96 |   571   0.73   6.55 |     1.111   6.55 |         0.889
+new kernel, all 660               2Dx2D tiles<32 & K/G>=2048         660 |    81   0.39   2.49  10.96 |   579   0.74   6.55 |     1.117   6.55 |         0.894
+new kernel, all 660               2Dx2D tiles<48 & K/G>=256          660 |   171   0.20   1.76  10.96 |   489   0.66   4.31 |     1.079   5.10 |         0.864
+new kernel, all 660               2Dx2D tiles<48 & K/G>=512          660 |   155   0.20   1.91  10.96 |   505   0.67   4.31 |     1.073   5.10 |         0.859
+new kernel, all 660               2Dx2D tiles<48 & K/G>=1024         660 |   127   0.39   2.17  10.96 |   533   0.69   6.55 |     1.077   6.55 |         0.862
+new kernel, all 660               2Dx2D tiles<48 & K/G>=2048         660 |   111   0.39   2.29  10.96 |   549   0.70   6.55 |     1.087   6.55 |         0.870
+new kernel, all 660               2Dx2D tiles<64 & K/G>=256          660 |   171   0.20   1.76  10.96 |   489   0.66   4.31 |     1.079   5.10 |         0.864
+new kernel, all 660               2Dx2D tiles<64 & K/G>=512          660 |   155   0.20   1.91  10.96 |   505   0.67   4.31 |     1.073   5.10 |         0.859
+new kernel, all 660               2Dx2D tiles<64 & K/G>=1024         660 |   127   0.39   2.17  10.96 |   533   0.69   6.55 |     1.077   6.55 |         0.862
+new kernel, all 660               2Dx2D tiles<64 & K/G>=2048         660 |   111   0.39   2.29  10.96 |   549   0.70   6.55 |     1.087   6.55 |         0.870
+new kernel, all 660               2Dx2D tiles<96 & K/G>=256          660 |   171   0.20   1.76  10.96 |   489   0.66   4.31 |     1.079   5.10 |         0.864
+new kernel, all 660               2Dx2D tiles<96 & K/G>=512          660 |   155   0.20   1.91  10.96 |   505   0.67   4.31 |     1.073   5.10 |         0.859
+new kernel, all 660               2Dx2D tiles<96 & K/G>=1024         660 |   127   0.39   2.17  10.96 |   533   0.69   6.55 |     1.077   6.55 |         0.862
+new kernel, all 660               2Dx2D tiles<96 & K/G>=2048         660 |   111   0.39   2.29  10.96 |   549   0.70   6.55 |     1.087   6.55 |         0.870
+new kernel, all 660               2Dx2D tiles<128 & K/G>=256         660 |   201   0.20   1.58  10.96 |   459   0.65   4.31 |     1.086   5.10 |         0.869
+new kernel, all 660               2Dx2D tiles<128 & K/G>=512         660 |   181   0.20   1.71  10.96 |   479   0.66   4.31 |     1.078   5.10 |         0.863
+new kernel, all 660               2Dx2D tiles<128 & K/G>=1024        660 |   146   0.39   1.95  10.96 |   514   0.68   6.55 |     1.078   6.55 |         0.863
+new kernel, all 660               2Dx2D tiles<128 & K/G>=2048        660 |   126   0.39   2.07  10.96 |   534   0.69   6.55 |     1.087   6.55 |         0.870
+
+new kernel, weight_grad inputs that d5d27c8 moves to the fallback: 104; the kernel would win 31 (fused/fallback gmean 0.58, min 0.20); loses 73 (gmean 3.00, max 10.96)
+   G=16  M=512   N=256   rows=8192   even    tiles=8    K/G=512     fused/fallback new x0.20  old x0.22
+   G=40  M=512   N=256   rows=32768  even    tiles=8    K/G=819     fused/fallback new x0.27  old x0.28
+   G=16  M=256   N=1024  rows=8192   even    tiles=16   K/G=512     fused/fallback new x0.28  old x0.31
+   G=40  M=256   N=1024  rows=32768  even    tiles=16   K/G=819     fused/fallback new x0.35  old x0.37
+   G=16  M=512   N=256   rows=32768  even    tiles=8    K/G=2048    fused/fallback new x0.39  old x0.41
+   G=8   M=256   N=1024  rows=8192   even    tiles=16   K/G=1024    fused/fallback new x0.39  old x0.43
+   G=4   M=256   N=1024  rows=2048   even    tiles=16   K/G=512     fused/fallback new x0.47  old x0.54
+   G=8   M=512   N=256   rows=8192   even    tiles=8    K/G=1024    fused/fallback new x0.47  old x0.52
+   G=16  M=256   N=1024  rows=32768  even    tiles=16   K/G=2048    fused/fallback new x0.51  old x0.53
+   G=4   M=1024  N=512   rows=2048   even    tiles=32   K/G=512     fused/fallback new x0.53  old x0.64
+   G=4   M=2048  N=256   rows=2048   even    tiles=32   K/G=512     fused/fallback new x0.55  old x0.62
+   G=16  M=1024  N=512   rows=8192   even    tiles=32   K/G=512     fused/fallback new x0.56  old x0.63
+   G=16  M=2048  N=256   rows=8192   even    tiles=32   K/G=512     fused/fallback new x0.56  old x0.64
+   G=4   M=512   N=256   rows=2048   even    tiles=8    K/G=512     fused/fallback new x0.56  old x0.64
+   G=40  M=2048  N=256   rows=32768  even    tiles=32   K/G=819     fused/fallback new x0.60  old x0.67
+   G=40  M=1024  N=512   rows=32768  even    tiles=32   K/G=819     fused/fallback new x0.62  old x0.67
+   G=8   M=256   N=1024  rows=32768  even    tiles=16   K/G=4096    fused/fallback new x0.66  old x0.69
+   G=8   M=2048  N=256   rows=8192   even    tiles=32   K/G=1024    fused/fallback new x0.67  old x0.74
+   G=8   M=1024  N=512   rows=8192   even    tiles=32   K/G=1024    fused/fallback new x0.68  old x0.72
+   G=16  M=2048  N=256   rows=32768  even    tiles=32   K/G=2048    fused/fallback new x0.71  old x0.76
+   G=16  M=1024  N=512   rows=32768  even    tiles=32   K/G=2048    fused/fallback new x0.73  old x0.76
+   G=4   M=2048  N=256   rows=8192   even    tiles=32   K/G=2048    fused/fallback new x0.75  old x0.79
+   G=4   M=1024  N=512   rows=8192   even    tiles=32   K/G=2048    fused/fallback new x0.75  old x0.79
+   G=8   M=2048  N=256   rows=32768  even    tiles=32   K/G=4096    fused/fallback new x0.78  old x0.80
+   G=8   M=1024  N=512   rows=32768  even    tiles=32   K/G=4096    fused/fallback new x0.78  old x0.80
+   G=4   M=2048  N=256   rows=32768  even    tiles=32   K/G=8192    fused/fallback new x0.81  old x0.82
+   G=4   M=1024  N=512   rows=32768  even    tiles=32   K/G=8192    fused/fallback new x0.82  old x0.83
+   G=1   M=256   N=1024  rows=512    even    tiles=16   K/G=512     fused/fallback new x0.91  old x1.07
+   G=1   M=1024  N=512   rows=512    even    tiles=32   K/G=512     fused/fallback new x0.99  old x1.11
+   G=1   M=2048  N=256   rows=512    even    tiles=32   K/G=512     fused/fallback new x0.99  old x1.08
+   G=4   M=256   N=1024  rows=8192   even    tiles=16   K/G=2048    fused/fallback new x1.00  old x1.00
+worst kept weight_grad inputs (new kernel):
+   G=40  M=512   N=256   rows=8192   single  tiles=8    K/G=205     fused/fallback new x2.46  old x2.43
+   G=8   M=512   N=256   rows=2048   single  tiles=8    K/G=256     fused/fallback new x2.17  old x2.05
+   G=40  M=256   N=1024  rows=8192   single  tiles=16   K/G=205     fused/fallback new x2.15  old x2.15
+   G=8   M=256   N=1024  rows=2048   single  tiles=16   K/G=256     fused/fallback new x1.72  old x1.80
+   G=40  M=1024  N=512   rows=8192   single  tiles=32   K/G=205     fused/fallback new x1.63  old x1.67
+   G=40  M=2048  N=256   rows=8192   single  tiles=32   K/G=205     fused/fallback new x1.61  old x1.66
+   G=2   M=512   N=256   rows=512    single  tiles=8    K/G=256     fused/fallback new x1.50  old x1.42
+   G=8   M=2048  N=256   rows=2048   single  tiles=32   K/G=256     fused/fallback new x1.49  old x1.53
+   G=16  M=512   N=256   rows=2048   single  tiles=8    K/G=128     fused/fallback new x1.49  old x1.51
+   G=8   M=1024  N=512   rows=2048   single  tiles=32   K/G=256     fused/fallback new x1.45  old x1.52
+   G=16  M=256   N=1024  rows=2048   single  tiles=16   K/G=128     fused/fallback new x1.40  old x1.28
+   G=8   M=4096  N=1024  rows=64     single  tiles=256  K/G=8       fused/fallback new x1.21  old x1.17
