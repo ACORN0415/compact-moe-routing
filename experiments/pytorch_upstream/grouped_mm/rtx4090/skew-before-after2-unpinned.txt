@@ -1,0 +1,63 @@
+before: rtx4090/sm80-grouped-skew-before-unpinned.csv, 960 cases, 0 disturbed
+after: rtx4090/sm80-grouped-skew-after2-unpinned.csv, 960 cases, 0 disturbed
+ all
+  before   n=960  fallback path 218 | loss worst  4.57  gmean over losing 1.153 (256)  gmean(max(loss,1)) 1.039  >1.1x  81  >1.25x  46  >2x  15 | wins 704 gmean 0.595 | selected / fallback gmean 0.709
+  after    n=960  fallback path  87 | loss worst  1.45  gmean over losing 1.044 (120)  gmean(max(loss,1)) 1.005  >1.1x  14  >1.25x   2  >2x   0 | wins 840 gmean 0.507 | selected / fallback gmean 0.555
+  after / before selected time: gmean 0.787  min 0.27  max 1.21  slower by >1.1x 9  >1.25x 0 | on the 704 cases before won: gmean 0.816 max 1.21, still won 673
+ even + single (the 660)
+  before   n=660  fallback path 155 | loss worst  4.57  gmean over losing 1.192 (184)  gmean(max(loss,1)) 1.050  >1.1x  66  >1.25x  42  >2x  15 | wins 476 gmean 0.615 | selected / fallback gmean 0.739
+  after    n=660  fallback path  64 | loss worst  1.32  gmean over losing 1.039 (82)  gmean(max(loss,1)) 1.005  >1.1x   9  >1.25x   1  >2x   0 | wins 578 gmean 0.535 | selected / fallback gmean 0.581
+  after / before selected time: gmean 0.790  min 0.27  max 1.21  slower by >1.1x 8  >1.25x 0 | on the 476 cases before won: gmean 0.839 max 1.21, still won 452
+ even
+  before   n=360  fallback path  92 | loss worst  1.18  gmean over losing 1.035 (60)  gmean(max(loss,1)) 1.006  >1.1x   8  >1.25x   0  >2x   0 | wins 300 gmean 0.545 | selected / fallback gmean 0.607
+  after    n=360  fallback path  31 | loss worst  1.17  gmean over losing 1.028 (29)  gmean(max(loss,1)) 1.002  >1.1x   2  >1.25x   0  >2x   0 | wins 331 gmean 0.466 | selected / fallback gmean 0.497
+  after / before selected time: gmean 0.822  min 0.27  max 1.21  slower by >1.1x 6  >1.25x 0 | on the 300 cases before won: gmean 0.838 max 1.21, still won 289
+ single
+  before   n=300  fallback path  63 | loss worst  4.57  gmean over losing 1.276 (124)  gmean(max(loss,1)) 1.106  >1.1x  58  >1.25x  42  >2x  15 | wins 176 gmean 0.755 | selected / fallback gmean 0.938
+  after    n=300  fallback path  33 | loss worst  1.32  gmean over losing 1.044 (53)  gmean(max(loss,1)) 1.008  >1.1x   7  >1.25x   1  >2x   0 | wins 247 gmean 0.642 | selected / fallback gmean 0.700
+  after / before selected time: gmean 0.754  min 0.30  max 1.12  slower by >1.1x 2  >1.25x 0 | on the 176 cases before won: gmean 0.841 max 1.12, still won 163
+ hot
+  before   n=300  fallback path  63 | loss worst  1.60  gmean over losing 1.061 (72)  gmean(max(loss,1)) 1.014  >1.1x  15  >1.25x   4  >2x   0 | wins 228 gmean 0.554 | selected / fallback gmean 0.648
+  after    n=300  fallback path  23 | loss worst  1.45  gmean over losing 1.055 (38)  gmean(max(loss,1)) 1.007  >1.1x   5  >1.25x   1  >2x   0 | wins 262 gmean 0.452 | selected / fallback gmean 0.503
+  after / before selected time: gmean 0.780  min 0.33  max 1.10  slower by >1.1x 1  >1.25x 0 | on the 228 cases before won: gmean 0.768 max 1.10, still won 221
+ forward
+  before   n=480  fallback path  70 | loss worst  4.57  gmean over losing 1.248 (122)  gmean(max(loss,1)) 1.058  >1.1x  53  >1.25x  34  >2x  12 | wins 358 gmean 0.597 | selected / fallback gmean 0.720
+  after    n=480  fallback path  41 | loss worst  1.45  gmean over losing 1.060 (70)  gmean(max(loss,1)) 1.008  >1.1x  13  >1.25x   2  >2x   0 | wins 410 gmean 0.475 | selected / fallback gmean 0.534
+  after / before selected time: gmean 0.748  min 0.30  max 1.21  slower by >1.1x 5  >1.25x 0 | on the 358 cases before won: gmean 0.771 max 1.21, still won 342
+ weight_grad
+  before   n=480  fallback path 148 | loss worst  2.34  gmean over losing 1.073 (134)  gmean(max(loss,1)) 1.020  >1.1x  28  >1.25x  12  >2x   3 | wins 346 gmean 0.592 | selected / fallback gmean 0.699
+  after    n=480  fallback path  46 | loss worst  1.10  gmean over losing 1.022 (50)  gmean(max(loss,1)) 1.002  >1.1x   1  >1.25x   0  >2x   0 | wins 430 gmean 0.540 | selected / fallback gmean 0.577
+  after / before selected time: gmean 0.829  min 0.27  max 1.16  slower by >1.1x 4  >1.25x 0 | on the 346 cases before won: gmean 0.864 max 1.16, still won 331
+ worst 10 losses of before:
+   G=16  K=4096  N=1024  rows=64     single  forward      fused    selected 0.1019  fallback 0.0223 ms  x4.57
+   G=8   K=2048  N=256   rows=64     single  forward      fused    selected 0.0583  fallback 0.0171 ms  x3.40
+   G=8   K=2048  N=256   rows=512    single  forward      fused    selected 0.0586  fallback 0.0175 ms  x3.34
+   G=8   K=2048  N=768   rows=64     single  forward      fused    selected 0.0563  fallback 0.0171 ms  x3.28
+   G=40  K=4096  N=1024  rows=512    single  forward      fused    selected 0.1046  fallback 0.0377 ms  x2.77
+   G=16  K=4096  N=1024  rows=512    single  forward      fused    selected 0.1023  fallback 0.0377 ms  x2.71
+   G=16  K=2048  N=256   rows=512    single  forward      fused    selected 0.0586  fallback 0.0219 ms  x2.67
+   G=40  K=4096  N=1024  rows=64     single  forward      fused    selected 0.1026  fallback 0.0384 ms  x2.67
+   G=16  K=2048  N=768   rows=64     single  forward      fused    selected 0.0583  fallback 0.0221 ms  x2.64
+   G=16  K=2048  N=256   rows=64     single  forward      fused    selected 0.0584  fallback 0.0227 ms  x2.57
+ worst 10 losses of after:
+   G=2   K=1024  N=512   rows=64     hot     forward      fallback selected 0.0254  fallback 0.0176 ms  x1.45
+   G=16  K=4096  N=1024  rows=64     single  forward      fused    selected 0.0307  fallback 0.0233 ms  x1.32
+   G=8   K=256   N=1024  rows=32768  single  forward      fused    selected 0.1489  fallback 0.1228 ms  x1.21
+   G=2   K=256   N=1024  rows=32768  single  forward      fused    selected 0.1514  fallback 0.1251 ms  x1.21
+   G=16  K=256   N=1024  rows=32768  single  forward      fused    selected 0.1486  fallback 0.1261 ms  x1.18
+   G=1   K=256   N=1024  rows=32768  even    forward      fused    selected 0.1546  fallback 0.1316 ms  x1.17
+   G=4   K=256   N=1024  rows=32768  single  forward      fused    selected 0.1489  fallback 0.1275 ms  x1.17
+   G=40  K=256   N=1024  rows=32768  single  forward      fused    selected 0.1448  fallback 0.1244 ms  x1.16
+   G=2   K=4096  N=1024  rows=8192   hot     forward      fused    selected 0.5306  fallback 0.4621 ms  x1.15
+   G=2   K=2048  N=768   rows=8192   hot     forward      fused    selected 0.2139  fallback 0.1884 ms  x1.14
+ largest slowdowns after / before:
+   G=4   K=2048  N=256   rows=64     even    forward      fallback->fallback  0.0284 -> 0.0344 ms  x1.21  (fallback 0.0370)
+   G=8   K=256   N=1024  rows=2048   even    weight_grad  fused->fused  0.0153 -> 0.0177 ms  x1.16  (fallback 0.0637)
+   G=8   K=4096  N=1024  rows=2048   even    forward      fused->fused  0.1143 -> 0.1287 ms  x1.13  (fallback 0.1700)
+   G=16  K=4096  N=1024  rows=2048   single  forward      fused->fused  0.1038 -> 0.1158 ms  x1.12  (fallback 0.1134)
+   G=40  K=4096  N=1024  rows=2048   single  forward      fused->fused  0.1042 -> 0.1156 ms  x1.11  (fallback 0.1112)
+   G=16  K=2048  N=768   rows=32768  even    weight_grad  fused->fused  0.6253 -> 0.6938 ms  x1.11  (fallback 0.9313)
+   G=16  K=512   N=256   rows=2048   even    weight_grad  fused->fused  0.0120 -> 0.0133 ms  x1.11  (fallback 0.0736)
+   G=2   K=2048  N=256   rows=64     hot     forward      fallback->fallback  0.0182 -> 0.0201 ms  x1.10  (fallback 0.0266)
+   G=8   K=2048  N=768   rows=32768  even    weight_grad  fused->fused  0.6159 -> 0.6797 ms  x1.10  (fallback 0.8993)
+   G=4   K=2048  N=768   rows=8192   even    weight_grad  fused->fused  0.1606 -> 0.1762 ms  x1.10  (fallback 0.2329)
