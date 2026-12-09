@@ -1,0 +1,28 @@
+{
+  "output": "benchmarks/out/20261209_1616",
+  "part": "layer",
+  "model": null,
+  "tokens": null,
+  "shapes": [
+    "1x512"
+  ],
+  "real_granite": "/home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/granite-real.pt",
+  "real_qwen": "/home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/qwen-real.pt",
+  "models": [
+    "granite",
+    "qwen36"
+  ],
+  "samples": 1,
+  "tokens_per_layer": [
+    512,
+    2048
+  ],
+  "rounds": 21,
+  "repeats": 10,
+  "command": "benchmarks/compare_research.py benchmarks/out/20261209_1616 --part layer --real-granite /home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/granite-real.pt --real-qwen /home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/qwen-real.pt --models granite qwen36 --samples 1 --rounds 21 --repeats 10",
+  "torch": "2.14.0+cu126",
+  "triton": "3.8.0",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "triton_moe": "0.1.0",
+  "commit": "f468e594d14194dc981d10a84a5a4e38e285163c"
+}
