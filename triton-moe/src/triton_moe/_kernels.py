@@ -24,8 +24,46 @@ import torch
 import triton
 import triton.language as tl
 
-GEMM_TILE = dict(BLOCK_M=64, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
-KERNEL_SORT_ROWS = 512  # up to this many rows one program sorts the whole route
+# Tile sizes and launch options of every kernel, by call site. BASE_TUNING holds
+# the values chosen on an RTX 3080 (SM86); they are used on every device that
+# has no entry in DEVICE_TUNING. An entry there replaces whole sites for one
+# compute capability and was measured on that device only.
+#
+#   route               up to kernel_sort_rows rows one program sorts the whole route
+#   gemm_fused          forward first GEMM, token gather and SwiGLU fused, weights read as a transposed view
+#   gemm_projected      the same GEMM without SwiGLU (keep="projected", and backward's recomputation)
+#   gemm_down           second forward GEMM, transposed view
+#   gemm_grad_down      backward dY @ down on the weights as stored, (experts, out, in)
+#   gemm_grad_gate_up   backward dY @ gate_up, likewise
+_GEMM = dict(BLOCK_M=64, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
+_WEIGHT_GRAD = dict(BLOCK_M=32, BLOCK_N=128, BLOCK_K=128, num_warps=4, num_stages=3)
+BASE_TUNING = dict(
+    route=dict(kernel_sort_rows=512),
+    gemm_fused=_GEMM, gemm_projected=_GEMM, gemm_down=_GEMM, gemm_grad_down=_GEMM, gemm_grad_gate_up=_GEMM,
+    weight_grad_down=_WEIGHT_GRAD, weight_grad_gate_up=_WEIGHT_GRAD,
+    combine=dict(block=256, num_warps=4),
+    combine_backward=dict(BLOCK=256, num_warps=4),
+    swiglu=dict(BLOCK=1024, num_warps=4),
+)
+DEVICE_TUNING = {  # (major, minor) compute capability -> {site: options}
+    # RTX 4090, benchmarks/out/20261209_1655. The fused GEMM is the large one: with BLOCK_K=32 it read
+    # cold weights 1.7 times slower than the same GEMM without SwiGLU.
+    (8, 9): dict(
+        route=dict(kernel_sort_rows=4096),
+        gemm_fused=dict(_GEMM, BLOCK_N=64, BLOCK_K=64),
+        gemm_grad_down=dict(_GEMM, BLOCK_N=64, BLOCK_K=64, num_stages=2),
+        weight_grad_down=dict(_WEIGHT_GRAD, BLOCK_M=16, BLOCK_N=64, BLOCK_K=256),
+    ),
+}
+_tuning_cache = {}
+
+
+def tuning(device):
+    """The kernel options for a CUDA device: BASE_TUNING with its compute capability's overrides."""
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    if index not in _tuning_cache:
+        _tuning_cache[index] = {**BASE_TUNING, **DEVICE_TUNING.get(tuple(torch.cuda.get_device_capability(index)), {})}
+    return _tuning_cache[index]
 
 
 class Route(NamedTuple):
@@ -80,7 +118,7 @@ def _index_dtype(size, smallest):
     return torch.uint16 if size <= 65536 else torch.int32
 
 
-def prepare_route(expert_ids, experts):
+def prepare_route(expert_ids, experts, tile=None):
     """Stable sort of the [tokens, top_k] assignments by expert, on the GPU.
 
     Index widths follow from the shapes, so nothing is read back to the host.
@@ -92,7 +130,7 @@ def prepare_route(expert_ids, experts):
     offsets = torch.empty(experts, device=device, dtype=torch.int32)
     inverse = torch.empty(count, device=device, dtype=_index_dtype(count, torch.uint8))
     with torch.cuda.device(device):
-        if count <= KERNEL_SORT_ROWS:
+        if count <= (tile or tuning(device)["route"])["kernel_sort_rows"]:
             _route_small[(1,)](
                 expert_ids.flatten(), tokens, offsets, inverse, count,
                 experts, top_k, max(16, triton.next_power_of_2(count)), max(2, triton.next_power_of_2(experts)))
@@ -196,7 +234,7 @@ def _grouped_gemm_kernel(a_ptr, b_ptr, c_ptr, offs_ptr, M, N, K, E, num_slots,
                    BLOCK_M, BLOCK_N, BLOCK_K, token_ids, input_rows, SWIGLU)
 
 
-def grouped_gemm(a, b, offsets, *, token_ids=None, swiglu=False):
+def grouped_gemm(a, b, offsets, *, token_ids=None, swiglu=False, tile=None):
     """out[r] = a[r] @ b[e(r)] for fp16/bf16 a [M, K] and b [E, K, N] of any strides.
 
     With token_ids, row r reads a[token_ids[r]] and M is token_ids.numel().
@@ -210,15 +248,17 @@ def grouped_gemm(a, b, offsets, *, token_ids=None, swiglu=False):
     out = torch.empty((rows, N), device=a.device, dtype=a.dtype)
     if rows == 0 or N == 0:
         return out
-    slots = experts + rows // GEMM_TILE["BLOCK_M"]
+    if tile is None:
+        tile = tuning(a.device)["gemm_down"]
+    slots = experts + rows // tile["BLOCK_M"]
     with torch.cuda.device(a.device):
-        _grouped_gemm_kernel[(slots * triton.cdiv(N, GEMM_TILE["BLOCK_N"]),)](
+        _grouped_gemm_kernel[(slots * triton.cdiv(N, tile["BLOCK_N"]),)](
             a, b, out, offsets, rows, N, K, experts, slots,
             a.stride(0), a.stride(1), b.stride(0), b.stride(1), b.stride(2), out.stride(0), out.stride(1),
-            BLOCK_M=GEMM_TILE["BLOCK_M"], BLOCK_N=GEMM_TILE["BLOCK_N"], BLOCK_K=GEMM_TILE["BLOCK_K"],
-            BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=GEMM_TILE["GROUP_M"],
+            BLOCK_M=tile["BLOCK_M"], BLOCK_N=tile["BLOCK_N"], BLOCK_K=tile["BLOCK_K"],
+            BLOCK_E=max(16, triton.next_power_of_2(experts)), GROUP_M=tile["GROUP_M"],
             token_ids=token_ids, input_rows=a.shape[0], SWIGLU=swiglu,
-            num_warps=GEMM_TILE["num_warps"], num_stages=GEMM_TILE["num_stages"])
+            num_warps=tile["num_warps"], num_stages=tile["num_stages"])
     return out
 
 
@@ -237,15 +277,17 @@ def _combine_kernel(source, inverse, probabilities, output, source_stride, outpu
     tl.store(output + token.to(tl.int64) * output_stride + columns, acc, columns < hidden)
 
 
-def combine(source, inverse, probabilities):
+def combine(source, inverse, probabilities, tile=None):
     """out[t] = sum over slots of probabilities[t, slot] * source[inverse[t * top_k + slot]], in slot order, FP32."""
     tokens, top_k = probabilities.shape
     hidden = source.shape[1]
     out = torch.empty((tokens, hidden), device=source.device, dtype=source.dtype)
     if out.numel():
+        tile = tile or tuning(source.device)["combine"]
         with torch.cuda.device(source.device):
-            _combine_kernel[(tokens, triton.cdiv(hidden, 256))](
-                source, inverse, probabilities, out, source.stride(0), out.stride(0), hidden, top_k, 256)
+            _combine_kernel[(tokens, triton.cdiv(hidden, tile["block"]))](
+                source, inverse, probabilities, out, source.stride(0), out.stride(0), hidden, top_k, tile["block"],
+                num_warps=tile["num_warps"])
     return out
 
 
@@ -275,7 +317,7 @@ def _weight_grad_kernel(dy, x, tokens, offsets, out, rows, experts, columns_n, c
     tl.store(target, acc.to(out.dtype.element_ty), mask=(n[:, None] < columns_n) & (k[None, :] < columns_k))
 
 
-def grouped_weight_grad(dy, x, offsets, token_ids=None):
+def grouped_weight_grad(dy, x, offsets, token_ids=None, tile=None):
     """G[e] = dy[rows of e]^T @ x[rows of e] as (experts, dy columns, x columns), FP32 accumulation.
 
     With token_ids, row r of x is x[token_ids[r]]. Experts without rows get zeros.
@@ -285,11 +327,13 @@ def grouped_weight_grad(dy, x, offsets, token_ids=None):
     experts = offsets.numel()
     out = torch.empty((experts, columns_n, columns_k), device=dy.device, dtype=dy.dtype)
     if out.numel():
+        tile = tile or tuning(dy.device)["weight_grad_down"]
         with torch.cuda.device(dy.device):
-            _weight_grad_kernel[(experts, triton.cdiv(columns_n, 128), triton.cdiv(columns_k, 128))](
+            _weight_grad_kernel[(experts, triton.cdiv(columns_n, tile["BLOCK_N"]), triton.cdiv(columns_k, tile["BLOCK_K"]))](
                 dy, x, token_ids, offsets, out, rows, experts, columns_n, columns_k,
                 dy.stride(0), x.stride(0), out.stride(0), out.stride(1),
-                BLOCK_M=32, BLOCK_N=128, BLOCK_K=128, GATHER=token_ids is not None)
+                BLOCK_M=tile["BLOCK_M"], BLOCK_N=tile["BLOCK_N"], BLOCK_K=tile["BLOCK_K"], GATHER=token_ids is not None,
+                num_warps=tile["num_warps"], num_stages=tile["num_stages"])
     return out
 
 
@@ -314,17 +358,18 @@ def _combine_backward_kernel(grad_output, expert_output, inverse, probabilities,
             tl.store(grad_probabilities + token * TOP_K + slot, tl.sum(dot, axis=0).to(grad_probabilities.dtype.element_ty))
 
 
-def combine_backward(grad_output, expert_output, inverse, probabilities, probability_gradient=True):
+def combine_backward(grad_output, expert_output, inverse, probabilities, probability_gradient=True, tile=None):
     """Gradients of combine: (rows, hidden) for the expert output and (tokens, top_k) for the weights."""
     tokens, top_k = probabilities.shape
     grad_expert = torch.empty_like(expert_output)
     grad_probabilities = torch.empty_like(probabilities) if probability_gradient else None
     if grad_expert.numel():
+        tile = tile or tuning(grad_output.device)["combine_backward"]
         with torch.cuda.device(grad_output.device):
             _combine_backward_kernel[(tokens,)](
                 grad_output, expert_output, inverse, probabilities, grad_expert, grad_probabilities,
                 grad_output.stride(0), expert_output.stride(0), expert_output.shape[1],
-                TOP_K=top_k, BLOCK=256, PROBABILITY_GRADIENT=probability_gradient)
+                TOP_K=top_k, BLOCK=tile["BLOCK"], PROBABILITY_GRADIENT=probability_gradient, num_warps=tile["num_warps"])
     return grad_expert, grad_probabilities
 
 
@@ -348,23 +393,26 @@ def _swiglu_kernel(projected, grad_activated, grad_projected, activated, total,
         tl.store(grad_projected + row * (2 * WIDTH) + WIDTH + column, (grad * silu).to(out_type), mask=live)
 
 
-def swiglu_from_projected(projected):
+def swiglu_from_projected(projected, tile=None):
     """silu(gate) * up from contiguous (rows, 2 * width) pre-activations."""
     rows, doubled = projected.shape
     activated = torch.empty((rows, doubled // 2), device=projected.device, dtype=projected.dtype)
     if activated.numel():
+        tile = tile or tuning(projected.device)["swiglu"]
         with torch.cuda.device(projected.device):
-            _swiglu_kernel[(triton.cdiv(activated.numel(), 1024),)](
-                projected, None, None, activated, activated.numel(), WIDTH=doubled // 2, BLOCK=1024, STORE_ACTIVATED=True)
+            _swiglu_kernel[(triton.cdiv(activated.numel(), tile["BLOCK"]),)](
+                projected, None, None, activated, activated.numel(), WIDTH=doubled // 2, BLOCK=tile["BLOCK"],
+                STORE_ACTIVATED=True, num_warps=tile["num_warps"])
     return activated
 
 
-def swiglu_backward(projected, grad_activated):
+def swiglu_backward(projected, grad_activated, tile=None):
     """Gradient of silu(gate) * up with respect to contiguous (rows, 2 * width) pre-activations."""
     grad_projected = torch.empty_like(projected)
     if grad_projected.numel():
+        tile = tile or tuning(projected.device)["swiglu"]
         with torch.cuda.device(projected.device):
-            _swiglu_kernel[(triton.cdiv(grad_activated.numel(), 1024),)](
+            _swiglu_kernel[(triton.cdiv(grad_activated.numel(), tile["BLOCK"]),)](
                 projected, grad_activated, grad_projected, None, grad_activated.numel(),
-                WIDTH=grad_activated.shape[1], BLOCK=1024, STORE_ACTIVATED=False)
+                WIDTH=grad_activated.shape[1], BLOCK=tile["BLOCK"], STORE_ACTIVATED=False, num_warps=tile["num_warps"])
     return grad_projected

@@ -1,0 +1,317 @@
+{
+  "output": "/home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655",
+  "part": "train",
+  "model": "/home/devel/Projects/compact-moe-routing/results/local/granite-input/model",
+  "tokens": "/home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/wikitext-tokens-3080like.pt",
+  "shapes": [
+    "1x128",
+    "1x512",
+    "1x2048"
+  ],
+  "variants": [
+    "forward=/home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655/candidates/forward.json",
+    "all128=/home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655/candidates/all128.json",
+    "all256=/home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655/candidates/all256.json"
+  ],
+  "keep": "output",
+  "rounds": 15,
+  "repeats": 2,
+  "no_gate": false,
+  "tag": "candidates",
+  "command": "benchmarks/model_tuning.py /home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655 --part train --model /home/devel/Projects/compact-moe-routing/results/local/granite-input/model --tokens /home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/wikitext-tokens-3080like.pt --shapes 1x128 1x512 1x2048 --variants forward=/home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655/candidates/forward.json all128=/home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655/candidates/all128.json all256=/home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655/candidates/all256.json --rounds 15 --repeats 2 --tag candidates",
+  "torch": "2.14.0+cu126",
+  "triton": "3.8.0",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "capability": [
+    8,
+    9
+  ],
+  "options": {
+    "base": {
+      "route": {
+        "kernel_sort_rows": 512
+      },
+      "gemm_fused": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_projected": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_down": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_grad_down": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_grad_gate_up": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "weight_grad_down": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "BLOCK_K": 128,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "weight_grad_gate_up": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "BLOCK_K": 128,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "combine": {
+        "block": 256,
+        "num_warps": 4
+      },
+      "combine_backward": {
+        "BLOCK": 256,
+        "num_warps": 4
+      },
+      "swiglu": {
+        "BLOCK": 1024,
+        "num_warps": 4
+      }
+    },
+    "forward": {
+      "route": {
+        "kernel_sort_rows": 4096
+      },
+      "gemm_fused": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 64,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_projected": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_down": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_grad_down": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_grad_gate_up": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "weight_grad_down": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "BLOCK_K": 128,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "weight_grad_gate_up": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "BLOCK_K": 128,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "combine": {
+        "block": 256,
+        "num_warps": 4
+      },
+      "combine_backward": {
+        "BLOCK": 256,
+        "num_warps": 4
+      },
+      "swiglu": {
+        "BLOCK": 1024,
+        "num_warps": 4
+      }
+    },
+    "all128": {
+      "route": {
+        "kernel_sort_rows": 4096
+      },
+      "gemm_fused": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 64,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_projected": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_down": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_grad_down": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 64,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 2
+      },
+      "gemm_grad_gate_up": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "weight_grad_down": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 64,
+        "BLOCK_K": 128,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "weight_grad_gate_up": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "BLOCK_K": 128,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "combine": {
+        "block": 256,
+        "num_warps": 4
+      },
+      "combine_backward": {
+        "BLOCK": 1024,
+        "num_warps": 4
+      },
+      "swiglu": {
+        "BLOCK": 1024,
+        "num_warps": 4
+      }
+    },
+    "all256": {
+      "route": {
+        "kernel_sort_rows": 4096
+      },
+      "gemm_fused": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 64,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_projected": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_down": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "gemm_grad_down": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 64,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 2
+      },
+      "gemm_grad_gate_up": {
+        "BLOCK_M": 64,
+        "BLOCK_N": 128,
+        "BLOCK_K": 32,
+        "GROUP_M": 8,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "weight_grad_down": {
+        "BLOCK_M": 16,
+        "BLOCK_N": 64,
+        "BLOCK_K": 256,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "weight_grad_gate_up": {
+        "BLOCK_M": 32,
+        "BLOCK_N": 128,
+        "BLOCK_K": 128,
+        "num_warps": 4,
+        "num_stages": 3
+      },
+      "combine": {
+        "block": 256,
+        "num_warps": 4
+      },
+      "combine_backward": {
+        "BLOCK": 1024,
+        "num_warps": 4
+      },
+      "swiglu": {
+        "BLOCK": 1024,
+        "num_warps": 4
+      }
+    }
+  },
+  "host_gate": "host_fast_loop=2.7ms pauses=1 paused=3s gave_up=0",
+  "commit": "09d4e7b0dc8ae82531fa6bad59499e58f34a6788"
+}

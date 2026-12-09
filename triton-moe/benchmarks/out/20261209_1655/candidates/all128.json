@@ -1,0 +1,32 @@
+{
+ "gemm_fused": {
+  "BLOCK_M": 64,
+  "BLOCK_N": 64,
+  "BLOCK_K": 64,
+  "GROUP_M": 8,
+  "num_warps": 4,
+  "num_stages": 3
+ },
+ "route": {
+  "kernel_sort_rows": 4096
+ },
+ "gemm_grad_down": {
+  "BLOCK_M": 64,
+  "BLOCK_N": 64,
+  "BLOCK_K": 64,
+  "GROUP_M": 8,
+  "num_warps": 4,
+  "num_stages": 2
+ },
+ "combine_backward": {
+  "BLOCK": 1024,
+  "num_warps": 4
+ },
+ "weight_grad_down": {
+  "BLOCK_M": 16,
+  "BLOCK_N": 64,
+  "BLOCK_K": 128,
+  "num_warps": 4,
+  "num_stages": 3
+ }
+}

@@ -1,0 +1,101 @@
+{
+  "output": "/home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655",
+  "part": "sweep",
+  "real_granite": "/home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/granite-real.pt",
+  "real_qwen": "/home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/qwen-real.pt",
+  "models": [
+    "granite",
+    "qwen"
+  ],
+  "tokens": [
+    128,
+    512,
+    2048,
+    4096
+  ],
+  "site": "gemm_grad_gate_up",
+  "grid": [
+    "BLOCK_N=64,128",
+    "BLOCK_K=32,64",
+    "num_stages=2,3,4"
+  ],
+  "rounds": 15,
+  "budget_us": 10000.0,
+  "tag": "refine",
+  "weight_copies": 4,
+  "no_gate": false,
+  "copies": {
+    "granite": 4,
+    "qwen": 1
+  },
+  "command": "benchmarks/tune.py /home/devel/Projects/cmr-triton-tune/triton-moe/benchmarks/out/20261209_1655 sweep --real-granite /home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/granite-real.pt --real-qwen /home/devel/Projects/compact-moe-routing/results/local/rtx4090-inputs/qwen-real.pt --site gemm_grad_gate_up --tag refine --rounds 15 --budget-us 10000 --grid BLOCK_N=64,128 BLOCK_K=32,64 num_stages=2,3,4",
+  "torch": "2.14.0+cu126",
+  "triton": "3.8.0",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "capability": [
+    8,
+    9
+  ],
+  "host_gate": "host_fast_loop=2.8ms pauses=0 paused=0s gave_up=0",
+  "tuning": {
+    "gemm_fused": {
+      "BLOCK_M": 64,
+      "BLOCK_N": 128,
+      "BLOCK_K": 32,
+      "GROUP_M": 8,
+      "num_warps": 4,
+      "num_stages": 3
+    },
+    "gemm_projected": {
+      "BLOCK_M": 64,
+      "BLOCK_N": 128,
+      "BLOCK_K": 32,
+      "GROUP_M": 8,
+      "num_warps": 4,
+      "num_stages": 3
+    },
+    "gemm_down": {
+      "BLOCK_M": 64,
+      "BLOCK_N": 128,
+      "BLOCK_K": 32,
+      "GROUP_M": 8,
+      "num_warps": 4,
+      "num_stages": 3
+    },
+    "gemm_grad": {
+      "BLOCK_M": 64,
+      "BLOCK_N": 128,
+      "BLOCK_K": 32,
+      "GROUP_M": 8,
+      "num_warps": 4,
+      "num_stages": 3
+    },
+    "weight_grad_down": {
+      "BLOCK_M": 32,
+      "BLOCK_N": 128,
+      "BLOCK_K": 128,
+      "num_warps": 4,
+      "num_stages": 3
+    },
+    "weight_grad_gate_up": {
+      "BLOCK_M": 32,
+      "BLOCK_N": 128,
+      "BLOCK_K": 128,
+      "num_warps": 4,
+      "num_stages": 3
+    },
+    "combine": {
+      "block": 256,
+      "num_warps": 4
+    },
+    "combine_backward": {
+      "BLOCK": 256,
+      "num_warps": 4
+    },
+    "swiglu": {
+      "BLOCK": 1024,
+      "num_warps": 4
+    }
+  },
+  "commit": "09d4e7b0dc8ae82531fa6bad59499e58f34a6788"
+}
