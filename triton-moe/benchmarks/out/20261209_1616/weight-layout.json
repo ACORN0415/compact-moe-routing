@@ -1,0 +1,18 @@
+{
+  "output": "benchmarks/out/20261209_1616",
+  "tokens": [
+    128,
+    512,
+    2048,
+    4096
+  ],
+  "experts": 32,
+  "top_k": 8,
+  "hidden": 1024,
+  "intermediate": 512,
+  "rounds": 31,
+  "repeats": 20,
+  "command": "benchmarks/weight_layout.py benchmarks/out/20261209_1616",
+  "torch": "2.14.0+cu126",
+  "gpu": "NVIDIA GeForce RTX 4090"
+}
