@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "triton-moe"
+version = "0.1.0"
+description = "A fused MoE experts layer in Triton, forward and backward, for GPUs below SM90"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.10", "triton>=3.8"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+transformers = ["transformers>=5.22"]
+
+[project.urls]
+Repository = "https://github.com/ACORN0415/compact-moe-routing"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["slow: several hundred repetitions or large inputs"]
