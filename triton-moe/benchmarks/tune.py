@@ -16,6 +16,7 @@ is the time until the calls returned, before the GPU finished them.
 
 import argparse
 import csv
+import gc
 import itertools
 import json
 import random
@@ -36,11 +37,67 @@ SITES = GEMM_SITES + ("weight_grad_down", "weight_grad_gate_up", "combine", "com
                       "swiglu", "swiglu_backward", "route")
 
 
+def host_speed():
+    """Milliseconds for a fixed pure-Python loop: the host's speed at this moment (the CPU clock is not constant on a desktop)."""
+    begin = time.perf_counter()
+    total = 0
+    for i in range(200000):
+        total += i
+    return (time.perf_counter() - begin) * 1e3
+
+
+class HostGate:
+    """Keeps samples off a slow host.
+
+    On the machine this was written on (i9-13900K, intel_pstate powersave) a
+    process that mostly waits for the GPU is clocked down to 800 MHz, a 7x
+    slower host. Host-bound calls (kernel launches, all of grouped_mm) then
+    take several times longer while GPU time does not change, so ratios move
+    with the clock. before() runs a short pure-Python probe before every
+    sample, which by itself keeps the clock up; when the probe is slow anyway
+    it lets the machine rest until it is fast again and reports the pause, so
+    the caller can discard the first call after it.
+    """
+
+    def __init__(self, slow=1.5, rest=3.0, limit=240.0):
+        self.fast = min(host_speed() for _ in range(5))
+        self.slow, self.rest, self.limit = slow, rest, limit
+        self.pauses, self.paused_seconds, self.gave_up = 0, 0.0, 0
+
+    def is_slow(self):
+        return min(host_speed() for _ in range(3)) > self.slow * self.fast
+
+    def before(self):
+        """True if the host had to rest (the next call should be thrown away)."""
+        if not self.is_slow():
+            return False
+        torch.cuda.synchronize()
+        begin = time.perf_counter()
+        while time.perf_counter() - begin < self.limit:
+            time.sleep(self.rest)
+            if not self.is_slow():
+                break
+        else:
+            self.gave_up += 1
+        self.pauses += 1
+        self.paused_seconds += time.perf_counter() - begin
+        return True
+
+    def report(self):
+        return f"host_fast_loop={self.fast:.1f}ms pauses={self.pauses} paused={self.paused_seconds:.0f}s gave_up={self.gave_up}"
+
+
+GATE = None
+
+
 def telemetry():
     out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu,memory.used,temperature.gpu", "--format=csv,noheader,nounits"],
                          capture_output=True, text=True).stdout.strip()
     compilers = subprocess.run(["pgrep", "-c", "cc1plus|nvcc"], capture_output=True, text=True).stdout.strip()
-    return f"{out.replace(', ', '/')} compilers={compilers}"
+    cpu = int(Path("/proc/self/stat").read_text().rsplit(")", 1)[1].split()[36])
+    frequency = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq")
+    mhz = int(frequency.read_text()) // 1000 if frequency.exists() else 0
+    return f"{out.replace(', ', '/')} compilers={compilers} cpu{cpu}@{mhz}MHz loop={host_speed():.1f}ms"
 
 
 def load_cases(args):
@@ -63,7 +120,27 @@ def load_cases(args):
         torch.cuda.empty_cache()
 
 
-def site_calls(hidden, ids, probs, gate_up, down):
+class Cycle:
+    """Hands out a layer's weights from several copies in turn.
+
+    The RTX 4090 has a 72 MB L2 cache and a Granite layer's gate/up weights
+    are 64 MB: a call repeated on the same weights reads them from the cache
+    and runs up to 2.5 times faster than the same call inside a model, where
+    every layer brings its own weights. Cycling through copies keeps the
+    weights as cold as they are there.
+    """
+
+    def __init__(self, weight, copies):
+        self.items = [weight] + [weight.detach().clone() for _ in range(copies - 1)]
+        self.views = [w.transpose(1, 2) for w in self.items]
+        self.index = 0
+
+    def next(self, view=False):
+        self.index = (self.index + 1) % len(self.items)
+        return (self.views if view else self.items)[self.index]
+
+
+def site_calls(hidden, ids, probs, gate_up, down, copies=1):
     """name -> function(tile) running that call site alone on this layer's real intermediates."""
     hidden, probs, gate_up, down = (t.detach() for t in (hidden, probs, gate_up, down))
     route = K.prepare_route(ids, gate_up.shape[0])
@@ -77,13 +154,14 @@ def site_calls(hidden, ids, probs, gate_up, down):
     grad_projected = K.swiglu_backward(projected, grad_activated)
     grad_rows = K.grouped_gemm(grad_projected, gate_up, route.offsets)
     ones = torch.ones_like(probs)
+    w1, w2 = Cycle(gate_up, copies), Cycle(down, copies)
     return dict(
-        route=lambda tile=None: K.prepare_route(ids, gate_up.shape[0]),
-        gemm_fused=lambda tile=None: K.grouped_gemm(hidden, up_view, route.offsets, token_ids=route.tokens, swiglu=True, tile=tile),
-        gemm_projected=lambda tile=None: K.grouped_gemm(hidden, up_view, route.offsets, token_ids=route.tokens, tile=tile),
-        gemm_down=lambda tile=None: K.grouped_gemm(activated, down_view, route.offsets, tile=tile),
-        gemm_grad_down=lambda tile=None: K.grouped_gemm(grad_expert, down, route.offsets, tile=tile),
-        gemm_grad_gate_up=lambda tile=None: K.grouped_gemm(grad_projected, gate_up, route.offsets, tile=tile),
+        route=lambda tile=None: K.prepare_route(ids, gate_up.shape[0], tile=tile),
+        gemm_fused=lambda tile=None: K.grouped_gemm(hidden, w1.next(True), route.offsets, token_ids=route.tokens, swiglu=True, tile=tile),
+        gemm_projected=lambda tile=None: K.grouped_gemm(hidden, w1.next(True), route.offsets, token_ids=route.tokens, tile=tile),
+        gemm_down=lambda tile=None: K.grouped_gemm(activated, w2.next(True), route.offsets, tile=tile),
+        gemm_grad_down=lambda tile=None: K.grouped_gemm(grad_expert, w2.next(), route.offsets, tile=tile),
+        gemm_grad_gate_up=lambda tile=None: K.grouped_gemm(grad_projected, w1.next(), route.offsets, tile=tile),
         weight_grad_down=lambda tile=None: K.grouped_weight_grad(grad_expert, activated, route.offsets, tile=tile),
         weight_grad_gate_up=lambda tile=None: K.grouped_weight_grad(grad_projected, hidden, route.offsets, token_ids=route.tokens, tile=tile),
         combine=lambda tile=None: K.combine(expert_output, route.inverse, probs, tile=tile),
@@ -104,34 +182,59 @@ def grouped_mm_module(gate_up, down):
     return lambda hidden, ids, probs: hf_moe.grouped_mm_experts_forward(module, hidden, ids, probs)
 
 
-def layer_calls(hidden, ids, probs, gate_up, down):
+def layer_calls(hidden, ids, probs, gate_up, down, copies=1, variants=None):
     """Whole-layer forward (no graph) and training step (forward + backward to every leaf), package and grouped_mm."""
-    baseline = grouped_mm_module(gate_up, down)
-    leaves = (hidden, probs, gate_up, down)
+    layers = [(gate_up, down)] + [(gate_up.detach().clone().requires_grad_(), down.detach().clone().requires_grad_())
+                                  for _ in range(copies - 1)]
+    baselines = [grouped_mm_module(*weights) for weights in layers]
     target = torch.randn(hidden.shape, device="cuda", generator=torch.Generator("cuda").manual_seed(0)).to(hidden.dtype)
+    turn = [0]
 
-    def forward(function):
+    def use(options):
+        if options is not None:
+            K._tuning_cache[hidden.device.index] = options
+
+    def forward(baseline, options=None):
+        use(options)
+        turn[0] = index = (turn[0] + 1) % copies
         with torch.no_grad():
-            return function()
+            if baseline:
+                return baselines[index](hidden, ids, probs)
+            return triton_moe.experts_forward(hidden, *layers[index], ids, probs)
 
-    def step(function):
+    def step(keep, options=None):
+        use(options)
+        turn[0] = index = (turn[0] + 1) % copies
+        leaves = (hidden, probs, *layers[index])
         for leaf in leaves:
             leaf.grad = None
-        (function() * target).sum().backward()
+        out = baselines[index](hidden, ids, probs) if keep is None else triton_moe.experts_forward(hidden, *layers[index], ids, probs, keep=keep)
+        (out * target).sum().backward()
 
-    package = lambda keep="output": triton_moe.experts_forward(hidden, gate_up, down, ids, probs, keep=keep)  # noqa: E731
+    if variants:  # the same layer under several option sets, to compare them in one process
+        runs = {"layer_forward_grouped_mm": lambda: forward(True), "layer_step_grouped_mm": lambda: step(None)}
+        for name, options in variants.items():
+            runs[f"layer_forward@{name}"] = lambda options=options: forward(False, options)
+            for keep in ("output", "none", "projected"):
+                runs[f"layer_step_{keep}@{name}"] = lambda keep=keep, options=options: step(keep, options)
+        return runs
     return {
-        "layer_forward": lambda: forward(package),
-        "layer_forward_grouped_mm": lambda: forward(lambda: baseline(hidden, ids, probs)),
-        "layer_step": lambda: step(package),
-        "layer_step_none": lambda: step(lambda: package("none")),
-        "layer_step_projected": lambda: step(lambda: package("projected")),
-        "layer_step_grouped_mm": lambda: step(lambda: baseline(hidden, ids, probs)),
+        "layer_forward": lambda: forward(False),
+        "layer_forward_grouped_mm": lambda: forward(True),
+        "layer_step": lambda: step("output"),
+        "layer_step_none": lambda: step("none"),
+        "layer_step_projected": lambda: step("projected"),
+        "layer_step_grouped_mm": lambda: step(None),
     }
 
 
 def paired(runs, rounds, repeats, drop=3):
-    """runs: name -> callable. Per-round microseconds per call (total, host) in shuffled order; the first drop rounds are discarded."""
+    """runs: name -> callable; repeats: calls per sample, one number or name -> number.
+
+    Per-round microseconds per call (total, host) in shuffled order; the first drop rounds are discarded.
+    """
+    if not isinstance(repeats, dict):
+        repeats = dict.fromkeys(runs, repeats)
     total = {name: [] for name in runs}
     host = {name: [] for name in runs}
     order = list(runs)
@@ -139,16 +242,18 @@ def paired(runs, rounds, repeats, drop=3):
     for index in range(rounds + drop):
         rng.shuffle(order)
         for name in order:
+            if GATE is not None and GATE.before():
+                runs[name]()  # the first call after a rest is not a sample
             torch.cuda.synchronize()
             begin = time.perf_counter()
-            for _ in range(repeats):
+            for _ in range(repeats[name]):
                 runs[name]()
             returned = time.perf_counter()
             torch.cuda.synchronize()
             end = time.perf_counter()
             if index >= drop:
-                total[name].append((end - begin) / repeats * 1e6)
-                host[name].append((returned - begin) / repeats * 1e6)
+                total[name].append((end - begin) / repeats[name] * 1e6)
+                host[name].append((returned - begin) / repeats[name] * 1e6)
     return total, host
 
 
@@ -171,28 +276,33 @@ def repeats_for(function, budget_us, low=2, high=200):
 def profile(args):
     rows = []
     for model, tokens, hidden, ids, probs, gate_up, down in load_cases(args):
-        runs = dict(site_calls(hidden, ids, probs, gate_up, down))
-        runs.update(layer_calls(hidden, ids, probs, gate_up, down))
+        if args.variants:
+            runs = layer_calls(hidden, ids, probs, gate_up, down, args.copies[model], args.variants)
+        else:
+            runs = dict(site_calls(hidden, ids, probs, gate_up, down, args.copies[model]))
+            runs.update(layer_calls(hidden, ids, probs, gate_up, down, args.copies[model]))
         for name in list(runs):  # compile and warm up, then give each call the same time budget
             runs[name]()
         counts = {name: repeats_for(function, args.budget_us) for name, function in runs.items()}
-        timed = {name: (lambda f=function, n=counts[name]: [f() for _ in range(n)] and None) for name, function in runs.items()}
         start = telemetry()
-        total, host = paired(timed, args.rounds, 1)
+        total, host = paired(runs, args.rounds, counts)
         end = telemetry()
         for name in runs:
-            us = [t / counts[name] for t in total[name]]
-            q1, q3 = quartiles(us)
-            rows.append(dict(model=model, tokens=tokens, rows=ids.numel(), call=name, us=statistics.median(us), q1=q1, q3=q3,
-                             host_us=statistics.median(host[name]) / counts[name], repeats=counts[name], gpu_start=start, gpu_end=end))
+            q1, q3 = quartiles(total[name])
+            rows.append(dict(model=model, tokens=tokens, rows=ids.numel(), call=name, us=statistics.median(total[name]), q1=q1, q3=q3,
+                             host_us=statistics.median(host[name]), repeats=counts[name],
+                             reserved_mb=torch.cuda.memory_reserved() >> 20, gpu_start=start, gpu_end=end))
             print(rows[-1], flush=True)
-        del runs, timed
+        del runs
+        hidden.grad = probs.grad = gate_up.grad = down.grad = None
+        gc.collect()
+        torch.cuda.empty_cache()
     return rows
 
 
 def candidates(args):
-    base = dict(K.tuning(torch.device("cuda", torch.cuda.current_device()))[args.site.replace("gemm_grad_down", "gemm_grad").replace(
-        "gemm_grad_gate_up", "gemm_grad").replace("combine_ones", "combine").replace("swiglu_backward", "swiglu")])
+    site = dict(combine_ones="combine", swiglu_backward="swiglu").get(args.site, args.site)
+    base = dict(K.tuning(torch.device("cuda", torch.cuda.current_device()))[site])
     keys, values = [], []
     for item in args.grid:
         key, _, options = item.partition("=")
@@ -210,7 +320,7 @@ def sweep(args):
     tiles = candidates(args)
     rows = []
     for model, tokens, hidden, ids, probs, gate_up, down in load_cases(args):
-        call = site_calls(hidden, ids, probs, gate_up, down)[args.site]
+        call = site_calls(hidden, ids, probs, gate_up, down, args.copies[model])[args.site]
         reference = call(tiles["current"])
         reference = reference[0] if isinstance(reference, tuple) else reference
         runs, close = {}, {}
@@ -253,7 +363,23 @@ def main():
     parser.add_argument("--rounds", type=int, default=15)
     parser.add_argument("--budget-us", type=float, default=20000, help="time per candidate per round")
     parser.add_argument("--tag", default="")
+    parser.add_argument("--variants", nargs="*", default=[],
+                        help='profile only: compare whole-layer times under "base", "device" or NAME=FILE.json ({site: options} over BASE_TUNING)')
+    parser.add_argument("--weight-copies", type=int, default=4,
+                        help="copies of Granite's weights to cycle through, so they are not read from the L2 cache (Qwen's exceed it)")
+    parser.add_argument("--no-gate", action="store_true", help="do not pause while the host is throttled")
     args = parser.parse_args()
+    args.copies = dict(granite=args.weight_copies, qwen=1)
+    device = torch.device("cuda", torch.cuda.current_device())
+    variants = {}
+    for item in args.variants:
+        name, _, path = item.partition("=")
+        variants[name] = ({**K.BASE_TUNING, **json.loads(Path(path).read_text())} if path
+                          else dict(K.BASE_TUNING) if name == "base" else dict(K.tuning(device)))
+    args.variants = variants
+    global GATE
+    if not args.no_gate:
+        GATE = HostGate()
     rows = profile(args) if args.part == "profile" else sweep(args)
     args.output.mkdir(parents=True, exist_ok=True)
     stem = args.part + (f"-{args.site}" if args.site else "") + (f"-{args.tag}" if args.tag else "")
@@ -264,7 +390,7 @@ def main():
     settings = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     settings.update(command=" ".join(sys.argv), torch=torch.__version__, triton=__import__("triton").__version__,
                     gpu=torch.cuda.get_device_name(), capability=list(torch.cuda.get_device_capability()),
-                    tuning=K.tuning(torch.device("cuda", torch.cuda.current_device())),
+                    host_gate=GATE.report() if GATE else "off", tuning=K.tuning(torch.device("cuda", torch.cuda.current_device())),
                     commit=subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
                                           capture_output=True, text=True).stdout.strip())
     (args.output / f"{stem}.json").write_text(json.dumps(settings, indent=2) + "\n")

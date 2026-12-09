@@ -149,7 +149,7 @@ class _FusedExperts(torch.autograd.Function):
         if ctx.needs_input_grad[2]:
             grad_down = K.grouped_weight_grad(grad_expert, activated, route.offsets, tile=tiles["weight_grad_down"])
         # With weights stored as (experts, out, in), dY @ W reads them as they are.
-        grad_projected = K.swiglu_backward(projected, K.grouped_gemm(grad_expert, down, route.offsets, tile=tiles["gemm_grad"]))
+        grad_projected = K.swiglu_backward(projected, K.grouped_gemm(grad_expert, down, route.offsets, tile=tiles["gemm_grad_down"]))
         del grad_expert, activated, projected
         grad_gate_up = None
         if ctx.needs_input_grad[1]:
@@ -159,7 +159,7 @@ class _FusedExperts(torch.autograd.Function):
         if ctx.needs_input_grad[0]:
             # The scatter back to tokens is the combine at unit weights.
             ones = torch.ones_like(probabilities)
-            grad_hidden = K.combine(K.grouped_gemm(grad_projected, gate_up, route.offsets, tile=tiles["gemm_grad"]),
+            grad_hidden = K.combine(K.grouped_gemm(grad_projected, gate_up, route.offsets, tile=tiles["gemm_grad_gate_up"]),
                                     route.inverse, ones)
         return grad_hidden, grad_gate_up, grad_down, None, grad_probabilities, None
 

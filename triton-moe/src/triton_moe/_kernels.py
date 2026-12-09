@@ -24,27 +24,37 @@ import torch
 import triton
 import triton.language as tl
 
-KERNEL_SORT_ROWS = 512  # up to this many rows one program sorts the whole route
-
 # Tile sizes and launch options of every kernel, by call site. BASE_TUNING holds
 # the values chosen on an RTX 3080 (SM86); they are used on every device that
 # has no entry in DEVICE_TUNING. An entry there replaces whole sites for one
 # compute capability and was measured on that device only.
 #
-#   gemm_fused      forward first GEMM, token gather and SwiGLU fused, weights read as a transposed view
-#   gemm_projected  the same GEMM without SwiGLU (keep="projected", and backward's recomputation)
-#   gemm_down       second forward GEMM, transposed view
-#   gemm_grad       backward dY @ W on the weights as stored, (experts, out, in)
+#   route               up to kernel_sort_rows rows one program sorts the whole route
+#   gemm_fused          forward first GEMM, token gather and SwiGLU fused, weights read as a transposed view
+#   gemm_projected      the same GEMM without SwiGLU (keep="projected", and backward's recomputation)
+#   gemm_down           second forward GEMM, transposed view
+#   gemm_grad_down      backward dY @ down on the weights as stored, (experts, out, in)
+#   gemm_grad_gate_up   backward dY @ gate_up, likewise
 _GEMM = dict(BLOCK_M=64, BLOCK_N=128, BLOCK_K=32, GROUP_M=8, num_warps=4, num_stages=3)
 _WEIGHT_GRAD = dict(BLOCK_M=32, BLOCK_N=128, BLOCK_K=128, num_warps=4, num_stages=3)
 BASE_TUNING = dict(
-    gemm_fused=_GEMM, gemm_projected=_GEMM, gemm_down=_GEMM, gemm_grad=_GEMM,
+    route=dict(kernel_sort_rows=512),
+    gemm_fused=_GEMM, gemm_projected=_GEMM, gemm_down=_GEMM, gemm_grad_down=_GEMM, gemm_grad_gate_up=_GEMM,
     weight_grad_down=_WEIGHT_GRAD, weight_grad_gate_up=_WEIGHT_GRAD,
     combine=dict(block=256, num_warps=4),
     combine_backward=dict(BLOCK=256, num_warps=4),
     swiglu=dict(BLOCK=1024, num_warps=4),
 )
-DEVICE_TUNING = {}  # (major, minor) compute capability -> {site: options}
+DEVICE_TUNING = {  # (major, minor) compute capability -> {site: options}
+    # RTX 4090, benchmarks/out/20261209_1655. The fused GEMM is the large one: with BLOCK_K=32 it read
+    # cold weights 1.7 times slower than the same GEMM without SwiGLU.
+    (8, 9): dict(
+        route=dict(kernel_sort_rows=4096),
+        gemm_fused=dict(_GEMM, BLOCK_N=64, BLOCK_K=64),
+        gemm_grad_down=dict(_GEMM, BLOCK_N=64, BLOCK_K=64, num_stages=2),
+        weight_grad_down=dict(_WEIGHT_GRAD, BLOCK_M=16, BLOCK_N=64, BLOCK_K=256),
+    ),
+}
 _tuning_cache = {}
 
 
@@ -108,7 +118,7 @@ def _index_dtype(size, smallest):
     return torch.uint16 if size <= 65536 else torch.int32
 
 
-def prepare_route(expert_ids, experts):
+def prepare_route(expert_ids, experts, tile=None):
     """Stable sort of the [tokens, top_k] assignments by expert, on the GPU.
 
     Index widths follow from the shapes, so nothing is read back to the host.
@@ -120,7 +130,7 @@ def prepare_route(expert_ids, experts):
     offsets = torch.empty(experts, device=device, dtype=torch.int32)
     inverse = torch.empty(count, device=device, dtype=_index_dtype(count, torch.uint8))
     with torch.cuda.device(device):
-        if count <= KERNEL_SORT_ROWS:
+        if count <= (tile or tuning(device)["route"])["kernel_sort_rows"]:
             _route_small[(1,)](
                 expert_ids.flatten(), tokens, offsets, inverse, count,
                 experts, top_k, max(16, triton.next_power_of_2(count)), max(2, triton.next_power_of_2(experts)))
